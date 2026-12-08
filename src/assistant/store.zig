@@ -403,6 +403,9 @@ pub const WorkEntry = struct {
     target_root: []const u8,
     location: ExecutionLocation,
     isolation: IsolationMode,
+    boundary_profile: ?[]const u8 = null,
+    execution_host: ?[]const u8 = null,
+    canceled: bool = false,
     guard: WorkGuard,
     actions: WorkActions,
     obligation: ?WorkObligation,
@@ -420,6 +423,18 @@ pub const WorkEntry = struct {
         return if (self.full_context.len != 0) self.full_context else self.context;
     }
 };
+
+pub fn normalizeWorkspaceName(path: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trimEnd(u8, path, "/");
+    if (trimmed.len == 0) return null;
+    if (std.mem.eql(u8, trimmed, "~/.simplex/assistant") or
+        std.mem.eql(u8, trimmed, ".simplex/assistant") or
+        std.mem.endsWith(u8, trimmed, "/.simplex/assistant"))
+    {
+        return "assistant";
+    }
+    return null;
+}
 
 pub const WorkProjection = struct {
     arena: std.heap.ArenaAllocator,
@@ -3335,6 +3350,19 @@ pub const Store = struct {
                     j.last_progress;
                 const full_context = try allocator.dupe(u8, raw_context);
                 const compact_context = full_context[0..instructions.truncateUtf8(full_context, 2048).len];
+                var canceled = j.state == .failed and std.mem.eql(u8, j.outcome, "Cancelled.");
+                if (!canceled and (j.state == .failed or j.state == .handled)) {
+                    var ev_idx = j.events.items.len;
+                    while (ev_idx > 0) {
+                        ev_idx -= 1;
+                        if (j.events.items[ev_idx].workflow) |wf| {
+                            if (wf == .wake_disposition and wf.wake_disposition.action == .drop) {
+                                canceled = true;
+                            }
+                            break;
+                        }
+                    }
+                }
                 const entry: WorkEntry = .{
                     .probe_count = probe_count,
                     .next_probe_ms = next_probe_ms,
@@ -3352,6 +3380,9 @@ pub const Store = struct {
                     .target_root = try allocator.dupe(u8, if (j.target) |target| target.repo else ""),
                     .location = j.location,
                     .isolation = j.boundary.kind,
+                    .boundary_profile = if (j.boundary.profile) |profile| try allocator.dupe(u8, profile) else null,
+                    .execution_host = null,
+                    .canceled = canceled,
                     .guard = guard,
                     .actions = if (self.is_scheduler_owner or self.allow_remote_actions) workActions(j) else .{},
                     .obligation = obligation,
@@ -5633,4 +5664,56 @@ test "question_with_choices persists and replays across journal reload, rejects 
         try std.testing.expectEqual(JobState.queued, tr2.state);
         try std.testing.expectEqual(@as(usize, 0), tr2.question_choices.len);
     }
+}
+
+test "workProjection projects arena-owned boundary profile, canceled flag, and normalizes assistant workspace" {
+    const allocator = std.testing.allocator;
+    var store = Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+
+    const remote_job = try store.createJob(.{
+        .title = "Migrate prod DB on spark",
+        .goal = "Run remote migration",
+        .repo_root = "/Users/dev/.simplex/assistant",
+        .boundary = .{ .kind = .remote, .profile = "columba" },
+    });
+    defer remote_job.deinit(allocator);
+
+    const container_job = try store.createJob(.{
+        .title = "Build linux release",
+        .goal = "Compile in container",
+        .repo_root = "/repos/simple-agent",
+        .boundary = .{ .kind = .container, .profile = "dev" },
+    });
+    defer container_job.deinit(allocator);
+
+    const canceled_job = try store.createJob(.{
+        .title = "Aborted run",
+        .goal = "Cancel me",
+        .repo_root = "/repos/simple-agent",
+    });
+    defer canceled_job.deinit(allocator);
+    const canceled_id = try store.cancelJob(canceled_job.id);
+    defer allocator.free(canceled_id);
+
+    var proj = try store.workProjection();
+    defer proj.deinit();
+
+    const r = proj.find(remote_job.id).?;
+    try std.testing.expectEqual(IsolationMode.remote, r.isolation);
+    try std.testing.expectEqualStrings("columba", r.boundary_profile.?);
+    try std.testing.expect(r.execution_host == null);
+    try std.testing.expect(!r.canceled);
+    try std.testing.expectEqualStrings("assistant", normalizeWorkspaceName(r.target_root).?);
+    try std.testing.expectEqualStrings("assistant", normalizeWorkspaceName("~/.simplex/assistant").?);
+    try std.testing.expect(normalizeWorkspaceName("/repos/simple-agent") == null);
+
+    const c = proj.find(container_job.id).?;
+    try std.testing.expectEqual(IsolationMode.container, c.isolation);
+    try std.testing.expectEqualStrings("dev", c.boundary_profile.?);
+    try std.testing.expect(c.execution_host == null);
+
+    const x = proj.find(canceled_job.id).?;
+    try std.testing.expect(x.canceled);
+    try std.testing.expect(x.recent);
 }

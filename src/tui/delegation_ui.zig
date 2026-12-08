@@ -17,7 +17,6 @@ pub const unavail_end_bytes = "\u{E003}";
 
 const focused_link_style = "\x1b[7;1m";
 const ansi_reset = "\x1b[0m";
-const selected_row_style = "\x1b[7m";
 const header_bar_style = "\x1b[7m";
 
 pub const LinkAnchor = struct {
@@ -91,12 +90,14 @@ pub const OverlayHitAction = union(enum) {
     start_steer,
     start_answer,
     mark_handled,
+    select_place: ?[]u8,
     pick_choice: struct { index: usize, guard: store_mod.WorkGuard },
     wake_action: struct { action: side_rail.Action, guard: store_mod.WorkGuard },
 
     pub fn deinit(self: OverlayHitAction, allocator: Allocator) void {
         switch (self) {
             .open_job => |id| allocator.free(id),
+            .select_place => |maybe_slug| if (maybe_slug) |slug| allocator.free(slug),
             else => {},
         }
     }
@@ -126,6 +127,7 @@ pub const RenderedOverlay = struct {
     preview_end_row: usize = 0,
     preview_start_col: usize = 0,
     preview_end_col: usize = 0,
+    allow_quick_pick: bool = true,
 
     pub fn isInPreview(self: *const RenderedOverlay, row: usize, col: usize) bool {
         return row >= self.preview_start_row and row < self.preview_end_row and
@@ -220,6 +222,22 @@ pub const WorkListState = struct {
     guard: ?store_mod.WorkGuard = null,
     stale_input: bool = false,
 
+    filter_active: bool = false,
+    filter_buf: std.ArrayList(u8) = .empty,
+    filter_cursor: usize = 0,
+
+    place_picker_active: bool = false,
+    place_query_buf: std.ArrayList(u8) = .empty,
+    place_query_cursor: usize = 0,
+    place_selected: usize = 0,
+    place_scope: ?[]u8 = null,
+
+    confirm_cancel_id: ?[]u8 = null,
+    confirm_cancel_numeric_id: u64 = 0,
+    confirm_cancel_guard: ?store_mod.WorkGuard = null,
+
+    show_help: bool = false,
+
     input_mode: OverlayInputMode = .none,
     input_buf: std.ArrayList(u8) = .empty,
     input_cursor: usize = 0,
@@ -232,12 +250,62 @@ pub const WorkListState = struct {
         return &self.marks[@backingInt(self.tab)];
     }
 
+    pub fn isEditing(self: WorkListState) bool {
+        return self.input_mode != .none or self.filter_active or self.place_picker_active;
+    }
+
+    pub fn hasModalPrompt(self: WorkListState) bool {
+        return self.isEditing() or self.confirm_cancel_id != null;
+    }
+
+    pub fn hasLockedFilterOrScope(self: WorkListState) bool {
+        return self.filter_buf.items.len > 0 or self.place_scope != null;
+    }
+
     pub fn deinit(self: *WorkListState, allocator: Allocator) void {
         for (&self.marks) |*item| item.clear(allocator);
+        self.filter_buf.deinit(allocator);
+        self.place_query_buf.deinit(allocator);
+        if (self.place_scope) |s| allocator.free(s);
+        if (self.confirm_cancel_id) |id| allocator.free(id);
         self.input_buf.deinit(allocator);
         if (self.target_id) |t| allocator.free(t);
         if (self.target_label) |l| allocator.free(l);
         if (self.status_banner) |b| allocator.free(b);
+    }
+
+    pub fn setPlaceScope(self: *WorkListState, allocator: Allocator, scope: ?[]const u8) Allocator.Error!void {
+        const copy = if (scope) |s| (if (s.len > 0) try allocator.dupe(u8, s) else null) else null;
+        if (self.place_scope) |old| allocator.free(old);
+        self.place_scope = copy;
+    }
+
+    pub fn closePlacePicker(self: *WorkListState) void {
+        self.place_picker_active = false;
+        self.place_query_buf.clearRetainingCapacity();
+        self.place_query_cursor = 0;
+        self.place_selected = 0;
+    }
+
+    pub fn clearFilter(self: *WorkListState) void {
+        self.filter_active = false;
+        self.filter_buf.clearRetainingCapacity();
+        self.filter_cursor = 0;
+    }
+
+    pub fn startCancelConfirm(self: *WorkListState, allocator: Allocator, entry: store_mod.WorkEntry) Allocator.Error!void {
+        const copy = try allocator.dupe(u8, entry.id);
+        if (self.confirm_cancel_id) |old| allocator.free(old);
+        self.confirm_cancel_id = copy;
+        self.confirm_cancel_numeric_id = entry.numeric_id;
+        self.confirm_cancel_guard = entry.guard;
+    }
+
+    pub fn clearCancelConfirm(self: *WorkListState, allocator: Allocator) void {
+        if (self.confirm_cancel_id) |old| allocator.free(old);
+        self.confirm_cancel_id = null;
+        self.confirm_cancel_numeric_id = 0;
+        self.confirm_cancel_guard = null;
     }
 
     pub fn setStatusBanner(self: *WorkListState, allocator: Allocator, text: []const u8) Allocator.Error!void {
@@ -839,6 +907,18 @@ fn padOrClipRow(allocator: Allocator, line: []const u8, width: usize) Allocator.
     return out.toOwnedSlice(allocator);
 }
 
+fn exactCellRow(allocator: Allocator, line: []const u8, width: usize) Allocator.Error![]u8 {
+    const clipped = try padOrClipRow(allocator, line, width);
+    const vis = codeshape.displayWidth(clipped);
+    if (vis >= width) return clipped;
+    defer allocator.free(clipped);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    try out.appendSlice(allocator, clipped);
+    try out.appendNTimes(allocator, ' ', width - vis);
+    return out.toOwnedSlice(allocator);
+}
+
 fn makeRuleRow(allocator: Allocator, width: usize, color: bool) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
@@ -1113,6 +1193,7 @@ pub const SpacesContext = struct {
 
 pub fn repoLabel(root: []const u8, roots: []const []const u8) []const u8 {
     if (root.len == 0) return "Unknown project";
+    if (store_mod.normalizeWorkspaceName(root)) |normalized| return normalized;
     var suffix = std.fs.path.basename(root);
     while (true) {
         var unique = true;
@@ -1131,6 +1212,342 @@ pub fn repoLabel(root: []const u8, roots: []const []const u8) []const u8 {
     }
 }
 
+pub fn spaceLabel(
+    entry: store_mod.WorkEntry,
+    roots: []const []const u8,
+    spaces: SpacesContext,
+) []const u8 {
+    if (entry.target_root.len == 0) return "";
+    if (spaces.catalog.findByPath(entry.target_root)) |place| {
+        return place.slug;
+    }
+    if (store_mod.normalizeWorkspaceName(entry.target_root)) |normalized| {
+        return normalized;
+    }
+    return repoLabel(entry.target_root, roots);
+}
+
+pub fn formatBoundaryFull(allocator: Allocator, entry: store_mod.WorkEntry) Allocator.Error![]u8 {
+    const base: []u8 = switch (entry.isolation) {
+        .remote => if (entry.boundary_profile) |profile|
+            try std.fmt.allocPrint(allocator, "remote:{s}", .{profile})
+        else
+            try allocator.dupe(u8, "remote"),
+        .container => if (entry.boundary_profile) |profile|
+            try std.fmt.allocPrint(allocator, "container:{s}", .{profile})
+        else
+            try allocator.dupe(u8, "container"),
+        .worktree => try allocator.dupe(u8, "worktree"),
+        .shared, .readonly => try allocator.dupe(u8, if (entry.location == .remote) "remote" else "local"),
+    };
+    if (entry.execution_host) |host| {
+        if (host.len > 0) {
+            defer allocator.free(base);
+            return std.fmt.allocPrint(allocator, "{s} ({s})", .{ base, host });
+        }
+    }
+    return base;
+}
+
+pub fn formatBoundaryCompact(allocator: Allocator, entry: store_mod.WorkEntry) Allocator.Error![]u8 {
+    return switch (entry.isolation) {
+        .remote => if (entry.boundary_profile) |profile|
+            std.fmt.allocPrint(allocator, "r:{s}", .{profile})
+        else
+            allocator.dupe(u8, "r"),
+        .container => if (entry.boundary_profile) |profile|
+            std.fmt.allocPrint(allocator, "c:{s}", .{profile})
+        else
+            allocator.dupe(u8, "c"),
+        .worktree => allocator.dupe(u8, "wt"),
+        .shared, .readonly => allocator.dupe(u8, if (entry.location == .remote) "r" else ""),
+    };
+}
+
+pub fn formatAccessLabel(entry: store_mod.WorkEntry) []const u8 {
+    return if (entry.isolation == .readonly) "read-only" else "readwrite";
+}
+
+pub fn canCancelWorkEntry(entry: store_mod.WorkEntry) bool {
+    return !entry.recent and (entry.actions.cancel or entry.actions.drop or (entry.actions.steer and entry.guard.state.isActive()));
+}
+
+fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn isRecentCanceled(entry: store_mod.WorkEntry) bool {
+    if (entry.canceled) return true;
+    const eligible = entry.guard.state == .failed or (entry.guard.state == .handled and !entry.reported);
+    if (!eligible) return false;
+    return containsAsciiIgnoreCase(entry.context, "cancel") or
+        containsAsciiIgnoreCase(entry.context, "dismissed") or
+        containsAsciiIgnoreCase(entry.context, "dropped");
+}
+
+const RecentStatusKind = enum {
+    done,
+    failed,
+    canceled,
+};
+
+const RecentStatus = struct {
+    kind: RecentStatusKind,
+    glyph: []const u8,
+    label: []const u8,
+    accent: []const u8,
+};
+
+fn recentStatus(entry: store_mod.WorkEntry) RecentStatus {
+    if (isRecentCanceled(entry)) {
+        return .{ .kind = .canceled, .glyph = "⊘", .label = "Canceled", .accent = pal.muted };
+    }
+    if (entry.guard.state == .failed or entry.obligation == .failure) {
+        return .{ .kind = .failed, .glyph = "×", .label = "Failed", .accent = pal.negation };
+    }
+    return .{ .kind = .done, .glyph = "✓", .label = "Succeeded", .accent = pal.string };
+}
+
+pub fn entryStatusLabel(entry: store_mod.WorkEntry) []const u8 {
+    if (entry.recent) return recentStatus(entry).label;
+    if (entry.obligation) |kind| return switch (kind) {
+        .answer => "Answer",
+        .review => "Review",
+        .failure => "Failed",
+        .overdue_wake => "Overdue",
+    };
+    if (entry.armed()) {
+        if (entry.workflow.wake) |wake| {
+            if (wake.trigger.watch != null) return "Watching";
+            if (wake.trigger.barrier != null) return "Waiting";
+        }
+        return "Scheduled";
+    }
+    return switch (entry.guard.state) {
+        .running => "Running",
+        .queued => "Queued",
+        .waiting => "Waiting",
+        .paused => "Paused",
+        .contact_lost => "Offline",
+        .ready => "Completed",
+        .handled => if (entry.reported) "Reported" else "Handled",
+        .failed => "Failed",
+        .needs_you => "Needs you",
+        .scheduled => "Scheduled",
+    };
+}
+
+fn entryGlyphAndAccent(entry: store_mod.WorkEntry) struct { glyph: []const u8, accent: []const u8 } {
+    if (entry.recent) {
+        const st = recentStatus(entry);
+        return .{ .glyph = st.glyph, .accent = st.accent };
+    }
+    if (entry.obligation) |kind| {
+        return switch (kind) {
+            .failure => .{ .glyph = "×", .accent = pal.negation },
+            else => .{ .glyph = "◆", .accent = pal.number },
+        };
+    }
+    if (entry.armed()) {
+        if (entry.workflow.wake) |wake| {
+            if (wake.trigger.watch != null) return .{ .glyph = "◎", .accent = pal.keyword };
+            if (wake.trigger.barrier != null) return .{ .glyph = "⫘", .accent = pal.keyword };
+        }
+        return .{ .glyph = "◷", .accent = pal.keyword };
+    }
+    return switch (entry.guard.state) {
+        .running => .{ .glyph = "●", .accent = pal.entity },
+        .queued, .waiting => .{ .glyph = "○", .accent = pal.muted },
+        .paused, .contact_lost => .{ .glyph = "∥", .accent = pal.number },
+        else => .{ .glyph = "●", .accent = pal.entity },
+    };
+}
+
+fn stateGlyph(state: JobState) []const u8 {
+    return switch (state) {
+        .ready, .handled => "✓",
+        .failed, .contact_lost => "×",
+        .needs_you => "◆",
+        .running => "●",
+        .scheduled => "◷",
+        .queued, .waiting, .paused => "○",
+    };
+}
+
+fn formatElapsedCompact(allocator: Allocator, timestamp_ms: i64, now_ms: i64) Allocator.Error![]u8 {
+    if (timestamp_ms <= 0 or now_ms <= 0) return allocator.dupe(u8, "");
+    if (now_ms <= timestamp_ms) return allocator.dupe(u8, "now");
+    const secs = @divFloor(now_ms - timestamp_ms, 1000);
+    if (secs < 5) return allocator.dupe(u8, "now");
+    if (secs < 60) return std.fmt.allocPrint(allocator, "{d}s", .{secs});
+    if (secs < 3600) return std.fmt.allocPrint(allocator, "{d}m", .{@divFloor(secs, 60)});
+    if (secs < 86_400) return std.fmt.allocPrint(allocator, "{d}h", .{@divFloor(secs, 3600)});
+    return std.fmt.allocPrint(allocator, "{d}d", .{@divFloor(secs, 86_400)});
+}
+
+fn formatCompactAge(allocator: Allocator, entry: store_mod.WorkEntry, now_ms: i64) Allocator.Error![]u8 {
+    if (entry.overdue_ms) |duration| {
+        return std.fmt.allocPrint(allocator, "-{f}", .{store_mod.wakeDuration(duration)});
+    }
+    if (entry.armed()) {
+        if (entry.workflow.wake) |wake| {
+            const trigger = wake.trigger;
+            if (trigger.barrier) |barrier| {
+                return std.fmt.allocPrint(allocator, "after {d}/{d}", .{ entry.barrier_done, barrier.after.len });
+            }
+            if (trigger.watch != null) {
+                if (side_rail.countdownDeadline(entry)) |next| {
+                    if (next > now_ms) {
+                        return std.fmt.allocPrint(allocator, "in {f}", .{store_mod.wakeDuration(next -| now_ms)});
+                    }
+                }
+                return allocator.dupe(u8, "watch");
+            }
+            if (trigger.run_after_ms) |due| {
+                return if (due <= now_ms)
+                    allocator.dupe(u8, "due")
+                else
+                    std.fmt.allocPrint(allocator, "in {f}", .{store_mod.wakeDuration(due -| now_ms)});
+            }
+        }
+        return allocator.dupe(u8, "sched");
+    }
+    const ts = if (entry.recent) entry.recent_ms else if (entry.opened_ms > 0) entry.opened_ms else entry.created_at_ms;
+    return formatElapsedCompact(allocator, ts, now_ms);
+}
+
+fn singleLineClean(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
+    const safe = try store_mod.sanitizePublicText(allocator, text);
+    defer allocator.free(safe);
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    for (safe) |byte| {
+        if (byte == '\n' or byte == '\r' or byte == '\t') {
+            if (out.items.len > 0 and out.items[out.items.len - 1] != ' ') {
+                try out.append(allocator, ' ');
+            }
+        } else {
+            try out.append(allocator, byte);
+        }
+    }
+    const trimmed = std.mem.trim(u8, out.items, " ");
+    const result = try allocator.dupe(u8, trimmed);
+    out.deinit(allocator);
+    return result;
+}
+
+pub fn matchesWorkFilter(
+    tmp: Allocator,
+    entry: store_mod.WorkEntry,
+    roots: []const []const u8,
+    spaces: SpacesContext,
+    place_scope: ?[]const u8,
+    raw_query: []const u8,
+) Allocator.Error!bool {
+    const sp = spaceLabel(entry, roots, spaces);
+
+    if (place_scope) |scope| {
+        const trimmed_scope = std.mem.trim(u8, scope, " \t");
+        if (trimmed_scope.len > 0) {
+            const matched_slug = sp.len > 0 and std.ascii.eqlIgnoreCase(sp, trimmed_scope);
+            const matched_catalog = if (spaces.catalog.find(trimmed_scope)) |place|
+                std.mem.eql(u8, std.mem.trimEnd(u8, entry.target_root, "/"), std.mem.trimEnd(u8, place.path, "/"))
+            else
+                false;
+            if (!matched_slug and !matched_catalog) return false;
+        }
+    }
+
+    const query = std.mem.trim(u8, raw_query, " \t\r\n");
+    if (query.len == 0) return true;
+
+    const boundary_full = try formatBoundaryFull(tmp, entry);
+    const boundary_compact = try formatBoundaryCompact(tmp, entry);
+    const status_lbl = entryStatusLabel(entry);
+    var id_buf: [32]u8 = undefined;
+    const id_hash = std.fmt.bufPrint(&id_buf, "#{d}", .{entry.numeric_id}) catch "";
+
+    var tokens = std.mem.tokenizeAny(u8, query, " \t");
+    while (tokens.next()) |tok| {
+        if (std.mem.startsWith(u8, tok, "@") or
+            startsWithAsciiIgnoreCase(tok, "area:") or
+            startsWithAsciiIgnoreCase(tok, "project:") or
+            startsWithAsciiIgnoreCase(tok, "space:"))
+        {
+            const needle = if (tok[0] == '@')
+                tok[1..]
+            else if (std.mem.indexOfScalar(u8, tok, ':')) |colon|
+                tok[colon + 1 ..]
+            else
+                "";
+            if (needle.len == 0) continue;
+            if (!containsAsciiIgnoreCase(sp, needle) and !containsAsciiIgnoreCase(entry.target_root, needle)) {
+                return false;
+            }
+            continue;
+        }
+        if (startsWithAsciiIgnoreCase(tok, "remote:") or startsWithAsciiIgnoreCase(tok, "r:")) {
+            const colon = std.mem.indexOfScalar(u8, tok, ':').?;
+            const needle = tok[colon + 1 ..];
+            if (entry.isolation != .remote and entry.location != .remote) return false;
+            if (needle.len > 0) {
+                const prof = entry.boundary_profile orelse "";
+                const host = entry.execution_host orelse "";
+                if (!containsAsciiIgnoreCase(prof, needle) and !containsAsciiIgnoreCase(host, needle)) return false;
+            }
+            continue;
+        }
+        if (startsWithAsciiIgnoreCase(tok, "container:") or startsWithAsciiIgnoreCase(tok, "c:")) {
+            const colon = std.mem.indexOfScalar(u8, tok, ':').?;
+            const needle = tok[colon + 1 ..];
+            if (entry.isolation != .container) return false;
+            if (needle.len > 0) {
+                const prof = entry.boundary_profile orelse "";
+                if (!containsAsciiIgnoreCase(prof, needle)) return false;
+            }
+            continue;
+        }
+        if (startsWithAsciiIgnoreCase(tok, "host:")) {
+            const needle = tok["host:".len..];
+            if (needle.len == 0) continue;
+            const prof = entry.boundary_profile orelse "";
+            const host = entry.execution_host orelse "";
+            if (!containsAsciiIgnoreCase(host, needle) and !containsAsciiIgnoreCase(prof, needle)) return false;
+            continue;
+        }
+        if (startsWithAsciiIgnoreCase(tok, "boundary:") or startsWithAsciiIgnoreCase(tok, "iso:")) {
+            const colon = std.mem.indexOfScalar(u8, tok, ':').?;
+            const needle = tok[colon + 1 ..];
+            if (needle.len == 0) continue;
+            if (!containsAsciiIgnoreCase(boundary_full, needle) and !containsAsciiIgnoreCase(boundary_compact, needle)) return false;
+            continue;
+        }
+
+        const matched = containsAsciiIgnoreCase(id_hash, tok) or
+            containsAsciiIgnoreCase(entry.id, tok) or
+            containsAsciiIgnoreCase(entry.title, tok) or
+            containsAsciiIgnoreCase(sp, tok) or
+            containsAsciiIgnoreCase(entry.target_root, tok) or
+            containsAsciiIgnoreCase(boundary_full, tok) or
+            (boundary_compact.len > 0 and containsAsciiIgnoreCase(boundary_compact, tok)) or
+            (entry.execution_host != null and containsAsciiIgnoreCase(entry.execution_host.?, tok)) or
+            containsAsciiIgnoreCase(status_lbl, tok);
+        if (!matched) return false;
+    }
+    return true;
+}
+
+fn startsWithAsciiIgnoreCase(haystack: []const u8, prefix: []const u8) bool {
+    if (haystack.len < prefix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[0..prefix.len], prefix);
+}
+
 pub fn buildWorkChoices(allocator: Allocator, projection: store_mod.WorkProjection, tab: WorkTab) Allocator.Error![]store_mod.WorkEntry {
     var choices: std.ArrayList(store_mod.WorkEntry) = .empty;
     errdefer choices.deinit(allocator);
@@ -1144,26 +1561,142 @@ pub fn buildWorkChoices(allocator: Allocator, projection: store_mod.WorkProjecti
     return choices.toOwnedSlice(allocator);
 }
 
+pub fn buildFilteredWorkChoices(
+    allocator: Allocator,
+    projection: store_mod.WorkProjection,
+    tab: WorkTab,
+    roots: []const []const u8,
+    spaces: SpacesContext,
+    place_scope: ?[]const u8,
+    filter_query: []const u8,
+) Allocator.Error![]store_mod.WorkEntry {
+    var scratch = std.heap.ArenaAllocator.init(allocator);
+    defer scratch.deinit();
+    const tmp = scratch.allocator();
+
+    var choices: std.ArrayList(store_mod.WorkEntry) = .empty;
+    errdefer choices.deinit(allocator);
+    for (projection.entries) |entry| {
+        const show = switch (tab) {
+            .now => !entry.recent,
+            .recent => entry.recent,
+        };
+        if (!show) continue;
+        if (try matchesWorkFilter(tmp, entry, roots, spaces, place_scope, filter_query)) {
+            try choices.append(allocator, entry);
+        }
+    }
+    return choices.toOwnedSlice(allocator);
+}
+
+pub const PlaceOption = struct {
+    slug: ?[]const u8,
+    label: []const u8,
+    need_you: usize = 0,
+    active: usize = 0,
+    recent: usize = 0,
+};
+
+pub fn buildPlaceOptions(
+    allocator: Allocator,
+    projection: store_mod.WorkProjection,
+    roots: []const []const u8,
+    spaces: SpacesContext,
+    raw_query: []const u8,
+) Allocator.Error![]PlaceOption {
+    var needle = std.mem.trim(u8, raw_query, " \t\r\n");
+    if (std.mem.startsWith(u8, needle, "@")) {
+        needle = needle[1..];
+    } else if (startsWithAsciiIgnoreCase(needle, "area:")) {
+        needle = needle["area:".len..];
+    } else if (startsWithAsciiIgnoreCase(needle, "project:")) {
+        needle = needle["project:".len..];
+    } else if (startsWithAsciiIgnoreCase(needle, "space:")) {
+        needle = needle["space:".len..];
+    }
+
+    var total_need: usize = 0;
+    var total_active: usize = 0;
+    var total_recent: usize = 0;
+
+    var per_space: std.ArrayList(PlaceOption) = .empty;
+    defer per_space.deinit(allocator);
+
+    for (spaces.catalog.places) |place| {
+        if (place.slug.len == 0) continue;
+        var exists = false;
+        for (per_space.items) |item| {
+            if (item.slug != null and std.ascii.eqlIgnoreCase(item.slug.?, place.slug)) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) {
+            try per_space.append(allocator, .{ .slug = place.slug, .label = place.slug });
+        }
+    }
+
+    for (projection.entries) |entry| {
+        if (entry.recent) {
+            total_recent += 1;
+        } else {
+            total_active += 1;
+            if (entry.obligation != null) total_need += 1;
+        }
+        const slug = spaceLabel(entry, roots, spaces);
+        if (slug.len == 0) continue;
+        var found: ?*PlaceOption = null;
+        for (per_space.items) |*item| {
+            if (item.slug != null and std.ascii.eqlIgnoreCase(item.slug.?, slug)) {
+                found = item;
+                break;
+            }
+        }
+        if (found == null) {
+            try per_space.append(allocator, .{ .slug = slug, .label = slug });
+            found = &per_space.items[per_space.items.len - 1];
+        }
+        if (entry.recent) {
+            found.?.recent += 1;
+        } else {
+            found.?.active += 1;
+            if (entry.obligation != null) found.?.need_you += 1;
+        }
+    }
+
+    std.mem.sort(PlaceOption, per_space.items, {}, struct {
+        fn lessThan(_: void, a: PlaceOption, b: PlaceOption) bool {
+            if (a.need_you != b.need_you) return a.need_you > b.need_you;
+            if (a.active != b.active) return a.active > b.active;
+            return std.ascii.orderIgnoreCase(a.label, b.label) == .lt;
+        }
+    }.lessThan);
+
+    var out: std.ArrayList(PlaceOption) = .empty;
+    errdefer out.deinit(allocator);
+
+    if (needle.len == 0 or containsAsciiIgnoreCase("All Spaces", needle)) {
+        try out.append(allocator, .{
+            .slug = null,
+            .label = "All Spaces",
+            .need_you = total_need,
+            .active = total_active,
+            .recent = total_recent,
+        });
+    }
+    for (per_space.items) |item| {
+        if (needle.len == 0 or containsAsciiIgnoreCase(item.label, needle)) {
+            try out.append(allocator, item);
+        }
+    }
+    return out.toOwnedSlice(allocator);
+}
+
 pub fn selectedChoice(choices: []const store_mod.WorkEntry, mark: WorkMark) ?usize {
     if (mark.selected) |key| {
         for (choices, 0..) |item, index| if (std.mem.eql(u8, item.id, key)) return index;
     }
     return if (choices.len == 0) null else 0;
-}
-
-fn workStatus(entry: store_mod.WorkEntry) []const u8 {
-    if (entry.obligation) |kind| return switch (kind) {
-        .answer => "Answer",
-        .review => "Review",
-        .failure => "Failed",
-        .overdue_wake => "Overdue wake",
-    };
-    return switch (entry.guard.state) {
-        .ready => "Completed",
-        .handled => if (entry.reported) "Reported" else "Handled",
-        .failed => "Failed",
-        else => entry.guard.state.shortLabel(),
-    };
 }
 
 fn writeWorkRow(allocator: Allocator, rows: [][]u8, index: usize, plain: []const u8, width: usize, style: []const u8) Allocator.Error!void {
@@ -1200,107 +1733,28 @@ pub fn workActionLineWithChoices(allocator: Allocator, actions: store_mod.WorkAc
     });
 }
 
-const RecentStatusKind = enum {
-    done,
-    failed,
-    canceled,
-};
-
-const RecentStatus = struct {
-    kind: RecentStatusKind,
-    glyph: []const u8,
-    label: []const u8,
-    accent: []const u8,
-};
-
-fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
-    if (needle.len == 0) return true;
-    if (needle.len > haystack.len) return false;
-    var i: usize = 0;
-    while (i + needle.len <= haystack.len) : (i += 1) {
-        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
-    }
-    return false;
-}
-
-fn isRecentCanceled(entry: store_mod.WorkEntry) bool {
-    const eligible = entry.guard.state == .failed or (entry.guard.state == .handled and !entry.reported);
-    if (!eligible) return false;
-    return containsAsciiIgnoreCase(entry.context, "cancel") or
-        containsAsciiIgnoreCase(entry.context, "dismissed") or
-        containsAsciiIgnoreCase(entry.context, "dropped");
-}
-
-fn recentStatus(entry: store_mod.WorkEntry) RecentStatus {
-    if (isRecentCanceled(entry)) {
-        return .{ .kind = .canceled, .glyph = "⊘", .label = "Canceled", .accent = pal.number };
-    }
-    if (entry.guard.state == .failed or entry.obligation == .failure) {
-        return .{ .kind = .failed, .glyph = "✕", .label = "Failed", .accent = pal.negation };
-    }
-    if (entry.reported) {
-        return .{ .kind = .done, .glyph = "✓", .label = "Reported", .accent = pal.string };
-    }
-    if (entry.guard.state == .ready) {
-        return .{ .kind = .done, .glyph = "✓", .label = "Completed", .accent = pal.string };
-    }
-    if (entry.guard.state == .handled) {
-        return .{ .kind = .done, .glyph = "✓", .label = "Done", .accent = pal.string };
-    }
-    return .{ .kind = .done, .glyph = "✓", .label = workStatus(entry), .accent = pal.string };
-}
-
-fn stateGlyph(state: JobState) []const u8 {
-    return switch (state) {
-        .ready, .handled => "✓",
-        .failed, .contact_lost => "✕",
-        .needs_you => "?",
-        .running => "●",
-        .scheduled, .queued, .waiting, .paused => "○",
-    };
-}
-
-fn formatRelativeAge(allocator: Allocator, timestamp_ms: i64, now_ms: i64) Allocator.Error![]u8 {
-    if (timestamp_ms <= 0 or now_ms <= 0 or now_ms < timestamp_ms) return allocator.dupe(u8, "");
-    const secs = @divFloor(now_ms - timestamp_ms, 1000);
-    if (secs < 5) return allocator.dupe(u8, "just now");
-    if (secs < 60) return std.fmt.allocPrint(allocator, "{d}s ago", .{secs});
-    if (secs < 3600) return std.fmt.allocPrint(allocator, "{d}m ago", .{@divFloor(secs, 60)});
-    if (secs < 86_400) return std.fmt.allocPrint(allocator, "{d}h ago", .{@divFloor(secs, 3600)});
-    return std.fmt.allocPrint(allocator, "{d}d ago", .{@divFloor(secs, 86_400)});
-}
-
-fn singleLineClean(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
-    const safe = try store_mod.sanitizePublicText(allocator, text);
-    defer allocator.free(safe);
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(allocator);
-    for (safe) |byte| {
-        const mapped: u8 = if (byte == '\n' or byte == '\r' or byte == '\t') ' ' else byte;
-        try out.append(allocator, mapped);
-    }
-    const trimmed = std.mem.trim(u8, out.items, " ");
-    return allocator.dupe(u8, trimmed);
-}
-
-fn recentScopeTag(
-    tmp: Allocator,
-    entry: store_mod.WorkEntry,
-    roots: []const []const u8,
-    spaces: SpacesContext,
-) Allocator.Error![]const u8 {
-    if (entry.target_root.len == 0) return "";
-    if (spaces.catalog.findByPath(entry.target_root)) |place| {
-        return singleLineClean(tmp, place.slug);
-    }
-    return singleLineClean(tmp, repoLabel(entry.target_root, roots));
-}
-
 fn isLiteralTranscriptLine(raw_line: []const u8) bool {
     const trimmed = std.mem.trim(u8, raw_line, " \t");
     if (trimmed.len == 0) return false;
     if (std.mem.startsWith(u8, trimmed, "$ ")) return true;
-    if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') return true;
+    if (std.mem.startsWith(u8, trimmed, "diff --git ") or
+        std.mem.startsWith(u8, trimmed, "@@ ") or
+        std.mem.startsWith(u8, trimmed, "+++ ") or
+        std.mem.startsWith(u8, trimmed, "--- "))
+    {
+        return true;
+    }
+    if (raw_line.len >= 2 and raw_line[0] == '+' and raw_line[1] != ' ') return true;
+    if (raw_line.len >= 2 and raw_line[0] == '-' and raw_line[1] != ' ' and raw_line[1] != '-') return true;
+    if (trimmed.len >= 2 and ((trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') or (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']'))) {
+        return true;
+    }
+    if (std.mem.startsWith(u8, trimmed, "Commit: ") or
+        std.mem.startsWith(u8, trimmed, "Patch: ") or
+        std.mem.startsWith(u8, trimmed, "Artifact: "))
+    {
+        return true;
+    }
     const starts_like_path = trimmed[0] == '/' or std.mem.startsWith(u8, trimmed, "./") or std.mem.startsWith(u8, trimmed, "../");
     if (starts_like_path and std.mem.indexOfAny(u8, trimmed, " \t") == null and std.mem.indexOfScalar(u8, trimmed, '/') != null) {
         return true;
@@ -1314,6 +1768,7 @@ fn flushCodeShapedProse(
     prose_buf: *std.ArrayList(u8),
     width: usize,
     color: bool,
+    layout_mode: codeshape.LayoutMode,
     prefix: []const u8,
 ) Allocator.Error!void {
     const trimmed = std.mem.trim(u8, prose_buf.items, "\n\r ");
@@ -1324,7 +1779,7 @@ fn flushCodeShapedProse(
     const safe_width = @max(width, 1);
     const shaped = try codeshape.formatProseStyled(allocator, trimmed, safe_width, .{
         .color = color,
-        .layout = .codeshape,
+        .layout = layout_mode,
         .first_prefix = prefix,
         .rest_prefix = prefix,
         .prose_measure = @min(safe_width, 58),
@@ -1342,6 +1797,7 @@ fn appendCodeShapedMixed(
     text: []const u8,
     width: usize,
     color: bool,
+    layout_mode: codeshape.LayoutMode,
     gutter_plain: []const u8,
     gutter_color: []const u8,
 ) Allocator.Error!void {
@@ -1383,16 +1839,22 @@ fn appendCodeShapedMixed(
                 prose_buf.items[prose_buf.items.len - 1] == '\n' and
                 prose_buf.items[prose_buf.items.len - 2] == '\n';
             const before_len = out.items.len;
-            try flushCodeShapedProse(allocator, out, &prose_buf, width, color, prefix);
+            try flushCodeShapedProse(allocator, out, &prose_buf, width, color, layout_mode, prefix);
             if (had_trailing_blank and out.items.len > before_len) {
                 try out.append(allocator, try allocator.dupe(u8, prefix));
             }
             const wrapped = try codeshape.formatLiteral(allocator, line, inner_width);
             defer codeshape.freeRows(allocator, wrapped);
             const is_cmd = std.mem.startsWith(u8, trimmed, "$ ");
+            const is_diff_add = line.len >= 2 and line[0] == '+' and !std.mem.startsWith(u8, trimmed, "+++ ");
+            const is_diff_del = line.len >= 2 and line[0] == '-' and !std.mem.startsWith(u8, trimmed, "--- ");
             for (wrapped) |w| {
                 const formatted = if (color and is_cmd)
                     try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ prefix, pal.inline_code, w, ansi_reset })
+                else if (color and is_diff_add)
+                    try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ prefix, pal.string, w, ansi_reset })
+                else if (color and is_diff_del)
+                    try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ prefix, pal.negation, w, ansi_reset })
                 else if (color)
                     try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ prefix, pal.muted, w, ansi_reset })
                 else
@@ -1406,512 +1868,257 @@ fn appendCodeShapedMixed(
         try prose_buf.appendSlice(allocator, line);
     }
 
-    try flushCodeShapedProse(allocator, out, &prose_buf, width, color, prefix);
+    try flushCodeShapedProse(allocator, out, &prose_buf, width, color, layout_mode, prefix);
+}
+
+fn appendCodeShapedChoice(
+    allocator: Allocator,
+    tmp: Allocator,
+    rows: *std.ArrayList([]u8),
+    choice_owners: ?*std.ArrayList(?usize),
+    choice_index: usize,
+    raw_choice: []const u8,
+    width: usize,
+    color: bool,
+    layout_mode: codeshape.LayoutMode,
+    gutter_plain: []const u8,
+    gutter_color: []const u8,
+) Allocator.Error!void {
+    const safe_width = @max(width, 1);
+    const num_plain = try std.fmt.allocPrint(tmp, "{d}. ", .{choice_index + 1});
+    const indent_spaces = try tmp.alloc(u8, num_plain.len);
+    @memset(indent_spaces, ' ');
+
+    const first_prefix = if (color)
+        try std.fmt.allocPrint(tmp, "{s}{s}{s}{s}{s}", .{ gutter_color, pal.number, pal.bold, num_plain, ansi_reset })
+    else
+        try std.fmt.allocPrint(tmp, "{s}{s}", .{ gutter_plain, num_plain });
+
+    const rest_prefix = if (color)
+        try std.fmt.allocPrint(tmp, "{s}{s}", .{ gutter_color, indent_spaces })
+    else
+        try std.fmt.allocPrint(tmp, "{s}{s}", .{ gutter_plain, indent_spaces });
+
+    const clean_choice = try store_mod.sanitizePublicText(tmp, raw_choice);
+    const shaped = try codeshape.formatProseStyled(allocator, clean_choice, safe_width, .{
+        .color = color,
+        .layout = layout_mode,
+        .first_prefix = first_prefix,
+        .rest_prefix = rest_prefix,
+        .prose_measure = @min(safe_width, 58),
+    });
+    defer codeshape.freeRows(allocator, shaped);
+
+    const owner: ?usize = if (choice_index < store_mod.max_question_choices) choice_index else null;
+    for (shaped) |row| {
+        try rows.append(allocator, try padOrClipRow(allocator, row, safe_width));
+        if (choice_owners) |owners| {
+            try owners.append(allocator, owner);
+        }
+    }
 }
 
 fn padStyledCell(
     allocator: Allocator,
     text: []const u8,
     width: usize,
-    row_bg: []const u8,
+    style: []const u8,
     color: bool,
 ) Allocator.Error![]u8 {
-    if (width == 0) return allocator.dupe(u8, "");
-    const prefixed = if (color and row_bg.len > 0)
-        try std.fmt.allocPrint(allocator, "{s}{s}", .{ row_bg, text })
-    else
-        try allocator.dupe(u8, text);
-    defer allocator.free(prefixed);
+    const fitted = try padOrClipRow(allocator, text, width);
+    errdefer allocator.free(fitted);
+    if (!color or style.len == 0) return fitted;
+    const styled = try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ style, fitted, ansi_reset });
+    allocator.free(fitted);
+    return styled;
+}
 
-    const clipped = try padOrClipRow(allocator, prefixed, width);
-    defer allocator.free(clipped);
+const CellSeg = struct {
+    text: []const u8,
+    style: []const u8 = "",
+};
 
-    const vis = codeshape.displayWidth(clipped);
-    const pad_len = width -| vis;
+fn segsDisplayWidth(segs: []const CellSeg) usize {
+    var total: usize = 0;
+    for (segs) |s| total += codeshape.displayWidth(s.text);
+    return total;
+}
+
+fn renderSegsFitted(
+    allocator: Allocator,
+    segs: []const CellSeg,
+    width: usize,
+    color: bool,
+) Allocator.Error![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
-    try out.appendSlice(allocator, clipped);
-    if (pad_len > 0) {
-        if (color and row_bg.len > 0) try out.appendSlice(allocator, row_bg);
-        try out.appendNTimes(allocator, ' ', pad_len);
+    var used: usize = 0;
+    for (segs) |s| {
+        if (used >= width) break;
+        if (s.text.len == 0) continue;
+        const rem = width - used;
+        const seg_w = codeshape.displayWidth(s.text);
+        const slice = if (seg_w <= rem) s.text else s.text[0..codeshape.nextColumnEnd(s.text, rem)];
+        const slice_w = codeshape.displayWidth(slice);
+        if (slice.len == 0) continue;
+        if (color and s.style.len > 0) {
+            try out.appendSlice(allocator, s.style);
+            try out.appendSlice(allocator, slice);
+            try out.appendSlice(allocator, ansi_reset);
+        } else {
+            try out.appendSlice(allocator, slice);
+        }
+        used += slice_w;
     }
-    if (color and (row_bg.len > 0 or std.mem.indexOfScalar(u8, clipped, 0x1b) != null)) {
-        try out.appendSlice(allocator, ansi_reset);
+    if (used < width) {
+        try out.appendNTimes(allocator, ' ', width - used);
     }
     return out.toOwnedSlice(allocator);
 }
 
-fn formatRecentPillStrip(
+fn renderLeftRightRow(
     allocator: Allocator,
-    tmp: Allocator,
-    entry: store_mod.WorkEntry,
-    status: RecentStatus,
-    roots: []const []const u8,
-    spaces: SpacesContext,
-    wall_ms: i64,
-    color: bool,
-    include_id: bool,
-) Allocator.Error![]u8 {
-    var buf: std.ArrayList(u8) = .empty;
-    errdefer buf.deinit(allocator);
-
-    if (include_id) {
-        if (color) try buf.appendSlice(allocator, pal.muted);
-        try buf.print(allocator, "#{d}", .{entry.numeric_id});
-        if (color) try buf.appendSlice(allocator, ansi_reset);
-        try buf.appendSlice(allocator, " ");
-    }
-
-    if (color) try buf.appendSlice(allocator, status.accent);
-    try buf.print(allocator, "[{s}]", .{status.label});
-    if (color) try buf.appendSlice(allocator, ansi_reset);
-
-    const iso = entry.isolation.name();
-    if (iso.len > 0) {
-        if (color) try buf.appendSlice(allocator, pal.guide);
-        try buf.appendSlice(allocator, " · ");
-        if (color) try buf.appendSlice(allocator, pal.inline_code);
-        if (entry.location != .local) {
-            try buf.print(allocator, "[{s}/{s}]", .{ iso, entry.location.describe() });
-        } else {
-            try buf.print(allocator, "[{s}]", .{iso});
-        }
-        if (color) try buf.appendSlice(allocator, ansi_reset);
-    }
-
-    const scope = try recentScopeTag(tmp, entry, roots, spaces);
-    if (scope.len > 0) {
-        if (color) try buf.appendSlice(allocator, pal.guide);
-        try buf.appendSlice(allocator, " · ");
-        if (color) try buf.appendSlice(allocator, pal.entity);
-        try buf.print(allocator, "[{s}]", .{scope});
-        if (color) try buf.appendSlice(allocator, ansi_reset);
-    }
-
-    const age = try formatRelativeAge(tmp, entry.recent_ms, wall_ms);
-    if (age.len > 0) {
-        if (color) try buf.appendSlice(allocator, pal.guide);
-        try buf.appendSlice(allocator, " · ");
-        if (color) try buf.appendSlice(allocator, pal.muted);
-        try buf.appendSlice(allocator, age);
-        if (color) try buf.appendSlice(allocator, ansi_reset);
-    }
-
-    return buf.toOwnedSlice(allocator);
-}
-
-fn buildRecentPreviewRows(
-    tmp: Allocator,
-    entry: store_mod.WorkEntry,
-    roots: []const []const u8,
-    spaces: SpacesContext,
-    wall_ms: i64,
+    left: []const CellSeg,
+    right: []const CellSeg,
     width: usize,
     color: bool,
-    compact: bool,
-) Allocator.Error!std.ArrayList([]u8) {
-    var preview: std.ArrayList([]u8) = .empty;
-    const safe_width = @max(width, 1);
-    const status = recentStatus(entry);
+) Allocator.Error![]u8 {
+    const rw = segsDisplayWidth(right);
+    if (rw >= width) {
+        return renderSegsFitted(allocator, right, width, color);
+    }
+    const max_left = width - rw;
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
 
-    if (compact) {
-        const pills = try formatRecentPillStrip(tmp, tmp, entry, status, roots, spaces, wall_ms, color, false);
-        const pill_line = try std.fmt.allocPrint(tmp, "    {s}", .{pills});
-        try preview.append(tmp, try padOrClipRow(tmp, pill_line, safe_width));
-
-        const full_ctx = entry.fullContext();
-        const body_src = if (full_ctx.len > 0) full_ctx else entry.title;
-        const safe_body = try store_mod.sanitizePublicText(tmp, body_src);
-        try appendCodeShapedMixed(
-            tmp,
-            &preview,
-            safe_body,
-            safe_width,
-            color,
-            "    │ ",
-            "    " ++ pal.guide ++ "│ " ++ ansi_reset,
-        );
-
-        if (entry.evidence.len > 0) {
-            const safe_ev = try singleLineClean(tmp, entry.evidence);
-            const ev_line = if (color)
-                try std.fmt.allocPrint(tmp, "    {s}│ {s}Evidence: {s}{s}", .{ pal.guide, pal.muted, safe_ev, ansi_reset })
-            else
-                try std.fmt.allocPrint(tmp, "    │ Evidence: {s}", .{safe_ev});
-            try preview.append(tmp, try padOrClipRow(tmp, ev_line, safe_width));
+    var lw: usize = 0;
+    for (left) |s| {
+        if (lw >= max_left) break;
+        if (s.text.len == 0) continue;
+        const rem = max_left - lw;
+        const seg_w = codeshape.displayWidth(s.text);
+        const slice = if (seg_w <= rem) s.text else s.text[0..codeshape.nextColumnEnd(s.text, rem)];
+        const slice_w = codeshape.displayWidth(slice);
+        if (slice.len == 0) continue;
+        if (color and s.style.len > 0) {
+            try out.appendSlice(allocator, s.style);
+            try out.appendSlice(allocator, slice);
+            try out.appendSlice(allocator, ansi_reset);
+        } else {
+            try out.appendSlice(allocator, slice);
         }
-        return preview;
+        lw += slice_w;
     }
 
-    const clean_title = try singleLineClean(tmp, entry.title);
-    const title_plain = try std.fmt.allocPrint(tmp, "{s} {s}", .{ status.glyph, clean_title });
-    const title_wrapped = try codeshape.formatLiteral(tmp, title_plain, safe_width);
-    for (title_wrapped, 0..) |line, idx| {
-        const styled_title = if (!color)
-            try tmp.dupe(u8, line)
-        else if (idx == 0 and std.mem.startsWith(u8, line, status.glyph))
-            try std.fmt.allocPrint(tmp, "{s}{s}{s}{s}{s}", .{
-                status.accent,
-                status.glyph,
-                pal.default_fg ++ pal.bold,
-                line[status.glyph.len..],
-                ansi_reset,
-            })
-        else
-            try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ pal.bold, line, ansi_reset });
-        try preview.append(tmp, try padOrClipRow(tmp, styled_title, safe_width));
-    }
+    const gap = width -| (lw + rw);
+    if (gap > 0) try out.appendNTimes(allocator, ' ', gap);
 
-    const pills = try formatRecentPillStrip(tmp, tmp, entry, status, roots, spaces, wall_ms, color, true);
-    try preview.append(tmp, try padOrClipRow(tmp, pills, safe_width));
-
-    const rule_width = @min(safe_width, 58);
-    try preview.append(tmp, try makeRuleRow(tmp, rule_width, color));
-    try preview.append(tmp, try tmp.dupe(u8, ""));
-
-    const section_title = switch (status.kind) {
-        .failed => "Failure",
-        .canceled => "Disposition",
-        .done => "Outcome",
-    };
-    const section_hdr = if (color)
-        try std.fmt.allocPrint(tmp, "{s}{s}{s}{s}", .{ pal.bold, status.accent, section_title, ansi_reset })
-    else
-        try tmp.dupe(u8, section_title);
-    try preview.append(tmp, try padOrClipRow(tmp, section_hdr, safe_width));
-
-    const full_ctx = entry.fullContext();
-    const body_src = if (full_ctx.len > 0) full_ctx else entry.title;
-    const safe_body = try store_mod.sanitizePublicText(tmp, body_src);
-    try appendCodeShapedMixed(
-        tmp,
-        &preview,
-        safe_body,
-        safe_width,
-        color,
-        "│ ",
-        pal.guide ++ "│ " ++ ansi_reset,
-    );
-
-    if (entry.evidence.len > 0) {
-        try preview.append(tmp, try tmp.dupe(u8, ""));
-        const ev_hdr = if (color)
-            try std.fmt.allocPrint(tmp, "{s}{s}Evidence{s}", .{ pal.bold, pal.muted, ansi_reset })
-        else
-            try tmp.dupe(u8, "Evidence");
-        try preview.append(tmp, ev_hdr);
-        const safe_ev = try store_mod.sanitizePublicText(tmp, entry.evidence);
-        const ev_inner = @max(1, safe_width -| 2);
-        const ev_rows = try codeshape.formatLiteral(tmp, safe_ev, ev_inner);
-        for (ev_rows) |ev_row| {
-            const formatted = if (color)
-                try std.fmt.allocPrint(tmp, "{s}│ {s}{s}{s}", .{ pal.guide, pal.muted, ev_row, ansi_reset })
-            else
-                try std.fmt.allocPrint(tmp, "│ {s}", .{ev_row});
-            try preview.append(tmp, try padOrClipRow(tmp, formatted, safe_width));
+    var r_used: usize = 0;
+    const r_budget = width -| (lw + gap);
+    for (right) |s| {
+        if (r_used >= r_budget) break;
+        if (s.text.len == 0) continue;
+        const rem = r_budget - r_used;
+        const seg_w = codeshape.displayWidth(s.text);
+        const slice = if (seg_w <= rem) s.text else s.text[0..codeshape.nextColumnEnd(s.text, rem)];
+        const slice_w = codeshape.displayWidth(slice);
+        if (slice.len == 0) continue;
+        if (color and s.style.len > 0) {
+            try out.appendSlice(allocator, s.style);
+            try out.appendSlice(allocator, slice);
+            try out.appendSlice(allocator, ansi_reset);
+        } else {
+            try out.appendSlice(allocator, slice);
         }
+        r_used += slice_w;
     }
-
-    if (entry.next_action.len > 0) {
-        try preview.append(tmp, try tmp.dupe(u8, ""));
-        const next_hdr = if (color)
-            try std.fmt.allocPrint(tmp, "{s}{s}Next action{s}", .{ pal.bold, pal.entity, ansi_reset })
-        else
-            try tmp.dupe(u8, "Next action");
-        try preview.append(tmp, next_hdr);
-        const safe_next = try store_mod.sanitizePublicText(tmp, entry.next_action);
-        try appendCodeShapedMixed(
-            tmp,
-            &preview,
-            safe_next,
-            safe_width,
-            color,
-            "│ ",
-            pal.guide ++ "│ " ++ ansi_reset,
-        );
-    }
-
-    if (entry.workflow.handoff_packet) |packet| {
-        if (packet.goal.len > 0 and !std.mem.eql(u8, packet.goal, body_src)) {
-            try preview.append(tmp, try tmp.dupe(u8, ""));
-            const hp_hdr = if (color)
-                try std.fmt.allocPrint(tmp, "{s}{s}Handoff{s}", .{ pal.bold, pal.entity, ansi_reset })
-            else
-                try tmp.dupe(u8, "Handoff");
-            try preview.append(tmp, hp_hdr);
-            const safe_goal = try store_mod.sanitizePublicText(tmp, packet.goal);
-            try appendCodeShapedMixed(
-                tmp,
-                &preview,
-                safe_goal,
-                safe_width,
-                color,
-                "│ ",
-                pal.guide ++ "│ " ++ ansi_reset,
-            );
-        }
-    }
-
-    if (entry.parent_id) |parent_id| {
-        try preview.append(tmp, try tmp.dupe(u8, ""));
-        const safe_parent = try singleLineClean(tmp, parent_id);
-        const lineage = if (color)
-            try std.fmt.allocPrint(tmp, "{s}Lineage · parent {s}{s}", .{ pal.muted, safe_parent, ansi_reset })
-        else
-            try std.fmt.allocPrint(tmp, "Lineage · parent {s}", .{safe_parent});
-        try preview.append(tmp, try padOrClipRow(tmp, lineage, safe_width));
-    }
-
-    return preview;
+    const final_used = lw + gap + r_used;
+    if (final_used < width) try out.appendNTimes(allocator, ' ', width - final_used);
+    return out.toOwnedSlice(allocator);
 }
 
-fn workSplitWidth(cols: usize, rows: usize) ?usize {
-    if (cols < 88 or rows < 14) return null;
-    return std.math.clamp(cols * 42 / 100, 34, 46);
+fn renderSplitLine(
+    allocator: Allocator,
+    left_fitted: []const u8,
+    div_style: []const u8,
+    right_fitted: []const u8,
+    color: bool,
+) Allocator.Error![]u8 {
+    if (color and div_style.len > 0) {
+        return std.fmt.allocPrint(allocator, "{s}{s}│{s} {s}", .{ left_fitted, div_style, ansi_reset, right_fitted });
+    }
+    return std.fmt.allocPrint(allocator, "{s}│ {s}", .{ left_fitted, right_fitted });
+}
+
+const WorkLayout = union(enum) {
+    split: struct {
+        left_cols: usize,
+        divider_col: usize,
+        right_start: usize,
+        right_cols: usize,
+        body_rows: usize,
+    },
+    dock: struct {
+        list_rows: usize,
+        dock_rows: usize,
+    },
+    tiny: struct {
+        list_rows: usize,
+    },
+};
+
+fn computeWorkLayout(cols: usize, rows: usize) WorkLayout {
+    if (cols >= 88 and rows >= 14) {
+        const left = std.math.clamp(cols * 38 / 100, 32, 46);
+        return .{ .split = .{
+            .left_cols = left,
+            .divider_col = left,
+            .right_start = left + 2,
+            .right_cols = cols - left - 2,
+            .body_rows = rows -| 3,
+        } };
+    }
+    if (cols >= 56 and rows >= 14) {
+        const avail = rows -| 4;
+        const list_rows = (avail + 1) / 2;
+        return .{ .dock = .{
+            .list_rows = list_rows,
+            .dock_rows = avail -| list_rows,
+        } };
+    }
+    return .{ .tiny = .{
+        .list_rows = rows -| 2,
+    } };
 }
 
 const TabCounts = struct {
-    active: usize = 0,
-    recent: usize = 0,
+    active_total: usize = 0,
+    recent_total: usize = 0,
+    need_you_total: usize = 0,
 };
 
 fn countWorkTabs(projection: store_mod.WorkProjection) TabCounts {
     var counts: TabCounts = .{};
     for (projection.entries) |entry| {
-        if (entry.recent) counts.recent += 1 else counts.active += 1;
+        if (entry.recent) {
+            counts.recent_total += 1;
+        } else {
+            counts.active_total += 1;
+            if (entry.obligation != null) counts.need_you_total += 1;
+        }
     }
     return counts;
 }
 
-fn renderWorkHeaderBar(
-    allocator: Allocator,
-    tmp: Allocator,
-    output: [][]u8,
-    hits: *std.ArrayList(OverlayHitRegion),
-    tab: WorkTab,
-    counts: TabCounts,
-    cols: usize,
-    color: bool,
-    allow_clicks: bool,
-) Allocator.Error!void {
-    if (output.len == 0 or cols == 0) return;
-
-    const active_label = if (tab == .now)
-        try std.fmt.allocPrint(tmp, "[Active ({d})]", .{counts.active})
-    else
-        try std.fmt.allocPrint(tmp, "Active ({d})", .{counts.active});
-    const recent_label = if (tab == .recent)
-        try std.fmt.allocPrint(tmp, "[Recent ({d})]", .{counts.recent})
-    else
-        try std.fmt.allocPrint(tmp, "Recent ({d})", .{counts.recent});
-
-    const prefix = " Work   ";
-    const gap = "   ";
-    const active_start = codeshape.displayWidth(prefix);
-    const active_end = active_start + codeshape.displayWidth(active_label);
-    const recent_start = active_end + codeshape.displayWidth(gap);
-    const recent_end = recent_start + codeshape.displayWidth(recent_label);
-
-    var hdr: std.ArrayList(u8) = .empty;
-    if (color) try hdr.appendSlice(tmp, pal.bold);
-    try hdr.appendSlice(tmp, prefix);
-    if (color and tab != .now) try hdr.appendSlice(tmp, pal.normal_weight);
-    try hdr.appendSlice(tmp, active_label);
-    if (color and tab == .now) try hdr.appendSlice(tmp, pal.normal_weight);
-    try hdr.appendSlice(tmp, gap);
-    if (color and tab == .recent) try hdr.appendSlice(tmp, pal.bold);
-    try hdr.appendSlice(tmp, recent_label);
-    if (color and tab == .recent) try hdr.appendSlice(tmp, pal.normal_weight);
-
-    const hint = "Ctrl+T close · [/] tab ";
-    const hint_width = codeshape.displayWidth(hint);
-    if (cols >= recent_end + hint_width + 2) {
-        const pad = cols - recent_end - hint_width;
-        try hdr.appendNTimes(tmp, ' ', pad);
-        try hdr.appendSlice(tmp, hint);
-    }
-
-    allocator.free(output[0]);
-    output[0] = try padStyledCell(allocator, hdr.items, cols, if (color) header_bar_style else "", color);
-
-    if (allow_clicks) {
-        if (active_start < cols) {
-            try hits.append(allocator, .{
-                .row = 0,
-                .start_col = active_start,
-                .end_col = @min(active_end, cols),
-                .action = .{ .select_tab = .now },
-            });
-        }
-        if (recent_start < cols) {
-            try hits.append(allocator, .{
-                .row = 0,
-                .start_col = recent_start,
-                .end_col = @min(recent_end, cols),
-                .action = .{ .select_tab = .recent },
-            });
-        }
-    }
-}
-
-fn formatPreviewOverflowLine(
-    tmp: Allocator,
-    scroll_top: usize,
-    viewport: usize,
-    total: usize,
-    width: usize,
-    focused: bool,
-    color: bool,
-    indent: []const u8,
-) Allocator.Error!?[]u8 {
-    if (total <= viewport or viewport == 0) return null;
-    const first = @min(scroll_top + 1, total);
-    const last = @min(scroll_top + viewport, total);
-    const remaining = total -| last;
-
-    const raw = if (remaining > 0) blk: {
-        if (width >= 44) {
-            break :blk if (focused)
-                try std.fmt.allocPrint(tmp, "{s}↓ {d} more lines ({d}-{d}/{d} · j/k · PgDn)", .{ indent, remaining, first, last, total })
-            else
-                try std.fmt.allocPrint(tmp, "{s}↓ {d} more lines (Tab/→ scroll · Enter full)", .{ indent, remaining });
-        }
-        break :blk try std.fmt.allocPrint(tmp, "{s}↓ {d} more ({d}-{d}/{d})", .{ indent, remaining, first, last, total });
-    } else blk: {
-        if (width >= 34) {
-            break :blk try std.fmt.allocPrint(tmp, "{s}↑ End ({d}-{d}/{d} · g top)", .{ indent, first, last, total });
-        }
-        break :blk try std.fmt.allocPrint(tmp, "{s}↑ End ({d}/{d})", .{ indent, total, total });
-    };
-
-    const styled = if (!color)
-        raw
-    else
-        try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ if (focused) pal.entity else pal.muted, raw, ansi_reset });
-    return try padOrClipRow(tmp, styled, @max(width, 1));
-}
-
-fn formatRecentPrimaryRow(
-    tmp: Allocator,
-    entry: store_mod.WorkEntry,
-    status: RecentStatus,
-    focused: bool,
-    reverse_row: bool,
-    color: bool,
-    trailing_meta: []const u8,
-) Allocator.Error![]u8 {
-    const indicator = if (focused) "›" else " ";
-    const title = try singleLineClean(tmp, entry.title);
-    if (!color) {
-        if (title.len > 0 and trailing_meta.len > 0) {
-            return std.fmt.allocPrint(tmp, " {s} {s} {s} #{d} · {s} · {s}", .{ status.glyph, indicator, status.label, entry.numeric_id, title, trailing_meta });
-        }
-        if (title.len > 0) {
-            return std.fmt.allocPrint(tmp, " {s} {s} {s} #{d} · {s}", .{ status.glyph, indicator, status.label, entry.numeric_id, title });
-        }
-        if (trailing_meta.len > 0) {
-            return std.fmt.allocPrint(tmp, " {s} {s} {s} #{d} · {s}", .{ status.glyph, indicator, status.label, entry.numeric_id, trailing_meta });
-        }
-        return std.fmt.allocPrint(tmp, " {s} {s} {s} #{d}", .{ status.glyph, indicator, status.label, entry.numeric_id });
-    }
-    var buf: std.ArrayList(u8) = .empty;
-    if (reverse_row) {
-        try buf.appendSlice(tmp, " ");
-        try buf.appendSlice(tmp, pal.bold);
-        try buf.appendSlice(tmp, status.glyph);
-        try buf.appendSlice(tmp, " ");
-        try buf.appendSlice(tmp, indicator);
-        try buf.appendSlice(tmp, " ");
-        try buf.appendSlice(tmp, status.label);
-        try buf.appendSlice(tmp, pal.normal_weight);
-        try buf.print(tmp, " #{d}", .{entry.numeric_id});
-        if (title.len > 0) {
-            try buf.appendSlice(tmp, " · ");
-            try buf.appendSlice(tmp, pal.bold);
-            try buf.appendSlice(tmp, title);
-            try buf.appendSlice(tmp, pal.normal_weight);
-        }
-        if (trailing_meta.len > 0) {
-            try buf.print(tmp, " · {s}", .{trailing_meta});
-        }
-        return buf.toOwnedSlice(tmp);
-    }
-    try buf.appendSlice(tmp, " ");
-    try buf.appendSlice(tmp, status.accent);
-    try buf.appendSlice(tmp, status.glyph);
-    try buf.appendSlice(tmp, pal.default_fg);
-    try buf.appendSlice(tmp, " ");
-    if (focused) try buf.appendSlice(tmp, pal.entity ++ pal.bold);
-    try buf.appendSlice(tmp, indicator);
-    if (focused) try buf.appendSlice(tmp, pal.normal_weight ++ pal.default_fg);
-    try buf.appendSlice(tmp, " ");
-    try buf.appendSlice(tmp, status.accent);
-    try buf.appendSlice(tmp, status.label);
-    try buf.appendSlice(tmp, pal.default_fg);
-    try buf.appendSlice(tmp, " ");
-    try buf.appendSlice(tmp, pal.muted);
-    try buf.print(tmp, "#{d}", .{entry.numeric_id});
-    if (title.len > 0) {
-        try buf.appendSlice(tmp, " · ");
-        try buf.appendSlice(tmp, pal.default_fg);
-        if (focused) try buf.appendSlice(tmp, pal.bold);
-        try buf.appendSlice(tmp, title);
-        if (focused) try buf.appendSlice(tmp, pal.normal_weight);
-    } else {
-        try buf.appendSlice(tmp, pal.default_fg);
-    }
-    if (trailing_meta.len > 0) {
-        try buf.appendSlice(tmp, pal.muted);
-        try buf.print(tmp, " · {s}", .{trailing_meta});
-        try buf.appendSlice(tmp, pal.default_fg);
-    }
-    return buf.toOwnedSlice(tmp);
-}
-
-fn formatRecentMetaRow(
-    tmp: Allocator,
-    entry: store_mod.WorkEntry,
-    status: RecentStatus,
-    roots: []const []const u8,
-    spaces: SpacesContext,
-    wall_ms: i64,
-    reverse_row: bool,
-    color: bool,
-) Allocator.Error![]u8 {
-    const scope = try recentScopeTag(tmp, entry, roots, spaces);
-    const iso = entry.isolation.name();
-    const age = try formatRelativeAge(tmp, entry.recent_ms, wall_ms);
-    var parts: std.ArrayList(u8) = .empty;
-    try parts.appendSlice(tmp, "     ");
-    if (color and !reverse_row) try parts.appendSlice(tmp, pal.muted);
-    var wrote = false;
-    if (scope.len > 0) {
-        try parts.appendSlice(tmp, scope);
-        wrote = true;
-    }
-    if (iso.len > 0) {
-        if (wrote) try parts.appendSlice(tmp, " · ");
-        try parts.appendSlice(tmp, iso);
-        wrote = true;
-    }
-    if (age.len > 0) {
-        if (wrote) try parts.appendSlice(tmp, " · ");
-        try parts.appendSlice(tmp, age);
-        wrote = true;
-    }
-    if (!wrote) {
-        try parts.appendSlice(tmp, status.label);
-    }
-    if (color and !reverse_row) try parts.appendSlice(tmp, pal.default_fg);
-    return parts.toOwnedSlice(tmp);
-}
-
-const ActivePreview = struct {
+const DetailBuild = struct {
     rows: std.ArrayList([]u8) = .empty,
     choice_owners: std.ArrayList(?usize) = .empty,
+    props_row_index: ?usize = null,
+    props_left_segs_plain: []const u8 = "",
+    props_left_rendered: []const u8 = "",
 };
 
-fn buildActivePreviewRows(
+fn buildDetailLines(
     tmp: Allocator,
     entry: store_mod.WorkEntry,
     roots: []const []const u8,
@@ -1919,498 +2126,748 @@ fn buildActivePreviewRows(
     wall_ms: i64,
     width: usize,
     color: bool,
-) Allocator.Error!ActivePreview {
-    var result: ActivePreview = .{};
+    layout_mode: codeshape.LayoutMode,
+    tight: bool,
+) Allocator.Error!DetailBuild {
+    var result: DetailBuild = .{};
     const safe_width = @max(width, 1);
 
     const pushRow = struct {
-        fn add(a: Allocator, res: *ActivePreview, line: []u8, owner: ?usize) Allocator.Error!void {
+        fn add(a: Allocator, res: *DetailBuild, line: []u8, owner: ?usize) Allocator.Error!void {
             try res.rows.append(a, line);
             try res.choice_owners.append(a, owner);
         }
     }.add;
 
-    if (try side_rail.subtitle(tmp, entry, wall_ms)) |detail| {
-        const clean = try store_mod.sanitizePublicText(tmp, detail);
-        const wrapped = try codeshape.formatLiteral(tmp, clean, safe_width);
-        const accent = if (entry.obligation == .answer or entry.overdue_ms != null)
-            pal.number
-        else if (entry.obligation == .failure)
-            pal.negation
+    const clean_title = try singleLineClean(tmp, entry.title);
+    const id_prefix = try std.fmt.allocPrint(tmp, "#{d}  ", .{entry.numeric_id});
+    const title_full = try std.fmt.allocPrint(tmp, "{s}{s}", .{ id_prefix, clean_title });
+    const title_wrapped = try codeshape.formatLiteral(tmp, title_full, safe_width);
+    for (title_wrapped, 0..) |line, idx| {
+        const rendered = if (!color)
+            try padOrClipRow(tmp, line, safe_width)
+        else if (idx == 0 and std.mem.startsWith(u8, line, id_prefix))
+            try renderSegsFitted(tmp, &.{
+                .{ .text = id_prefix, .style = pal.muted },
+                .{ .text = line[id_prefix.len..], .style = pal.bold },
+            }, safe_width, color)
         else
-            pal.entity;
-        for (wrapped) |line| {
-            const styled = if (color)
-                try std.fmt.allocPrint(tmp, "{s}{s}{s}{s}", .{ pal.bold, accent, line, ansi_reset })
-            else
-                try tmp.dupe(u8, line);
-            try pushRow(tmp, &result, try padOrClipRow(tmp, styled, safe_width), null);
-        }
+            try renderSegsFitted(tmp, &.{.{ .text = line, .style = pal.bold }}, safe_width, color);
+        try pushRow(tmp, &result, rendered, null);
     }
 
-    const section_title = if (entry.obligation == .answer)
-        "Decision"
-    else if (entry.obligation == .failure)
-        "Failure"
-    else
-        "Context";
-    const section_accent = if (entry.obligation == .answer)
-        pal.number
-    else if (entry.obligation == .failure)
-        pal.negation
+    const ga = entryGlyphAndAccent(entry);
+    const st_label = entryStatusLabel(entry);
+    const sp = spaceLabel(entry, roots, spaces);
+    const boundary_full = try formatBoundaryFull(tmp, entry);
+    const access_lbl = formatAccessLabel(entry);
+    const age_str = try formatCompactAge(tmp, entry, wall_ms);
+
+    var prop_segs: std.ArrayList(CellSeg) = .empty;
+    const status_with_glyph = try std.fmt.allocPrint(tmp, "{s} {s}", .{ ga.glyph, st_label });
+    try prop_segs.append(tmp, .{ .text = status_with_glyph, .style = ga.accent });
+    if (sp.len > 0) {
+        try prop_segs.append(tmp, .{ .text = " · ", .style = pal.muted });
+        try prop_segs.append(tmp, .{ .text = sp, .style = "" });
+    }
+    try prop_segs.append(tmp, .{ .text = " · ", .style = pal.muted });
+    const boundary_style = if (entry.isolation == .remote or entry.isolation == .container)
+        pal.entity ++ pal.bold
     else
         pal.entity;
-    const section_hdr = if (color)
-        try std.fmt.allocPrint(tmp, "{s}{s}{s}{s}", .{ pal.bold, section_accent, section_title, ansi_reset })
-    else
-        try tmp.dupe(u8, section_title);
-    try pushRow(tmp, &result, try padOrClipRow(tmp, section_hdr, safe_width), null);
-
-    const full_ctx = entry.fullContext();
-    const body_src = if (full_ctx.len == 0) entry.title else full_ctx;
-    const safe_body = try store_mod.sanitizePublicText(tmp, body_src);
-    const body_start_len = result.rows.items.len;
-    try appendCodeShapedMixed(
-        tmp,
-        &result.rows,
-        safe_body,
-        safe_width,
-        color,
-        "│ ",
-        pal.guide ++ "│ " ++ ansi_reset,
-    );
-    while (result.choice_owners.items.len < result.rows.items.len) {
-        try result.choice_owners.append(tmp, null);
+    try prop_segs.append(tmp, .{ .text = boundary_full, .style = boundary_style });
+    try prop_segs.append(tmp, .{ .text = " · ", .style = pal.muted });
+    try prop_segs.append(tmp, .{ .text = access_lbl, .style = pal.muted });
+    if (age_str.len > 0) {
+        try prop_segs.append(tmp, .{ .text = " · ", .style = pal.muted });
+        const age_style = if (std.mem.startsWith(u8, age_str, "in ") or std.mem.startsWith(u8, age_str, "after "))
+            pal.keyword
+        else
+            pal.muted;
+        try prop_segs.append(tmp, .{ .text = age_str, .style = age_style });
     }
-    _ = body_start_len;
+    result.props_row_index = result.rows.items.len;
+    try pushRow(tmp, &result, try renderSegsFitted(tmp, prop_segs.items, safe_width, color), null);
 
-    if (entry.obligation == .answer and entry.question_choices.len > 0) {
-        const inner_width = @max(@as(usize, 1), safe_width -| 2);
-        for (entry.question_choices, 0..) |option, opt_idx| {
-            const numbered = try std.fmt.allocPrint(tmp, "{d}. {s}", .{ opt_idx + 1, option });
-            const wrapped = try codeshape.formatLiteral(tmp, numbered, inner_width);
-            for (wrapped, 0..) |row, ri| {
-                const line = if (color) blk: {
-                    if (ri == 0) {
-                        const dot_end = std.mem.indexOf(u8, row, ". ") orelse 0;
-                        if (dot_end > 0) {
-                            break :blk try std.fmt.allocPrint(tmp, "{s}│ {s}{s}{s}{s}{s}{s}{s}", .{
-                                pal.guide,
-                                ansi_reset,
-                                pal.number,
-                                pal.bold,
-                                row[0 .. dot_end + 1],
-                                ansi_reset,
-                                row[dot_end + 1 ..],
-                                ansi_reset,
-                            });
-                        }
-                    }
-                    break :blk try std.fmt.allocPrint(tmp, "{s}│ {s}{s}{s}", .{ pal.guide, ansi_reset, row, ansi_reset });
-                } else try std.fmt.allocPrint(tmp, "│ {s}", .{row});
-                const owner: ?usize = if (opt_idx < store_mod.max_question_choices) opt_idx else null;
-                try pushRow(tmp, &result, try padOrClipRow(tmp, line, safe_width), owner);
+    if (!tight) {
+        try pushRow(tmp, &result, try makeRuleRow(tmp, safe_width, color), null);
+    }
+
+    if (!entry.recent) {
+        if (try side_rail.subtitle(tmp, entry, wall_ms)) |detail| {
+            const clean = try store_mod.sanitizePublicText(tmp, detail);
+            const wrapped = try codeshape.formatLiteral(tmp, clean, safe_width);
+            const accent = if (entry.obligation == .answer or entry.overdue_ms != null)
+                pal.number
+            else if (entry.obligation == .failure)
+                pal.negation
+            else
+                pal.keyword;
+            for (wrapped) |line| {
+                try pushRow(tmp, &result, try renderSegsFitted(tmp, &.{.{ .text = line, .style = accent }}, safe_width, color), null);
             }
         }
-    }
 
-    if (entry.evidence.len > 0) {
-        const ev_plain = try std.fmt.allocPrint(tmp, "Recorded evidence: {s}", .{try store_mod.sanitizePublicText(tmp, entry.evidence)});
-        const wrapped = try codeshape.formatLiteral(tmp, ev_plain, safe_width);
-        for (wrapped) |w| {
-            const line = if (color)
-                try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ pal.muted, w, ansi_reset })
-            else
-                try tmp.dupe(u8, w);
-            try pushRow(tmp, &result, try padOrClipRow(tmp, line, safe_width), null);
-        }
-    }
-
-    if (entry.obligation != .answer and entry.next_action.len > 0) {
-        const safe_next = try store_mod.sanitizePublicText(tmp, entry.next_action);
-        try appendCodeShapedMixed(
-            tmp,
-            &result.rows,
-            safe_next,
-            safe_width,
-            color,
-            "│ ",
-            pal.guide ++ "│ " ++ ansi_reset,
-        );
-        while (result.choice_owners.items.len < result.rows.items.len) {
-            try result.choice_owners.append(tmp, null);
-        }
-    }
-
-    try pushRow(tmp, &result, try tmp.dupe(u8, ""), null);
-    const scope = try recentScopeTag(tmp, entry, roots, spaces);
-    const meta_plain = try std.fmt.allocPrint(tmp, "{s} · {s} / {s}", .{ scope, entry.location.describe(), entry.isolation.name() });
-    const meta_wrapped = try codeshape.formatLiteral(tmp, meta_plain, safe_width);
-    for (meta_wrapped) |w| {
-        const line = if (color)
-            try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ pal.muted, w, ansi_reset })
+        const section_title = if (entry.obligation == .answer)
+            "Decision"
+        else if (entry.obligation == .failure)
+            "Failure"
+        else if (entry.obligation == .review)
+            "Review"
+        else if (entry.armed())
+            entryStatusLabel(entry)
         else
-            try tmp.dupe(u8, w);
-        try pushRow(tmp, &result, try padOrClipRow(tmp, line, safe_width), null);
+            "Context";
+        const section_style = if (entry.obligation == .answer or entry.obligation == .review)
+            pal.number ++ pal.bold
+        else if (entry.obligation == .failure)
+            pal.negation ++ pal.bold
+        else
+            pal.muted ++ pal.bold;
+        try pushRow(tmp, &result, try renderSegsFitted(tmp, &.{.{ .text = section_title, .style = section_style }}, safe_width, color), null);
+
+        const full_ctx = entry.fullContext();
+        const body_src = if (full_ctx.len == 0) entry.title else full_ctx;
+        const safe_body = try store_mod.sanitizePublicText(tmp, body_src);
+        var body_lines: std.ArrayList([]u8) = .empty;
+        try appendCodeShapedMixed(tmp, &body_lines, safe_body, safe_width, color, layout_mode, "", "");
+        for (body_lines.items) |row| {
+            try pushRow(tmp, &result, try padOrClipRow(tmp, row, safe_width), null);
+        }
+
+        if (entry.obligation == .answer and entry.question_choices.len > 0) {
+            try pushRow(tmp, &result, try padOrClipRow(tmp, "", safe_width), null);
+            for (entry.question_choices, 0..) |option, opt_idx| {
+                try appendCodeShapedChoice(
+                    tmp,
+                    tmp,
+                    &result.rows,
+                    &result.choice_owners,
+                    opt_idx,
+                    option,
+                    safe_width,
+                    color,
+                    layout_mode,
+                    "",
+                    "",
+                );
+            }
+        }
+
+        if (entry.evidence.len > 0) {
+            try pushRow(tmp, &result, try padOrClipRow(tmp, "", safe_width), null);
+            try pushRow(tmp, &result, try renderSegsFitted(tmp, &.{.{ .text = "Evidence", .style = pal.muted ++ pal.bold }}, safe_width, color), null);
+            const safe_ev = try store_mod.sanitizePublicText(tmp, entry.evidence);
+            var ev_lines: std.ArrayList([]u8) = .empty;
+            try appendCodeShapedMixed(tmp, &ev_lines, safe_ev, safe_width, color, layout_mode, "", "");
+            for (ev_lines.items) |row| {
+                try pushRow(tmp, &result, try padOrClipRow(tmp, row, safe_width), null);
+            }
+        }
+
+        if (entry.obligation != .answer and entry.next_action.len > 0) {
+            try pushRow(tmp, &result, try padOrClipRow(tmp, "", safe_width), null);
+            try pushRow(tmp, &result, try renderSegsFitted(tmp, &.{.{ .text = "Next action", .style = pal.muted ++ pal.bold }}, safe_width, color), null);
+            const safe_next = try store_mod.sanitizePublicText(tmp, entry.next_action);
+            var next_lines: std.ArrayList([]u8) = .empty;
+            try appendCodeShapedMixed(tmp, &next_lines, safe_next, safe_width, color, layout_mode, "", "");
+            for (next_lines.items) |row| {
+                try pushRow(tmp, &result, try padOrClipRow(tmp, row, safe_width), null);
+            }
+        }
+    } else {
+        const status = recentStatus(entry);
+        const section_title = switch (status.kind) {
+            .failed => "Failure",
+            .canceled => "Disposition",
+            .done => "Outcome",
+        };
+        const section_style = switch (status.kind) {
+            .failed => pal.negation ++ pal.bold,
+            .canceled => pal.muted ++ pal.bold,
+            .done => pal.bold,
+        };
+        try pushRow(tmp, &result, try renderSegsFitted(tmp, &.{.{ .text = section_title, .style = section_style }}, safe_width, color), null);
+
+        const full_ctx = entry.fullContext();
+        const body_src = if (full_ctx.len > 0) full_ctx else entry.title;
+        const safe_body = try store_mod.sanitizePublicText(tmp, body_src);
+        var body_lines: std.ArrayList([]u8) = .empty;
+        try appendCodeShapedMixed(tmp, &body_lines, safe_body, safe_width, color, layout_mode, "", "");
+        for (body_lines.items) |row| {
+            try pushRow(tmp, &result, try padOrClipRow(tmp, row, safe_width), null);
+        }
+
+        if (entry.evidence.len > 0) {
+            try pushRow(tmp, &result, try padOrClipRow(tmp, "", safe_width), null);
+            try pushRow(tmp, &result, try renderSegsFitted(tmp, &.{.{ .text = "Evidence", .style = pal.muted ++ pal.bold }}, safe_width, color), null);
+            const safe_ev = try store_mod.sanitizePublicText(tmp, entry.evidence);
+            var ev_lines: std.ArrayList([]u8) = .empty;
+            try appendCodeShapedMixed(tmp, &ev_lines, safe_ev, safe_width, color, layout_mode, "", "");
+            for (ev_lines.items) |row| {
+                try pushRow(tmp, &result, try padOrClipRow(tmp, row, safe_width), null);
+            }
+        }
+
+        if (entry.next_action.len > 0) {
+            try pushRow(tmp, &result, try padOrClipRow(tmp, "", safe_width), null);
+            try pushRow(tmp, &result, try renderSegsFitted(tmp, &.{.{ .text = "Next action", .style = pal.muted ++ pal.bold }}, safe_width, color), null);
+            const safe_next = try store_mod.sanitizePublicText(tmp, entry.next_action);
+            var next_lines: std.ArrayList([]u8) = .empty;
+            try appendCodeShapedMixed(tmp, &next_lines, safe_next, safe_width, color, layout_mode, "", "");
+            for (next_lines.items) |row| {
+                try pushRow(tmp, &result, try padOrClipRow(tmp, row, safe_width), null);
+            }
+        }
+
+        if (entry.workflow.handoff_packet) |packet| {
+            if (packet.goal.len > 0 and !std.mem.eql(u8, packet.goal, body_src)) {
+                try pushRow(tmp, &result, try padOrClipRow(tmp, "", safe_width), null);
+                try pushRow(tmp, &result, try renderSegsFitted(tmp, &.{.{ .text = "Handoff", .style = pal.muted ++ pal.bold }}, safe_width, color), null);
+                const safe_goal = try store_mod.sanitizePublicText(tmp, packet.goal);
+                var goal_lines: std.ArrayList([]u8) = .empty;
+                try appendCodeShapedMixed(tmp, &goal_lines, safe_goal, safe_width, color, layout_mode, "", "");
+                for (goal_lines.items) |row| {
+                    try pushRow(tmp, &result, try padOrClipRow(tmp, row, safe_width), null);
+                }
+            }
+        }
+
+        if (entry.parent_id) |parent_id| {
+            try pushRow(tmp, &result, try padOrClipRow(tmp, "", safe_width), null);
+            const safe_parent = try singleLineClean(tmp, parent_id);
+            const lineage = try std.fmt.allocPrint(tmp, "Lineage · parent {s}", .{safe_parent});
+            try pushRow(tmp, &result, try renderSegsFitted(tmp, &.{.{ .text = lineage, .style = pal.muted }}, safe_width, color), null);
+        }
     }
 
     return result;
 }
 
-fn renderRecentWorkOverlay(
+fn composeWorkListRow(
+    tmp: Allocator,
+    entry: store_mod.WorkEntry,
+    roots: []const []const u8,
+    spaces: SpacesContext,
+    wall_ms: i64,
+    width: usize,
+    selected: bool,
+    color: bool,
+    multi_space: bool,
+    compact40: bool,
+) Allocator.Error![]u8 {
+    const ga = entryGlyphAndAccent(entry);
+    const sel_str = if (selected) (if (color) "▎ " else "› ") else "  ";
+    const sel_style = if (selected) pal.entity ++ pal.bold else "";
+    const glyph_str = try std.fmt.allocPrint(tmp, "{s} ", .{ga.glyph});
+    const id_str = try std.fmt.allocPrint(tmp, "#{d} ", .{entry.numeric_id});
+
+    const fixed_left = codeshape.displayWidth(sel_str) + codeshape.displayWidth(glyph_str) + codeshape.displayWidth(id_str);
+
+    const age_raw = try formatCompactAge(tmp, entry, wall_ms);
+    const age_str = if (age_raw.len > 0) try std.fmt.allocPrint(tmp, " {s}", .{age_raw}) else "";
+    const age_w = codeshape.displayWidth(age_str);
+
+    const boundary_raw = try formatBoundaryCompact(tmp, entry);
+    var boundary_str: []const u8 = if (boundary_raw.len > 0) try std.fmt.allocPrint(tmp, " {s}", .{boundary_raw}) else "";
+    if (boundary_str.len > 0) {
+        const bw = codeshape.displayWidth(boundary_str);
+        if (width < fixed_left + age_w + bw + 8) {
+            if (compact40 and (std.mem.startsWith(u8, boundary_raw, "r:") or std.mem.startsWith(u8, boundary_raw, "c:"))) {
+                const max_len = @min(boundary_raw.len, 5);
+                boundary_str = try std.fmt.allocPrint(tmp, " {s}", .{boundary_raw[0..max_len]});
+            }
+            if (width < fixed_left + age_w + codeshape.displayWidth(boundary_str) + 8) {
+                boundary_str = "";
+            }
+        }
+    }
+    const boundary_w = codeshape.displayWidth(boundary_str);
+
+    var place_str: []const u8 = "";
+    if (multi_space and !compact40) {
+        const sp = spaceLabel(entry, roots, spaces);
+        if (sp.len > 0) {
+            const clean_sp = try singleLineClean(tmp, sp);
+            const short_sp = try truncateToCols(tmp, clean_sp, 11);
+            const candidate = try std.fmt.allocPrint(tmp, " @{s}", .{short_sp});
+            if (width >= fixed_left + age_w + boundary_w + codeshape.displayWidth(candidate) + 8) {
+                place_str = candidate;
+            }
+        }
+    }
+    const place_w = codeshape.displayWidth(place_str);
+
+    const right_w = place_w + boundary_w + age_w;
+    const title_budget = @max(@as(usize, 1), width -| (fixed_left + right_w));
+    const clean_title = try singleLineClean(tmp, entry.title);
+    const clipped_title = try truncateToCols(tmp, clean_title, title_budget);
+    const title_w = codeshape.displayWidth(clipped_title);
+    const pad_len = width -| (fixed_left + title_w + right_w);
+    const pad_buf = try tmp.alloc(u8, pad_len);
+    @memset(pad_buf, ' ');
+
+    const title_style = if (selected)
+        pal.bold
+    else if (entry.recent and isRecentCanceled(entry))
+        pal.muted
+    else
+        "";
+    const age_style = if (std.mem.startsWith(u8, age_raw, "in ") or std.mem.startsWith(u8, age_raw, "after "))
+        pal.keyword
+    else
+        pal.muted;
+
+    var segs: std.ArrayList(CellSeg) = .empty;
+    try segs.append(tmp, .{ .text = sel_str, .style = sel_style });
+    try segs.append(tmp, .{ .text = glyph_str, .style = ga.accent });
+    try segs.append(tmp, .{ .text = id_str, .style = pal.muted });
+    try segs.append(tmp, .{ .text = clipped_title, .style = title_style });
+    if (pad_len > 0) try segs.append(tmp, .{ .text = pad_buf, .style = "" });
+    if (place_str.len > 0) try segs.append(tmp, .{ .text = place_str, .style = pal.muted });
+    if (boundary_str.len > 0) try segs.append(tmp, .{ .text = boundary_str, .style = pal.inline_code });
+    if (age_str.len > 0) try segs.append(tmp, .{ .text = age_str, .style = age_style });
+
+    return renderSegsFitted(tmp, segs.items, width, color);
+}
+
+const ActiveListLine = union(enum) {
+    group_header: struct {
+        glyph: []const u8,
+        title: []const u8,
+        count: usize,
+        is_needs_you: bool,
+    },
+    entry: struct {
+        choice_index: usize,
+        entry: store_mod.WorkEntry,
+    },
+};
+
+fn buildListDisplayLines(
+    tmp: Allocator,
+    tab: WorkTab,
+    choices: []const store_mod.WorkEntry,
+) Allocator.Error![]ActiveListLine {
+    var lines: std.ArrayList(ActiveListLine) = .empty;
+    if (tab == .recent) {
+        for (choices, 0..) |entry, idx| {
+            try lines.append(tmp, .{ .entry = .{ .choice_index = idx, .entry = entry } });
+        }
+        return lines.toOwnedSlice(tmp);
+    }
+
+    var need_count: usize = 0;
+    var run_count: usize = 0;
+    var sched_count: usize = 0;
+    for (choices) |entry| {
+        if (entry.obligation != null) {
+            need_count += 1;
+        } else if (entry.armed()) {
+            sched_count += 1;
+        } else {
+            run_count += 1;
+        }
+    }
+
+    if (need_count > 0) {
+        try lines.append(tmp, .{ .group_header = .{ .glyph = "◆", .title = "NEEDS YOU", .count = need_count, .is_needs_you = true } });
+        for (choices, 0..) |entry, idx| {
+            if (entry.obligation != null) {
+                try lines.append(tmp, .{ .entry = .{ .choice_index = idx, .entry = entry } });
+            }
+        }
+    }
+    if (run_count > 0) {
+        try lines.append(tmp, .{ .group_header = .{ .glyph = "●", .title = "RUNNING", .count = run_count, .is_needs_you = false } });
+        for (choices, 0..) |entry, idx| {
+            if (entry.obligation == null and !entry.armed()) {
+                try lines.append(tmp, .{ .entry = .{ .choice_index = idx, .entry = entry } });
+            }
+        }
+    }
+    if (sched_count > 0) {
+        try lines.append(tmp, .{ .group_header = .{ .glyph = "◷", .title = "SCHEDULED", .count = sched_count, .is_needs_you = false } });
+        for (choices, 0..) |entry, idx| {
+            if (entry.obligation == null and entry.armed()) {
+                try lines.append(tmp, .{ .entry = .{ .choice_index = idx, .entry = entry } });
+            }
+        }
+    }
+    return lines.toOwnedSlice(tmp);
+}
+
+fn countDistinctSpaces(
+    tmp: Allocator,
+    choices: []const store_mod.WorkEntry,
+    roots: []const []const u8,
+    spaces: SpacesContext,
+) Allocator.Error!usize {
+    var seen: std.ArrayList([]const u8) = .empty;
+    for (choices) |entry| {
+        const sp = spaceLabel(entry, roots, spaces);
+        if (sp.len == 0) continue;
+        var exists = false;
+        for (seen.items) |prev| {
+            if (std.ascii.eqlIgnoreCase(prev, sp)) {
+                exists = true;
+                break;
+            }
+        }
+        if (!exists) try seen.append(tmp, sp);
+    }
+    return seen.items.len;
+}
+
+fn workModeLabel(tmp: Allocator, wl: *const WorkListState, selected_entry: ?store_mod.WorkEntry) Allocator.Error![]const u8 {
+    if (wl.confirm_cancel_id != null) {
+        return std.fmt.allocPrint(tmp, "Cancel #{d}?", .{wl.confirm_cancel_numeric_id});
+    }
+    if (wl.input_mode != .none) {
+        const verb = if (wl.input_mode == .answer) "Answer" else "Steer";
+        if (wl.target_label) |lbl| {
+            if (std.mem.indexOfScalar(u8, lbl, ' ')) |sp| {
+                return std.fmt.allocPrint(tmp, "{s} {s}:", .{ verb, lbl[0..sp] });
+            }
+            return std.fmt.allocPrint(tmp, "{s} {s}:", .{ verb, lbl });
+        }
+        if (selected_entry) |e| {
+            return std.fmt.allocPrint(tmp, "{s} #{d}:", .{ verb, e.numeric_id });
+        }
+        return std.fmt.allocPrint(tmp, "{s}:", .{verb});
+    }
+    if (wl.place_picker_active) return "Place:";
+    if (wl.filter_active) return "Filter:";
+    if (wl.focus == .preview) return "Output";
+    return "List";
+}
+
+fn composeWorkHeaderRow(
     allocator: Allocator,
     tmp: Allocator,
-    projection: store_mod.WorkProjection,
-    wl: *WorkListState,
-    roots: []const []const u8,
-    choices: []const store_mod.WorkEntry,
-    selected: ?usize,
-    rows: usize,
+    hits: *std.ArrayList(OverlayHitRegion),
+    wl: *const WorkListState,
+    counts: TabCounts,
+    visible_count: usize,
+    selected_entry: ?store_mod.WorkEntry,
     cols: usize,
     color: bool,
-    spaces: SpacesContext,
-) Allocator.Error!RenderedOverlay {
-    const output = try allocator.alloc([]u8, rows);
-    var initialized: usize = 0;
-    errdefer {
-        for (output[0..initialized]) |row| allocator.free(row);
-        allocator.free(output);
-    }
-    for (output) |*row| {
-        row.* = try allocator.dupe(u8, "");
-        initialized += 1;
-    }
-    var hits: std.ArrayList(OverlayHitRegion) = .empty;
-    errdefer hits.deinit(allocator);
+    is_tiny: bool,
+) Allocator.Error![]u8 {
+    const mode_lbl = try workModeLabel(tmp, wl, selected_entry);
+    const mode_active = !std.mem.eql(u8, mode_lbl, "List");
+    const mode_style = if (mode_active) pal.entity ++ pal.bold else pal.bold;
 
-    const mark = wl.mark();
-    const counts = countWorkTabs(projection);
-    const header: usize = 3;
-    const footer_rows: usize = if (rows >= 6) 2 else if (rows >= 5) 1 else 0;
-    const body_end: usize = rows -| footer_rows;
-    const body_height: usize = body_end -| header;
+    const active_filtered = wl.tab == .now and wl.hasLockedFilterOrScope();
+    const recent_filtered = wl.tab == .recent and wl.hasLockedFilterOrScope();
 
-    if (rows > 0) {
-        try renderWorkHeaderBar(allocator, tmp, output, &hits, .recent, counts, cols, color, wl.input_mode == .none);
-    }
-    if (rows >= header) {
-        const rule = try makeRuleRow(allocator, cols, color);
-        allocator.free(output[2]);
-        output[2] = rule;
-    }
-
-    const wall_ms = wl.wall_ms orelse projection.captured_at_ms;
-    var visible_entries: usize = 0;
-    var preview_total: usize = 0;
-    var preview_viewport: usize = 0;
-    var preview_start_row: usize = 0;
-    var preview_end_row: usize = 0;
-    var preview_start_col: usize = 0;
-    var preview_end_col: usize = 0;
-
-    if (choices.len == 0) {
-        wl.focus = .list;
-        wl.preview_scroll = 0;
-        try mark.anchor(allocator, null);
-        if (body_height > 0) {
-            const top_pad: usize = if (body_height >= 6) 1 else 0;
-            const heading_row = header + top_pad;
-            if (heading_row < body_end) {
-                try writeWorkRow(allocator, output, heading_row, "  No recent outcomes yet.", cols, if (color) pal.bold else "");
-            }
-            if (heading_row + 1 < body_end) {
-                const hint_width = @max(1, cols -| 2);
-                const hint_text = "Completed, failed, and canceled delegations appear here with a live CodeShape preview.";
-                const shaped = try codeshape.formatProseStyled(tmp, hint_text, hint_width, .{
-                    .color = false,
-                    .layout = .codeshape,
-                    .first_prefix = "  ",
-                    .rest_prefix = "  ",
-                    .prose_measure = @min(hint_width, 56),
-                });
-                for (shaped, 0..) |line, idx| {
-                    if (heading_row + 1 + idx >= body_end) break;
-                    try writeWorkRow(allocator, output, heading_row + 1 + idx, line, cols, if (color) pal.muted else "");
-                }
-            }
-        }
-    } else if (workSplitWidth(cols, rows)) |left_width| {
-        if (body_height > 0) {
-            const divider_width: usize = 3;
-            const right_width = cols -| (left_width + divider_width);
-            const rows_per_entry: usize = if (body_height >= 4) 2 else 1;
-            visible_entries = @max(1, body_height / rows_per_entry);
-
-            if (mark.top_key) |key| {
-                for (choices, 0..) |item, idx| {
-                    if (std.mem.eql(u8, item.id, key)) {
-                        mark.top = idx;
-                        break;
-                    }
-                }
-            }
-            mark.top = @min(mark.top, choices.len -| visible_entries);
-            if (selected) |idx| {
-                if (idx < mark.top) mark.top = idx;
-                if (idx >= mark.top + visible_entries) mark.top = idx + 1 - visible_entries;
-            }
-            try mark.anchor(allocator, if (mark.top < choices.len) choices[mark.top].id else null);
-
-            const selected_entry: ?store_mod.WorkEntry = if (selected) |idx| choices[idx] else null;
-            const preview: std.ArrayList([]u8) = if (selected_entry) |entry|
-                try buildRecentPreviewRows(tmp, entry, roots, spaces, wall_ms, right_width, color, false)
-            else
-                .empty;
-
-            preview_total = preview.items.len;
-            const has_overflow = preview_total > body_height and body_height >= 3;
-            preview_viewport = if (has_overflow) body_height - 1 else body_height;
-            if (preview_viewport == 0 and wl.focus == .preview) wl.focus = .list;
-            const max_preview_scroll = preview_total -| preview_viewport;
-            if (wl.preview_scroll > max_preview_scroll) wl.preview_scroll = max_preview_scroll;
-
-            preview_start_row = header;
-            preview_end_row = header + body_height;
-            preview_start_col = left_width + divider_width;
-            preview_end_col = cols;
-
-            const overflow_cue = if (has_overflow)
-                try formatPreviewOverflowLine(tmp, wl.preview_scroll, preview_viewport, preview_total, right_width, wl.focus == .preview, color, "")
-            else
-                null;
-
-            const divider_color = if (wl.focus == .preview) pal.entity else pal.guide;
-            const divider = if (color) try std.fmt.allocPrint(tmp, "{s} │ {s}", .{ divider_color, ansi_reset }) else " │ ";
-
-            for (0..body_height) |offset| {
-                const slot = offset / rows_per_entry;
-                const sub_row = offset % rows_per_entry;
-                const index = mark.top + slot;
-                const has_item = slot < visible_entries and index < choices.len;
-                const focused = has_item and selected != null and selected.? == index;
-                const reverse_row = focused and wl.focus == .list;
-
-                const left_cell = if (has_item) blk: {
-                    const entry = choices[index];
-                    const status = recentStatus(entry);
-                    const raw_left = if (sub_row == 0)
-                        try formatRecentPrimaryRow(tmp, entry, status, focused, reverse_row, color, if (rows_per_entry == 1) try formatRelativeAge(tmp, entry.recent_ms, wall_ms) else "")
-                    else
-                        try formatRecentMetaRow(tmp, entry, status, roots, spaces, wall_ms, reverse_row, color);
-                    break :blk try padStyledCell(tmp, raw_left, left_width, if (reverse_row) selected_row_style else "", color);
-                } else try padStyledCell(tmp, "", left_width, "", false);
-
-                const right_raw: []const u8 = if (has_overflow and offset == preview_viewport)
-                    (overflow_cue orelse "")
-                else if (offset < preview_viewport and wl.preview_scroll + offset < preview.items.len)
-                    preview.items[wl.preview_scroll + offset]
-                else
-                    "";
-                const right_cell = try padOrClipRow(tmp, right_raw, right_width);
-                const combined = try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ left_cell, divider, right_cell });
-                allocator.free(output[header + offset]);
-                output[header + offset] = try padOrClipRow(allocator, combined, cols);
-
-                if (wl.input_mode == .none) {
-                    if (has_item) {
-                        try hits.append(allocator, .{
-                            .row = header + offset,
-                            .start_col = 0,
-                            .end_col = left_width,
-                            .action = .{ .select_work_index = index },
-                        });
-                    }
-                    if (preview_start_col < cols) {
-                        try hits.append(allocator, .{
-                            .row = header + offset,
-                            .start_col = preview_start_col,
-                            .end_col = cols,
-                            .action = .focus_preview,
-                        });
-                    }
-                }
-            }
-        }
-    } else if (body_height > 0) {
-        const sel_idx = selected orelse 0;
-        const sel_entry = choices[sel_idx];
-        const full_inline = try buildRecentPreviewRows(tmp, sel_entry, roots, spaces, wall_ms, cols, color, true);
-        const max_inline: usize = if (body_height >= 10)
-            @min(body_height / 2, 7)
-        else if (body_height >= 5)
-            body_height -| 3
+    if (is_tiny) {
+        const act_lbl = if (active_filtered)
+            try std.fmt.allocPrint(tmp, "Act({d}/{d})", .{ visible_count, counts.active_total })
         else
-            body_height -| 1;
-        preview_total = full_inline.items.len;
-        const truncated_inline = full_inline.items.len > max_inline and max_inline >= 2;
-        preview_viewport = if (truncated_inline) max_inline - 1 else @min(full_inline.items.len, max_inline);
-        if (preview_viewport == 0 and wl.focus == .preview) wl.focus = .list;
-        const max_preview_scroll = preview_total -| preview_viewport;
-        if (wl.preview_scroll > max_preview_scroll) wl.preview_scroll = max_preview_scroll;
-
-        const shown_inline_len: usize = @min(full_inline.items.len -| wl.preview_scroll, preview_viewport);
-        const sel_block_rows: usize = 1 + shown_inline_len + (if (truncated_inline) @as(usize, 1) else 0);
-
-        if (mark.top_key) |key| {
-            for (choices, 0..) |item, idx| {
-                if (std.mem.eql(u8, item.id, key)) {
-                    mark.top = idx;
-                    break;
-                }
-            }
-        }
-        if (sel_idx < mark.top) mark.top = sel_idx;
-        if (sel_idx >= mark.top) {
-            const rows_needed = (sel_idx - mark.top) + sel_block_rows;
-            if (rows_needed > body_height) {
-                mark.top += rows_needed - body_height;
-            }
-        }
-        mark.top = @min(mark.top, sel_idx);
-        try mark.anchor(allocator, if (mark.top < choices.len) choices[mark.top].id else null);
-
-        var row_cursor: usize = 0;
-        var idx: usize = mark.top;
-        while (idx < choices.len and row_cursor < body_height) : (idx += 1) {
-            const entry = choices[idx];
-            const focused = idx == sel_idx;
-            const reverse_row = focused and wl.focus == .list;
-            const status = recentStatus(entry);
-            const age = try formatRelativeAge(tmp, entry.recent_ms, wall_ms);
-            const trailing = if (focused) "" else if (age.len > 0) age else status.label;
-            const primary = try formatRecentPrimaryRow(tmp, entry, status, focused, reverse_row, color, trailing);
-            const rendered_primary = try padStyledCell(allocator, primary, cols, if (reverse_row) selected_row_style else "", color);
-            allocator.free(output[header + row_cursor]);
-            output[header + row_cursor] = rendered_primary;
-            if (wl.input_mode == .none) {
-                try hits.append(allocator, .{
-                    .row = header + row_cursor,
-                    .start_col = 0,
-                    .end_col = cols,
-                    .action = .{ .select_work_index = idx },
-                });
-            }
-            row_cursor += 1;
-            visible_entries += 1;
-
-            if (focused) {
-                preview_start_row = header + row_cursor;
-                preview_start_col = 0;
-                preview_end_col = cols;
-                const slice_start = @min(wl.preview_scroll, full_inline.items.len);
-                const slice_end = @min(slice_start + shown_inline_len, full_inline.items.len);
-                for (full_inline.items[slice_start..slice_end]) |line| {
-                    if (row_cursor >= body_height) break;
-                    allocator.free(output[header + row_cursor]);
-                    output[header + row_cursor] = try padOrClipRow(allocator, line, cols);
-                    if (wl.input_mode == .none) {
-                        try hits.append(allocator, .{
-                            .row = header + row_cursor,
-                            .start_col = 0,
-                            .end_col = cols,
-                            .action = .focus_preview,
-                        });
-                    }
-                    row_cursor += 1;
-                }
-                if (truncated_inline and row_cursor < body_height) {
-                    const cue = (try formatPreviewOverflowLine(
-                        tmp,
-                        wl.preview_scroll,
-                        preview_viewport,
-                        preview_total,
-                        cols,
-                        wl.focus == .preview,
-                        color,
-                        "    │ ",
-                    )) orelse "";
-                    allocator.free(output[header + row_cursor]);
-                    output[header + row_cursor] = try padOrClipRow(allocator, cue, cols);
-                    if (wl.input_mode == .none) {
-                        try hits.append(allocator, .{
-                            .row = header + row_cursor,
-                            .start_col = 0,
-                            .end_col = cols,
-                            .action = .focus_preview,
-                        });
-                    }
-                    row_cursor += 1;
-                }
-                preview_end_row = header + row_cursor;
-            }
-        }
-    }
-
-    if (rows > 1) {
-        const subhead = if (choices.len == 0)
-            " Outcomes · read only"
-        else if (wl.focus == .preview and preview_total > 0) blk: {
-            const first = @min(wl.preview_scroll + 1, preview_total);
-            const last = @min(wl.preview_scroll + @max(preview_viewport, 1), preview_total);
-            break :blk try std.fmt.allocPrint(tmp, " {d} recent outcome{s} · Output focused (lines {d}-{d}/{d})", .{
-                choices.len,
-                if (choices.len == 1) "" else "s",
-                first,
-                last,
-                preview_total,
-            });
-        } else if (preview_total > preview_viewport and preview_viewport > 0)
-            try std.fmt.allocPrint(tmp, " {d} recent outcome{s} · read only · Tab/→ scroll output ({d} lines)", .{
-                choices.len,
-                if (choices.len == 1) "" else "s",
-                preview_total,
-            })
+            try std.fmt.allocPrint(tmp, "Act({d})", .{counts.active_total});
+        const rec_lbl = if (recent_filtered)
+            try std.fmt.allocPrint(tmp, "Rec({d}/{d})", .{ visible_count, counts.recent_total })
         else
-            try std.fmt.allocPrint(tmp, " {d} recent outcome{s} · read only", .{
-                choices.len,
-                if (choices.len == 1) "" else "s",
-            });
-        const sub_style = if (!color) "" else if (wl.focus == .preview) pal.entity else pal.muted;
-        try writeWorkRow(allocator, output, 1, subhead, cols, sub_style);
-    }
+            try std.fmt.allocPrint(tmp, "Rec({d})", .{counts.recent_total});
 
-    if (footer_rows >= 2) {
-        if (wl.status_banner) |banner| {
-            if (banner.len > 0) {
-                const toast = try std.fmt.allocPrint(tmp, " {s}", .{banner});
-                try writeWorkRow(allocator, output, rows - 2, toast, cols, if (color) pal.muted else "");
-            } else {
-                const rule = try makeRuleRow(allocator, cols, color);
-                allocator.free(output[rows - 2]);
-                output[rows - 2] = rule;
-            }
-        } else {
-            const rule = try makeRuleRow(allocator, cols, color);
-            allocator.free(output[rows - 2]);
-            output[rows - 2] = rule;
+        const act_start: usize = codeshape.displayWidth("Work ");
+        const act_end = @min(cols, act_start + codeshape.displayWidth(act_lbl));
+        const rec_start = @min(cols, act_end + 1);
+        const rec_end = @min(cols, rec_start + codeshape.displayWidth(rec_lbl));
+        if (!wl.hasModalPrompt()) {
+            if (act_start < act_end) try hits.append(allocator, .{ .row = 0, .start_col = act_start, .end_col = act_end, .action = .{ .select_tab = .now } });
+            if (rec_start < rec_end) try hits.append(allocator, .{ .row = 0, .start_col = rec_start, .end_col = rec_end, .action = .{ .select_tab = .recent } });
         }
-    }
-    if (footer_rows >= 1) {
-        const footer_text = if (choices.len == 0)
-            " [/] Tab · Esc Close"
-        else if (wl.focus == .preview)
-            " j/k Scroll · ←/Tab List · Enter Full · y Copy · [/] Tab · Esc Back"
-        else if (preview_viewport > 0)
-            " j/k Browse · Tab/→ Output · Enter Full · y Copy · [/] Tab · Esc Close"
-        else
-            " j/k Browse · Enter Full · y Copy · [/] Tab · Esc Close";
-        try writeWorkRow(allocator, output, rows - 1, footer_text, cols, if (color) pal.inline_code else "");
+
+        const left = [_]CellSeg{
+            .{ .text = "Work ", .style = pal.bold },
+            .{ .text = act_lbl, .style = if (wl.tab == .now) pal.bold ++ "\x1b[4m" else pal.muted },
+            .{ .text = " ", .style = "" },
+            .{ .text = rec_lbl, .style = if (wl.tab == .recent) pal.bold ++ "\x1b[4m" else pal.muted },
+        };
+        const right = [_]CellSeg{
+            .{ .text = "[", .style = pal.muted },
+            .{ .text = mode_lbl, .style = mode_style },
+            .{ .text = "]", .style = pal.muted },
+        };
+        return renderLeftRightRow(allocator, &left, &right, cols, color);
     }
 
-    return .{
-        .rows = output,
-        .hits = try hits.toOwnedSlice(allocator),
-        .cursor_row = null,
-        .cursor_col = null,
-        .total_content_lines = choices.len,
-        .viewport_content_lines = visible_entries,
-        .preview_total_lines = preview_total,
-        .preview_viewport_lines = preview_viewport,
-        .preview_start_row = preview_start_row,
-        .preview_end_row = preview_end_row,
-        .preview_start_col = preview_start_col,
-        .preview_end_col = preview_end_col,
+    const active_lbl = if (active_filtered)
+        try std.fmt.allocPrint(tmp, "Active ({d}/{d})", .{ visible_count, counts.active_total })
+    else
+        try std.fmt.allocPrint(tmp, "Active ({d})", .{counts.active_total});
+    const recent_lbl = if (recent_filtered)
+        try std.fmt.allocPrint(tmp, "Recent ({d}/{d})", .{ visible_count, counts.recent_total })
+    else
+        try std.fmt.allocPrint(tmp, "Recent ({d})", .{counts.recent_total});
+
+    var left: std.ArrayList(CellSeg) = .empty;
+    try left.append(tmp, .{ .text = "Work", .style = pal.bold });
+    try left.append(tmp, .{ .text = "  ", .style = "" });
+
+    const act_start = segsDisplayWidth(left.items);
+    try left.append(tmp, .{
+        .text = active_lbl,
+        .style = if (wl.tab == .now) pal.bold ++ "\x1b[4m" else pal.muted,
+    });
+    const act_end = segsDisplayWidth(left.items);
+
+    try left.append(tmp, .{ .text = " · ", .style = pal.muted });
+
+    const rec_start = segsDisplayWidth(left.items);
+    try left.append(tmp, .{
+        .text = recent_lbl,
+        .style = if (wl.tab == .recent) pal.bold ++ "\x1b[4m" else pal.muted,
+    });
+    const rec_end = segsDisplayWidth(left.items);
+
+    if (!wl.hasModalPrompt()) {
+        if (act_start < @min(cols, act_end)) try hits.append(allocator, .{ .row = 0, .start_col = act_start, .end_col = @min(cols, act_end), .action = .{ .select_tab = .now } });
+        if (rec_start < @min(cols, rec_end)) try hits.append(allocator, .{ .row = 0, .start_col = rec_start, .end_col = @min(cols, rec_end), .action = .{ .select_tab = .recent } });
+    }
+
+    if (wl.place_scope) |scope| {
+        const scope_pill = try std.fmt.allocPrint(tmp, "  @{s}", .{scope});
+        try left.append(tmp, .{ .text = scope_pill, .style = pal.inline_code ++ pal.bold });
+    }
+
+    const caret = if (color) "▏" else "|";
+    if (wl.place_picker_active) {
+        try left.append(tmp, .{ .text = "   ", .style = "" });
+        try left.append(tmp, .{ .text = "Place: ", .style = pal.entity ++ pal.bold });
+        try left.append(tmp, .{ .text = wl.place_query_buf.items, .style = pal.bold });
+        try left.append(tmp, .{ .text = caret, .style = pal.entity });
+    } else if (wl.filter_active or wl.filter_buf.items.len > 0) {
+        try left.append(tmp, .{ .text = "   ", .style = "" });
+        try left.append(tmp, .{ .text = "Filter: ", .style = pal.entity ++ pal.bold });
+        try left.append(tmp, .{ .text = wl.filter_buf.items, .style = pal.bold });
+        if (wl.filter_active) {
+            try left.append(tmp, .{ .text = caret, .style = pal.entity });
+        }
+    } else if (cols >= 74) {
+        try left.append(tmp, .{ .text = "   / Filter · p Place", .style = pal.muted });
+    }
+
+    var right: std.ArrayList(CellSeg) = .empty;
+    try right.append(tmp, .{ .text = "[", .style = pal.muted });
+    try right.append(tmp, .{ .text = mode_lbl, .style = mode_style });
+    try right.append(tmp, .{ .text = "]", .style = pal.muted });
+    if (cols >= 72) {
+        try right.append(tmp, .{ .text = "  ? Keys · Esc", .style = pal.muted });
+    } else {
+        try right.append(tmp, .{ .text = " Esc", .style = pal.muted });
+    }
+
+    return renderLeftRightRow(allocator, left.items, right.items, cols, color);
+}
+
+fn formatOutsideNeedYouCue(
+    tmp: Allocator,
+    wl: *const WorkListState,
+    outside_need_you: usize,
+) Allocator.Error![]const u8 {
+    if (wl.tab == .recent) {
+        if (wl.hasLockedFilterOrScope()) {
+            return std.fmt.allocPrint(tmp, "◆ {d} need you outside filter/scope", .{outside_need_you});
+        }
+        return std.fmt.allocPrint(tmp, "◆ {d} need you outside Recent · [ Active", .{outside_need_you});
+    }
+    if (wl.filter_buf.items.len > 0 and wl.place_scope != null) {
+        return std.fmt.allocPrint(tmp, "◆ {d} need you outside filter/scope", .{outside_need_you});
+    }
+    if (wl.place_scope != null) {
+        return std.fmt.allocPrint(tmp, "◆ {d} need you outside scope", .{outside_need_you});
+    }
+    return std.fmt.allocPrint(tmp, "◆ {d} need you outside filter", .{outside_need_you});
+}
+
+fn appendHelpStripRows(
+    allocator: Allocator,
+    rows: [][]u8,
+    start_row: usize,
+    cols: usize,
+    color: bool,
+) Allocator.Error!void {
+    const line1 = [_]CellSeg{
+        .{ .text = "Keys  ", .style = pal.entity ++ pal.bold },
+        .{ .text = "j/k Move · Tab/h/l Pane · [ ] Tab · / Filter · p Place · Enter/v Peek", .style = pal.muted },
     };
+    const line2 = [_]CellSeg{
+        .{ .text = "Acts  ", .style = pal.number ++ pal.bold },
+        .{ .text = "1-8 Pick · a Answer · s Steer · d Handle · u Undo · x Cancel · y Copy · Esc Unwind", .style = pal.muted },
+    };
+    allocator.free(rows[start_row]);
+    rows[start_row] = try renderSegsFitted(allocator, &line1, cols, color);
+    allocator.free(rows[start_row + 1]);
+    rows[start_row + 1] = try renderSegsFitted(allocator, &line2, cols, color);
+}
+
+fn composeWorkFooterRow(
+    allocator: Allocator,
+    tmp: Allocator,
+    wl: *const WorkListState,
+    selected_entry: ?store_mod.WorkEntry,
+    allow_quick_pick: bool,
+    can_undo: bool,
+    has_detail: bool,
+    is_tiny: bool,
+    cols: usize,
+    color: bool,
+) Allocator.Error!struct { row: []u8, cursor_col: ?usize } {
+    const caret = if (color) "▏" else "|";
+
+    if (wl.confirm_cancel_id != null) {
+        const prompt = try std.fmt.allocPrint(tmp, "Cancel #{d}? (y/N)", .{wl.confirm_cancel_numeric_id});
+        const left = [_]CellSeg{
+            .{ .text = prompt, .style = pal.number ++ pal.bold },
+            .{ .text = "   y Confirm · n/Esc Keep", .style = pal.muted },
+        };
+        return .{ .row = try renderSegsFitted(allocator, &left, cols, color), .cursor_col = null };
+    }
+
+    if (wl.input_mode != .none) {
+        const verb = if (wl.input_mode == .answer) "Answer" else "Steer";
+        const label = if (wl.target_label) |lbl|
+            try std.fmt.allocPrint(tmp, "{s} {s}: ", .{ verb, lbl })
+        else
+            try std.fmt.allocPrint(tmp, "{s}: ", .{verb});
+        const laid = try inputLine(tmp, label, wl.input_buf.items, wl.input_cursor, cols);
+        const row = if (color) blk: {
+            const label_end = @min(label.len, laid.text.len);
+            break :blk try renderSegsFitted(allocator, &.{
+                .{ .text = laid.text[0..label_end], .style = pal.number ++ pal.bold },
+                .{ .text = laid.text[label_end..], .style = pal.bold },
+                .{ .text = caret, .style = pal.entity },
+            }, cols, color);
+        } else try renderSegsFitted(allocator, &.{
+            .{ .text = laid.text, .style = "" },
+            .{ .text = caret, .style = "" },
+        }, cols, false);
+        return .{ .row = row, .cursor_col = laid.cursor_col };
+    }
+
+    if (wl.place_picker_active) {
+        const label = "Place: ";
+        const laid = try inputLine(tmp, label, wl.place_query_buf.items, wl.place_query_cursor, cols);
+        const label_end = @min(label.len, laid.text.len);
+        const left = [_]CellSeg{
+            .{ .text = laid.text[0..label_end], .style = pal.entity ++ pal.bold },
+            .{ .text = laid.text[label_end..], .style = pal.bold },
+            .{ .text = caret, .style = pal.entity },
+            .{ .text = "   ↑/↓ Select · Enter Apply · Esc Cancel", .style = pal.muted },
+        };
+        return .{ .row = try renderSegsFitted(allocator, &left, cols, color), .cursor_col = laid.cursor_col };
+    }
+
+    if (wl.filter_active) {
+        const label = "Filter: ";
+        const laid = try inputLine(tmp, label, wl.filter_buf.items, wl.filter_cursor, cols);
+        const label_end = @min(label.len, laid.text.len);
+        const left = [_]CellSeg{
+            .{ .text = laid.text[0..label_end], .style = pal.entity ++ pal.bold },
+            .{ .text = laid.text[label_end..], .style = pal.bold },
+            .{ .text = caret, .style = pal.entity },
+            .{ .text = "   Enter Lock · Esc Clear", .style = pal.muted },
+        };
+        return .{ .row = try renderSegsFitted(allocator, &left, cols, color), .cursor_col = laid.cursor_col };
+    }
+
+    if (is_tiny) {
+        var left: std.ArrayList(CellSeg) = .empty;
+        if (wl.status_banner) |banner| {
+            try left.append(tmp, .{ .text = banner, .style = pal.entity });
+        } else if (selected_entry != null) {
+            try left.append(tmp, .{ .text = "Enter Open", .style = pal.entity ++ pal.bold });
+            try left.append(tmp, .{ .text = " · j/k · / · [ ]", .style = pal.muted });
+        } else if (wl.hasLockedFilterOrScope()) {
+            try left.append(tmp, .{ .text = "Esc Clear · / Filter", .style = pal.muted });
+        } else {
+            try left.append(tmp, .{ .text = "[ ] Tab · Esc Close", .style = pal.muted });
+        }
+        const right = [_]CellSeg{.{ .text = "Esc", .style = pal.muted }};
+        return .{ .row = try renderLeftRightRow(allocator, left.items, &right, cols, color), .cursor_col = null };
+    }
+
+    var left: std.ArrayList(CellSeg) = .empty;
+    var first_seg = true;
+    const addSep = struct {
+        fn append(a: Allocator, list: *std.ArrayList(CellSeg), first: *bool) Allocator.Error!void {
+            if (!first.*) try list.append(a, .{ .text = " · ", .style = pal.muted });
+            first.* = false;
+        }
+    }.append;
+
+    if (wl.status_banner) |banner| {
+        const b_style = if (std.mem.startsWith(u8, banner, "✓") or
+            std.mem.eql(u8, banner, "All caught up") or
+            std.mem.eql(u8, banner, "No more matches need you"))
+            pal.string ++ pal.bold
+        else if (containsAsciiIgnoreCase(banner, "Target changed") or containsAsciiIgnoreCase(banner, "Nothing sent"))
+            pal.number ++ pal.bold
+        else
+            pal.entity;
+        try left.append(tmp, .{ .text = banner, .style = b_style });
+        first_seg = false;
+    }
+
+    if (selected_entry) |entry| {
+        if (wl.tab == .now) {
+            if (can_undo) {
+                try addSep(tmp, &left, &first_seg);
+                try left.append(tmp, .{ .text = "u Undo", .style = pal.number ++ pal.bold });
+            }
+            if (allow_quick_pick and entry.actions.answer and entry.question_choices.len > 0) {
+                try addSep(tmp, &left, &first_seg);
+                const pick_lbl = if (entry.question_choices.len == 1)
+                    "1 Pick"
+                else
+                    try std.fmt.allocPrint(tmp, "1-{d} Pick", .{@min(entry.question_choices.len, store_mod.max_question_choices)});
+                try left.append(tmp, .{ .text = pick_lbl, .style = pal.number ++ pal.bold });
+            }
+            if (entry.actions.answer) {
+                try addSep(tmp, &left, &first_seg);
+                try left.append(tmp, .{ .text = "a Answer", .style = "" });
+            }
+            if (entry.actions.steer) {
+                try addSep(tmp, &left, &first_seg);
+                try left.append(tmp, .{ .text = "s Steer", .style = "" });
+            }
+            if (entry.actions.handle) {
+                try addSep(tmp, &left, &first_seg);
+                try left.append(tmp, .{ .text = "d Handle", .style = "" });
+            }
+            if (canCancelWorkEntry(entry)) {
+                try addSep(tmp, &left, &first_seg);
+                try left.append(tmp, .{ .text = "x Cancel", .style = "" });
+            }
+        }
+        try addSep(tmp, &left, &first_seg);
+        try left.append(tmp, .{ .text = "v Peek", .style = "" });
+        try addSep(tmp, &left, &first_seg);
+        try left.append(tmp, .{ .text = "y Copy", .style = "" });
+        if (has_detail) {
+            try addSep(tmp, &left, &first_seg);
+            try left.append(tmp, .{ .text = if (wl.focus == .preview) "Tab List" else "Tab Output", .style = pal.muted });
+        }
+    } else if (wl.tab == .now and can_undo) {
+        try addSep(tmp, &left, &first_seg);
+        try left.append(tmp, .{ .text = "u Undo", .style = pal.number ++ pal.bold });
+    } else if (wl.hasLockedFilterOrScope()) {
+        try addSep(tmp, &left, &first_seg);
+        try left.append(tmp, .{ .text = "Esc Clear filter/scope", .style = pal.muted });
+    } else {
+        try addSep(tmp, &left, &first_seg);
+        try left.append(tmp, .{ .text = if (wl.tab == .now) "[ ] Recent" else "[ ] Active", .style = pal.muted });
+    }
+
+    const right = if (cols >= 74)
+        [_]CellSeg{.{ .text = "[ ] Tab  ? Help", .style = pal.muted }}
+    else
+        [_]CellSeg{.{ .text = "[ ] Tab", .style = pal.muted }};
+
+    return .{ .row = try renderLeftRightRow(allocator, left.items, &right, cols, color), .cursor_col = null };
 }
 
 pub fn renderWorkLenses(
@@ -2423,296 +2880,590 @@ pub fn renderWorkLenses(
     color: bool,
     can_undo: bool,
     spaces: SpacesContext,
+    layout_mode: codeshape.LayoutMode,
 ) Allocator.Error!RenderedOverlay {
+    const safe_rows = @max(rows, 1);
+    const safe_cols = @max(cols, 1);
+
     var scratch = std.heap.ArenaAllocator.init(allocator);
     defer scratch.deinit();
     const tmp = scratch.allocator();
-    const choices = try buildWorkChoices(tmp, projection, wl.tab);
-    const mark = wl.mark();
-    const selected = selectedChoice(choices, mark.*);
-    if (selected) |index| {
-        if (mark.selected == null or !std.mem.eql(u8, mark.selected.?, choices[index].id)) {
-            try mark.select(allocator, choices[index].id);
-            wl.preview_scroll = 0;
-        }
-    }
-    if (wl.tab == .recent) {
-        return renderRecentWorkOverlay(allocator, tmp, projection, wl, roots, choices, selected, rows, cols, color, spaces);
-    }
 
-    const counts = countWorkTabs(projection);
-    const choice: ?store_mod.WorkEntry = if (selected) |index| choices[index] else null;
-    if (choice == null) {
-        wl.focus = .list;
-        wl.preview_scroll = 0;
-    }
-
-    const maybe_split = workSplitWidth(cols, rows);
-    const wide = maybe_split != null;
-    const divider_width: usize = 3;
-    const footer_rows: usize = if (rows >= 6) 2 else if (rows >= 5) 1 else 0;
-    const header: usize = 3;
-    const body_end = rows -| footer_rows;
-    const dock: usize = if (wide or rows < 14 or choice == null) 0 else @min(9, rows -| 10);
-    const left_width = maybe_split orelse cols;
-    const preview_width = if (wide) cols -| (left_width + divider_width) else cols -| 2;
-    const list_end = body_end -| dock;
-    const list_height = list_end -| header;
-
-    if (mark.top_key) |key| {
-        for (choices, 0..) |item, index| {
-            if (std.mem.eql(u8, item.id, key)) {
-                mark.top = index;
-                break;
-            }
-        }
-    }
-    mark.top = @min(mark.top, choices.len -| list_height);
-    if (selected) |index| {
-        if (index < mark.top) mark.top = index;
-        if (list_height > 0 and index >= mark.top + list_height) mark.top = index + 1 - list_height;
-    }
-    try mark.anchor(allocator, if (mark.top < choices.len) choices[mark.top].id else null);
-
-    const output = try allocator.alloc([]u8, rows);
+    const output = try allocator.alloc([]u8, safe_rows);
     var initialized: usize = 0;
     errdefer {
         for (output[0..initialized]) |row| allocator.free(row);
         allocator.free(output);
     }
     for (output) |*row| {
-        row.* = try allocator.dupe(u8, "");
+        row.* = try renderSegsFitted(allocator, &.{}, safe_cols, false);
         initialized += 1;
     }
+
     var hits: std.ArrayList(OverlayHitRegion) = .empty;
-    errdefer hits.deinit(allocator);
-
-    if (rows > 0) {
-        try renderWorkHeaderBar(allocator, tmp, output, &hits, .now, counts, cols, color, wl.input_mode == .none);
-    }
-    var cursor_col: ?usize = null;
-    var cursor_row: ?usize = null;
-    if (rows >= header) {
-        const rule = try makeRuleRow(allocator, cols, color);
-        allocator.free(output[2]);
-        output[2] = rule;
+    errdefer {
+        for (hits.items) |h| h.deinit(allocator);
+        hits.deinit(allocator);
     }
 
+    const counts = countWorkTabs(projection);
+    const tab_total = if (wl.tab == .now) counts.active_total else counts.recent_total;
+    const choices = try buildFilteredWorkChoices(
+        tmp,
+        projection,
+        wl.tab,
+        roots,
+        spaces,
+        wl.place_scope,
+        wl.filter_buf.items,
+    );
+
+    const mark = wl.mark();
+    const selected: ?usize = if (choices.len == 0) null else selectedChoice(choices, mark.*);
+    if (selected) |index| {
+        if (mark.selected == null or !std.mem.eql(u8, mark.selected.?, choices[index].id)) {
+            try mark.select(allocator, choices[index].id);
+            wl.preview_scroll = 0;
+        }
+    } else {
+        wl.focus = .list;
+        wl.preview_scroll = 0;
+    }
+
+    const selected_entry: ?store_mod.WorkEntry = if (selected) |idx| choices[idx] else null;
     const wall_ms = wl.wall_ms orelse projection.captured_at_ms;
-    const preview: ActivePreview = if ((wide or dock > 0) and choice != null)
-        try buildActivePreviewRows(tmp, choice.?, roots, spaces, wall_ms, preview_width, color)
-    else
-        .{};
 
-    const preview_total = preview.rows.items.len;
-    const avail_preview_rows: usize = if (wide) list_height else if (dock > 0) dock -| 1 else 0;
-    const has_overflow = preview_total > avail_preview_rows and avail_preview_rows >= 3;
-    const preview_viewport: usize = if (has_overflow) avail_preview_rows - 1 else avail_preview_rows;
-    if (preview_viewport == 0 and wl.focus == .preview) wl.focus = .list;
-    const max_preview_scroll = preview_total -| preview_viewport;
-    if (wl.preview_scroll > max_preview_scroll) wl.preview_scroll = max_preview_scroll;
-
-    const preview_start_row: usize = if (wide) header else if (dock > 0) list_end + 1 else 0;
-    const preview_end_row: usize = if (wide) header + list_height else if (dock > 0) list_end + dock else 0;
-    const preview_start_col: usize = if (wide) left_width + divider_width else 0;
-    const preview_end_col: usize = if (wide or dock > 0) cols else 0;
-
-    const overflow_cue = if (has_overflow)
-        try formatPreviewOverflowLine(tmp, wl.preview_scroll, preview_viewport, preview_total, preview_width, wl.focus == .preview, color, if (wide) "" else " ")
-    else
-        null;
-
-    if (rows > 1) {
-        var sub_buf: std.ArrayList(u8) = .empty;
-        if (projection.need_you == 0) {
-            try sub_buf.appendSlice(tmp, " Nothing needs you.");
-        } else {
-            try sub_buf.print(tmp, " {d} need you", .{projection.need_you});
+    var visible_need_you: usize = 0;
+    if (wl.tab == .now) {
+        for (choices) |entry| {
+            if (entry.obligation != null) visible_need_you += 1;
         }
-        if (projection.ambient > 0) {
-            try sub_buf.print(tmp, " · {d} in background", .{projection.ambient});
-        }
-        if (wl.focus == .preview and preview_total > 0) {
-            const first = @min(wl.preview_scroll + 1, preview_total);
-            const last = @min(wl.preview_scroll + @max(preview_viewport, 1), preview_total);
-            try sub_buf.print(tmp, " · Preview focused ({d}-{d}/{d})", .{ first, last, preview_total });
-        } else if (has_overflow) {
-            try sub_buf.appendSlice(tmp, " · Tab/→ scroll preview");
-        }
-        const sub_style = if (!color) "" else if (wl.focus == .preview) pal.entity else pal.muted;
-        try writeWorkRow(allocator, output, 1, sub_buf.items, cols, sub_style);
+    }
+    const outside_need_you = counts.need_you_total -| visible_need_you;
+
+    const layout = computeWorkLayout(safe_cols, safe_rows);
+    const is_tiny = layout == .tiny;
+    const header_rows: usize = if (is_tiny) 1 else 2;
+    const footer_rows: usize = if (safe_rows >= 2) 1 else 0;
+    const show_inline_draft_banner = wl.input_mode != .none and wl.status_banner != null and safe_rows >= 6;
+    const draft_banner_rows: usize = if (show_inline_draft_banner) 1 else 0;
+    const help_rows: usize = if (wl.show_help and !wl.hasModalPrompt() and !is_tiny and safe_rows >= 10) 2 else 0;
+    const extra_bottom = draft_banner_rows + help_rows;
+
+    {
+        const hdr = try composeWorkHeaderRow(allocator, tmp, &hits, wl, counts, choices.len, selected_entry, safe_cols, color, is_tiny);
+        allocator.free(output[0]);
+        output[0] = hdr;
+    }
+    if (!is_tiny and safe_rows >= 2) {
+        const rule = try makeRuleRow(allocator, safe_cols, color);
+        allocator.free(output[1]);
+        output[1] = rule;
     }
 
-    const divider_color = if (wl.focus == .preview) pal.entity else pal.guide;
-    const divider = if (color) try std.fmt.allocPrint(tmp, "{s} │ {s}", .{ divider_color, ansi_reset }) else " │ ";
+    const list_cols: usize = switch (layout) {
+        .split => |s| s.left_cols,
+        .dock, .tiny => safe_cols,
+    };
+    const total_list_rows: usize = switch (layout) {
+        .split => |s| s.body_rows -| extra_bottom,
+        .dock => |d| d.list_rows -| (extra_bottom / 2),
+        .tiny => |t| t.list_rows -| extra_bottom,
+    };
 
-    for (0..list_height) |offset| {
-        const index = mark.top + offset;
-        const item: ?store_mod.WorkEntry = if (index < choices.len) choices[index] else null;
-        const focused = selected != null and selected.? == index;
-        const reverse_row = focused and wl.focus == .list;
-        const left = if (item) |entry| blk: {
-            const indicator = if (focused) "›" else " ";
-            if (entry.armed() or entry.overdue_ms != null) {
-                const detail = (try side_rail.subtitle(tmp, entry, wall_ms)) orelse "";
-                break :blk try std.fmt.allocPrint(tmp, " {s} {s} #{d} {s} · {s}", .{
-                    indicator, side_rail.glyph(entry), entry.numeric_id, try store_mod.sanitizePublicText(tmp, detail), entry.title,
-                });
-            }
-            const show_scope = roots.len > 1 or spaces.catalog.findByPath(entry.target_root) != null;
-            const scope = if (show_scope) try recentScopeTag(tmp, entry, roots, spaces) else "";
-            break :blk try std.fmt.allocPrint(tmp, " {s} {s} #{d} {s}{s}{s}", .{
-                indicator,   workStatus(entry), entry.numeric_id, scope,
-                if (scope.len > 0) " · " else "",
-                entry.title,
-            });
-        } else if (offset == 0 and choices.len == 0) " All clear" else "";
+    var list_rendered: std.ArrayList([]u8) = .empty;
+    var list_hit_indices: std.ArrayList(?usize) = .empty;
+    var place_hit_slugs: std.ArrayList(?[]const u8) = .empty;
+    var place_hit_present: std.ArrayList(bool) = .empty;
 
-        const left_styled_raw = if (!color)
-            left
-        else if (reverse_row)
-            try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ pal.bold, left, pal.normal_weight })
-        else if (focused)
-            try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ pal.bold, left, ansi_reset })
-        else if (item != null and item.?.obligation == .answer)
-            try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ pal.number, left, ansi_reset })
-        else
-            left;
+    const pushListLine = struct {
+        fn add(
+            a: Allocator,
+            rows_list: *std.ArrayList([]u8),
+            idx_list: *std.ArrayList(?usize),
+            p_slugs: *std.ArrayList(?[]const u8),
+            p_present: *std.ArrayList(bool),
+            line: []u8,
+            choice_idx: ?usize,
+            place_slug: ?[]const u8,
+            has_place_hit: bool,
+        ) Allocator.Error!void {
+            try rows_list.append(a, line);
+            try idx_list.append(a, choice_idx);
+            try p_slugs.append(a, place_slug);
+            try p_present.append(a, has_place_hit);
+        }
+    }.add;
 
-        if (wide) {
-            const left_cell = try padStyledCell(tmp, left_styled_raw, left_width, if (reverse_row) selected_row_style else "", color);
-            const right_raw: []const u8 = if (has_overflow and offset == preview_viewport)
-                (overflow_cue orelse "")
-            else if (offset < preview_viewport and wl.preview_scroll + offset < preview.rows.items.len)
-                preview.rows.items[wl.preview_scroll + offset]
-            else
-                "";
-            const right_cell = try padOrClipRow(tmp, right_raw, preview_width);
-            const combined = try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ left_cell, divider, right_cell });
-            allocator.free(output[header + offset]);
-            output[header + offset] = try padOrClipRow(allocator, combined, cols);
+    if (wl.place_picker_active) {
+        const opts = try buildPlaceOptions(tmp, projection, roots, spaces, wl.place_query_buf.items);
+        if (opts.len > 0 and wl.place_selected >= opts.len) {
+            wl.place_selected = opts.len - 1;
+        } else if (opts.len == 0) {
+            wl.place_selected = 0;
+        }
+        const hdr_txt = try std.fmt.allocPrint(tmp, "PLACES ({d})", .{opts.len});
+        try pushListLine(tmp, &list_rendered, &list_hit_indices, &place_hit_slugs, &place_hit_present, try renderSegsFitted(tmp, &.{.{ .text = hdr_txt, .style = pal.entity ++ pal.bold }}, list_cols, color), null, null, false);
+        if (opts.len == 0) {
+            const empty_msg = try std.fmt.allocPrint(tmp, "0 places match \"{s}\" · Esc cancel", .{wl.place_query_buf.items});
+            try pushListLine(tmp, &list_rendered, &list_hit_indices, &place_hit_slugs, &place_hit_present, try renderSegsFitted(tmp, &.{.{ .text = empty_msg, .style = pal.number ++ pal.bold }}, list_cols, color), null, null, false);
         } else {
-            allocator.free(output[header + offset]);
-            output[header + offset] = try padStyledCell(allocator, left_styled_raw, cols, if (reverse_row) selected_row_style else "", color);
+            const avail_place_rows = total_list_rows -| 1;
+            const p_top = if (avail_place_rows > 0 and wl.place_selected >= avail_place_rows)
+                wl.place_selected + 1 - avail_place_rows
+            else
+                0;
+            var pi = p_top;
+            while (pi < opts.len and list_rendered.items.len < total_list_rows) : (pi += 1) {
+                const opt = opts[pi];
+                const is_sel = pi == wl.place_selected;
+                const is_locked = (opt.slug == null and wl.place_scope == null) or
+                    (opt.slug != null and wl.place_scope != null and std.ascii.eqlIgnoreCase(opt.slug.?, wl.place_scope.?));
+                const sel_mark = if (is_sel) (if (color) "▎ " else "› ") else "  ";
+                const name_txt = if (opt.slug) |slug|
+                    try std.fmt.allocPrint(tmp, "@{s}", .{slug})
+                else
+                    opt.label;
+                const counts_txt = if (opt.need_you > 0)
+                    try std.fmt.allocPrint(tmp, "◆ {d} · {d}", .{ opt.need_you, opt.active })
+                else if (opt.active > 0)
+                    try std.fmt.allocPrint(tmp, "{d} active", .{opt.active})
+                else if (opt.recent > 0)
+                    try std.fmt.allocPrint(tmp, "{d} recent", .{opt.recent})
+                else
+                    "0";
+                const left_segs = [_]CellSeg{
+                    .{ .text = sel_mark, .style = if (is_sel) pal.entity ++ pal.bold else "" },
+                    .{ .text = if (is_locked) "✓ " else "  ", .style = pal.string },
+                    .{ .text = name_txt, .style = if (is_sel) pal.bold else "" },
+                };
+                const right_segs = [_]CellSeg{
+                    .{ .text = counts_txt, .style = if (opt.need_you > 0) pal.number else pal.muted },
+                };
+                const row_str = try renderLeftRightRow(tmp, &left_segs, &right_segs, list_cols, color);
+                try pushListLine(tmp, &list_rendered, &list_hit_indices, &place_hit_slugs, &place_hit_present, row_str, null, opt.slug, true);
+            }
+        }
+    } else {
+        var pinned_rows: usize = 0;
+        if (outside_need_you > 0 and total_list_rows > 0) {
+            const cue = try formatOutsideNeedYouCue(tmp, wl, outside_need_you);
+            try pushListLine(
+                tmp,
+                &list_rendered,
+                &list_hit_indices,
+                &place_hit_slugs,
+                &place_hit_present,
+                try renderSegsFitted(tmp, &.{.{ .text = cue, .style = pal.number ++ pal.bold }}, list_cols, color),
+                null,
+                null,
+                false,
+            );
+            pinned_rows = 1;
         }
 
-        if (item != null and wl.input_mode == .none) try hits.append(allocator, .{
-            .row = header + offset,
-            .start_col = 0,
-            .end_col = left_width,
-            .action = .{ .select_work_index = index },
-        });
-        if (wide and wl.input_mode == .none and preview_start_col < cols) {
-            var added_choice_hit = false;
-            if (choice) |active_entry| {
-                if (active_entry.actions.answer and offset < preview_viewport and wl.preview_scroll + offset < preview.choice_owners.items.len) {
-                    if (preview.choice_owners.items[wl.preview_scroll + offset]) |opt_idx| {
-                        try hits.append(allocator, .{
-                            .row = header + offset,
-                            .start_col = preview_start_col,
-                            .end_col = cols,
-                            .action = .{ .pick_choice = .{ .index = opt_idx, .guard = active_entry.guard } },
-                        });
-                        added_choice_hit = true;
+        const scroll_viewport = total_list_rows -| pinned_rows;
+        if (choices.len == 0) {
+            if (wl.hasLockedFilterOrScope()) {
+                const msg = if (wl.filter_buf.items.len > 0)
+                    try std.fmt.allocPrint(tmp, "0 of {d} match \"{s}\" · Esc clear", .{ tab_total, wl.filter_buf.items })
+                else
+                    try std.fmt.allocPrint(tmp, "0 of {d} in @{s} · Esc clear", .{ tab_total, wl.place_scope.? });
+                try pushListLine(tmp, &list_rendered, &list_hit_indices, &place_hit_slugs, &place_hit_present, try renderSegsFitted(tmp, &.{.{ .text = msg, .style = pal.number ++ pal.bold }}, list_cols, color), null, null, false);
+            } else if (wl.tab == .now) {
+                try pushListLine(tmp, &list_rendered, &list_hit_indices, &place_hit_slugs, &place_hit_present, try renderSegsFitted(tmp, &.{.{ .text = "No active work", .style = pal.muted ++ pal.bold }}, list_cols, color), null, null, false);
+                try pushListLine(tmp, &list_rendered, &list_hit_indices, &place_hit_slugs, &place_hit_present, try renderSegsFitted(tmp, &.{.{ .text = "Background delegations and wakes appear here.", .style = pal.muted }}, list_cols, color), null, null, false);
+            } else {
+                try pushListLine(tmp, &list_rendered, &list_hit_indices, &place_hit_slugs, &place_hit_present, try renderSegsFitted(tmp, &.{.{ .text = "No recent outcomes", .style = pal.muted ++ pal.bold }}, list_cols, color), null, null, false);
+                try pushListLine(tmp, &list_rendered, &list_hit_indices, &place_hit_slugs, &place_hit_present, try renderSegsFitted(tmp, &.{.{ .text = "Completed, failed, and canceled work appears here.", .style = pal.muted }}, list_cols, color), null, null, false);
+            }
+        } else {
+            const display_lines = try buildListDisplayLines(tmp, wl.tab, choices);
+            var selected_line: usize = 0;
+            if (selected) |sel_idx| {
+                for (display_lines, 0..) |dl, li| {
+                    if (dl == .entry and dl.entry.choice_index == sel_idx) {
+                        selected_line = li;
+                        break;
                     }
                 }
             }
-            if (!added_choice_hit) {
-                try hits.append(allocator, .{
-                    .row = header + offset,
-                    .start_col = preview_start_col,
-                    .end_col = cols,
-                    .action = .focus_preview,
-                });
+
+            if (mark.top_key) |key| {
+                for (display_lines, 0..) |dl, li| {
+                    if (dl == .entry and std.mem.eql(u8, dl.entry.entry.id, key)) {
+                        mark.top = if (li > 0 and display_lines[li - 1] == .group_header) li - 1 else li;
+                        break;
+                    }
+                }
+            }
+            mark.top = @min(mark.top, display_lines.len -| scroll_viewport);
+            if (selected_line < mark.top) {
+                mark.top = if (selected_line > 0 and display_lines[selected_line - 1] == .group_header) selected_line - 1 else selected_line;
+            }
+            if (scroll_viewport > 0 and selected_line >= mark.top + scroll_viewport) {
+                mark.top = selected_line + 1 - scroll_viewport;
+            }
+            var anchor_id: ?[]const u8 = null;
+            for (display_lines[mark.top..]) |dl| {
+                if (dl == .entry) {
+                    anchor_id = dl.entry.entry.id;
+                    break;
+                }
+            }
+            try mark.anchor(allocator, anchor_id);
+
+            const distinct_spaces = if (wl.place_scope == null) try countDistinctSpaces(tmp, choices, roots, spaces) else 0;
+            const multi_space = distinct_spaces > 1;
+
+            for (0..scroll_viewport) |off| {
+                const li = mark.top + off;
+                if (li >= display_lines.len) break;
+                switch (display_lines[li]) {
+                    .group_header => |gh| {
+                        const count_str = try std.fmt.allocPrint(tmp, "{d}", .{gh.count});
+                        const hdr_label = try std.fmt.allocPrint(tmp, "{s} {s} ", .{ gh.glyph, gh.title });
+                        const row_str = try renderSegsFitted(tmp, &.{
+                            .{ .text = hdr_label, .style = if (gh.is_needs_you) pal.number ++ pal.bold else pal.muted ++ pal.bold },
+                            .{ .text = count_str, .style = if (gh.is_needs_you) pal.number else pal.muted },
+                        }, list_cols, color);
+                        try pushListLine(tmp, &list_rendered, &list_hit_indices, &place_hit_slugs, &place_hit_present, row_str, null, null, false);
+                    },
+                    .entry => |item| {
+                        const is_sel = selected != null and selected.? == item.choice_index;
+                        const row_str = try composeWorkListRow(
+                            tmp,
+                            item.entry,
+                            roots,
+                            spaces,
+                            wall_ms,
+                            list_cols,
+                            is_sel,
+                            color,
+                            multi_space,
+                            is_tiny,
+                        );
+                        try pushListLine(tmp, &list_rendered, &list_hit_indices, &place_hit_slugs, &place_hit_present, row_str, item.choice_index, null, false);
+                    },
+                }
             }
         }
     }
 
-    if (dock > 0) {
-        const dock_rule = if (color and wl.focus == .preview) blk: {
-            var rbuf: std.ArrayList(u8) = .empty;
-            try rbuf.appendSlice(allocator, pal.entity);
-            for (0..cols) |_| try rbuf.appendSlice(allocator, "─");
-            try rbuf.appendSlice(allocator, ansi_reset);
-            break :blk try rbuf.toOwnedSlice(allocator);
-        } else try makeRuleRow(allocator, cols, color);
-        allocator.free(output[list_end]);
-        output[list_end] = dock_rule;
+    const detail_cols: usize = switch (layout) {
+        .split => |s| s.right_cols,
+        .dock => safe_cols,
+        .tiny => 0,
+    };
+    const detail_viewport: usize = switch (layout) {
+        .split => |s| s.body_rows -| extra_bottom,
+        .dock => |d| d.dock_rows -| (extra_bottom -| (extra_bottom / 2)),
+        .tiny => 0,
+    };
 
-        const dock_body = dock -| 1;
-        for (0..dock_body) |offset| {
-            const target_row = list_end + offset + 1;
-            const line_raw: []const u8 = if (has_overflow and offset == preview_viewport)
-                (overflow_cue orelse "")
-            else if (offset < preview_viewport and wl.preview_scroll + offset < preview.rows.items.len)
-                try std.fmt.allocPrint(tmp, " {s}", .{preview.rows.items[wl.preview_scroll + offset]})
+    var detail_build: DetailBuild = .{};
+    if (detail_cols > 0 and detail_viewport > 0) {
+        if (selected_entry) |entry| {
+            detail_build = try buildDetailLines(
+                tmp,
+                entry,
+                roots,
+                spaces,
+                wall_ms,
+                detail_cols,
+                color,
+                layout_mode,
+                layout == .dock,
+            );
+        } else if (wl.hasLockedFilterOrScope()) {
+            const q_msg = if (wl.filter_buf.items.len > 0)
+                try std.fmt.allocPrint(tmp, "Query retained: \"{s}\" — backspace to edit or Esc to clear.", .{wl.filter_buf.items})
             else
-                "";
-            allocator.free(output[target_row]);
-            output[target_row] = try padOrClipRow(allocator, line_raw, cols);
+                try std.fmt.allocPrint(tmp, "Place scope: @{s} — press Esc or p to change scope.", .{wl.place_scope.?});
+            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = "No matching entry selected", .style = pal.muted ++ pal.bold }}, detail_cols, color));
+            try detail_build.choice_owners.append(tmp, null);
+            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = "Selection, detail pane, and action/choice hotkeys are cleared.", .style = pal.muted }}, detail_cols, color));
+            try detail_build.choice_owners.append(tmp, null);
+            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{}, detail_cols, false));
+            try detail_build.choice_owners.append(tmp, null);
+            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = q_msg, .style = pal.muted }}, detail_cols, color));
+            try detail_build.choice_owners.append(tmp, null);
+        } else if (wl.tab == .now) {
+            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = "All caught up", .style = pal.string ++ pal.bold }}, detail_cols, color));
+            try detail_build.choice_owners.append(tmp, null);
+            const rec_hint = if (counts.recent_total > 0)
+                try std.fmt.allocPrint(tmp, "Press ] to review {d} recent outcome{s}.", .{ counts.recent_total, if (counts.recent_total == 1) "" else "s" })
+            else
+                "Active background work and decisions will appear here.";
+            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = rec_hint, .style = pal.muted }}, detail_cols, color));
+            try detail_build.choice_owners.append(tmp, null);
+        } else {
+            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = "No outcome to inspect", .style = pal.muted ++ pal.bold }}, detail_cols, color));
+            try detail_build.choice_owners.append(tmp, null);
+            if (counts.active_total > 0) {
+                const act_hint = try std.fmt.allocPrint(tmp, "Press [ to return to Active ({d}).", .{counts.active_total});
+                try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = act_hint, .style = pal.muted }}, detail_cols, color));
+                try detail_build.choice_owners.append(tmp, null);
+            }
+        }
+    }
 
-            if (wl.input_mode == .none) {
-                var added_choice_hit = false;
-                if (choice) |active_entry| {
-                    if (active_entry.actions.answer and offset < preview_viewport and wl.preview_scroll + offset < preview.choice_owners.items.len) {
-                        if (preview.choice_owners.items[wl.preview_scroll + offset]) |opt_idx| {
+    const detail_total = detail_build.rows.items.len;
+    if (detail_viewport == 0 and wl.focus == .preview) wl.focus = .list;
+    const max_detail_scroll = detail_total -| detail_viewport;
+    if (wl.preview_scroll > max_detail_scroll) wl.preview_scroll = max_detail_scroll;
+    const detail_overflows = detail_total > detail_viewport and detail_viewport > 0;
+
+    if (layout == .split and detail_overflows and selected_entry != null) {
+        if (detail_build.props_row_index) |p_idx| {
+            const first_line = @min(wl.preview_scroll + 1, detail_total);
+            const last_line = @min(wl.preview_scroll + detail_viewport, detail_total);
+            const range_str = try std.fmt.allocPrint(tmp, " {d}-{d}/{d}", .{ first_line, last_line, detail_total });
+            const range_w = codeshape.displayWidth(range_str);
+            if (detail_cols > range_w + 8) {
+                const existing = detail_build.rows.items[p_idx];
+                const trimmed_left = try exactCellRow(tmp, existing, detail_cols - range_w);
+                detail_build.rows.items[p_idx] = if (color)
+                    try std.fmt.allocPrint(tmp, "{s}{s}{s}{s}", .{ trimmed_left, pal.muted, range_str, ansi_reset })
+                else
+                    try std.fmt.allocPrint(tmp, "{s}{s}", .{ trimmed_left, range_str });
+            }
+        }
+    }
+
+    const allow_quick_pick = !is_tiny and !wl.place_picker_active and selected_entry != null and wl.tab == .now;
+    var preview_start_row: usize = 0;
+    var preview_end_row: usize = 0;
+    var preview_start_col: usize = 0;
+    var preview_end_col: usize = 0;
+
+    switch (layout) {
+        .split => |s| {
+            const body_rows = s.body_rows -| extra_bottom;
+            const div_style = if (wl.focus == .preview) pal.entity else pal.guide;
+            preview_start_row = header_rows;
+            preview_end_row = header_rows + body_rows;
+            preview_start_col = s.right_start;
+            preview_end_col = safe_cols;
+
+            const blank_left = try renderSegsFitted(tmp, &.{}, s.left_cols, false);
+            const blank_right = try renderSegsFitted(tmp, &.{}, s.right_cols, false);
+
+            for (0..body_rows) |off| {
+                const out_r = header_rows + off;
+                if (out_r >= safe_rows) break;
+                const left_line = if (off < list_rendered.items.len) try exactCellRow(tmp, list_rendered.items[off], s.left_cols) else blank_left;
+                const d_idx = wl.preview_scroll + off;
+                const right_line = if (d_idx < detail_total) try exactCellRow(tmp, detail_build.rows.items[d_idx], s.right_cols) else blank_right;
+
+                const combined = try renderSplitLine(allocator, left_line, div_style, right_line, color);
+                allocator.free(output[out_r]);
+                output[out_r] = combined;
+
+                if (off < list_hit_indices.items.len) {
+                    if (place_hit_present.items[off]) {
+                        const slug_copy = if (place_hit_slugs.items[off]) |slug| try allocator.dupe(u8, slug) else null;
+                        try hits.append(allocator, .{
+                            .row = out_r,
+                            .start_col = 0,
+                            .end_col = s.left_cols,
+                            .action = .{ .select_place = slug_copy },
+                        });
+                    } else if (!wl.hasModalPrompt()) {
+                        if (list_hit_indices.items[off]) |c_idx| {
                             try hits.append(allocator, .{
-                                .row = target_row,
+                                .row = out_r,
                                 .start_col = 0,
-                                .end_col = cols,
-                                .action = .{ .pick_choice = .{ .index = opt_idx, .guard = active_entry.guard } },
+                                .end_col = s.left_cols,
+                                .action = .{ .select_work_index = c_idx },
+                            });
+                        }
+                    }
+                }
+
+                if (!wl.hasModalPrompt() and selected_entry != null) {
+                    var added_choice_hit = false;
+                    if (allow_quick_pick and d_idx < detail_build.choice_owners.items.len) {
+                        if (detail_build.choice_owners.items[d_idx]) |choice_idx| {
+                            try hits.append(allocator, .{
+                                .row = out_r,
+                                .start_col = s.right_start,
+                                .end_col = safe_cols,
+                                .action = .{ .pick_choice = .{ .index = choice_idx, .guard = selected_entry.?.guard } },
                             });
                             added_choice_hit = true;
                         }
                     }
-                }
-                if (!added_choice_hit) {
-                    try hits.append(allocator, .{
-                        .row = target_row,
-                        .start_col = 0,
-                        .end_col = cols,
-                        .action = .focus_preview,
-                    });
+                    if (!added_choice_hit) {
+                        try hits.append(allocator, .{
+                            .row = out_r,
+                            .start_col = s.right_start,
+                            .end_col = safe_cols,
+                            .action = .focus_preview,
+                        });
+                    }
                 }
             }
-        }
+        },
+        .dock => {
+            const list_start = header_rows;
+            for (0..total_list_rows) |off| {
+                const out_r = list_start + off;
+                if (out_r >= safe_rows) break;
+                if (off < list_rendered.items.len) {
+                    allocator.free(output[out_r]);
+                    output[out_r] = try allocator.dupe(u8, list_rendered.items[off]);
+                    if (place_hit_present.items[off]) {
+                        const slug_copy = if (place_hit_slugs.items[off]) |slug| try allocator.dupe(u8, slug) else null;
+                        try hits.append(allocator, .{
+                            .row = out_r,
+                            .start_col = 0,
+                            .end_col = safe_cols,
+                            .action = .{ .select_place = slug_copy },
+                        });
+                    } else if (!wl.hasModalPrompt()) {
+                        if (list_hit_indices.items[off]) |c_idx| {
+                            try hits.append(allocator, .{
+                                .row = out_r,
+                                .start_col = 0,
+                                .end_col = safe_cols,
+                                .action = .{ .select_work_index = c_idx },
+                            });
+                        }
+                    }
+                }
+            }
+
+            const sep_row = list_start + total_list_rows;
+            if (sep_row < safe_rows) {
+                var sep_segs: std.ArrayList(CellSeg) = .empty;
+                if (selected_entry) |entry| {
+                    const label = try std.fmt.allocPrint(tmp, "#{d} Detail", .{entry.numeric_id});
+                    try sep_segs.append(tmp, .{ .text = "─ ", .style = pal.guide });
+                    try sep_segs.append(tmp, .{ .text = label, .style = if (wl.focus == .preview) pal.entity ++ pal.bold else pal.bold });
+                    if (detail_overflows) {
+                        const first_line = @min(wl.preview_scroll + 1, detail_total);
+                        const last_line = @min(wl.preview_scroll + detail_viewport, detail_total);
+                        const range_txt = try std.fmt.allocPrint(tmp, "{d}-{d}/{d}", .{ first_line, last_line, detail_total });
+                        try sep_segs.append(tmp, .{ .text = " · ", .style = pal.muted });
+                        try sep_segs.append(tmp, .{ .text = range_txt, .style = pal.entity });
+                    }
+                    try sep_segs.append(tmp, .{ .text = " ", .style = "" });
+                }
+                const used = segsDisplayWidth(sep_segs.items);
+                const rem = safe_cols -| used;
+                if (rem > 0) {
+                    var fill: std.ArrayList(u8) = .empty;
+                    for (0..rem) |_| try fill.appendSlice(tmp, "─");
+                    try sep_segs.append(tmp, .{ .text = fill.items, .style = pal.guide });
+                }
+                allocator.free(output[sep_row]);
+                output[sep_row] = try renderSegsFitted(allocator, sep_segs.items, safe_cols, color);
+            }
+
+            const dock_start = sep_row + 1;
+            preview_start_row = dock_start;
+            preview_end_row = @min(safe_rows, dock_start + detail_viewport);
+            preview_start_col = 0;
+            preview_end_col = safe_cols;
+
+            for (0..detail_viewport) |off| {
+                const out_r = dock_start + off;
+                if (out_r >= safe_rows) break;
+                const d_idx = wl.preview_scroll + off;
+                if (d_idx < detail_total) {
+                    allocator.free(output[out_r]);
+                    output[out_r] = try exactCellRow(allocator, detail_build.rows.items[d_idx], safe_cols);
+                }
+                if (!wl.hasModalPrompt() and selected_entry != null) {
+                    var added_choice_hit = false;
+                    if (allow_quick_pick and d_idx < detail_build.choice_owners.items.len) {
+                        if (detail_build.choice_owners.items[d_idx]) |choice_idx| {
+                            try hits.append(allocator, .{
+                                .row = out_r,
+                                .start_col = 0,
+                                .end_col = safe_cols,
+                                .action = .{ .pick_choice = .{ .index = choice_idx, .guard = selected_entry.?.guard } },
+                            });
+                            added_choice_hit = true;
+                        }
+                    }
+                    if (!added_choice_hit) {
+                        try hits.append(allocator, .{
+                            .row = out_r,
+                            .start_col = 0,
+                            .end_col = safe_cols,
+                            .action = .focus_preview,
+                        });
+                    }
+                }
+            }
+        },
+        .tiny => {
+            for (0..total_list_rows) |off| {
+                const out_r = header_rows + off;
+                if (out_r >= safe_rows) break;
+                if (off < list_rendered.items.len) {
+                    allocator.free(output[out_r]);
+                    output[out_r] = try allocator.dupe(u8, list_rendered.items[off]);
+                    if (place_hit_present.items[off]) {
+                        const slug_copy = if (place_hit_slugs.items[off]) |slug| try allocator.dupe(u8, slug) else null;
+                        try hits.append(allocator, .{
+                            .row = out_r,
+                            .start_col = 0,
+                            .end_col = safe_cols,
+                            .action = .{ .select_place = slug_copy },
+                        });
+                    } else if (!wl.hasModalPrompt()) {
+                        if (list_hit_indices.items[off]) |c_idx| {
+                            try hits.append(allocator, .{
+                                .row = out_r,
+                                .start_col = 0,
+                                .end_col = safe_cols,
+                                .action = .{ .select_work_index = c_idx },
+                            });
+                        }
+                    }
+                }
+            }
+        },
     }
 
-    if (footer_rows >= 2) {
-        const banner = wl.status_banner orelse "";
-        const show_undo = can_undo and wl.input_mode == .none;
-        if (banner.len > 0 or show_undo) {
-            const toast = if (banner.len > 0 and show_undo)
-                try std.fmt.allocPrint(tmp, " {s} · u Undo", .{banner})
-            else if (banner.len > 0)
-                try std.fmt.allocPrint(tmp, " {s}", .{banner})
-            else
-                " u Undo";
-            try writeWorkRow(allocator, output, rows - 2, toast, cols, if (color) pal.muted else "");
-        } else {
-            const rule = try makeRuleRow(allocator, cols, color);
-            allocator.free(output[rows - 2]);
-            output[rows - 2] = rule;
-        }
+    if (help_rows == 2 and safe_rows >= footer_rows + 2) {
+        try appendHelpStripRows(allocator, output, safe_rows - footer_rows - 2, safe_cols, color);
     }
+    if (show_inline_draft_banner and safe_rows >= footer_rows + 1) {
+        const b_row = safe_rows - footer_rows - 1;
+        const banner = wl.status_banner.?;
+        const b_style = if (wl.stale_input or containsAsciiIgnoreCase(banner, "Nothing sent"))
+            pal.number ++ pal.bold
+        else
+            pal.muted;
+        allocator.free(output[b_row]);
+        output[b_row] = try renderSegsFitted(allocator, &.{.{ .text = banner, .style = b_style }}, safe_cols, color);
+    }
+
+    var cursor_row: ?usize = null;
+    var cursor_col: ?usize = null;
     if (footer_rows >= 1) {
-        if (wl.input_mode != .none) {
-            const label = try std.fmt.allocPrint(tmp, " {s} {s}: ", .{ if (wl.input_mode == .answer) "Answer" else "Steer", wl.target_label orelse "" });
-            const laid = try inputLine(tmp, label, wl.input_buf.items, wl.input_cursor, cols);
-            try writeWorkRow(allocator, output, rows - 1, laid.text, cols, "");
-            cursor_row = rows;
-            cursor_col = laid.cursor_col;
-        } else {
-            const actions = if (choice) |entry| entry.actions else store_mod.WorkActions{};
-            const choice_count = if (choice) |entry| entry.question_choices.len else 0;
-            const tail = if (wl.focus == .preview)
-                "j/k Scroll · ←/Tab List · Enter Open · y Copy · [/] Tab · Esc"
-            else if (preview_viewport > 0)
-                "Enter Open · Tab Preview · y Copy · [/] Tab · Esc"
-            else
-                "Enter Open · y Copy · [/] Tab · Esc";
-            const footer = try workActionLineWithChoices(tmp, actions, choice_count, tail);
-            try writeWorkRow(allocator, output, rows - 1, footer, cols, if (color) pal.inline_code else "");
+        const f_row = safe_rows - 1;
+        const footer_res = try composeWorkFooterRow(
+            allocator,
+            tmp,
+            wl,
+            selected_entry,
+            allow_quick_pick,
+            can_undo,
+            detail_viewport > 0,
+            is_tiny,
+            safe_cols,
+            color,
+        );
+        allocator.free(output[f_row]);
+        output[f_row] = footer_res.row;
+        if (footer_res.cursor_col) |cc| {
+            cursor_row = f_row + 1;
+            cursor_col = cc;
         }
     }
 
@@ -2722,13 +3473,14 @@ pub fn renderWorkLenses(
         .cursor_row = cursor_row,
         .cursor_col = cursor_col,
         .total_content_lines = choices.len,
-        .viewport_content_lines = list_height,
-        .preview_total_lines = preview_total,
-        .preview_viewport_lines = preview_viewport,
+        .viewport_content_lines = total_list_rows,
+        .preview_total_lines = detail_total,
+        .preview_viewport_lines = detail_viewport,
         .preview_start_row = preview_start_row,
         .preview_end_row = preview_end_row,
         .preview_start_col = preview_start_col,
         .preview_end_col = preview_end_col,
+        .allow_quick_pick = allow_quick_pick,
     };
 }
 
@@ -2785,7 +3537,7 @@ fn inspectorProvenance(allocator: Allocator, tr: TranscriptSnapshot, cols: usize
     defer allocator.free(boundary);
 
     const target = tr.target orelse return allocator.dupe(u8, boundary);
-    const basename = std.fs.path.basename(target.repo);
+    const basename = store_mod.normalizeWorkspaceName(target.repo) orelse std.fs.path.basename(target.repo);
     const repo = try store_mod.sanitizePublicText(allocator, if (basename.len == 0) target.repo else basename);
     defer allocator.free(repo);
     std.mem.replaceScalar(u8, repo, '\n', ' ');
@@ -2860,6 +3612,7 @@ fn appendLabeledCodeShapedProse(
     text: []const u8,
     safe_cols: usize,
     color: bool,
+    layout_mode: codeshape.LayoutMode,
 ) Allocator.Error!void {
     const first_prefix = if (color)
         try std.fmt.allocPrint(tmp, "{s}│ {s}{s}: {s}", .{ pal.guide, pal.muted, label, ansi_reset })
@@ -2872,7 +3625,7 @@ fn appendLabeledCodeShapedProse(
     const safe_width = @max(safe_cols, 1);
     const shaped = try codeshape.formatProseStyled(allocator, text, safe_width, .{
         .color = color,
-        .layout = .codeshape,
+        .layout = layout_mode,
         .first_prefix = first_prefix,
         .rest_prefix = rest_prefix,
         .prose_measure = @min(safe_width, 58),
@@ -2918,6 +3671,7 @@ fn appendWorkflowDetails(
     tr: TranscriptSnapshot,
     safe_cols: usize,
     color: bool,
+    layout_mode: codeshape.LayoutMode,
 ) Allocator.Error!void {
     if (work_entry) |entry| if (try side_rail.subtitle(tmp, entry, wall_ms)) |detail| {
         try appendInspectorLiteral(allocator, lines, try store_mod.sanitizePublicText(tmp, detail), safe_cols);
@@ -2939,12 +3693,12 @@ fn appendWorkflowDetails(
         try appendPeekSectionHeader(allocator, lines, "◈", "Handoff packet", pal.entity, safe_cols, color);
         const safe_goal = try store_mod.sanitizePublicText(tmp, packet.goal);
         if (safe_goal.len > 0) {
-            try appendLabeledCodeShapedProse(allocator, tmp, lines, "Goal", safe_goal, safe_cols, color);
+            try appendLabeledCodeShapedProse(allocator, tmp, lines, "Goal", safe_goal, safe_cols, color, layout_mode);
         }
         if (packet.context) |context| {
             const safe_ctx = try store_mod.sanitizePublicText(tmp, context);
             if (safe_ctx.len > 0) {
-                try appendLabeledCodeShapedProse(allocator, tmp, lines, "Context", safe_ctx, safe_cols, color);
+                try appendLabeledCodeShapedProse(allocator, tmp, lines, "Context", safe_ctx, safe_cols, color, layout_mode);
             }
         }
         for (packet.refs) |ref| {
@@ -2954,7 +3708,7 @@ fn appendWorkflowDetails(
         if (packet.stop_condition.len == 0) {
             try appendInspectorStyledLiteral(allocator, lines, "Stop condition", stop_text, safe_cols, color);
         } else {
-            try appendLabeledCodeShapedProse(allocator, tmp, lines, "Stop condition", stop_text, safe_cols, color);
+            try appendLabeledCodeShapedProse(allocator, tmp, lines, "Stop condition", stop_text, safe_cols, color, layout_mode);
         }
         try appendInspectorStyledLiteral(allocator, lines, "State file", try store_mod.sanitizePublicText(tmp, packet.state_file orelse "Not set"), safe_cols, color);
         try lines.append(allocator, try allocator.dupe(u8, ""));
@@ -3086,31 +3840,43 @@ fn renderWakeFooterButtons(
     try writeWorkRow(allocator, out_rows, start_row + row_offset, footer.items, safe_cols, style);
 }
 
+fn syncChoiceOwners(
+    allocator: Allocator,
+    owners: *std.ArrayList(?usize),
+    target_len: usize,
+) Allocator.Error!void {
+    while (owners.items.len < target_len) {
+        try owners.append(allocator, null);
+    }
+}
+
 fn appendChoiceLines(
     allocator: Allocator,
     tmp: Allocator,
     lines: *std.ArrayList([]u8),
+    choice_owners: ?*std.ArrayList(?usize),
     choices: []const []const u8,
     cols: usize,
     color: bool,
-    line_map: ?*[store_mod.max_question_choices]?usize,
+    layout_mode: codeshape.LayoutMode,
 ) Allocator.Error!void {
-    const inner_width = @max(@as(usize, 1), cols -| 2);
     for (choices, 0..) |choice, idx| {
-        if (line_map) |map| {
-            if (idx < store_mod.max_question_choices) map[idx] = lines.items.len;
+        if (choice_owners) |owners| {
+            try syncChoiceOwners(allocator, owners, lines.items.len);
         }
-        const numbered = try std.fmt.allocPrint(tmp, "{d}. {s}", .{ idx + 1, choice });
-        const wrapped = try codeshape.formatLiteral(allocator, numbered, inner_width);
-        defer codeshape.freeRows(allocator, wrapped);
-        for (wrapped, 0..) |row, ri| {
-            if (color) {
-                const body_style = if (ri == 0) pal.number else pal.default_fg;
-                try lines.append(allocator, try std.fmt.allocPrint(allocator, "{s}│ {s}{s}{s}{s}", .{ pal.guide, ansi_reset, body_style, row, ansi_reset }));
-            } else {
-                try lines.append(allocator, try std.fmt.allocPrint(allocator, "│ {s}", .{row}));
-            }
-        }
+        try appendCodeShapedChoice(
+            allocator,
+            tmp,
+            lines,
+            choice_owners,
+            idx,
+            choice,
+            cols,
+            color,
+            layout_mode,
+            "│ ",
+            pal.guide ++ "│ " ++ ansi_reset,
+        );
     }
 }
 
@@ -3121,6 +3887,7 @@ pub fn renderTranscriptPeekOverlay(
     rows: usize,
     cols: usize,
     color: bool,
+    layout_mode: codeshape.LayoutMode,
 ) Allocator.Error!RenderedOverlay {
     const safe_rows = @max(rows, 1);
     const safe_cols = @max(cols, 1);
@@ -3245,7 +4012,8 @@ pub fn renderTranscriptPeekOverlay(
         for (lines.items) |l| allocator.free(l);
         lines.deinit(allocator);
     }
-    var choice_line_map: [store_mod.max_question_choices]?usize = @splat(null);
+    var choice_owners: std.ArrayList(?usize) = .empty;
+    defer choice_owners.deinit(allocator);
 
     if (maybe_tr) |tr| {
         if (tp.evidence_view) {
@@ -3268,13 +4036,31 @@ pub fn renderTranscriptPeekOverlay(
             for (tr.events) |event| {
                 if (event.kind != .evidence and event.kind != .child_delivered) continue;
                 found = true;
-                const label = try std.fmt.allocPrint(allocator, "[rev {d}] {s}", .{ event.rev, event.text });
-                defer allocator.free(label);
-                try appendInspectorLiteral(allocator, &lines, label, safe_cols);
+                if (isLiteralTranscriptLine(event.text)) {
+                    const label = try std.fmt.allocPrint(allocator, "[rev {d}] {s}", .{ event.rev, event.text });
+                    defer allocator.free(label);
+                    try appendInspectorLiteral(allocator, &lines, label, safe_cols);
+                } else {
+                    const tag_plain = try std.fmt.allocPrint(tmp, "[rev {d}] ", .{event.rev});
+                    const tag_styled = if (color)
+                        try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ pal.muted, tag_plain, ansi_reset })
+                    else
+                        tag_plain;
+                    const clean_ev = try store_mod.sanitizePublicText(tmp, event.text);
+                    const shaped = try codeshape.formatProseStyled(allocator, clean_ev, @max(safe_cols, 1), .{
+                        .color = color,
+                        .layout = layout_mode,
+                        .first_prefix = tag_styled,
+                        .rest_prefix = "  ",
+                        .prose_measure = @min(@max(safe_cols, 1), 58),
+                    });
+                    defer codeshape.freeRows(allocator, shaped);
+                    for (shaped) |row| try lines.append(allocator, try allocator.dupe(u8, row));
+                }
             }
             if (!found) try appendInspectorLiteral(allocator, &lines, "No separate evidence recorded.", safe_cols);
         } else {
-            try appendWorkflowDetails(allocator, tmp, &lines, tp.work_entry, tp.wall_ms, tr, safe_cols, color);
+            try appendWorkflowDetails(allocator, tmp, &lines, tp.work_entry, tp.wall_ms, tr, safe_cols, color, layout_mode);
 
             var has_request_event = false;
             var has_outcome_event = false;
@@ -3296,6 +4082,7 @@ pub fn renderTranscriptPeekOverlay(
                     tr.goal,
                     safe_cols,
                     color,
+                    layout_mode,
                     "│ ",
                     pal.guide ++ "│ " ++ ansi_reset,
                 );
@@ -3310,6 +4097,7 @@ pub fn renderTranscriptPeekOverlay(
                     tr.next_action,
                     safe_cols,
                     color,
+                    layout_mode,
                     "│ ",
                     pal.guide ++ "│ " ++ ansi_reset,
                 );
@@ -3353,24 +4141,47 @@ pub fn renderTranscriptPeekOverlay(
                         ev.text,
                         safe_cols,
                         color,
+                        layout_mode,
                         "│ ",
                         pal.guide ++ "│ " ++ ansi_reset,
                     );
                     if (ev.kind == .question and ev.choices.len > 0) {
                         const is_active = tr.state == .needs_you and tp.work_entry != null and tp.work_entry.?.actions.answer and !tp.work_read_only and tp.input_mode == .none and (ev_idx + 1 == tp.work_entry.?.guard.decision_seq);
-                        try appendChoiceLines(allocator, tmp, &lines, ev.choices, safe_cols, color, if (is_active) &choice_line_map else null);
+                        try appendChoiceLines(allocator, tmp, &lines, if (is_active) &choice_owners else null, ev.choices, safe_cols, color, layout_mode);
                     }
                     try lines.append(allocator, try allocator.dupe(u8, ""));
                 } else {
-                    const raw_entry = try formatTranscriptEventEntry(allocator, tmp, ev);
-                    defer allocator.free(raw_entry);
-                    const wrapped = try codeshape.formatLiteral(allocator, raw_entry, safe_cols);
-                    defer codeshape.freeRows(allocator, wrapped);
-                    for (wrapped, 0..) |w, wi| {
-                        if (color and wi == 0) {
-                            try lines.append(allocator, try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ accent, w, ansi_reset }));
-                        } else {
-                            try lines.append(allocator, try allocator.dupe(u8, w));
+                    const is_probe_receipt = ev.workflow != null and ev.workflow.? == .wake_probe;
+                    const is_literal_text = is_probe_receipt or isLiteralTranscriptLine(ev.text);
+                    if (is_literal_text) {
+                        const raw_entry = try formatTranscriptEventEntry(allocator, tmp, ev);
+                        defer allocator.free(raw_entry);
+                        const wrapped = try codeshape.formatLiteral(allocator, raw_entry, safe_cols);
+                        defer codeshape.freeRows(allocator, wrapped);
+                        for (wrapped, 0..) |w, wi| {
+                            if (color and wi == 0) {
+                                try lines.append(allocator, try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ accent, w, ansi_reset }));
+                            } else {
+                                try lines.append(allocator, try allocator.dupe(u8, w));
+                            }
+                        }
+                    } else {
+                        const tag_plain = try std.fmt.allocPrint(tmp, "[{s}] ", .{ev.kind.label()});
+                        const tag_styled = if (color)
+                            try std.fmt.allocPrint(tmp, "{s}{s}{s}", .{ accent, tag_plain, ansi_reset })
+                        else
+                            tag_plain;
+                        const clean_ev = try store_mod.sanitizePublicText(tmp, ev.text);
+                        const shaped = try codeshape.formatProseStyled(allocator, clean_ev, @max(safe_cols, 1), .{
+                            .color = color,
+                            .layout = layout_mode,
+                            .first_prefix = tag_styled,
+                            .rest_prefix = "  ",
+                            .prose_measure = @min(@max(safe_cols, 1), 58),
+                        });
+                        defer codeshape.freeRows(allocator, shaped);
+                        for (shaped) |row| {
+                            try lines.append(allocator, try allocator.dupe(u8, row));
                         }
                     }
                     if (ev.kind != .progress) {
@@ -3387,6 +4198,7 @@ pub fn renderTranscriptPeekOverlay(
                     tr.outcome,
                     safe_cols,
                     color,
+                    layout_mode,
                     "│ ",
                     pal.guide ++ "│ " ++ ansi_reset,
                 );
@@ -3401,12 +4213,13 @@ pub fn renderTranscriptPeekOverlay(
                     tr.blocker_text,
                     safe_cols,
                     color,
+                    layout_mode,
                     "│ ",
                     pal.guide ++ "│ " ++ ansi_reset,
                 );
                 if (tr.question_choices.len > 0) {
                     const is_active = tr.state == .needs_you and tp.work_entry != null and tp.work_entry.?.actions.answer and !tp.work_read_only and tp.input_mode == .none;
-                    try appendChoiceLines(allocator, tmp, &lines, tr.question_choices, safe_cols, color, if (is_active) &choice_line_map else null);
+                    try appendChoiceLines(allocator, tmp, &lines, if (is_active) &choice_owners else null, tr.question_choices, safe_cols, color, layout_mode);
                 }
                 try lines.append(allocator, try allocator.dupe(u8, ""));
             }
@@ -3493,16 +4306,15 @@ pub fn renderTranscriptPeekOverlay(
             allocator.free(out_rows[body_start + off]);
             out_rows[body_start + off] = try padOrClipRow(allocator, lines.items[l_idx], safe_cols);
             if (active_entry) |entry| {
-                if (!tp.evidence_view and entry.question_choices.len > 0) {
-                    for (choice_line_map[0..@min(entry.question_choices.len, store_mod.max_question_choices)], 0..) |maybe_line, opt_idx| {
-                        if (maybe_line == l_idx) {
+                if (!tp.evidence_view and entry.question_choices.len > 0 and l_idx < choice_owners.items.len) {
+                    if (choice_owners.items[l_idx]) |opt_idx| {
+                        if (opt_idx < entry.question_choices.len) {
                             try hits.append(allocator, .{
                                 .row = body_start + off,
                                 .start_col = 0,
                                 .end_col = safe_cols,
                                 .action = .{ .pick_choice = .{ .index = opt_idx, .guard = entry.guard } },
                             });
-                            break;
                         }
                     }
                 }
@@ -3617,7 +4429,7 @@ test "Transcript Peek formats Markdown with CodeShape" {
     defer tp.deinit(allocator);
     const tr = (try store.snapshotTranscript(r1.id)).?;
     defer tr.deinit(allocator);
-    const rendered = try renderTranscriptPeekOverlay(allocator, tr, &tp, 16, 60, true);
+    const rendered = try renderTranscriptPeekOverlay(allocator, tr, &tp, 16, 60, true, .codeshape);
     defer rendered.deinit(allocator);
 
     var saw_done = false;
@@ -3663,7 +4475,7 @@ test "Work inspector pins the target and recorded boundary above a scrolling tra
             for ([_]bool{ false, true }) |color| {
                 var tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, job.id), .return_anchor = .{ .from_work_list = true } };
                 defer tp.deinit(allocator);
-                const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 10, cols, color);
+                const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 10, cols, color, .codeshape);
                 defer overlay.deinit(allocator);
                 try std.testing.expect(tp.scroll_top > 0);
                 const provenance = try codeshape.stripAnsi(allocator, overlay.rows[2]);
@@ -3693,7 +4505,7 @@ test "Work inspector preserves the boundary when clipping a long Unicode repo na
     defer tr.deinit(allocator);
     var tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, job.id) };
     defer tp.deinit(allocator);
-    const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 10, 28, false);
+    const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 10, 28, false, .codeshape);
     defer overlay.deinit(allocator);
     try std.testing.expectEqualStrings("長長… · Read-only (advisory)", overlay.rows[2]);
     try std.testing.expect(codeshape.displayWidth(overlay.rows[2]) <= 28);
@@ -3733,14 +4545,14 @@ test "Work inspector summarizes result evidence and details exported references 
     for ([_]usize{ 40, 120 }) |cols| {
         var tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, job.id) };
         defer tp.deinit(allocator);
-        const transcript = try renderTranscriptPeekOverlay(allocator, tr, &tp, 22, cols, false);
+        const transcript = try renderTranscriptPeekOverlay(allocator, tr, &tp, 22, cols, false, .codeshape);
         defer transcript.deinit(allocator);
         try std.testing.expectEqualStrings("Evidence · rev 0 · gen 1 · 3 refs", transcript.rows[3]);
 
         tp.evidence_view = true;
         tp.scroll_top = 0;
         tp.follow_bottom = false;
-        const evidence = try renderTranscriptPeekOverlay(allocator, tr, &tp, 22, cols, false);
+        const evidence = try renderTranscriptPeekOverlay(allocator, tr, &tp, 22, cols, false, .codeshape);
         defer evidence.deinit(allocator);
         try std.testing.expectEqualStrings("api · Remote / team-dev", evidence.rows[2]);
         try std.testing.expectEqualStrings("Recorded evidence · no landing inferred", evidence.rows[4]);
@@ -3781,14 +4593,22 @@ test "Work docks the selected decision below at 56 columns and beside it at 88 w
     defer state.deinit(allocator);
     for ([_]usize{ 56, 87, 88, 104, 120 }) |cols| {
         for ([_]bool{ false, true }) |color| {
-            const rendered = try renderWorkLenses(allocator, projection, &state, roots, 26, cols, color, false, .{});
+            const rendered = try renderWorkLenses(allocator, projection, &state, roots, 26, cols, color, false, .{}, .codeshape);
             defer rendered.deinit(allocator);
             for (rendered.rows) |row| try std.testing.expect(codeshape.displayWidth(row) <= cols);
-            try std.testing.expect(std.mem.indexOf(u8, rendered.rows[3], "Answer #1") != null);
-            const preview_row: usize = if (cols < 88) 17 else 4;
-            const preview_plain = try codeshape.stripAnsi(allocator, rendered.rows[preview_row]);
-            defer allocator.free(preview_plain);
-            try std.testing.expect(std.mem.indexOf(u8, preview_plain, "Keep v1 opt-in?") != null);
+            const row3_plain = try codeshape.stripAnsi(allocator, rendered.rows[3]);
+            defer allocator.free(row3_plain);
+            try std.testing.expect(std.mem.indexOf(u8, row3_plain, "#1") != null);
+            var saw_question = false;
+            var saw_answer_prop = false;
+            for (rendered.rows) |row| {
+                const plain = try codeshape.stripAnsi(allocator, row);
+                defer allocator.free(plain);
+                if (std.mem.indexOf(u8, plain, "Keep v1 opt-in?") != null) saw_question = true;
+                if (std.mem.indexOf(u8, plain, "◆ Answer") != null) saw_answer_prop = true;
+            }
+            try std.testing.expect(saw_question);
+            try std.testing.expect(saw_answer_prop);
         }
     }
 }
@@ -3862,7 +4682,7 @@ test "Recent tab renders wide master-detail CodeShape preview and collapses inli
     var wl = WorkListState{ .tab = .recent, .wall_ms = 100_000 };
     defer wl.deinit(allocator);
 
-    const wide_first = try renderWorkLenses(allocator, projection, &wl, roots, 24, 112, true, false, .{});
+    const wide_first = try renderWorkLenses(allocator, projection, &wl, roots, 24, 112, true, false, .{}, .codeshape);
     defer wide_first.deinit(allocator);
 
     var saw_split_divider = false;
@@ -3874,11 +4694,11 @@ test "Recent tab renders wide master-detail CodeShape preview and collapses inli
         try std.testing.expect(codeshape.displayWidth(row) <= 112);
         const plain = try codeshape.stripAnsi(allocator, row);
         defer allocator.free(plain);
-        if (std.mem.indexOf(u8, plain, " │ ") != null) saw_split_divider = true;
-        if (std.mem.indexOf(u8, plain, "✕") != null) saw_failed_glyph = true;
+        if (std.mem.indexOf(u8, plain, "│ ") != null) saw_split_divider = true;
+        if (std.mem.indexOf(u8, plain, "×") != null) saw_failed_glyph = true;
         if (std.mem.indexOf(u8, plain, "✓") != null) saw_done_glyph = true;
         if (std.mem.indexOf(u8, plain, "⊘") != null) saw_canceled_glyph = true;
-        if (std.mem.indexOf(u8, plain, "│   because the staging lock") != null) saw_failed_preview_clause = true;
+        if (std.mem.indexOf(u8, plain, "  because the staging lock") != null) saw_failed_preview_clause = true;
     }
     try std.testing.expect(saw_split_divider);
     try std.testing.expect(saw_failed_glyph);
@@ -3887,7 +4707,7 @@ test "Recent tab renders wide master-detail CodeShape preview and collapses inli
     try std.testing.expect(saw_failed_preview_clause);
 
     try wl.mark().select(allocator, done_job.id);
-    const wide_second = try renderWorkLenses(allocator, projection, &wl, roots, 24, 112, true, false, .{});
+    const wide_second = try renderWorkLenses(allocator, projection, &wl, roots, 24, 112, true, false, .{}, .codeshape);
     defer wide_second.deinit(allocator);
 
     var saw_summary_bold = false;
@@ -3899,13 +4719,13 @@ test "Recent tab renders wide master-detail CodeShape preview and collapses inli
         defer allocator.free(plain);
         if (std.mem.indexOf(u8, plain, "Summary:") != null and std.mem.indexOf(u8, row, pal.bold) != null) saw_summary_bold = true;
         if (std.mem.indexOf(u8, plain, "**Summary:**") != null) saw_raw_asterisks = true;
-        if (std.mem.indexOf(u8, plain, "│   because replay needs") != null) saw_indented_because = true;
+        if (std.mem.indexOf(u8, plain, "  because replay needs") != null) saw_indented_because = true;
     }
     try std.testing.expect(saw_summary_bold);
     try std.testing.expect(!saw_raw_asterisks);
     try std.testing.expect(saw_indented_because);
 
-    const narrow = try renderWorkLenses(allocator, projection, &wl, roots, 24, 64, false, false, .{});
+    const narrow = try renderWorkLenses(allocator, projection, &wl, roots, 24, 64, false, false, .{}, .codeshape);
     defer narrow.deinit(allocator);
 
     var saw_inline_preview = false;
@@ -3913,9 +4733,9 @@ test "Recent tab renders wide master-detail CodeShape preview and collapses inli
     var saw_wide_split = false;
     for (narrow.rows) |row| {
         try std.testing.expect(codeshape.displayWidth(row) <= 64);
-        if (std.mem.indexOf(u8, row, "    │   because replay needs") != null) saw_inline_preview = true;
+        if (std.mem.indexOf(u8, row, "  because replay needs") != null) saw_inline_preview = true;
         if (std.mem.indexOf(u8, row, "Migrate staging schema") != null) saw_other_entry = true;
-        if (std.mem.indexOf(u8, row, " │ ") != null and !std.mem.startsWith(u8, row, "    │ ")) saw_wide_split = true;
+        if (std.mem.indexOf(u8, row, "│ ") != null) saw_wide_split = true;
     }
     try std.testing.expect(saw_inline_preview);
     try std.testing.expect(saw_other_entry);
@@ -3934,12 +4754,12 @@ test "Recent tab emits zero ANSI escape sequences when color is false" {
         defer empty_proj.deinit();
         var wl_empty = WorkListState{ .tab = .recent };
         defer wl_empty.deinit(allocator);
-        const rendered = try renderWorkLenses(allocator, empty_proj, &wl_empty, &.{}, 18, 100, false, false, .{});
+        const rendered = try renderWorkLenses(allocator, empty_proj, &wl_empty, &.{}, 18, 100, false, false, .{}, .codeshape);
         defer rendered.deinit(allocator);
         var saw_empty = false;
         for (rendered.rows) |row| {
             try std.testing.expect(std.mem.indexOfScalar(u8, row, 0x1b) == null);
-            if (std.mem.indexOf(u8, row, "No recent outcomes yet.") != null) saw_empty = true;
+            if (std.mem.indexOf(u8, row, "No recent outcomes") != null) saw_empty = true;
         }
         try std.testing.expect(saw_empty);
     }
@@ -3964,7 +4784,7 @@ test "Recent tab emits zero ANSI escape sequences when color is false" {
     for ([_]usize{ 58, 104 }) |cols| {
         var wl = WorkListState{ .tab = .recent, .wall_ms = 65_000 };
         defer wl.deinit(allocator);
-        const rendered = try renderWorkLenses(allocator, projection, &wl, roots, 20, cols, false, false, .{});
+        const rendered = try renderWorkLenses(allocator, projection, &wl, roots, 20, cols, false, false, .{}, .codeshape);
         defer rendered.deinit(allocator);
         for (rendered.rows) |row| {
             try std.testing.expect(std.mem.indexOfScalar(u8, row, 0x1b) == null);
@@ -4008,7 +4828,7 @@ test "Transcript Peek CodeShapes prose outcomes and goals while preserving liter
         };
         defer tp.deinit(allocator);
 
-        const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 34, 84, color);
+        const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 34, 84, color, .codeshape);
         defer overlay.deinit(allocator);
 
         var saw_goal_clause = false;
@@ -4203,7 +5023,7 @@ test "Work list and inspector render numbered quick-pick choices with WorkGuard 
 
     var wl = WorkListState{};
     defer wl.deinit(allocator);
-    const list_overlay = try renderWorkLenses(allocator, proj, &wl, &.{}, 18, 100, false, false, .{});
+    const list_overlay = try renderWorkLenses(allocator, proj, &wl, &.{}, 18, 100, false, false, .{}, .codeshape);
     defer list_overlay.deinit(allocator);
 
     const list_joined = try std.mem.join(allocator, "\n", list_overlay.rows);
@@ -4229,7 +5049,7 @@ test "Work list and inspector render numbered quick-pick choices with WorkGuard 
         .work_entry = entry,
     };
     defer tp.deinit(allocator);
-    const peek_overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 20, 80, false);
+    const peek_overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 20, 80, false, .codeshape);
     defer peek_overlay.deinit(allocator);
 
     const peek_joined = try std.mem.join(allocator, "\n", peek_overlay.rows);
@@ -4249,7 +5069,7 @@ test "Work list and inspector render numbered quick-pick choices with WorkGuard 
     try std.testing.expectEqual(@as(usize, 3), peek_pick_hits);
 
     tp.work_read_only = true;
-    const ro_overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 20, 80, false);
+    const ro_overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 20, 80, false, .codeshape);
     defer ro_overlay.deinit(allocator);
     for (ro_overlay.hits) |hit| {
         try std.testing.expect(hit.action != .pick_choice);
@@ -4278,12 +5098,13 @@ test "Work overlay uses theme-safe contrast, full-width clickable tabs, and unif
     for ([_]WorkTab{ .now, .recent }) |tab| {
         var wl = WorkListState{ .tab = tab };
         defer wl.deinit(allocator);
-        const rendered = try renderWorkLenses(allocator, proj, &wl, &.{}, 14, 88, true, false, .{});
+        const rendered = try renderWorkLenses(allocator, proj, &wl, &.{}, 14, 88, true, false, .{}, .codeshape);
         defer rendered.deinit(allocator);
 
         for (rendered.rows) |row| {
             try std.testing.expect(std.mem.indexOf(u8, row, "\x1b[48;2;") == null);
-            try std.testing.expect(codeshape.displayWidth(row) <= 88);
+            try std.testing.expect(std.mem.indexOf(u8, row, "\x1b[7m") == null);
+            try std.testing.expectEqual(@as(usize, 88), codeshape.displayWidth(row));
         }
         try std.testing.expectEqual(@as(usize, 88), codeshape.displayWidth(rendered.rows[0]));
         const plain_hdr = try codeshape.stripAnsi(allocator, rendered.rows[0]);
@@ -4308,9 +5129,9 @@ test "Work overlay uses theme-safe contrast, full-width clickable tabs, and unif
         try std.testing.expect(saw_recent_hit);
         try std.testing.expect(saw_focus_preview_hit);
 
-        const plain_body = try codeshape.stripAnsi(allocator, rendered.rows[3]);
+        const plain_body = try codeshape.stripAnsi(allocator, rendered.rows[2]);
         defer allocator.free(plain_body);
-        try std.testing.expect(std.mem.indexOf(u8, plain_body, " │ ") != null);
+        try std.testing.expect(std.mem.indexOf(u8, plain_body, "│ ") != null);
     }
 }
 
@@ -4336,7 +5157,7 @@ test "Active Decisions stay un-dimmed and expose clickable choice hits in narrow
     var wl = WorkListState{ .tab = .now };
     defer wl.deinit(allocator);
 
-    const narrow = try renderWorkLenses(allocator, proj, &wl, &.{}, 20, 64, true, false, .{});
+    const narrow = try renderWorkLenses(allocator, proj, &wl, &.{}, 20, 64, true, false, .{}, .codeshape);
     defer narrow.deinit(allocator);
 
     var pick_hits: usize = 0;
@@ -4380,7 +5201,7 @@ test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and w
 
     var done_tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, done_ref.id) };
     defer done_tp.deinit(allocator);
-    const done_overlay = try renderTranscriptPeekOverlay(allocator, done_tr, &done_tp, 14, 80, false);
+    const done_overlay = try renderTranscriptPeekOverlay(allocator, done_tr, &done_tp, 14, 80, false, .codeshape);
     defer done_overlay.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), done_tp.scroll_top);
     try std.testing.expect(!done_tp.follow_bottom);
@@ -4399,7 +5220,7 @@ test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and w
     defer run_tr.deinit(allocator);
     var run_tp = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, run_ref.id) };
     defer run_tp.deinit(allocator);
-    const run_overlay = try renderTranscriptPeekOverlay(allocator, run_tr, &run_tp, 14, 80, false);
+    const run_overlay = try renderTranscriptPeekOverlay(allocator, run_tr, &run_tp, 14, 80, false, .codeshape);
     defer run_overlay.deinit(allocator);
     try std.testing.expect(run_tp.follow_bottom);
     try std.testing.expect(run_tp.scroll_top > 0);
@@ -4424,7 +5245,7 @@ test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and w
     defer wake_tp.deinit(allocator);
     try wake_tp.setStatusBanner(allocator, "Not run: lineage limit reached.");
     for ([_]usize{ 52, 40 }) |cols| {
-        const wake_overlay = try renderTranscriptPeekOverlay(allocator, wake_tr, &wake_tp, 14, cols, false);
+        const wake_overlay = try renderTranscriptPeekOverlay(allocator, wake_tr, &wake_tp, 14, cols, false, .codeshape);
         defer wake_overlay.deinit(allocator);
 
         var saw_banner = false;
@@ -4467,4 +5288,336 @@ test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and w
                 std.mem.indexOf(u8, wake_overlay.rows[hit_row], compact_label) != null);
         }
     }
+}
+
+test "Work v2 exact-cell-grid across 120x34, 90x24, 64x22, and 40x12 with stationary divider and zero inverse slabs" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+    store.now_ms_override = 100_000;
+
+    const j1 = try store.createJob(.{
+        .title = "Migrate staging database schema with zero downtime rollout",
+        .goal = "Migrate schema",
+        .repo_root = "/Users/dev/.simplex/assistant",
+        .boundary = .{ .kind = .remote, .profile = "columba" },
+    });
+    defer j1.deinit(allocator);
+    const c1 = (try store.claimNextQueued()).?;
+    defer c1.deinit(allocator);
+    _ = try store.applyStepOutcome(c1.id, c1.rev, .{
+        .question_with_choices = .{
+            .text = "Should we pause background workers before running the migration because lock contention may spike?",
+            .choices = &.{
+                "Pause workers and run migration in 5k batches because replication lag stays below 250ms.",
+                "Run online without pausing.",
+            },
+        },
+    });
+
+    const j2 = try store.createJob(.{
+        .title = "Compile Linux release binary",
+        .goal = "Build release",
+        .repo_root = "/repos/simple-agent",
+        .boundary = .{ .kind = .container, .profile = "dev" },
+    });
+    defer j2.deinit(allocator);
+    const c2 = (try store.claimNextQueued()).?;
+    defer c2.deinit(allocator);
+
+    const j3 = try store.createJob(.{
+        .title = "Nightly verification sweep",
+        .goal = "Verify caches",
+        .repo_root = "/repos/homelab",
+        .boundary = .{ .kind = .worktree },
+        .workflow = .{ .wake = .{ .trigger = .{ .run_after_ms = 100_000 + 12 * 60 * 1000 } } },
+    });
+    defer j3.deinit(allocator);
+
+    const deps = [_][]const u8{j2.id};
+    const j4 = try store.createJob(.{
+        .title = "Publish artifact checksums",
+        .goal = "Publish checksums",
+        .repo_root = "/repos/simple-agent",
+        .workflow = .{ .wake = .{ .trigger = .{ .barrier = .{ .after = &deps } } } },
+    });
+    defer j4.deinit(allocator);
+
+    store.now_ms_override = 100_000;
+    var proj = try store.workProjection();
+    defer proj.deinit();
+    const roots = try buildProjectRoots(allocator, proj);
+    defer allocator.free(roots);
+
+    const split_cases = [_]struct { cols: usize, rows: usize, div_col: usize }{
+        .{ .cols = 120, .rows = 34, .div_col = 45 },
+        .{ .cols = 90, .rows = 24, .div_col = 34 },
+    };
+    for (split_cases) |sc| {
+        for ([_]bool{ true, false }) |color| {
+            var wl = WorkListState{ .tab = .now, .wall_ms = 100_000 };
+            defer wl.deinit(allocator);
+            const ro = try renderWorkLenses(allocator, proj, &wl, roots, sc.rows, sc.cols, color, false, .{}, .codeshape);
+            defer ro.deinit(allocator);
+
+            try std.testing.expectEqual(sc.rows, ro.rows.len);
+            try std.testing.expect(ro.allow_quick_pick);
+
+            var joined: std.ArrayList(u8) = .empty;
+            defer joined.deinit(allocator);
+
+            for (ro.rows, 0..) |row, r_idx| {
+                try std.testing.expectEqual(sc.cols, codeshape.displayWidth(row));
+                if (color) {
+                    try std.testing.expect(std.mem.indexOf(u8, row, "\x1b[7m") == null);
+                    try std.testing.expect(std.mem.indexOf(u8, row, "\x1b[48;2;") == null);
+                } else {
+                    try std.testing.expect(std.mem.indexOfScalar(u8, row, 0x1b) == null);
+                }
+                const plain = try codeshape.stripAnsi(allocator, row);
+                defer allocator.free(plain);
+                try joined.appendSlice(allocator, plain);
+                try joined.append(allocator, '\n');
+
+                if (r_idx >= 2 and r_idx < sc.rows - 1) {
+                    const div_byte_off = codeshape.nextColumnEnd(plain, sc.div_col);
+                    try std.testing.expect(std.mem.startsWith(u8, plain[div_byte_off..], "│ "));
+                }
+            }
+
+            try std.testing.expect(std.mem.indexOf(u8, joined.items, "remote:columba") != null);
+            try std.testing.expect(std.mem.indexOf(u8, joined.items, "assistant") != null);
+            try std.testing.expect(std.mem.indexOf(u8, joined.items, "r:columba") != null);
+            try std.testing.expect(std.mem.indexOf(u8, joined.items, "c:dev") != null);
+            try std.testing.expect(std.mem.indexOf(u8, joined.items, "wt") != null);
+            try std.testing.expect(std.mem.indexOf(u8, joined.items, "in 12m") != null);
+            try std.testing.expect(std.mem.indexOf(u8, joined.items, "after 0/1") != null);
+            try std.testing.expect(std.mem.indexOf(u8, joined.items, "[List]") != null);
+            try std.testing.expect(std.mem.indexOf(u8, joined.items, "[ ] Tab") != null);
+            try std.testing.expect(std.mem.indexOf(u8, joined.items, "[/] Tab") == null);
+            try std.testing.expect(!containsAsciiIgnoreCase(joined.items, "barrier"));
+            if (!color) {
+                try std.testing.expect(std.mem.indexOf(u8, joined.items, "› ◆ #1") != null);
+            } else {
+                try std.testing.expect(std.mem.indexOf(u8, joined.items, "▎ ◆ #1") != null);
+            }
+        }
+    }
+
+    {
+        var wl = WorkListState{ .tab = .now, .wall_ms = 100_000 };
+        defer wl.deinit(allocator);
+        const ro = try renderWorkLenses(allocator, proj, &wl, roots, 22, 64, true, false, .{}, .codeshape);
+        defer ro.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 22), ro.rows.len);
+        try std.testing.expectEqual(@as(usize, 9), ro.preview_viewport_lines);
+        try std.testing.expect(ro.allow_quick_pick);
+        for (ro.rows) |row| {
+            try std.testing.expectEqual(@as(usize, 64), codeshape.displayWidth(row));
+            try std.testing.expect(std.mem.indexOf(u8, row, "\x1b[7m") == null);
+        }
+        const sep_plain = try codeshape.stripAnsi(allocator, ro.rows[11]);
+        defer allocator.free(sep_plain);
+        try std.testing.expect(std.mem.indexOf(u8, sep_plain, "#1 Detail") != null);
+    }
+
+    {
+        var wl = WorkListState{ .tab = .now, .wall_ms = 100_000 };
+        defer wl.deinit(allocator);
+        const ro = try renderWorkLenses(allocator, proj, &wl, roots, 12, 40, true, false, .{}, .codeshape);
+        defer ro.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 12), ro.rows.len);
+        try std.testing.expectEqual(@as(usize, 0), ro.preview_viewport_lines);
+        try std.testing.expect(!ro.allow_quick_pick);
+        for (ro.rows) |row| {
+            try std.testing.expectEqual(@as(usize, 40), codeshape.displayWidth(row));
+        }
+        for (ro.hits) |hit| {
+            try std.testing.expect(hit.action != .pick_choice);
+        }
+        const ftr_plain = try codeshape.stripAnsi(allocator, ro.rows[11]);
+        defer allocator.free(ftr_plain);
+        try std.testing.expect(std.mem.indexOf(u8, ftr_plain, "Enter Open") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ftr_plain, "Pick") == null);
+    }
+}
+
+test "Work v2 and TranscriptPeek honor CodeShape layout_mode on vs plain off across choices, evidence, and narrative events" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const ref = try store.createJob(.{
+        .title = "Schema rollout choice",
+        .goal = "Coordinate rollout",
+        .repo_root = "/repos/simple-agent",
+    });
+    defer ref.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.appendEvent(ref.id, .progress, "Checked standby replicas carefully because replication lag spikes under heavy DDL load.");
+    _ = try store.appendEvent(ref.id, .evidence, "Migration preflight passed cleanly because all indexes fit in memory.\n$ zig build test\n@@ -10,2 +10,2 @@\n-old_call()\n+new_call()");
+    _ = try store.applyStepOutcome(claimed.id, claimed.rev, .{
+        .question_with_choices = .{
+            .text = "Should we throttle batch writes during rollout because staging replicas fall behind on large tables?",
+            .choices = &.{
+                "Batch writes at five thousand rows because replica lag stays bounded under 250ms.",
+                "Run unthrottled.",
+            },
+        },
+    });
+
+    var proj = try store.workProjection();
+    defer proj.deinit();
+    const entry = proj.find(ref.id).?;
+
+    var wl_cs = WorkListState{ .tab = .now };
+    defer wl_cs.deinit(allocator);
+    const work_cs = try renderWorkLenses(allocator, proj, &wl_cs, &.{}, 32, 110, false, false, .{}, .codeshape);
+    defer work_cs.deinit(allocator);
+
+    var wl_pl = WorkListState{ .tab = .now };
+    defer wl_pl.deinit(allocator);
+    const work_pl = try renderWorkLenses(allocator, proj, &wl_pl, &.{}, 32, 110, false, false, .{}, .plain);
+    defer work_pl.deinit(allocator);
+
+    const cs_joined = try std.mem.join(allocator, "\n", work_cs.rows);
+    defer allocator.free(cs_joined);
+    const pl_joined = try std.mem.join(allocator, "\n", work_pl.rows);
+    defer allocator.free(pl_joined);
+
+    try std.testing.expect(std.mem.indexOf(u8, cs_joined, "  because staging replicas") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cs_joined, "     because replica lag") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cs_joined, "  because all indexes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cs_joined, "$ zig build test") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cs_joined, "+new_call()") != null);
+    try std.testing.expect(!std.mem.eql(u8, cs_joined, pl_joined));
+    try std.testing.expect(std.mem.indexOf(u8, pl_joined, "  because staging replicas") == null);
+
+    var choice0_hits: usize = 0;
+    for (work_cs.hits) |hit| {
+        if (hit.action == .pick_choice and hit.action.pick_choice.index == 0) {
+            try std.testing.expectEqual(entry.guard, hit.action.pick_choice.guard);
+            choice0_hits += 1;
+        }
+    }
+    try std.testing.expect(choice0_hits >= 2);
+
+    const tr = (try store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+
+    var tp_cs = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, ref.id), .work_entry = entry };
+    defer tp_cs.deinit(allocator);
+    const peek_cs = try renderTranscriptPeekOverlay(allocator, tr, &tp_cs, 34, 72, false, .codeshape);
+    defer peek_cs.deinit(allocator);
+
+    var tp_pl = TranscriptPeekState{ .delegation_id = try allocator.dupe(u8, ref.id), .work_entry = entry };
+    defer tp_pl.deinit(allocator);
+    const peek_pl = try renderTranscriptPeekOverlay(allocator, tr, &tp_pl, 34, 72, false, .plain);
+    defer peek_pl.deinit(allocator);
+
+    const peek_cs_text = try std.mem.join(allocator, "\n", peek_cs.rows);
+    defer allocator.free(peek_cs_text);
+    const peek_pl_text = try std.mem.join(allocator, "\n", peek_pl.rows);
+    defer allocator.free(peek_pl_text);
+
+    try std.testing.expect(std.mem.indexOf(u8, peek_cs_text, "    because replication lag") != null);
+    try std.testing.expect(std.mem.indexOf(u8, peek_pl_text, "    because replication lag") == null);
+
+    var peek_choice0_hits: usize = 0;
+    for (peek_cs.hits) |hit| {
+        if (hit.action == .pick_choice and hit.action.pick_choice.index == 0) {
+            try std.testing.expectEqual(entry.guard, hit.action.pick_choice.guard);
+            peek_choice0_hits += 1;
+        }
+    }
+    try std.testing.expect(peek_choice0_hits >= 2);
+}
+
+test "Work v2 filter intersection (@space, area:, remote:, container:), zero-match safety, and pinned outside-scope Needs You cue" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const j1 = try store.createJob(.{
+        .title = "Migrate homelab backups",
+        .goal = "Backups",
+        .repo_root = "/repos/homelab",
+        .boundary = .{ .kind = .remote, .profile = "columba" },
+    });
+    defer j1.deinit(allocator);
+    const c1 = (try store.claimNextQueued()).?;
+    defer c1.deinit(allocator);
+    _ = try store.applyStepOutcome(c1.id, c1.rev, .{
+        .question_with_choices = .{ .text = "Confirm backup retention?", .choices = &.{ "30d", "90d" } },
+    });
+
+    const j2 = try store.createJob(.{
+        .title = "Build dev container image",
+        .goal = "Container",
+        .repo_root = "/Users/dev/.simplex/assistant",
+        .boundary = .{ .kind = .container, .profile = "dev" },
+    });
+    defer j2.deinit(allocator);
+    const c2 = (try store.claimNextQueued()).?;
+    defer c2.deinit(allocator);
+
+    const j3 = try store.createJob(.{
+        .title = "Finished audit",
+        .goal = "Audit",
+        .repo_root = "/repos/simple-agent",
+    });
+    defer j3.deinit(allocator);
+    const c3 = (try store.claimNextQueued()).?;
+    defer c3.deinit(allocator);
+    _ = try store.applyStepOutcome(c3.id, c3.rev, .{ .finish = "Audit passed." });
+
+    var proj = try store.workProjection();
+    defer proj.deinit();
+    const roots = try buildProjectRoots(allocator, proj);
+    defer allocator.free(roots);
+
+    const m1 = try buildFilteredWorkChoices(allocator, proj, .now, roots, .{}, null, "@homelab remote:columba");
+    defer allocator.free(m1);
+    try std.testing.expectEqual(@as(usize, 1), m1.len);
+    try std.testing.expectEqualStrings(j1.id, m1[0].id);
+
+    const m2 = try buildFilteredWorkChoices(allocator, proj, .now, roots, .{}, null, "area:assistant container:dev");
+    defer allocator.free(m2);
+    try std.testing.expectEqual(@as(usize, 1), m2.len);
+    try std.testing.expectEqualStrings(j2.id, m2[0].id);
+
+    var wl_scoped = WorkListState{ .tab = .now };
+    defer wl_scoped.deinit(allocator);
+    try wl_scoped.setPlaceScope(allocator, "assistant");
+    const scoped_ro = try renderWorkLenses(allocator, proj, &wl_scoped, roots, 20, 100, false, false, .{}, .codeshape);
+    defer scoped_ro.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, scoped_ro.rows[2], "◆ 1 need you outside scope") != null);
+
+    var wl_zero = WorkListState{ .tab = .now, .filter_active = true };
+    defer wl_zero.deinit(allocator);
+    try wl_zero.filter_buf.appendSlice(allocator, "auth");
+    wl_zero.filter_cursor = 4;
+    const zero_ro = try renderWorkLenses(allocator, proj, &wl_zero, roots, 20, 100, false, false, .{}, .codeshape);
+    defer zero_ro.deinit(allocator);
+    const zero_text = try std.mem.join(allocator, "\n", zero_ro.rows);
+    defer allocator.free(zero_text);
+    try std.testing.expect(std.mem.indexOf(u8, zero_ro.rows[2], "◆ 1 need you outside filter") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zero_text, "0 of 2 match \"auth\" · Esc clear") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zero_text, "No matching entry selected") != null);
+    try std.testing.expect(std.mem.indexOf(u8, zero_text, "Confirm backup retention?") == null);
+    try std.testing.expect(!zero_ro.allow_quick_pick);
+    for (zero_ro.hits) |hit| {
+        try std.testing.expect(hit.action != .pick_choice);
+        try std.testing.expect(hit.action != .select_work_index);
+    }
+
+    var wl_recent = WorkListState{ .tab = .recent };
+    defer wl_recent.deinit(allocator);
+    const recent_ro = try renderWorkLenses(allocator, proj, &wl_recent, roots, 20, 100, false, false, .{}, .codeshape);
+    defer recent_ro.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, recent_ro.rows[2], "◆ 1 need you outside Recent") != null);
 }
