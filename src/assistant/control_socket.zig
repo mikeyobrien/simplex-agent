@@ -27,6 +27,19 @@ pub const ClientError = error{
     OutOfMemory,
 };
 
+pub const SubmitValidationError = error{
+    EmptySubmit,
+    InvalidSubmitNul,
+    SubmitTooLong,
+};
+
+pub fn validateSubmitText(text: []const u8) SubmitValidationError!void {
+    if (std.mem.indexOfScalar(u8, text, 0) != null) return error.InvalidSubmitNul;
+    const trimmed = std.mem.trim(u8, text, " \t\r\n");
+    if (trimmed.len == 0) return error.EmptySubmit;
+    if (text.len > daemon_hub.max_draft_bytes) return error.SubmitTooLong;
+}
+
 pub fn resolveAssistantDirPath(
     allocator: Allocator,
     io: Io,
@@ -443,8 +456,7 @@ pub const Server = struct {
             return;
         }
         if (std.mem.eql(u8, op, "submit")) {
-            const resp = self.handleSubmit(obj, default_client_id) catch return;
-            self.allocator.free(resp);
+            self.handleSubscriberSubmit(subscriber_id, obj, default_client_id);
             return;
         }
         if (std.mem.eql(u8, op, "cancel_turn")) {
@@ -640,26 +652,120 @@ pub const Server = struct {
         });
     }
 
+    const ParsedSubmit = struct {
+        text: []const u8,
+        client_id: []const u8,
+        submission_id: ?[]const u8,
+    };
+
+    const SubmitParseOutcome = union(enum) {
+        ok: ParsedSubmit,
+        err: struct {
+            submission_id: ?[]const u8,
+            message: []const u8,
+        },
+    };
+
+    fn parseSubmitRequest(obj: std.json.ObjectMap, default_client_id: []const u8) SubmitParseOutcome {
+        const parsed_sid = parseOptionalString(obj, "submission_id") catch {
+            return .{ .err = .{
+                .submission_id = null,
+                .message = "submit 'submission_id' must be a string without NUL bytes.",
+            } };
+        };
+        if (parsed_sid) |sid| {
+            if (sid.len > daemon_hub.max_submission_id_bytes) {
+                return .{ .err = .{
+                    .submission_id = null,
+                    .message = "submit 'submission_id' exceeds maximum length.",
+                } };
+            }
+        }
+        const submission_id: ?[]const u8 = if (parsed_sid) |sid| (if (sid.len > 0) sid else null) else null;
+
+        const text_val = obj.get("text") orelse {
+            return .{ .err = .{
+                .submission_id = submission_id,
+                .message = "submit requires a non-empty string 'text'.",
+            } };
+        };
+        if (text_val != .string) {
+            return .{ .err = .{
+                .submission_id = submission_id,
+                .message = "submit requires a non-empty string 'text'.",
+            } };
+        }
+        validateSubmitText(text_val.string) catch |err| switch (err) {
+            error.EmptySubmit => return .{ .err = .{
+                .submission_id = submission_id,
+                .message = "submit requires a non-empty string 'text'.",
+            } },
+            error.InvalidSubmitNul => return .{ .err = .{
+                .submission_id = submission_id,
+                .message = "submit 'text' must be a string without NUL bytes.",
+            } },
+            error.SubmitTooLong => return .{ .err = .{
+                .submission_id = submission_id,
+                .message = "submit 'text' exceeds maximum allowed length (64 KiB).",
+            } },
+        };
+
+        const parsed_client = parseOptionalString(obj, "client_id") catch {
+            return .{ .err = .{
+                .submission_id = submission_id,
+                .message = "submit 'client_id' must be a string without NUL bytes.",
+            } };
+        };
+        const client_id = parsed_client orelse default_client_id;
+        if (client_id.len > daemon_hub.max_client_id_bytes) {
+            return .{ .err = .{
+                .submission_id = submission_id,
+                .message = "submit 'client_id' exceeds maximum length.",
+            } };
+        }
+
+        return .{ .ok = .{
+            .text = text_val.string,
+            .client_id = client_id,
+            .submission_id = submission_id,
+        } };
+    }
+
+    fn handleSubscriberSubmit(
+        self: *Server,
+        subscriber_id: u64,
+        obj: std.json.ObjectMap,
+        default_client_id: []const u8,
+    ) void {
+        const req = switch (parseSubmitRequest(obj, default_client_id)) {
+            .ok => |parsed| parsed,
+            .err => |failure| {
+                self.hub.sendSubmitNack(subscriber_id, failure.submission_id, "invalid_request", failure.message) catch {};
+                return;
+            },
+        };
+        const submitted = self.hub.submitWithId(req.text, req.client_id, req.submission_id) catch {
+            self.hub.sendSubmitNack(subscriber_id, req.submission_id, "internal_error", "Daemon failed to accept message.") catch {};
+            return;
+        };
+        if (!submitted.accepted) {
+            self.hub.sendSubmitNack(subscriber_id, req.submission_id, "rejected", "Daemon could not accept message.") catch {};
+            return;
+        }
+        self.hub.sendSubmitAck(subscriber_id, req.submission_id, submitted) catch {};
+    }
+
     fn handleSubmit(
         self: *Server,
         obj: std.json.ObjectMap,
         default_client_id: []const u8,
     ) Allocator.Error![]u8 {
-        const text = getRequiredString(obj, "text") orelse {
-            return encodeError(self.allocator, "invalid_request", "submit requires a non-empty string 'text'.");
+        const req = switch (parseSubmitRequest(obj, default_client_id)) {
+            .ok => |parsed| parsed,
+            .err => |failure| return encodeError(self.allocator, "invalid_request", failure.message),
         };
-        if (text.len > daemon_hub.max_draft_bytes) {
-            return encodeError(self.allocator, "invalid_request", "submit 'text' exceeds maximum allowed length.");
-        }
-        const parsed_client = parseOptionalString(obj, "client_id") catch {
-            return encodeError(self.allocator, "invalid_request", "submit 'client_id' must be a string without NUL bytes.");
-        };
-        const client_id = parsed_client orelse default_client_id;
-        if (client_id.len > daemon_hub.max_client_id_bytes) {
-            return encodeError(self.allocator, "invalid_request", "submit 'client_id' exceeds maximum length.");
-        }
 
-        const submitted = try self.hub.submit(text, client_id);
+        const submitted = try self.hub.submitWithId(req.text, req.client_id, req.submission_id);
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "submit",
@@ -667,6 +773,7 @@ pub const Server = struct {
             .seq = submitted.seq,
             .draft_rev = submitted.draft_rev,
             .entry_id = submitted.entry_id,
+            .submission_id = req.submission_id,
         });
     }
 
@@ -1247,10 +1354,26 @@ pub const Server = struct {
 };
 
 pub const Subscription = struct {
+    pub const OutboundKind = enum {
+        ordered,
+        draft_update,
+    };
+
+    const OutboundFrame = struct {
+        bytes: []u8,
+        offset: usize = 0,
+        kind: OutboundKind = .ordered,
+    };
+
+    pub const max_outbound_queue_bytes: usize = 2 * 1024 * 1024;
+
     allocator: Allocator,
     io: Io,
     fd: std.posix.fd_t,
     buf: std.ArrayList(u8) = .empty,
+    outbound: std.ArrayList(OutboundFrame) = .empty,
+    outbound_head: usize = 0,
+    outbound_bytes: usize = 0,
 
     pub fn connect(
         allocator: Allocator,
@@ -1281,6 +1404,169 @@ pub const Subscription = struct {
             .io = io,
             .fd = fd,
         };
+    }
+
+    pub fn connectNonBlocking(
+        allocator: Allocator,
+        io: Io,
+        socket_path: []const u8,
+        client_id: ?[]const u8,
+    ) ClientError!Subscription {
+        const connect_path = try resolveSocketAddrPath(allocator, io, socket_path);
+        defer allocator.free(connect_path);
+        const addr = std.Io.net.UnixAddress.init(connect_path) catch |err| switch (err) {
+            error.NameTooLong => return error.NameTooLong,
+        };
+        const stream = addr.connect(io) catch return error.AssistantUnavailable;
+        const fd = stream.socket.handle;
+        errdefer _ = std.c.close(fd);
+        setNonBlocking(fd);
+        disableSigpipe(fd);
+
+        var sub = Subscription{
+            .allocator = allocator,
+            .io = io,
+            .fd = fd,
+        };
+        errdefer sub.close();
+
+        try sub.enqueueCommandNonBlocking(.{
+            .op = "subscribe",
+            .client_id = client_id,
+        }, .ordered);
+        return sub;
+    }
+
+    pub fn initClosed(allocator: Allocator, io: Io) Subscription {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .fd = -1,
+        };
+    }
+
+    pub fn hasPendingWrite(self: *const Subscription) bool {
+        return self.fd >= 0 and self.outbound_head < self.outbound.items.len;
+    }
+
+    pub fn hasBufferedEvent(self: *const Subscription) bool {
+        return std.mem.indexOfScalar(u8, self.buf.items, '\n') != null;
+    }
+
+    pub fn queuedOutboundCount(self: *const Subscription) usize {
+        return self.outbound.items.len - self.outbound_head;
+    }
+
+    fn compactOutboundIfNeeded(self: *Subscription) void {
+        if (self.outbound_head == 0) return;
+        if (self.outbound_head >= self.outbound.items.len) {
+            self.outbound.clearRetainingCapacity();
+            self.outbound_head = 0;
+            return;
+        }
+        if (self.outbound_head >= 32 and self.outbound_head * 2 >= self.outbound.items.len) {
+            const remaining = self.outbound.items.len - self.outbound_head;
+            std.mem.copyForwards(
+                OutboundFrame,
+                self.outbound.items[0..remaining],
+                self.outbound.items[self.outbound_head..],
+            );
+            self.outbound.items.len = remaining;
+            self.outbound_head = 0;
+        }
+    }
+
+    pub fn enqueueEncodedLineNonBlocking(
+        self: *Subscription,
+        owned_line: []u8,
+        kind: OutboundKind,
+    ) ClientError!void {
+        var line_owned = true;
+        errdefer if (line_owned) self.allocator.free(owned_line);
+
+        if (owned_line.len > max_request_bytes) return error.RequestTooLarge;
+        if (self.fd < 0) return error.ProtocolError;
+
+        if (kind == .draft_update) {
+            var idx = self.outbound.items.len;
+            while (idx > self.outbound_head) {
+                idx -= 1;
+                const existing = self.outbound.items[idx];
+                if (existing.kind == .draft_update and existing.offset == 0) {
+                    const next_bytes = self.outbound_bytes - existing.bytes.len + owned_line.len;
+                    if (next_bytes > max_outbound_queue_bytes) return error.TimedOut;
+                    self.allocator.free(existing.bytes);
+                    self.outbound_bytes = next_bytes;
+                    if (idx + 1 < self.outbound.items.len) {
+                        std.mem.copyForwards(
+                            OutboundFrame,
+                            self.outbound.items[idx .. self.outbound.items.len - 1],
+                            self.outbound.items[idx + 1 ..],
+                        );
+                    }
+                    self.outbound.items[self.outbound.items.len - 1] = .{
+                        .bytes = owned_line,
+                        .offset = 0,
+                        .kind = kind,
+                    };
+                    line_owned = false;
+                    try self.flushNonBlocking();
+                    return;
+                }
+            }
+        }
+
+        if (self.outbound_bytes + owned_line.len > max_outbound_queue_bytes) {
+            try self.flushNonBlocking();
+            if (self.outbound_bytes + owned_line.len > max_outbound_queue_bytes) {
+                return error.TimedOut;
+            }
+        }
+
+        try self.outbound.append(self.allocator, .{
+            .bytes = owned_line,
+            .offset = 0,
+            .kind = kind,
+        });
+        line_owned = false;
+        self.outbound_bytes += owned_line.len;
+        try self.flushNonBlocking();
+    }
+
+    pub fn enqueueCommandNonBlocking(
+        self: *Subscription,
+        payload: anytype,
+        kind: OutboundKind,
+    ) ClientError!void {
+        const line = try stdio_rpc.encodeJsonLine(self.allocator, payload);
+        return self.enqueueEncodedLineNonBlocking(line, kind);
+    }
+
+    pub fn flushNonBlocking(self: *Subscription) ClientError!void {
+        if (self.fd < 0) return error.ProtocolError;
+        while (self.outbound_head < self.outbound.items.len) {
+            const frame = &self.outbound.items[self.outbound_head];
+            const remaining = frame.bytes[frame.offset..];
+            const flags = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
+            const rc = std.c.send(self.fd, remaining.ptr, remaining.len, flags);
+            if (rc > 0) {
+                const written: usize = @intCast(rc);
+                frame.offset += written;
+                self.outbound_bytes -= written;
+                if (frame.offset >= frame.bytes.len) {
+                    self.allocator.free(frame.bytes);
+                    self.outbound_head += 1;
+                    self.compactOutboundIfNeeded();
+                }
+                continue;
+            }
+            if (rc == 0) return error.ProtocolError;
+            switch (std.c.errno(rc)) {
+                .INTR => continue,
+                .AGAIN => return,
+                else => return error.ProtocolError,
+            }
+        }
     }
 
     pub fn nextEvent(self: *Subscription, timeout_ms: i64) ClientError![]u8 {
@@ -1357,7 +1643,15 @@ pub const Subscription = struct {
             _ = std.c.close(self.fd);
             self.fd = -1;
         }
+        for (self.outbound.items[self.outbound_head..]) |frame| {
+            self.allocator.free(frame.bytes);
+        }
+        self.outbound.deinit(self.allocator);
+        self.outbound = .empty;
+        self.outbound_head = 0;
+        self.outbound_bytes = 0;
         self.buf.deinit(self.allocator);
+        self.buf = .empty;
     }
 };
 
@@ -2328,4 +2622,91 @@ test "existing E3 status, trigger, approve, and cancel requests remain backward 
     const cancel_work_ev = try sub.nextEvent(2000);
     defer allocator.free(cancel_work_ev);
     try std.testing.expect(std.mem.indexOf(u8, cancel_work_ev, "\"type\":\"work_update\"") != null);
+}
+
+test "control socket submit rejection reports accepted=false on RPC, sends submit_nack on stream, and preserves second subscriber snapshot" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const RejectingCallbacks = struct {
+        calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return false;
+        }
+    };
+    var spy: RejectingCallbacks = .{};
+
+    var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    runner.setDaemonCallbacks(.{
+        .ctx = &spy,
+        .on_submit = RejectingCallbacks.onSubmit,
+    });
+    const sock_path = runner.controlSocketPath().?;
+
+    var sub_a = try Subscription.connect(allocator, io, sock_path, "pane-a");
+    defer sub_a.close();
+    const snap_a = try sub_a.nextEvent(2000);
+    defer allocator.free(snap_a);
+
+    var sub_b = try Subscription.connect(allocator, io, sock_path, "pane-b");
+    defer sub_b.close();
+    const snap_b = try sub_b.nextEvent(2000);
+    defer allocator.free(snap_b);
+
+    try sub_a.sendCommand(.{
+        .op = "draft_update",
+        .text = "keep recoverable draft",
+        .cursor = @as(usize, 22),
+        .client_id = "pane-a",
+    });
+    const draft_ev_a = try sub_a.nextEvent(2000);
+    defer allocator.free(draft_ev_a);
+    const draft_ev_b = try sub_b.nextEvent(2000);
+    defer allocator.free(draft_ev_b);
+
+    const rpc_resp = try sendRequest(allocator, io, sock_path, .{
+        .op = "submit",
+        .text = "keep recoverable draft",
+        .client_id = "rpc-client",
+        .submission_id = "rpc-sub-1",
+    });
+    defer allocator.free(rpc_resp);
+    const parsed_rpc = try std.json.parseFromSlice(std.json.Value, allocator, rpc_resp, .{});
+    defer parsed_rpc.deinit();
+    try std.testing.expect(parsed_rpc.value.object.get("ok").?.bool);
+    try std.testing.expect(!parsed_rpc.value.object.get("accepted").?.bool);
+    try std.testing.expectEqual(@as(i64, 0), parsed_rpc.value.object.get("entry_id").?.integer);
+
+    try sub_a.sendCommand(.{
+        .op = "submit",
+        .text = "keep recoverable draft",
+        .client_id = "pane-a",
+        .submission_id = "pane-a-sub-1",
+    });
+    const nack_line = try sub_a.nextEvent(2000);
+    defer allocator.free(nack_line);
+    const parsed_nack = try std.json.parseFromSlice(std.json.Value, allocator, nack_line, .{});
+    defer parsed_nack.deinit();
+    try std.testing.expectEqualStrings("submit_nack", parsed_nack.value.object.get("type").?.string);
+    try std.testing.expectEqualStrings("pane-a-sub-1", parsed_nack.value.object.get("submission_id").?.string);
+    try std.testing.expectEqual(@as(usize, 2), spy.calls.load(.acquire));
+
+    io.sleep(.fromMilliseconds(30), .awake) catch {};
+    try std.testing.expect((try sub_b.tryReadEvent()) == null);
+
+    var sub_c = try Subscription.connect(allocator, io, sock_path, "pane-c");
+    defer sub_c.close();
+    const snap_c = try sub_c.nextEvent(2000);
+    defer allocator.free(snap_c);
+    const parsed_snap_c = try std.json.parseFromSlice(std.json.Value, allocator, snap_c, .{});
+    defer parsed_snap_c.deinit();
+    try std.testing.expectEqual(@as(usize, 0), parsed_snap_c.value.object.get("entries").?.array.items.len);
+    try std.testing.expectEqualStrings("keep recoverable draft", parsed_snap_c.value.object.get("draft").?.object.get("text").?.string);
 }

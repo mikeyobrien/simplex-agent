@@ -1027,6 +1027,16 @@ pub const Store = struct {
     allocator: Allocator,
     io: Io,
     replayed_length: u64 = 0,
+    observed_file_size: u64 = 0,
+    observed_inode: File.INode = 0,
+    observed_mtime_ns: i96 = 0,
+    observed_ctime_ns: i96 = 0,
+    tail_anchor: [32]u8 = @splat(0),
+    tail_anchor_len: u8 = 0,
+    incremental_tail_count: u64 = 0,
+    full_rebuild_count: u64 = 0,
+    last_refresh_parsed_bytes: u64 = 0,
+    store_dir: ?Dir = null,
     file: ?File = null,
     lock_file: ?File = null,
     is_scheduler_owner: bool = true,
@@ -1089,6 +1099,9 @@ pub const Store = struct {
             if (!self.is_scheduler_owner and mode == .scheduler_only) return error.SchedulerBusy;
         }
 
+        if (!self.is_scheduler_owner) {
+            self.store_dir = dir.openDir(io, ".", .{}) catch null;
+        }
         const file = try dir.createFile(io, store_file_name, .{
             .read = true,
             .truncate = false,
@@ -1105,10 +1118,66 @@ pub const Store = struct {
 
     pub fn refreshObserver(self: *Store) !bool {
         if (self.is_scheduler_owner) return false;
-        const file = self.file orelse return false;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        if (try file.length(self.io) == self.replayed_length) return false;
+
+        var file = self.file orelse return false;
+        var replaced = false;
+        if (self.store_dir) |dir| {
+            if (dir.statFile(self.io, store_file_name, .{ .follow_symlinks = false })) |disk_stat| {
+                if (disk_stat.inode != self.observed_inode) {
+                    const reopened = try dir.createFile(self.io, store_file_name, .{
+                        .read = true,
+                        .truncate = false,
+                        .permissions = .fromMode(0o600),
+                    });
+                    file.close(self.io);
+                    self.file = reopened;
+                    file = reopened;
+                    replaced = true;
+                }
+            } else |_| {}
+        }
+
+        const stat = try file.stat(self.io);
+        if (!replaced and
+            stat.inode == self.observed_inode and
+            stat.size == self.observed_file_size and
+            stat.mtime.nanoseconds == self.observed_mtime_ns and
+            stat.ctime.nanoseconds == self.observed_ctime_ns)
+        {
+            return false;
+        }
+
+        const can_try_incremental = !replaced and
+            stat.inode == self.observed_inode and
+            stat.size >= self.replayed_length and
+            (stat.size > self.observed_file_size or stat.size > self.replayed_length) and
+            self.verifyTailAnchorLocked(file);
+
+        if (can_try_incremental) {
+            if (self.replayRangeLocked(file, self.replayed_length, stat.size)) |tail_res| {
+                self.observed_file_size = stat.size;
+                self.observed_inode = stat.inode;
+                self.observed_mtime_ns = stat.mtime.nanoseconds;
+                self.observed_ctime_ns = stat.ctime.nanoseconds;
+                self.last_refresh_parsed_bytes = tail_res.parsed_bytes;
+                self.incremental_tail_count += 1;
+                if (tail_res.valid_end > self.replayed_length) {
+                    self.replayed_length = tail_res.valid_end;
+                    if (tail_res.tail_anchor_len > 0) {
+                        self.tail_anchor = tail_res.tail_anchor;
+                        self.tail_anchor_len = tail_res.tail_anchor_len;
+                    }
+                    self.bumpVersion();
+                    return true;
+                }
+                return false;
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => {},
+            }
+        }
 
         var replay = Store.initInMemory(self.allocator, self.io);
         replay.is_scheduler_owner = false;
@@ -1121,7 +1190,16 @@ pub const Store = struct {
         std.mem.swap(std.ArrayList(JobRecord), &self.jobs, &replay.jobs);
         self.next_numeric_id = replay.next_numeric_id;
         self.had_clean_shutdown = replay.had_clean_shutdown;
+        self.settlement_order = replay.settlement_order;
         self.replayed_length = replay.replayed_length;
+        self.observed_file_size = replay.observed_file_size;
+        self.observed_inode = replay.observed_inode;
+        self.observed_mtime_ns = replay.observed_mtime_ns;
+        self.observed_ctime_ns = replay.observed_ctime_ns;
+        self.tail_anchor = replay.tail_anchor;
+        self.tail_anchor_len = replay.tail_anchor_len;
+        self.last_refresh_parsed_bytes = replay.last_refresh_parsed_bytes;
+        self.full_rebuild_count += 1;
         self.bumpVersion();
         return true;
     }
@@ -1147,6 +1225,8 @@ pub const Store = struct {
     pub fn deinit(self: *Store) void {
         if (self.file) |f| f.close(self.io);
         self.file = null;
+        if (self.store_dir) |d| d.close(self.io);
+        self.store_dir = null;
         if (self.lock_file) |lf| {
             if (self.is_scheduler_owner) lf.unlock(self.io);
             lf.close(self.io);
@@ -3884,15 +3964,31 @@ pub const Store = struct {
         });
     }
 
-    fn replayAndTruncatePartialTail(self: *Store) !void {
-        const file = self.file orelse return;
-        const file_len = try file.length(self.io);
-        self.replayed_length = file_len;
-        if (file_len == 0) return;
+    const ReplayRangeResult = struct {
+        valid_end: u64 = 0,
+        parsed_bytes: u64 = 0,
+        tail_anchor: [32]u8 = @splat(0),
+        tail_anchor_len: u8 = 0,
+    };
 
+    fn verifyTailAnchorLocked(self: *const Store, file: File) bool {
+        if (self.replayed_length == 0) return true;
+        if (self.tail_anchor_len == 0 or self.replayed_length < self.tail_anchor_len) return false;
+        var check_buf: [32]u8 = undefined;
+        const anchor_len: usize = self.tail_anchor_len;
+        const read_offset = self.replayed_length - anchor_len;
+        const got = file.readPositionalAll(self.io, check_buf[0..anchor_len], read_offset) catch return false;
+        if (got != anchor_len) return false;
+        return std.mem.eql(u8, check_buf[0..anchor_len], self.tail_anchor[0..anchor_len]);
+    }
+
+    fn replayRangeLocked(self: *Store, file: File, start_offset: u64, file_len: u64) !ReplayRangeResult {
+        if (file_len <= start_offset) return .{ .valid_end = start_offset };
+
+        const span = file_len - start_offset;
         var read_buf: std.ArrayList(u8) = .empty;
         defer read_buf.deinit(self.allocator);
-        try read_buf.ensureTotalCapacityPrecise(self.allocator, @intCast(@min(file_len, record_codec.read_chunk_size)));
+        try read_buf.ensureTotalCapacityPrecise(self.allocator, @intCast(@min(span, record_codec.read_chunk_size)));
 
         var line_arena = std.heap.ArenaAllocator.init(self.allocator);
         defer line_arena.deinit();
@@ -3900,12 +3996,25 @@ pub const Store = struct {
         const ReplayCtx = struct {
             store: *Store,
             line_arena: *std.heap.ArenaAllocator,
-            valid_end: u64 = 0,
+            valid_end: u64,
+            tail_anchor: [32]u8 = @splat(0),
+            tail_anchor_len: u8 = 0,
+
+            fn recordTailAnchor(ctx: *@This(), raw_line: []const u8) void {
+                const max_body: usize = ctx.tail_anchor.len - 1;
+                const copy_len: usize = @min(raw_line.len, max_body);
+                if (copy_len > 0) {
+                    @memcpy(ctx.tail_anchor[0..copy_len], raw_line[raw_line.len - copy_len ..]);
+                }
+                ctx.tail_anchor[copy_len] = '\n';
+                ctx.tail_anchor_len = @intCast(copy_len + 1);
+            }
 
             fn onLine(ctx: *@This(), offset: u64, raw_line: []const u8) anyerror!void {
                 const line_end = offset + raw_line.len + 1;
                 if (raw_line.len == 0) {
                     ctx.valid_end = line_end;
+                    ctx.recordTailAnchor(raw_line);
                     return;
                 }
                 defer _ = ctx.line_arena.reset(.retain_capacity);
@@ -3917,17 +4026,53 @@ pub const Store = struct {
                 if (parsed != .object) return error.CorruptDelegationStore;
                 try ctx.store.applyPersistedRecord(parsed.object, offset);
                 ctx.valid_end = line_end;
+                ctx.recordTailAnchor(raw_line);
             }
         };
-        var ctx = ReplayCtx{ .store = self, .line_arena = &line_arena };
-        record_codec.scanFileLines(self.allocator, self.io, file, file_len, &read_buf, &ctx, ReplayCtx.onLine) catch |err| switch (err) {
+        var ctx = ReplayCtx{
+            .store = self,
+            .line_arena = &line_arena,
+            .valid_end = start_offset,
+        };
+        record_codec.scanFileLinesFrom(self.allocator, self.io, file, start_offset, file_len, &read_buf, &ctx, ReplayCtx.onLine) catch |err| switch (err) {
             error.CorruptLog => return error.CorruptDelegationStore,
             else => return err,
         };
-        if (ctx.valid_end < file_len and self.is_scheduler_owner) {
-            try file.setLength(self.io, ctx.valid_end);
+        return .{
+            .valid_end = ctx.valid_end,
+            .parsed_bytes = ctx.valid_end - start_offset,
+            .tail_anchor = ctx.tail_anchor,
+            .tail_anchor_len = ctx.tail_anchor_len,
+        };
+    }
+
+    fn replayAndTruncatePartialTail(self: *Store) !void {
+        const file = self.file orelse return;
+        var stat = try file.stat(self.io);
+        const file_len = stat.size;
+        self.replayed_length = 0;
+        self.tail_anchor_len = 0;
+        self.observed_file_size = file_len;
+        self.observed_inode = stat.inode;
+        self.observed_mtime_ns = stat.mtime.nanoseconds;
+        self.observed_ctime_ns = stat.ctime.nanoseconds;
+        self.last_refresh_parsed_bytes = 0;
+        if (file_len == 0) return;
+
+        const res = try self.replayRangeLocked(file, 0, file_len);
+        self.replayed_length = res.valid_end;
+        self.tail_anchor = res.tail_anchor;
+        self.tail_anchor_len = res.tail_anchor_len;
+        self.last_refresh_parsed_bytes = res.parsed_bytes;
+
+        if (res.valid_end < file_len and self.is_scheduler_owner) {
+            try file.setLength(self.io, res.valid_end);
             try file.sync(self.io);
-            self.replayed_length = ctx.valid_end;
+            stat = try file.stat(self.io);
+            self.observed_file_size = stat.size;
+            self.observed_inode = stat.inode;
+            self.observed_mtime_ns = stat.mtime.nanoseconds;
+            self.observed_ctime_ns = stat.ctime.nanoseconds;
         }
     }
 
@@ -5633,4 +5778,100 @@ test "question_with_choices persists and replays across journal reload, rejects 
         try std.testing.expectEqual(JobState.queued, tr2.state);
         try std.testing.expectEqual(@as(usize, 0), tr2.question_choices.len);
     }
+}
+
+test "observer refresh incrementally tails appended bytes and falls back cleanly on truncation or replacement" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try Store.open(allocator, io, tmp.dir);
+    defer writer.deinit();
+
+    const job1 = try writer.createJob(.{
+        .title = "Initial job",
+        .goal = "Verify incremental observer tailing",
+    });
+    defer job1.deinit(allocator);
+
+    const len_after_job1 = (try tmp.dir.statFile(io, store_file_name, .{})).size;
+    try std.testing.expect(len_after_job1 > 0);
+
+    var observer = try Store.openObserver(allocator, io, tmp.dir);
+    defer observer.deinit();
+    try std.testing.expectEqual(@as(u64, 0), observer.incremental_tail_count);
+    try std.testing.expectEqual(@as(u64, 0), observer.full_rebuild_count);
+
+    try std.testing.expect(!(try observer.refreshObserver()));
+    try std.testing.expectEqual(@as(u64, 0), observer.incremental_tail_count);
+    try std.testing.expectEqual(@as(u64, 0), observer.full_rebuild_count);
+
+    const job2 = try writer.createJob(.{
+        .title = "Appended job",
+        .goal = "Parsed incrementally",
+    });
+    defer job2.deinit(allocator);
+    const claimed = (try writer.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    try std.testing.expectEqual(StepApplyResult.applied, try writer.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = "Done incrementally." }));
+
+    const len_after_append = (try tmp.dir.statFile(io, store_file_name, .{})).size;
+    const expected_new_bytes = len_after_append - len_after_job1;
+    try std.testing.expect(expected_new_bytes > 0);
+
+    try std.testing.expect(try observer.refreshObserver());
+    try std.testing.expectEqual(@as(u64, 1), observer.incremental_tail_count);
+    try std.testing.expectEqual(@as(u64, 0), observer.full_rebuild_count);
+    try std.testing.expectEqual(expected_new_bytes, observer.last_refresh_parsed_bytes);
+    try std.testing.expect(observer.last_refresh_parsed_bytes < observer.observed_file_size);
+
+    const snap1 = (try observer.snapshotTranscript(job1.id)).?;
+    defer snap1.deinit(allocator);
+    try std.testing.expectEqual(JobState.ready, snap1.state);
+    const snap2 = (try observer.snapshotTranscript(job2.id)).?;
+    defer snap2.deinit(allocator);
+    try std.testing.expectEqualStrings("Appended job", snap2.title);
+
+    {
+        const f = try tmp.dir.openFile(io, store_file_name, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, "{\"type\":\"partial", len_after_append);
+    }
+    try std.testing.expect(!(try observer.refreshObserver()));
+    try std.testing.expectEqual(@as(u64, 0), observer.full_rebuild_count);
+
+    {
+        const f = try tmp.dir.openFile(io, store_file_name, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setLength(io, len_after_job1);
+        try f.sync(io);
+    }
+    try std.testing.expect(try observer.refreshObserver());
+    try std.testing.expectEqual(@as(u64, 1), observer.full_rebuild_count);
+    try std.testing.expect((try observer.snapshotTranscript(job2.id)) == null);
+    const after_trunc = (try observer.snapshotTranscript(job1.id)).?;
+    defer after_trunc.deinit(allocator);
+    try std.testing.expectEqual(JobState.queued, after_trunc.state);
+
+    var replacement_tmp = std.testing.tmpDir(.{});
+    defer replacement_tmp.cleanup();
+    var replacement_store = try Store.open(allocator, io, replacement_tmp.dir);
+    defer replacement_store.deinit();
+    const replaced_job = try replacement_store.createJob(.{
+        .title = "Replaced inode job",
+        .goal = "Survive atomic rename",
+    });
+    defer replaced_job.deinit(allocator);
+    const replacement_bytes = try replacement_tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(1024 * 1024));
+    defer allocator.free(replacement_bytes);
+    try tmp.dir.writeFile(io, .{ .sub_path = "delegations.jsonl.tmp", .data = replacement_bytes });
+    try std.Io.Dir.rename(tmp.dir, "delegations.jsonl.tmp", tmp.dir, store_file_name, io);
+
+    try std.testing.expect(try observer.refreshObserver());
+    try std.testing.expectEqual(@as(u64, 2), observer.full_rebuild_count);
+    const replaced_snap = (try observer.snapshotTranscript(replaced_job.id)).?;
+    defer replaced_snap.deinit(allocator);
+    try std.testing.expectEqualStrings("Replaced inode job", replaced_snap.title);
 }
