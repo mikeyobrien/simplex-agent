@@ -232,6 +232,7 @@ const DeepenRun = struct {
             error.MissingMarkedPrompt => "Deepen failed: model reply did not include an <improved-prompt> block.",
             error.WorkerCapabilityUnavailable => "Prompt deepening in ACP mode requires the simplex-agent worker bridge; switch to a native provider or run from an installed simplex-agent binary.",
             error.Timeout => "Deepen timed out waiting for the model provider.",
+            error.ConcurrencyUnavailable => "Deepen failed: bounded background execution is unavailable.",
             error.InvalidModel => "Deepen failed: ACP worker could not select the active model.",
             error.InvalidEffort => "Deepen failed: ACP worker could not select the active reasoning effort.",
             error.SpawnFailed => "Deepen failed: could not start the ACP worker process.",
@@ -402,12 +403,10 @@ const DeepenRun = struct {
     fn completeProviderBounded(
         self: *DeepenRun,
         request: provider_mod.ChatRequest,
-    ) (provider_mod.ChatProvider.Error || error{Timeout})!provider_mod.ChatResponse {
+    ) (provider_mod.ChatProvider.Error || error{ Timeout, ConcurrencyUnavailable })!provider_mod.ChatResponse {
         const deadline_ms = std.Io.Clock.awake.now(self.io).toMilliseconds() + @max(self.provider_timeout_ms, 50);
         var done: std.Io.Event = .unset;
-        var future = self.io.concurrent(completeProviderTask, .{ self, request, &done }) catch |err| switch (err) {
-            error.ConcurrencyUnavailable => return self.provider.complete(self.allocator, self.io, request),
-        };
+        var future = try self.io.concurrent(completeProviderTask, .{ self, request, &done });
         var joined = false;
         defer if (!joined) {
             if (future.cancel(self.io)) |resp| resp.deinit(self.allocator) else |_| {}
@@ -1087,4 +1086,56 @@ test "ACP deepen succeeds via worker bridge, preserves capability and timeout er
         try std.testing.expect(std.mem.indexOf(u8, out.failed.message, "timed out") != null);
         try std.testing.expectEqualStrings("keep native draft", out.failed.original_draft);
     }
+}
+
+test "native deepen fails cleanly without bypassing timeout on ConcurrencyUnavailable" {
+    const allocator = std.testing.allocator;
+    var single_threaded = std.Io.Threaded.init(allocator, .{ .concurrent_limit = .nothing });
+    defer single_threaded.deinit();
+    const no_concurrency_io = single_threaded.io();
+
+    const CountingProvider = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn complete(
+            ptr: *anyopaque,
+            _: std.mem.Allocator,
+            test_io: std.Io,
+            _: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            test_io.sleep(.fromMilliseconds(5_000), .awake) catch return error.Cancelled;
+            return error.Unavailable;
+        }
+
+        fn provider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+        }
+    };
+
+    var counting: CountingProvider = .{};
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    var wake = WakePipe.init();
+    defer wake.deinit();
+    var worker: DeepenWorker = .{ .provider_timeout_ms = 150 };
+    defer worker.deinit(allocator);
+
+    try std.testing.expect(try worker.start(
+        allocator,
+        no_concurrency_io,
+        &session,
+        counting.provider(),
+        "keep draft when concurrency unavailable",
+        wake.write_fd,
+    ));
+    const out = try runDeepenToOutcome(allocator, &worker, &wake, 2_000);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(out == .failed);
+    try std.testing.expectEqual(@as(usize, 0), counting.calls.load(.acquire));
+    try std.testing.expect(std.mem.indexOf(u8, out.failed.message, "unavailable") != null);
+    try std.testing.expectEqualStrings("keep draft when concurrency unavailable", out.failed.original_draft);
 }

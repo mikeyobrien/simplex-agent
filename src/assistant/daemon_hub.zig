@@ -1707,6 +1707,46 @@ pub const SurfaceHub = struct {
         return result;
     }
 
+    pub fn sendDeepenRejection(
+        self: *SurfaceHub,
+        subscriber_id: u64,
+        message: ?[]const u8,
+    ) Allocator.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        var sent = false;
+        {
+            defer self.mutex.unlock(self.io);
+            const sub = self.findSubscriberLocked(subscriber_id) orelse return;
+            if (sub.evicted) return;
+
+            const state_line = try self.encodeDeepenStateLocked(self.seq);
+            defer self.allocator.free(state_line);
+            const notice_line: ?[]u8 = if (message) |msg|
+                try stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .type = "notice",
+                    .seq = self.seq,
+                    .text = msg,
+                })
+            else
+                null;
+            defer if (notice_line) |line| self.allocator.free(line);
+
+            if (sub.hasPendingWrite()) sub.flushNonBlocking(self.allocator);
+            if (!sub.evicted and sub.enqueue(self.allocator, state_line)) {
+                sent = true;
+            }
+            if (notice_line) |line| {
+                if (!sub.evicted and sub.enqueue(self.allocator, line)) {
+                    sent = true;
+                }
+            }
+            if (!sub.evicted and sub.hasPendingWrite()) {
+                sub.flushNonBlocking(self.allocator);
+            }
+        }
+        if (sent) self.wake.notify();
+    }
+
     fn hasDeepenUndoLocked(self: *const SurfaceHub) bool {
         const undo = self.deepen_undo orelse return false;
         return !self.deepen_running and undo.expected_rev == self.draft.rev;

@@ -3,6 +3,7 @@ const app_mod = @import("../tui/app.zig");
 const chat_mod = @import("../agent/chat.zig");
 const control_socket_mod = @import("control_socket.zig");
 const daemon_engine_mod = @import("daemon_engine.zig");
+const daemon_hub_mod = @import("daemon_hub.zig");
 const provider_mod = @import("../providers/provider.zig");
 const runner_mod = @import("runner.zig");
 const store_mod = @import("store.zig");
@@ -244,6 +245,7 @@ pub const AttachClient = struct {
 
     pub fn sendDeepenStart(self: *AttachClient, app: *App, draft: []const u8) !void {
         if (!self.connected) return error.AssistantUnavailable;
+        if (draft.len > daemon_hub_mod.max_draft_bytes) return error.DraftTooLong;
         if (!std.mem.eql(u8, app.composer.text(), draft)) {
             app.setComposerDraftAndCursor(draft, draft.len);
         }
@@ -602,6 +604,18 @@ pub const AttachClient = struct {
         }
 
         const clamped_cursor = @min(cursor, text.len);
+        const has_unsent_local = !is_snapshot and (self.draft_dirty or app.composer.revision != self.last_synced_composer_rev);
+        if (has_unsent_local) {
+            if (!self.draft_dirty and !app.composer.paste_active) {
+                self.draft_dirty = true;
+                self.draft_dirty_since_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+            }
+            self.last_sent_text.clearRetainingCapacity();
+            try self.last_sent_text.appendSlice(self.allocator, text);
+            self.last_sent_cursor = clamped_cursor;
+            return false;
+        }
+
         const already_same = clamped_cursor == app.composer.cursor and std.mem.eql(u8, text, app.composer.text());
         if (!already_same) {
             app.setComposerDraftAndCursor(text, clamped_cursor);
@@ -630,7 +644,7 @@ pub const AttachClient = struct {
 
         self.deepen_origin_is_self = running and origin.len > 0 and std.mem.eql(u8, origin, self.client_id);
         const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        try app.applyRemoteDeepenState(available, running, activity, tool_count, can_undo, now_ms);
+        try app.applyRemoteDeepenState(available, running, activity, tool_count, can_undo and !self.draft_dirty, now_ms);
     }
 
     fn resetStreamingState(self: *AttachClient) void {
@@ -1078,8 +1092,6 @@ test "two attached TUI surfaces mirror live draft, single foreground streaming t
     const poll_after = try client_b.pollEvents(&app_b);
     try std.testing.expect(poll_after.disconnected or !client_b.connected);
 }
-
-const daemon_hub_mod = @import("daemon_hub.zig");
 
 test "attached surface routes work rail approve, steer, done, and cancel RPCs over control.sock" {
     const allocator = std.testing.allocator;

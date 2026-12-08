@@ -453,8 +453,7 @@ pub const Server = struct {
             return;
         }
         if (std.mem.eql(u8, op, "deepen_start")) {
-            const resp = self.handleDeepenStart(obj, default_client_id) catch return;
-            self.allocator.free(resp);
+            self.handleSubscriberDeepenStart(subscriber_id, obj, default_client_id);
             return;
         }
         if (std.mem.eql(u8, op, "deepen_cancel")) {
@@ -694,35 +693,87 @@ pub const Server = struct {
         });
     }
 
-    fn handleDeepenStart(
-        self: *Server,
+    const DeepenStartArgs = struct {
+        text: []const u8,
+        base_rev: ?u64,
+        client_id: []const u8,
+    };
+
+    const ParsedDeepenStart = union(enum) {
+        ok: DeepenStartArgs,
+        err: []const u8,
+    };
+
+    fn parseDeepenStartArgs(
         obj: std.json.ObjectMap,
         default_client_id: []const u8,
-    ) Allocator.Error![]u8 {
+    ) ParsedDeepenStart {
         const text = getRequiredString(obj, "text") orelse {
-            return encodeError(self.allocator, "invalid_request", "deepen_start requires a non-empty string 'text'.");
+            return .{ .err = "deepen_start requires a non-empty string 'text'." };
         };
         if (text.len > daemon_hub.max_draft_bytes) {
-            return encodeError(self.allocator, "invalid_request", "deepen_start 'text' exceeds maximum allowed length.");
+            return .{ .err = "deepen_start 'text' exceeds maximum allowed length." };
         }
         var base_rev: ?u64 = null;
         if (obj.get("base_rev")) |rv| {
             if (rv != .null) {
                 if (rv != .integer or rv.integer < 0) {
-                    return encodeError(self.allocator, "invalid_request", "deepen_start 'base_rev' must be a non-negative integer.");
+                    return .{ .err = "deepen_start 'base_rev' must be a non-negative integer." };
                 }
                 base_rev = @intCast(rv.integer);
             }
         }
         const parsed_client = parseOptionalString(obj, "client_id") catch {
-            return encodeError(self.allocator, "invalid_request", "deepen_start 'client_id' must be a string without NUL bytes.");
+            return .{ .err = "deepen_start 'client_id' must be a string without NUL bytes." };
         };
         const client_id = parsed_client orelse default_client_id;
         if (client_id.len > daemon_hub.max_client_id_bytes) {
-            return encodeError(self.allocator, "invalid_request", "deepen_start 'client_id' exceeds maximum length.");
+            return .{ .err = "deepen_start 'client_id' exceeds maximum length." };
         }
+        return .{ .ok = .{
+            .text = text,
+            .base_rev = base_rev,
+            .client_id = client_id,
+        } };
+    }
 
-        const started = try self.hub.startDeepen(text, base_rev, client_id);
+    fn handleSubscriberDeepenStart(
+        self: *Server,
+        subscriber_id: u64,
+        obj: std.json.ObjectMap,
+        default_client_id: []const u8,
+    ) void {
+        const args = switch (parseDeepenStartArgs(obj, default_client_id)) {
+            .ok => |ok| ok,
+            .err => |msg| {
+                self.hub.sendDeepenRejection(subscriber_id, msg) catch {};
+                return;
+            },
+        };
+        const started = self.hub.startDeepen(args.text, args.base_rev, args.client_id) catch {
+            self.hub.sendDeepenRejection(subscriber_id, "Deepen failed to start.") catch {};
+            return;
+        };
+        if (!started.accepted) {
+            if (started.reason) |reason| {
+                if (std.mem.eql(u8, reason, "already_deepening")) {
+                    self.hub.sendDeepenRejection(subscriber_id, null) catch {};
+                }
+            }
+        }
+    }
+
+    fn handleDeepenStart(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        default_client_id: []const u8,
+    ) Allocator.Error![]u8 {
+        const args = switch (parseDeepenStartArgs(obj, default_client_id)) {
+            .ok => |ok| ok,
+            .err => |msg| return encodeError(self.allocator, "invalid_request", msg),
+        };
+
+        const started = try self.hub.startDeepen(args.text, args.base_rev, args.client_id);
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "deepen_start",

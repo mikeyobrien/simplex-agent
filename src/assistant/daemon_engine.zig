@@ -379,6 +379,7 @@ pub const DaemonEngine = struct {
     }
 
     pub fn deinit(self: *DaemonEngine) void {
+        self.runner.setDaemonCallbacks(.{});
         self.deepen.deinit(self.allocator);
         self.cmd_mutex.lockUncancelable(self.io);
         for (self.pending_cmds.items) |cmd| cmd.deinit(self.allocator);

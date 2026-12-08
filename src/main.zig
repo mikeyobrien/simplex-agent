@@ -43,6 +43,7 @@ const attach_client_mod = @import("assistant/attach_client.zig");
 const assistant_control_socket_mod = @import("assistant/control_socket.zig");
 const assistant_runner_mod = @import("assistant/runner.zig");
 const daemon_engine_mod = @import("assistant/daemon_engine.zig");
+const daemon_hub_mod = @import("assistant/daemon_hub.zig");
 const assistant_store_mod = @import("assistant/store.zig");
 const places_mod = @import("assistant/places.zig");
 const provider_mod = @import("providers/provider.zig");
@@ -2927,7 +2928,12 @@ const AttachedRuntime = struct {
             outcome.dirty = true;
             return;
         }
-        self.client.sendDeepenStart(self.app, draft) catch {
+        self.client.sendDeepenStart(self.app, draft) catch |err| {
+            if (err == error.DraftTooLong) {
+                try self.app.appendNotice("Deepen failed: draft exceeds maximum allowed length (64 KiB).");
+                outcome.dirty = true;
+                return;
+            }
             self.disconnected = true;
             try self.app.appendNotice("Assistant daemon disconnected.");
             outcome.dirty = true;
@@ -7837,4 +7843,437 @@ test "Runtime runs safe slash commands mid-turn while blocking idle-only command
     try std.testing.expect(!worker.isBusy());
     try std.testing.expectEqual(@as(usize, 2), session.history.items.len);
     try std.testing.expectEqualStrings("Foreground reply.", app.copyLatest().?);
+}
+
+test "two-pane deepen preserves Pane 2 unflushed debounced edit when late rewrite arrives" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path_len = try tmp.dir.realPath(io, &path_buf);
+    const tmp_path = path_buf[0..tmp_path_len];
+
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+
+    const GatedProvider = struct {
+        release_gate: std.atomic.Value(bool) = .init(false),
+        entered_gate: std.atomic.Value(bool) = .init(false),
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            test_io: std.Io,
+            _: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered_gate.store(true, .release);
+            while (!self.release_gate.load(.acquire)) {
+                test_io.sleep(.fromMilliseconds(5), .awake) catch return error.Cancelled;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "scripted"),
+                .text = try alloc.dupe(
+                    u8,
+                    "<improved-prompt>\nLate deepen rewrite that must not clobber local edit.\n</improved-prompt>",
+                ),
+            };
+        }
+
+        fn provider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+        }
+    };
+
+    const Helpers = struct {
+        fn drainWake(rt: *AttachedRuntime) !void {
+            const fd = rt.client.wakeFd() orelse return;
+            var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            while ((std.posix.poll(&pfd, 0) catch 0) > 0) {
+                _ = try rt.handleEvent(.wake);
+            }
+        }
+
+        fn waitUntil(
+            test_io: std.Io,
+            timeout_ms: usize,
+            rt_a: *AttachedRuntime,
+            rt_b: *AttachedRuntime,
+            tick_b: bool,
+            ctx: anytype,
+            pred: anytype,
+        ) !void {
+            var waited: usize = 0;
+            while (waited < timeout_ms) : (waited += 5) {
+                try drainWake(rt_a);
+                try drainWake(rt_b);
+                if (tick_b) _ = try rt_b.handleEvent(.tick);
+                if (pred(ctx)) return;
+                test_io.sleep(.fromMilliseconds(5), .awake) catch {};
+            }
+            return error.TimedOut;
+        }
+    };
+
+    var fake: GatedProvider = .{};
+
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    var daemon_app = App.init(allocator);
+    defer daemon_app.deinit();
+    daemon_app.setAssistantMode(true);
+    try daemon_app.setModelLabel("scripted");
+    daemon_app.setEffortLabel("high");
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.model_name = "scripted";
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &daemon_app,
+        .provider = fake.provider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const sock_path = runner.controlSocketPath().?;
+    const daemon_thread = try std.Thread.spawn(.{}, struct {
+        fn run(eng: *daemon_engine_mod.DaemonEngine) void {
+            eng.run() catch {};
+        }
+    }.run, .{&engine});
+    defer {
+        engine.requestStop();
+        daemon_thread.join();
+    }
+
+    var obs_a = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer obs_a.deinit();
+    var obs_b = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer obs_b.deinit();
+
+    var app_a = App.init(allocator);
+    defer app_a.deinit();
+    app_a.setColor(false);
+    app_a.setAssistantMode(true);
+    app_a.setAttachedDaemonMode(true);
+
+    var app_b = App.init(allocator);
+    defer app_b.deinit();
+    app_b.setColor(false);
+    app_b.setAssistantMode(true);
+    app_b.setAttachedDaemonMode(true);
+
+    var client_a = try attach_client_mod.AttachClient.connectAndApply(allocator, io, sock_path, "pane-a", &app_a, &obs_a);
+    defer client_a.deinit();
+    client_a.draft_debounce_ms = 0;
+
+    var client_b = try attach_client_mod.AttachClient.connectAndApply(allocator, io, sock_path, "pane-b", &app_b, &obs_b);
+    defer client_b.deinit();
+    client_b.draft_debounce_ms = 250;
+
+    var screen_a = Screen.init(allocator);
+    defer screen_a.deinit();
+    var screen_b = Screen.init(allocator);
+    defer screen_b.deinit();
+    const window: app_mod.Window = .{ .rows = 24, .cols = 90 };
+
+    var runtime_a = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .app = &app_a,
+        .screen = &screen_a,
+        .window = window,
+        .client = &client_a,
+        .observer_store = &obs_a,
+        .assistant_dir_path = tmp_path,
+        .launch_cwd = tmp_path,
+    };
+    var runtime_b = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .app = &app_b,
+        .screen = &screen_b,
+        .window = window,
+        .client = &client_b,
+        .observer_store = &obs_b,
+        .assistant_dir_path = tmp_path,
+        .launch_cwd = tmp_path,
+    };
+
+    const Both = struct { a: *App, b: *App };
+    const both = Both{ .a = &app_a, .b = &app_b };
+
+    for ("check slow query") |b| _ = try runtime_a.handleEvent(.{ .char = b });
+    try Helpers.waitUntil(io, 3_000, &runtime_a, &runtime_b, false, &app_b, struct {
+        fn mirrored(b_app: *App) bool {
+            return std.mem.eql(u8, b_app.pendingText(), "check slow query");
+        }
+    }.mirrored);
+
+    _ = try runtime_a.handleEvent(.deepen_prompt);
+    try Helpers.waitUntil(io, 3_000, &runtime_a, &runtime_b, false, .{ &fake, &app_b }, struct {
+        fn ready(ctx: anytype) bool {
+            return ctx[0].entered_gate.load(.acquire) and ctx[1].isDeepening();
+        }
+    }.ready);
+
+    for (" + unsent edit") |b| _ = try runtime_b.handleEvent(.{ .char = b });
+    try std.testing.expect(client_b.draft_dirty);
+    try std.testing.expectEqualStrings("check slow query", app_a.pendingText());
+    try std.testing.expectEqualStrings("check slow query + unsent edit", app_b.pendingText());
+
+    fake.release_gate.store(true, .release);
+
+    try Helpers.waitUntil(io, 3_000, &runtime_a, &runtime_b, false, both, struct {
+        fn finished(ctx: Both) bool {
+            return !ctx.a.isDeepening() and !ctx.b.isDeepening();
+        }
+    }.finished);
+
+    try std.testing.expectEqualStrings("check slow query + unsent edit", app_b.pendingText());
+    try std.testing.expect(client_b.draft_dirty);
+    try std.testing.expect(!app_b.hasDeepenUndo());
+
+    try Helpers.waitUntil(io, 3_000, &runtime_a, &runtime_b, true, both, struct {
+        fn converged(ctx: Both) bool {
+            return std.mem.eql(u8, ctx.a.pendingText(), "check slow query + unsent edit") and
+                std.mem.eql(u8, ctx.b.pendingText(), "check slow query + unsent edit") and
+                !ctx.a.hasDeepenUndo() and !ctx.b.hasDeepenUndo();
+        }
+    }.converged);
+
+    try std.testing.expect(!client_b.draft_dirty);
+
+    fake.release_gate.store(false, .release);
+    fake.entered_gate.store(false, .release);
+    _ = try runtime_a.handleEvent(.deepen_prompt);
+    try Helpers.waitUntil(io, 3_000, &runtime_a, &runtime_b, false, .{ &fake, &app_b }, struct {
+        fn ready(ctx: anytype) bool {
+            return ctx[0].entered_gate.load(.acquire) and ctx[1].isDeepening();
+        }
+    }.ready);
+
+    _ = try runtime_b.handleEvent(.{ .char = 'x' });
+    _ = try runtime_b.handleEvent(.backspace);
+    try std.testing.expect(client_b.draft_dirty);
+    try std.testing.expectEqualStrings("check slow query + unsent edit", app_b.pendingText());
+
+    fake.release_gate.store(true, .release);
+    try Helpers.waitUntil(io, 3_000, &runtime_a, &runtime_b, false, both, struct {
+        fn finished(ctx: Both) bool {
+            return !ctx.a.isDeepening() and !ctx.b.isDeepening();
+        }
+    }.finished);
+
+    try std.testing.expectEqualStrings("check slow query + unsent edit", app_b.pendingText());
+    try std.testing.expect(client_b.draft_dirty);
+
+    try Helpers.waitUntil(io, 3_000, &runtime_a, &runtime_b, true, both, struct {
+        fn converged(ctx: Both) bool {
+            return std.mem.eql(u8, ctx.a.pendingText(), "check slow query + unsent edit") and
+                std.mem.eql(u8, ctx.b.pendingText(), "check slow query + unsent edit") and
+                !ctx.a.hasDeepenUndo() and !ctx.b.hasDeepenUndo();
+        }
+    }.converged);
+}
+
+test "attached deepen rejects oversized draft cleanly on client and subscribed control socket without locking composer" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path_len = try tmp.dir.realPath(io, &path_buf);
+    const tmp_path = path_buf[0..tmp_path_len];
+
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+
+    const CountingProvider = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            _: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return .{
+                .model = try alloc.dupe(u8, "scripted"),
+                .text = try alloc.dupe(u8, "<improved-prompt>\nShort deepened prompt.\n</improved-prompt>"),
+            };
+        }
+
+        fn provider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+        }
+    };
+
+    const Helpers = struct {
+        fn hasNoticeContaining(a: *const App, needle: []const u8) bool {
+            for (a.entries.items) |entry| {
+                if (entry.kind == .literal and std.mem.indexOf(u8, entry.text, needle) != null) return true;
+            }
+            return false;
+        }
+
+        fn drainWake(rt: *AttachedRuntime) !void {
+            const fd = rt.client.wakeFd() orelse return;
+            var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            while ((std.posix.poll(&pfd, 0) catch 0) > 0) {
+                _ = try rt.handleEvent(.wake);
+            }
+        }
+    };
+
+    var fake: CountingProvider = .{};
+
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    var daemon_app = App.init(allocator);
+    defer daemon_app.deinit();
+    daemon_app.setAssistantMode(true);
+    try daemon_app.setModelLabel("scripted");
+    daemon_app.setEffortLabel("high");
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.model_name = "scripted";
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &daemon_app,
+        .provider = fake.provider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const sock_path = runner.controlSocketPath().?;
+    const daemon_thread = try std.Thread.spawn(.{}, struct {
+        fn run(eng: *daemon_engine_mod.DaemonEngine) void {
+            eng.run() catch {};
+        }
+    }.run, .{&engine});
+    defer {
+        engine.requestStop();
+        daemon_thread.join();
+    }
+
+    var obs = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer obs.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.setAttachedDaemonMode(true);
+
+    var client = try attach_client_mod.AttachClient.connectAndApply(allocator, io, sock_path, "pane-oversized", &app, &obs);
+    defer client.deinit();
+    client.draft_debounce_ms = 0;
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .app = &app,
+        .screen = &screen,
+        .window = .{ .rows = 24, .cols = 90 },
+        .client = &client,
+        .observer_store = &obs,
+        .assistant_dir_path = tmp_path,
+        .launch_cwd = tmp_path,
+    };
+
+    const oversized = try allocator.alloc(u8, daemon_hub_mod.max_draft_bytes + 1);
+    defer allocator.free(oversized);
+    @memset(oversized, 'a');
+    oversized[100] = '\n';
+
+    try std.testing.expect(try app.composer.addPastedText(allocator, oversized));
+    const out = try runtime.handleEvent(.deepen_prompt);
+    try std.testing.expect(out.dirty);
+    try std.testing.expect(!out.quit);
+    try std.testing.expect(!runtime.disconnected);
+    try std.testing.expect(!app.isDeepening());
+    try std.testing.expect(!client.isLocalDeepenOrigin());
+    const expanded_after_client = try app.expandPendingText(allocator);
+    defer allocator.free(expanded_after_client);
+    try std.testing.expectEqualStrings(oversized, expanded_after_client);
+    try std.testing.expect(Helpers.hasNoticeContaining(&app, "maximum allowed length"));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.acquire));
+
+    app.clearTranscript();
+    client.deepen_origin_is_self = true;
+    app.beginDeepen(std.Io.Clock.awake.now(io).toMilliseconds());
+    try std.testing.expect(app.isDeepening());
+    try std.testing.expect(client.isLocalDeepenOrigin());
+
+    try client.sub.sendCommand(.{
+        .op = "deepen_start",
+        .text = oversized,
+        .base_rev = client.draft_rev,
+        .client_id = client.client_id,
+    });
+
+    var waited: usize = 0;
+    while (waited < 3_000) : (waited += 5) {
+        try Helpers.drainWake(&runtime);
+        if (!app.isDeepening() and Helpers.hasNoticeContaining(&app, "exceeds maximum allowed length")) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+
+    try std.testing.expect(!app.isDeepening());
+    try std.testing.expect(!client.isLocalDeepenOrigin());
+    try std.testing.expect(!runtime.disconnected);
+    const expanded_after_server = try app.expandPendingText(allocator);
+    defer allocator.free(expanded_after_server);
+    try std.testing.expectEqualStrings(oversized, expanded_after_server);
+    try std.testing.expect(Helpers.hasNoticeContaining(&app, "exceeds maximum allowed length"));
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.acquire));
+
+    app.clearPending();
+    for ("fix retry backoff") |b| _ = try runtime.handleEvent(.{ .char = b });
+    try std.testing.expectEqualStrings("fix retry backoff", app.pendingText());
+    _ = try runtime.handleEvent(.deepen_prompt);
+
+    waited = 0;
+    while (waited < 3_000) : (waited += 5) {
+        try Helpers.drainWake(&runtime);
+        if (!app.isDeepening() and std.mem.eql(u8, app.pendingText(), "Short deepened prompt.")) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expectEqualStrings("Short deepened prompt.", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
 }
