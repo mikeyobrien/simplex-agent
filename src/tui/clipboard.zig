@@ -96,6 +96,12 @@ fn command(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, l
     return null;
 }
 
+pub const Delivery = enum {
+    copied_native,
+    sent_osc52,
+    failed,
+};
+
 pub const Writer = struct {
     context: ?*anyopaque = null,
     write: *const fn (?*anyopaque, std.mem.Allocator, std.Io, []const u8) anyerror!bool = writeSystem,
@@ -111,6 +117,17 @@ pub const Writer = struct {
         const osc52 = try formatOsc52(allocator, text);
         defer allocator.free(osc52);
         return self.write_osc52(self.context, io, osc52);
+    }
+
+    pub fn deliver(self: Writer, allocator: std.mem.Allocator, io: std.Io, text: []const u8, allow_osc52: bool) Delivery {
+        const native_ok = self.copy(allocator, io, text) catch false;
+        var osc52_ok = false;
+        if (allow_osc52) {
+            osc52_ok = self.sendOsc52(allocator, io, text) catch false;
+        }
+        if (native_ok) return .copied_native;
+        if (osc52_ok) return .sent_osc52;
+        return .failed;
     }
 };
 
@@ -267,4 +284,49 @@ test "clipboard writer copies text via injectable writer and formats OSC 52 sequ
     try std.testing.expect(try writer.copy(allocator, std.testing.io, "copied summary"));
     try std.testing.expectEqualStrings("copied summary", cap.copied.?);
     try std.testing.expect(!(try writer.copy(allocator, std.testing.io, "")));
+}
+
+test "clipboard writer deliver distinguishes native copy, OSC 52 fallback, and failure" {
+    const allocator = std.testing.allocator;
+    const Probe = struct {
+        native_ok: bool = false,
+        osc_ok: bool = false,
+        native_calls: usize = 0,
+        osc_calls: usize = 0,
+
+        fn writeNative(ctx: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.native_calls += 1;
+            return self.native_ok;
+        }
+        fn writeOsc(ctx: ?*anyopaque, _: std.Io, _: []const u8) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.osc_calls += 1;
+            return self.osc_ok;
+        }
+    };
+
+    var probe: Probe = .{ .native_ok = true, .osc_ok = false };
+    const writer: Writer = .{ .context = @ptrCast(&probe), .write = Probe.writeNative, .write_osc52 = Probe.writeOsc };
+    try std.testing.expectEqual(Delivery.copied_native, writer.deliver(allocator, std.testing.io, "payload", false));
+    try std.testing.expectEqual(@as(usize, 1), probe.native_calls);
+    try std.testing.expectEqual(@as(usize, 0), probe.osc_calls);
+
+    probe = .{ .native_ok = true, .osc_ok = true };
+    try std.testing.expectEqual(Delivery.copied_native, writer.deliver(allocator, std.testing.io, "payload", true));
+    try std.testing.expectEqual(@as(usize, 1), probe.native_calls);
+    try std.testing.expectEqual(@as(usize, 1), probe.osc_calls);
+
+    probe = .{ .native_ok = false, .osc_ok = true };
+    try std.testing.expectEqual(Delivery.sent_osc52, writer.deliver(allocator, std.testing.io, "payload", true));
+    try std.testing.expectEqual(@as(usize, 1), probe.native_calls);
+    try std.testing.expectEqual(@as(usize, 1), probe.osc_calls);
+
+    probe = .{ .native_ok = false, .osc_ok = true };
+    try std.testing.expectEqual(Delivery.failed, writer.deliver(allocator, std.testing.io, "payload", false));
+    try std.testing.expectEqual(@as(usize, 0), probe.osc_calls);
+
+    probe = .{ .native_ok = false, .osc_ok = false };
+    try std.testing.expectEqual(Delivery.failed, writer.deliver(allocator, std.testing.io, "payload", true));
+    try std.testing.expectEqual(Delivery.failed, writer.deliver(allocator, std.testing.io, "", true));
 }

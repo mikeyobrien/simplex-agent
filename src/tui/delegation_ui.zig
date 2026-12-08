@@ -3007,7 +3007,7 @@ fn planWakeFooter(entry: store_mod.WorkEntry, evidence_view: bool, safe_cols: us
     const actions = side_rail.Actions.init(entry, entry.workflow.handoff_packet != null);
     const buttons = actions.slice();
     const full_tail = if (evidence_view) " · v Transcript · y Copy · Esc" else " · v Evidence · y Copy · Esc";
-    const compact_tail = " · v · Esc";
+    const compact_tail = " · v · y · Esc";
 
     if (measureWakeButtonRows(buttons, false, full_tail, safe_cols) == 1) {
         return .{ .use_compact = false, .tail = full_tail, .row_count = 1 };
@@ -4358,7 +4358,7 @@ test "Active Decisions stay un-dimmed and expose clickable choice hits in narrow
     try std.testing.expect(saw_choice_styled);
 }
 
-test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and wake footer preserves v/Esc and status banner" {
+test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and wake footer preserves v/y/Esc and status banner" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var store = Store.initInMemory(allocator, io);
@@ -4429,17 +4429,21 @@ test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and w
 
         var saw_banner = false;
         var saw_v = false;
+        var saw_y = false;
         var saw_esc = false;
         for (wake_overlay.rows) |row| {
             try std.testing.expect(codeshape.displayWidth(row) <= cols);
-            if (std.mem.indexOf(u8, row, "Not run: lineage limit reached.") != null) saw_banner = true;
-            if (std.mem.indexOf(u8, row, "v") != null and std.mem.indexOf(u8, row, "Esc") != null) {
+            const is_banner_row = std.mem.indexOf(u8, row, "Not run: lineage limit reached.") != null;
+            if (is_banner_row) saw_banner = true;
+            if (!is_banner_row and std.mem.indexOf(u8, row, "v · y · Esc") != null) {
                 saw_v = true;
+                saw_y = true;
                 saw_esc = true;
             }
         }
         try std.testing.expect(saw_banner);
         try std.testing.expect(saw_v);
+        try std.testing.expect(saw_y);
         try std.testing.expect(saw_esc);
 
         const expected_actions = side_rail.Actions.init(wake_entry, wake_entry.workflow.handoff_packet != null);

@@ -2514,13 +2514,8 @@ fn processEventBatch(runtime: anytype, terminal: *Terminal, first_event: termina
 fn flushPendingYank(runtime: anytype, outcome: *LoopOutcome) void {
     const pending = runtime.app.takePendingYank() orelse return;
     defer pending.deinit(runtime.allocator);
-    const system_ok = runtime.clipboard_writer.copy(runtime.allocator, runtime.io, pending.text) catch false;
-    var osc52_ok = false;
-    if (runtime.terminal != null) {
-        osc52_ok = runtime.clipboard_writer.sendOsc52(runtime.allocator, runtime.io, pending.text) catch false;
-    }
-    const delivered = system_ok or osc52_ok;
-    if (runtime.app.reportYankResult(pending.label, delivered) catch false) {
+    const delivery = runtime.clipboard_writer.deliver(runtime.allocator, runtime.io, pending.text, runtime.terminal != null);
+    if (runtime.app.reportYankResult(pending.label, delivery) catch false) {
         outcome.dirty = true;
     }
 }
@@ -7599,10 +7594,55 @@ test "nested Work to TranscriptPeek Ctrl+C closes entire overlay when idle, and 
     try std.testing.expect(app.work_return == null);
 }
 
-test "yank feedback reports honest failure when clipboard and OSC 52 both fail and succeeds when either delivers" {
-    const allocator = std.testing.allocator;
-    const io = std.testing.io;
+const YankTestProbe = struct {
+    sys_ok: bool = false,
+    osc_ok: bool = false,
+    osc_called: bool = false,
+    sys_called: bool = false,
 
+    fn writeSys(ctx: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8) !bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        self.sys_called = true;
+        return self.sys_ok;
+    }
+
+    fn writeOsc(ctx: ?*anyopaque, _: std.Io, _: []const u8) !bool {
+        const self: *@This() = @ptrCast(@alignCast(ctx.?));
+        self.osc_called = true;
+        return self.osc_ok;
+    }
+};
+
+const YankTestHarness = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    app: *App,
+    window: app_mod.Window,
+    terminal: ?*Terminal = null,
+    clipboard_writer: clipboard_mod.Writer,
+    overlay_paste: bool = false,
+
+    fn nowMs(_: *const @This()) i64 {
+        return 1000;
+    }
+
+    fn refreshPlacesFromDisk(_: *@This()) !void {}
+
+    fn applyOverlayKey(self: *@This(), key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
+        const res = try self.app.handleOverlayKey(self.window, key);
+        flushPendingYank(self, outcome);
+        if (res.dirty) outcome.dirty = true;
+    }
+
+    fn handleOverlayMouse(_: *@This(), _: terminal_mod.MouseEvent, _: *LoopOutcome) void {}
+};
+
+fn runYankBannerScenario(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    probe: *YankTestProbe,
+    with_terminal: bool,
+) ![]u8 {
     var store = assistant_store_mod.Store.initInMemory(allocator, io);
     defer store.deinit();
     const ref = try store.createJob(.{ .title = "Audit", .goal = "Inspect" });
@@ -7618,73 +7658,54 @@ test "yank feedback reports honest failure when clipboard and OSC 52 both fail a
     const win: app_mod.Window = .{ .rows = 18, .cols = 100 };
     try app.openWorkList(win);
 
-    const Probe = struct {
-        sys_ok: bool = false,
-        osc_ok: bool = false,
-        osc_called: bool = false,
-        sys_called: bool = false,
-
-        fn writeSys(ctx: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8) !bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            self.sys_called = true;
-            return self.sys_ok;
-        }
-        fn writeOsc(ctx: ?*anyopaque, _: std.Io, _: []const u8) !bool {
-            const self: *@This() = @ptrCast(@alignCast(ctx.?));
-            self.osc_called = true;
-            return self.osc_ok;
-        }
-    };
-    const Harness = struct {
-        allocator: std.mem.Allocator,
-        io: std.Io,
-        app: *App,
-        window: app_mod.Window,
-        terminal: ?*Terminal = null,
-        clipboard_writer: clipboard_mod.Writer,
-        overlay_paste: bool = false,
-        fn nowMs(_: *const @This()) i64 {
-            return 1000;
-        }
-        fn refreshPlacesFromDisk(_: *@This()) !void {}
-        fn applyOverlayKey(self: *@This(), key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
-            const res = try self.app.handleOverlayKey(self.window, key);
-            flushPendingYank(self, outcome);
-            if (res.dirty) outcome.dirty = true;
-        }
-        fn handleOverlayMouse(_: *@This(), _: terminal_mod.MouseEvent, _: *LoopOutcome) void {}
-    };
-
     var term = Terminal.initTestBuffered("");
-    var probe = Probe{ .sys_ok = false, .osc_ok = false };
-    var rt = Harness{
+    var rt = YankTestHarness{
         .allocator = allocator,
         .io = io,
         .app = &app,
         .window = win,
-        .terminal = &term,
-        .clipboard_writer = .{ .context = &probe, .write = Probe.writeSys, .write_osc52 = Probe.writeOsc },
+        .terminal = if (with_terminal) &term else null,
+        .clipboard_writer = .{ .context = probe, .write = YankTestProbe.writeSys, .write_osc52 = YankTestProbe.writeOsc },
     };
 
     var out: LoopOutcome = .{};
     try std.testing.expect(try dispatchOverlayEvent(&rt, .{ .char = 'y' }, &out));
     try std.testing.expect(out.dirty);
+    return allocator.dupe(u8, app.overlay.work_list.status_banner.?);
+}
+
+test "yank feedback reports Copied banner when native clipboard succeeds" {
+    const allocator = std.testing.allocator;
+    var probe = YankTestProbe{ .sys_ok = true, .osc_ok = false };
+    const banner = try runYankBannerScenario(allocator, std.testing.io, &probe, false);
+    defer allocator.free(banner);
+
+    try std.testing.expect(probe.sys_called);
+    try std.testing.expect(!probe.osc_called);
+    try std.testing.expectEqualStrings("Copied output (#1).", banner);
+}
+
+test "yank feedback reports unconfirmed OSC 52 banner when only terminal fallback succeeds" {
+    const allocator = std.testing.allocator;
+    var probe = YankTestProbe{ .sys_ok = false, .osc_ok = true };
+    const banner = try runYankBannerScenario(allocator, std.testing.io, &probe, true);
+    defer allocator.free(banner);
+
     try std.testing.expect(probe.sys_called);
     try std.testing.expect(probe.osc_called);
-    const fail_banner = app.overlay.work_list.status_banner.?;
-    try std.testing.expect(std.mem.indexOf(u8, fail_banner, "Could not copy") != null);
-    try std.testing.expect(std.mem.indexOf(u8, fail_banner, "Copied") == null);
+    try std.testing.expectEqualStrings("Sent output (#1) to terminal (OSC 52; unconfirmed).", banner);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "Copied") == null);
+}
 
-    probe = .{ .sys_ok = false, .osc_ok = true };
-    out = .{};
-    try std.testing.expect(try dispatchOverlayEvent(&rt, .{ .char = 'y' }, &out));
-    try std.testing.expect(out.dirty);
-    try std.testing.expect(std.mem.indexOf(u8, app.overlay.work_list.status_banner.?, "Copied output") != null);
+test "yank feedback reports failure banner when native clipboard and OSC 52 both fail" {
+    const allocator = std.testing.allocator;
+    var probe = YankTestProbe{ .sys_ok = false, .osc_ok = false };
+    const banner = try runYankBannerScenario(allocator, std.testing.io, &probe, true);
+    defer allocator.free(banner);
 
-    probe = .{ .sys_ok = true, .osc_ok = false };
-    rt.terminal = null;
-    out = .{};
-    try std.testing.expect(try dispatchOverlayEvent(&rt, .{ .char = 'y' }, &out));
-    try std.testing.expect(out.dirty);
-    try std.testing.expect(std.mem.indexOf(u8, app.overlay.work_list.status_banner.?, "Copied output") != null);
+    try std.testing.expect(probe.sys_called);
+    try std.testing.expect(probe.osc_called);
+    try std.testing.expectEqualStrings("Could not copy output (#1): clipboard unavailable.", banner);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "Copied") == null);
+    try std.testing.expect(std.mem.indexOf(u8, banner, "OSC 52") == null);
 }

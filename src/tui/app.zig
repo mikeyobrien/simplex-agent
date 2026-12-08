@@ -2,6 +2,7 @@ const kitty = @import("kitty.zig");
 const image = @import("../image.zig");
 const std = @import("std");
 const annotations_mod = @import("annotations.zig");
+const clipboard_mod = @import("clipboard.zig");
 const codeshape = @import("../codeshape/codeshape.zig");
 const composer_mod = @import("composer.zig");
 const DelegationQueued = @import("../assistant/queued.zig").Queued;
@@ -4098,11 +4099,12 @@ pub const App = struct {
         self.pending_yank = .{ .text = text_copy, .label = label_copy };
     }
 
-    pub fn reportYankResult(self: *App, label: []const u8, delivered: bool) error{OutOfMemory}!bool {
-        const msg = if (delivered)
-            try std.fmt.allocPrint(self.allocator, "Copied {s}.", .{label})
-        else
-            try std.fmt.allocPrint(self.allocator, "Could not copy {s}: clipboard unavailable.", .{label});
+    pub fn reportYankResult(self: *App, label: []const u8, delivery: clipboard_mod.Delivery) error{OutOfMemory}!bool {
+        const msg = switch (delivery) {
+            .copied_native => try std.fmt.allocPrint(self.allocator, "Copied {s}.", .{label}),
+            .sent_osc52 => try std.fmt.allocPrint(self.allocator, "Sent {s} to terminal (OSC 52; unconfirmed).", .{label}),
+            .failed => try std.fmt.allocPrint(self.allocator, "Could not copy {s}: clipboard unavailable.", .{label}),
+        };
         defer self.allocator.free(msg);
         switch (self.overlay) {
             .work_list => |*wl| {
@@ -7678,7 +7680,7 @@ test "Work Recent preview scrolls with Tab/j/k/PgDn/g/G, hover wheel, resets on 
     const yanked = app.takePendingYank().?;
     defer yanked.deinit(allocator);
     try std.testing.expectEqualStrings("Short summary", yanked.text);
-    try std.testing.expect(try app.reportYankResult(yanked.label, true));
+    try std.testing.expect(try app.reportYankResult(yanked.label, .copied_native));
     try std.testing.expect(std.mem.indexOf(u8, app.overlay.work_list.status_banner.?, "Copied output") != null);
 
     try std.testing.expect((try app.handleOverlayKey(win, .{ .char = '[' })).dirty);
