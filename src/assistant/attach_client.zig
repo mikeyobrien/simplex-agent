@@ -77,6 +77,7 @@ pub const SpawnDaemonOptions = struct {
     web: bool = false,
     web_bind: ?[]const u8 = null,
     web_port: ?u16 = null,
+    web_tailscale_auth: bool = false,
     wait_timeout_ms: i64 = default_spawn_wait_ms,
 };
 
@@ -1539,6 +1540,9 @@ pub fn spawnDetachedDaemon(allocator: Allocator, io: Io, opts: SpawnDaemonOption
     if (opts.web_port) |port| {
         const port_str = std.fmt.bufPrint(&web_port_buf, "{d}", .{port}) catch unreachable;
         try argv.appendSlice(allocator, &.{ "--web-port", port_str });
+    }
+    if (opts.web_tailscale_auth) {
+        try argv.append(allocator, "--web-tailscale-auth");
     }
 
     _ = try std.process.spawn(io, .{
