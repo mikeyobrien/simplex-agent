@@ -326,10 +326,12 @@ const ActiveTurn = struct {
         working: *std.ArrayList(OwnedMessage),
         loop_guard: *LoopGuard,
         empty_reply_retries: *usize,
+        leaked_tool_call_retries: *usize,
     ) TurnError!bool {
         if (!try self.drainInboxInto(working)) return false;
         loop_guard.reset();
         empty_reply_retries.* = 0;
+        leaked_tool_call_retries.* = 0;
         return true;
     }
 
@@ -897,15 +899,25 @@ const ActiveTurn = struct {
         parking_lot: *tools_mod.ParkingLot,
         loop_guard: *LoopGuard,
         empty_reply_retries: *usize,
+        leaked_tool_call_retries: *usize,
         parking_nudges: *usize,
     ) TurnError!bool {
         if (kind == .retry_empty) empty_reply_retries.* += 1;
+        if (kind == .retry_leaked_tool_call) leaked_tool_call_retries.* += 1;
         if (inbox_waiting) {
-            _ = try self.drainInboxAndReset(working, loop_guard, empty_reply_retries);
+            _ = try self.drainInboxAndReset(working, loop_guard, empty_reply_retries, leaked_tool_call_retries);
         }
+        if (kind == .fail_leaked_tool_call) return true;
         if (kind == .retry_empty) {
             if (!inbox_waiting and empty_reply_retries.* == 2) {
                 const nudge = try self.allocator.dupe(u8, turn_policy.empty_reply_nudge_text);
+                try self.appendWorkingPrompt(working, nudge);
+            }
+            return true;
+        }
+        if (kind == .retry_leaked_tool_call) {
+            if (!inbox_waiting and leaked_tool_call_retries.* == 1) {
+                const nudge = try self.allocator.dupe(u8, turn_policy.leaked_tool_call_nudge_text);
                 try self.appendWorkingPrompt(working, nudge);
             }
             return true;
@@ -937,6 +949,7 @@ const ActiveTurn = struct {
         var loop_guard: LoopGuard = .{};
         var overflow_compactions: usize = 0;
         var empty_reply_retries: usize = 0;
+        var leaked_tool_call_retries: usize = 0;
         var parking_nudges: usize = 0;
         var compact_threshold_bytes = self.proactive_compact_bytes;
         var has_known_compact_budget = self.has_explicit_compact_budget;
@@ -946,7 +959,7 @@ const ActiveTurn = struct {
         while (true) {
             if (self.cancelled.load(.acquire)) return error.Cancelled;
 
-            _ = try self.drainInboxAndReset(&working, &loop_guard, &empty_reply_retries);
+            _ = try self.drainInboxAndReset(&working, &loop_guard, &empty_reply_retries, &leaked_tool_call_retries);
             if (self.scheduled_wake and self.claimed_handoffs.items.len == 0) return error.Cancelled;
 
             if (self.max_steps) |limit| {
@@ -986,7 +999,14 @@ const ActiveTurn = struct {
             }
 
             const has_parked_items = parking_lot.count() > 0;
-            const kind = NativeReplyKind.classify(response, has_parked_items, empty_reply_retries);
+            const has_tools = self.tools.len > 0 and !self.scheduled_wake;
+            const kind = NativeReplyKind.classify(
+                response,
+                has_parked_items,
+                has_tools,
+                empty_reply_retries,
+                leaked_tool_call_retries,
+            );
             if (kind == .tool_calls and self.scheduled_wake) {
                 return self.makeNoticeResponse(response.model, "Scheduled wake requested tool use. Review the handoff and approve any follow-up in a direct prompt.");
             }
@@ -996,11 +1016,15 @@ const ActiveTurn = struct {
 
             const is_final = switch (kind) {
                 .prose, .empty => !has_parked_items and self.tryBeginCloseIfInboxEmpty(),
-                .tool_calls, .retry_empty => false,
+                .fail_leaked_tool_call => self.tryBeginCloseIfInboxEmpty(),
+                .tool_calls, .retry_empty, .retry_leaked_tool_call => false,
             };
             const inbox_waiting = !is_final and self.hasPendingInbox();
-            const reply = try self.recordReply(response, reply_elapsed_ms, reply_ttft_ms, is_final);
+            const reply = try self.recordReply(response, reply_elapsed_ms, reply_ttft_ms, is_final and kind != .fail_leaked_tool_call);
             if (is_final) {
+                if (kind == .fail_leaked_tool_call) {
+                    return self.makeNoticeResponse(response.model, turn_policy.leaked_tool_call_abort_message);
+                }
                 keep_response = true;
                 return response;
             }
@@ -1008,6 +1032,7 @@ const ActiveTurn = struct {
             if (kind == .tool_calls) {
                 parking_nudges = 0;
                 empty_reply_retries = 0;
+                leaked_tool_call_retries = 0;
             }
             try self.flushInterimReasoning(response.reasoning);
             if (kind == .tool_calls or kind == .prose) {
@@ -1028,6 +1053,7 @@ const ActiveTurn = struct {
                 &parking_lot,
                 &loop_guard,
                 &empty_reply_retries,
+                &leaked_tool_call_retries,
                 &parking_nudges,
             );
             if (!should_continue) break;
@@ -4176,6 +4202,286 @@ test "ACP queued follow-up flips from amber to blue as soon as ACP steers it whi
     try tmp.dir.writeFile(io, .{ .sub_path = "release", .data = "1" });
     try runWorkerToCompletion(&worker, &session, &app);
     try std.testing.expectEqualStrings("ACP follow-up done", app.copyLatest().?);
+}
+
+test "leaked raw XML tool call nudges model and recovers via structured codemode call" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const target_path = try std.fs.path.join(allocator, &.{ ".zig-cache", "tmp", &tmp.sub_path, "recovered.txt" });
+    defer allocator.free(target_path);
+
+    const LeakThenCodemodeProvider = struct {
+        calls: usize = 0,
+        saw_nudge: bool = false,
+        saw_tool_output: bool = false,
+        target_path: []const u8,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            req: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == 1) {
+                const leaked = try std.fmt.allocPrint(
+                    alloc,
+                    "Writing file now.<tool_call>\n<function=writeFile>\n<parameter=path>\n{s}\n</parameter>\n<parameter=content>\nrecovered\\n\n</parameter>\n</function>\n</tool_call>",
+                    .{self.target_path},
+                );
+                return .{
+                    .model = try alloc.dupe(u8, "qwen4-35b-a3b"),
+                    .text = leaked,
+                };
+            }
+            if (self.calls == 2) {
+                if (req.messages.len > 0 and
+                    std.mem.indexOf(u8, req.messages[req.messages.len - 1].content, "structured tool call") != null and
+                    std.mem.indexOf(u8, req.messages[req.messages.len - 1].content, "codemode") != null)
+                {
+                    self.saw_nudge = true;
+                }
+                const js = try std.fmt.allocPrint(
+                    alloc,
+                    "writeFile({f}, \"recovered\\n\"); return readFile({f});",
+                    .{ std.json.fmt(self.target_path, .{}), std.json.fmt(self.target_path, .{}) },
+                );
+                defer alloc.free(js);
+                const args_json = try std.fmt.allocPrint(
+                    alloc,
+                    "{{\"reasoning\":\"Write recovered.txt via codemode\",\"code\":{f}}}",
+                    .{std.json.fmt(js, .{})},
+                );
+                errdefer alloc.free(args_json);
+                const tool_calls = try alloc.alloc(ToolCall, 1);
+                errdefer alloc.free(tool_calls);
+                const call_id = try alloc.dupe(u8, "call_recover_1");
+                errdefer alloc.free(call_id);
+                const call_name = try alloc.dupe(u8, "codemode");
+                tool_calls[0] = .{
+                    .id = call_id,
+                    .name = call_name,
+                    .arguments = args_json,
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "qwen4-35b-a3b"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = tool_calls,
+                };
+            }
+            if (req.messages.len > 0 and
+                req.messages[req.messages.len - 1].role == .tool and
+                std.mem.indexOf(u8, req.messages[req.messages.len - 1].content, "recovered") != null)
+            {
+                self.saw_tool_output = true;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "qwen4-35b-a3b"),
+                .text = try alloc.dupe(u8, "Wrote recovered.txt via codemode."),
+            };
+        }
+    };
+
+    var prov = LeakThenCodemodeProvider{ .target_path = target_path };
+    const chat_prov = ChatProvider{ .ptr = &prov, .vtable = &.{ .complete = LeakThenCodemodeProvider.complete } };
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.tools = &tools_mod.codemode_tools;
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "create recovered.txt");
+    try std.testing.expect(try worker.start(io, &session, &app, chat_prov));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 3), prov.calls);
+    try std.testing.expect(prov.saw_nudge);
+    try std.testing.expect(prov.saw_tool_output);
+    try std.testing.expectEqualStrings(
+        "Wrote recovered.txt via codemode.",
+        session.history.items[session.history.items.len - 1].contentSlice(),
+    );
+    for (session.history.items) |msg| {
+        try std.testing.expect(std.mem.indexOf(u8, msg.contentSlice(), "<tool_call>") == null);
+    }
+    const written = try tmp.dir.readFileAlloc(io, "recovered.txt", allocator, .limited(64));
+    defer allocator.free(written);
+    try std.testing.expectEqualStrings("recovered\n", written);
+}
+
+test "repeated leaked raw XML tool calls emit safe terminal notice after retry budget" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const leaked_xml =
+        "<tool_call>\n<function=writeFile>\n<parameter=path>\n/tmp/a.py\n</parameter>\n<parameter=content>\nprint(1)\n</parameter>\n</function>\n</tool_call>";
+
+    const AlwaysLeakingProvider = struct {
+        calls: usize = 0,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            req: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (req.stream_sink) |sink| {
+                _ = sink.onDelta(sink.ctx, leaked_xml);
+            }
+            return .{
+                .model = try alloc.dupe(u8, "qwen4-35b-a3b"),
+                .text = try alloc.dupe(u8, leaked_xml),
+            };
+        }
+    };
+
+    var prov = AlwaysLeakingProvider{};
+    const chat_prov = ChatProvider{ .ptr = &prov, .vtable = &.{ .complete = AlwaysLeakingProvider.complete } };
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.tools = &tools_mod.codemode_tools;
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "write script");
+    try std.testing.expect(try worker.start(io, &session, &app, chat_prov));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(turn_policy.max_leaked_tool_call_retries + 1, prov.calls);
+    try std.testing.expectEqualStrings(turn_policy.leaked_tool_call_abort_message, app.copyLatest().?);
+    try std.testing.expectEqualStrings(
+        turn_policy.leaked_tool_call_abort_message,
+        session.history.items[session.history.items.len - 1].contentSlice(),
+    );
+    for (app.entries.items) |entry| {
+        try std.testing.expect(std.mem.indexOf(u8, entry.text, "<tool_call>") == null);
+        try std.testing.expect(std.mem.indexOf(u8, entry.text, "<function=") == null);
+    }
+    for (session.history.items) |msg| {
+        try std.testing.expect(msg.role != .tool);
+        try std.testing.expect(std.mem.indexOf(u8, msg.contentSlice(), "<tool_call>") == null);
+        try std.testing.expect(std.mem.indexOf(u8, msg.contentSlice(), "<function=") == null);
+    }
+}
+
+test "indented Markdown code block with tool_call XML displays verbatim in one call" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const indented_answer =
+        "Here is the raw tool-call tag format in an indented Markdown code block:\n\n" ++
+        "    <tool_call><function=list_files></function></tool_call>";
+
+    const IndentedMarkdownProvider = struct {
+        calls: usize = 0,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            _: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return .{
+                .model = try alloc.dupe(u8, "qwen4-35b-a3b"),
+                .text = try alloc.dupe(u8, indented_answer),
+            };
+        }
+    };
+
+    var prov = IndentedMarkdownProvider{};
+    const chat_prov = ChatProvider{ .ptr = &prov, .vtable = &.{ .complete = IndentedMarkdownProvider.complete } };
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.tools = &tools_mod.codemode_tools;
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "show me an indented Markdown example of a tool call");
+    try std.testing.expect(try worker.start(io, &session, &app, chat_prov));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 1), prov.calls);
+    try std.testing.expectEqualStrings(indented_answer, app.copyLatest().?);
+    try std.testing.expectEqualStrings(indented_answer, session.history.items[session.history.items.len - 1].contentSlice());
+    for (session.history.items) |msg| {
+        try std.testing.expect(msg.role != .tool);
+    }
+}
+
+test "legitimate Markdown XML and Bash example displays verbatim without false nudge or tool execution" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const markdown_answer =
+        "Here is an example of the leaked XML format and a Bash snippet:\n\n" ++
+        "```xml\n" ++
+        "<tool_call>\n" ++
+        "<function=writeFile>\n" ++
+        "<parameter=path>/tmp/example.py</parameter>\n" ++
+        "</function>\n" ++
+        "</tool_call>\n" ++
+        "```\n\n" ++
+        "```bash\n" ++
+        "echo 'should never execute'\n" ++
+        "```\n\n" ++
+        "Inline example: `<tool_call><function=writeFile><parameter=path>/tmp/x</parameter></function></tool_call>`.";
+
+    const MarkdownExampleProvider = struct {
+        calls: usize = 0,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            _: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return .{
+                .model = try alloc.dupe(u8, "qwen4-35b-a3b"),
+                .text = try alloc.dupe(u8, markdown_answer),
+            };
+        }
+    };
+
+    var prov = MarkdownExampleProvider{};
+    const chat_prov = ChatProvider{ .ptr = &prov, .vtable = &.{ .complete = MarkdownExampleProvider.complete } };
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.tools = &tools_mod.codemode_tools;
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "show me a Markdown XML and Bash example");
+    try std.testing.expect(try worker.start(io, &session, &app, chat_prov));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 1), prov.calls);
+    try std.testing.expectEqualStrings(markdown_answer, app.copyLatest().?);
+    try std.testing.expectEqualStrings(markdown_answer, session.history.items[session.history.items.len - 1].contentSlice());
+    for (session.history.items) |msg| {
+        try std.testing.expect(msg.role != .tool);
+    }
 }
 
 test {
