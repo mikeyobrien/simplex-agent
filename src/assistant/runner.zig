@@ -68,6 +68,7 @@ pub const foreground_system_prompt =
 pub const worker_system_prompt =
     "You are a Simplex background delegation worker. Work strictly within the authorized goal and any steering instructions. " ++
     "Use codemode (bash, readFile, writeFile, recall, mcp) to gather real evidence when needed. " ++
+    "Each reply has an output token limit, and a tool call cut off at that limit is not run, so write large files or reports incrementally across multiple codemode calls: writeFile the first part, then append each later part with await bash('cat >> <path>', { stdin: part }). " ++
     "Inside codemode you may call delegate.progress(message) to report concise milestones, delegate.split(tasks) when can_split is true to fan out independent subtasks, delegate.question(prompt, opts?) if user approval or a missing decision blocks progress (optionally pass { choices: ['Option A', ...] } for up to 8 quick-pick options), or delegate.finish(summary) when done. Optionally attach tool output blobs with delegate.finish(summary, { artifacts: [blobPath] }). " ++
     "You can schedule an advisory follow-up with delegate.wake({goal, inMs}) or a fresh handoff with delegate.handoff({goal, refs, stateFile}). These inherit your lineage and cannot widen your boundary. " ++
     "If you do not call delegate.finish(summary) in codemode, your final plain-text reply finishes the delegation as its public summary. Never rely on text prefixes or JSON in prose to trigger actions. " ++
@@ -3386,6 +3387,27 @@ test "worker whose shorter-report retries all come back empty hands back the ear
         "[INCOMPLETE REPORT: cut off at the output token limit. Retrying did not produce a complete report. The text below stops mid-report.]\n\nRanked report: 1. Retry empty replies. 2. Journal every",
         tr.outcome,
     );
+}
+
+test "worker system prompt sent to the model asks for large files to be written across several calls" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{.{ .reply = "Done." }};
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Report", .goal = "Write a long report" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    const request = scripted.recordedMessages(0);
+    try std.testing.expectEqual(provider_mod.Role.system, request[0].role);
+    try std.testing.expect(std.mem.indexOf(u8, request[0].content, "a tool call cut off at that limit is not run") != null);
+    try std.testing.expect(std.mem.indexOf(u8, request[0].content, "incrementally across multiple codemode calls") != null);
 }
 
 test "runner LoopGuard nudges at 3 repeats and aborts a stuck 6-repeat worker cleanly" {

@@ -42,6 +42,12 @@ To refine a prompt before sending it, press `Ctrl+D` on your draft or type `/dee
 
 - **OpenAI:** Set `OPENAI_API_KEY`. For a local or third-party OpenAI-compatible endpoint, set `SIMPLEX_BASE_URL` and, if needed, `SIMPLEX_API_KEY`. Select the model as `openai/<model-id>`.
 - **Amazon Bedrock:** Set `AWS_REGION` and use your AWS credentials or `AWS_BEARER_TOKEN_BEDROCK`. Select `bedrock/<model-id>`.
+- **Bedrock output limit:** Each Bedrock Converse reply may use up to 8192 output tokens. Set `SIMPLEX_BEDROCK_MAX_TOKENS` to change the limit.
+  - Simplex does not send a thinking or effort setting to Converse models, so `--effort` has no effect on them.
+  - The limit covers the reply text, tool-call arguments, and any reasoning the model does on its own. Some models reason on Converse without being asked and do not return that reasoning. If it uses the whole limit, the reply comes back empty.
+  - Bedrock rejects a limit above the model's maximum output, so check the model's documentation before raising it. By default a rejected Converse request is retried through Bedrock Mantle, so a limit set too high can show up as a Mantle error.
+  - Models served through Bedrock Mantle receive `--effort`, use the service's own output limit, and ignore `SIMPLEX_BEDROCK_MAX_TOKENS`.
+  - A tool call cut off at the limit is not run. Simplex asks the model to split the work, and background workers are told to write large files across several calls.
 - **Model selection:** In a session, use `/models` to browse and `/model <provider/model>` to switch and save. From the shell, use `--model` for a run, `SIMPLEX_MODEL` for your environment, or `simplex-agent config set model <provider/model>` to save a default.
 - **Project instructions:** Put build commands, conventions, and other guidance for the agent in your repository’s `AGENTS.md`.
 

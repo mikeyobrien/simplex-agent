@@ -63,7 +63,7 @@ const cli_help_text =
     \\  SIMPLEX_API_KEY=<token>
     \\  AWS_REGION / SIMPLEX_BEDROCK_REGION=us-east-1
     \\  AWS_BEARER_TOKEN_BEDROCK / AWS_ACCESS_KEY_ID + AWS_SECRET_ACCESS_KEY / AWS_PROFILE
-    \\  SIMPLEX_BEDROCK_MAX_TOKENS=8192
+    \\  SIMPLEX_BEDROCK_MAX_TOKENS=8192         Output tokens per Bedrock Converse reply, any model reasoning included (not used for Mantle)
     \\  SIMPLEX_BEDROCK_ENDPOINT=https://...
     \\  SIMPLEX_AGY_BIN=/path/to/agy
     \\  SIMPLEX_LAYOUT=plain|clauses|codeshape|calm
@@ -2018,6 +2018,31 @@ test "selectProviderWithOptions returns unconfigured when no provider or model i
     });
     defer bedrock_profile.deinit();
     try std.testing.expectEqualStrings("eu-central-1", bedrock_profile.inner.bedrock.config.region);
+}
+
+test "Bedrock output limit stays 8192 by default and follows a valid SIMPLEX_BEDROCK_MAX_TOKENS" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const empty_cfg = config_mod.LoadedConfig{};
+    const cases = [_]struct { raw: ?[]const u8, expected: u32 }{
+        .{ .raw = null, .expected = 8192 },
+        .{ .raw = "32000", .expected = 32000 },
+        .{ .raw = " 4096\n", .expected = 4096 },
+        .{ .raw = "0", .expected = 8192 },
+        .{ .raw = "32k", .expected = 8192 },
+    };
+    for (cases) |case| {
+        var env = std.process.Environ.Map.init(allocator);
+        defer env.deinit();
+        try env.put("AWS_REGION", "us-east-1");
+        try env.put("AWS_BEARER_TOKEN_BEDROCK", "tok-123");
+        if (case.raw) |raw| try env.put("SIMPLEX_BEDROCK_MAX_TOKENS", raw);
+        var active = try selectProviderWithOptions(allocator, io, &env, &empty_cfg, null, .{
+            .model = ModelRef.parse("bedrock/test-model").?,
+        });
+        defer active.deinit();
+        try std.testing.expectEqual(case.expected, active.inner.bedrock.config.max_tokens);
+    }
 }
 
 test "parseChatFlags and resolveEffectiveOptions handle --max-steps and SIMPLEX_MAX_STEPS" {
