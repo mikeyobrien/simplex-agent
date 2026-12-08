@@ -84,6 +84,7 @@ pub const Worker = struct {
     bridge: codemode_mod.DelegationBridge,
     deadline_ms: ?i64 = null,
     advisory_only: bool = false,
+    allow_default_model: bool = false,
 };
 
 pub const Config = struct {
@@ -324,10 +325,15 @@ pub const AcpClient = struct {
         return client;
     }
 
-    pub fn initDeepenClient(self: *AcpClient, bridge: codemode_mod.DelegationBridge) !AcpClient {
+    pub fn initDeepenClient(self: *AcpClient, bridge: codemode_mod.DelegationBridge, timeout_ms: ?i64) !AcpClient {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const executable = self.mcp_recall_exe orelse return error.WorkerCapabilityUnavailable;
+        const has_selected_model = self.session_id != null or self.desired_model != null;
+        const deadline_ms = if (timeout_ms) |ms|
+            std.Io.Clock.awake.now(self.io).toMilliseconds() + @max(ms, 100)
+        else
+            null;
         var client = try AcpClient.init(self.allocator, self.io, .{
             .binary = self.binary,
             .extra_args = if (self.extra_args.len != 0 and std.mem.eql(u8, self.extra_args[0], "acp")) &worker_agy_args else self.extra_args,
@@ -338,11 +344,17 @@ pub const AcpClient = struct {
             .agent_profile_dir = self.agent_profile_dir,
             .worker = .{
                 .bridge = bridge,
+                .deadline_ms = deadline_ms,
                 .advisory_only = false,
+                .allow_default_model = !has_selected_model,
             },
         });
         errdefer client.deinit();
-        try client.pinWorkerSelection(self.modelName(), self.effortName());
+        if (has_selected_model) {
+            try client.pinWorkerSelection(self.modelName(), self.effortName());
+        } else if (self.effortName()) |eff| {
+            client.desired_effort = try client.allocator.dupe(u8, eff);
+        }
         return client;
     }
 
@@ -628,8 +640,12 @@ pub const AcpClient = struct {
     }
 
     fn verifyWorkerSelectionLocked(self: *AcpClient) ClientError!void {
-        const model = self.desired_model orelse return error.InvalidModel;
-        if (!std.mem.eql(u8, self.current_model, model)) return error.InvalidModel;
+        const allow_default = if (self.worker) |w| w.allow_default_model else false;
+        if (self.desired_model) |model| {
+            if (!std.mem.eql(u8, self.current_model, model)) return error.InvalidModel;
+        } else if (!allow_default) {
+            return error.InvalidModel;
+        }
         if (self.desired_effort) |name| {
             const requested = provider_mod.ReasoningEffort.parse(name) orelse return error.InvalidEffort;
             if (!self.workerEffortMatchesLocked(requested)) return error.InvalidEffort;
@@ -723,8 +739,12 @@ pub const AcpClient = struct {
             else => return error.InvalidResponse,
         };
         defer meta.deinit(self.allocator);
-        if (self.worker != null) {
-            if (!std.mem.eql(u8, meta.current_model, self.desired_model orelse return error.InvalidModel)) return error.InvalidModel;
+        if (self.worker) |worker| {
+            if (self.desired_model) |dm| {
+                if (!std.mem.eql(u8, meta.current_model, dm)) return error.InvalidModel;
+            } else if (!worker.allow_default_model) {
+                return error.InvalidModel;
+            }
             if (std.mem.eql(u8, config_id, "thought_level") and meta.current_effort == null) return error.InvalidEffort;
         }
         try self.applyConfigMetaLocked(meta);

@@ -20,6 +20,7 @@ const ToolDefinition = provider_mod.ToolDefinition;
 pub const open_tag = "<improved-prompt>";
 pub const close_tag = "</improved-prompt>";
 pub const max_deepen_steps: usize = 16;
+pub const default_provider_timeout_ms: i64 = 90_000;
 
 pub const helper_instructions =
     \\First, without asking me anything, find and read the code, files, docs and logs this touches, so your answers rest on them. I want a deeper version of this task/plan request, not a bigger one. Before rewriting it: (1) say what a top professional in this field would do here that I'm not asking for; (2) name the rawest material they would start from instead of what has already been digested for me; (3) name the specific methods and tools they would use; (4) say what, other than you or me, would show the result is right. Then rewrite my prompt to ask for exactly that.
@@ -154,6 +155,7 @@ const DeepenRun = struct {
     messages: []OwnedMessage = &.{},
     helper_task: []u8,
     notify_write_fd: std.posix.fd_t = -1,
+    provider_timeout_ms: i64 = default_provider_timeout_ms,
     cancelled: std.atomic.Value(bool) = .init(false),
     completed: std.atomic.Value(bool) = .init(false),
     mutex: std.Io.Mutex = .init,
@@ -229,7 +231,15 @@ const DeepenRun = struct {
         const text: []const u8 = switch (err) {
             error.MissingMarkedPrompt => "Deepen failed: model reply did not include an <improved-prompt> block.",
             error.WorkerCapabilityUnavailable => "Prompt deepening in ACP mode requires the simplex-agent worker bridge; switch to a native provider or run from an installed simplex-agent binary.",
+            error.Timeout => "Deepen timed out waiting for the model provider.",
+            error.ConcurrencyUnavailable => "Deepen failed: bounded background execution is unavailable.",
+            error.InvalidModel => "Deepen failed: ACP worker could not select the active model.",
+            error.InvalidEffort => "Deepen failed: ACP worker could not select the active reasoning effort.",
+            error.SpawnFailed => "Deepen failed: could not start the ACP worker process.",
+            error.ServerExited => "Deepen failed: ACP worker exited before completing the rewrite.",
             error.StepLimitReached => "Deepen stopped after reaching the inspection step limit without returning a prompt.",
+            error.Unauthorized => "Deepen failed: model provider authentication required.",
+            error.RateLimited => "Deepen failed: model provider rate limited the request.",
             error.Unavailable => "Deepen failed: model provider unavailable.",
             error.InvalidResponse => "Deepen failed: invalid response from model provider.",
             error.OutOfMemory => "Deepen failed: out of memory.",
@@ -266,7 +276,7 @@ const DeepenRun = struct {
             defer self.allocator.free(wire);
 
             self.last_error_detail.clear();
-            var response = try self.provider.complete(self.allocator, self.io, .{
+            var response = try self.completeProviderBounded(.{
                 .messages = wire,
                 .tools = self.tools,
                 .reasoning_effort = self.reasoning_effort,
@@ -390,11 +400,47 @@ const DeepenRun = struct {
         try working.append(self.allocator, msg);
     }
 
+    fn completeProviderBounded(
+        self: *DeepenRun,
+        request: provider_mod.ChatRequest,
+    ) (provider_mod.ChatProvider.Error || error{ Timeout, ConcurrencyUnavailable })!provider_mod.ChatResponse {
+        const deadline_ms = std.Io.Clock.awake.now(self.io).toMilliseconds() + @max(self.provider_timeout_ms, 50);
+        var done: std.Io.Event = .unset;
+        var future = try self.io.concurrent(completeProviderTask, .{ self, request, &done });
+        var joined = false;
+        defer if (!joined) {
+            if (future.cancel(self.io)) |resp| resp.deinit(self.allocator) else |_| {}
+        };
+
+        while (true) {
+            if (self.cancelled.load(.acquire)) return error.Cancelled;
+            if (done.isSet()) break;
+            const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+            if (now_ms >= deadline_ms) return error.Timeout;
+            const wait_ms = @min(deadline_ms - now_ms, 25);
+            done.waitTimeout(self.io, .{ .duration = .{ .clock = .awake, .raw = .fromMilliseconds(wait_ms) } }) catch |err| switch (err) {
+                error.Timeout => continue,
+                error.Canceled => return error.Cancelled,
+            };
+        }
+        joined = true;
+        return future.await(self.io);
+    }
+
+    fn completeProviderTask(
+        self: *DeepenRun,
+        request: provider_mod.ChatRequest,
+        done: *std.Io.Event,
+    ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+        defer done.set(self.io);
+        return self.provider.complete(self.allocator, self.io, request);
+    }
+
     fn runAcpFork(self: *DeepenRun, live_acp: *acp_client.AcpClient) ![]u8 {
         var ephemeral = try live_acp.initDeepenClient(.{
             .ctx = self,
             .onCall = DeepenRun.handleAcpCodemodeBridge,
-        });
+        }, self.provider_timeout_ms);
         defer ephemeral.deinit();
 
         const full_prompt = try acp_turn.buildAcpPromptText(
@@ -414,6 +460,12 @@ const DeepenRun = struct {
                 error.Cancelled => error.Cancelled,
                 error.OutOfMemory => error.OutOfMemory,
                 error.InvalidResponse => error.InvalidResponse,
+                error.WorkerCapabilityUnavailable => error.WorkerCapabilityUnavailable,
+                error.Timeout => error.Timeout,
+                error.InvalidModel => error.InvalidModel,
+                error.InvalidEffort => error.InvalidEffort,
+                error.SpawnFailed => error.SpawnFailed,
+                error.ServerExited => error.ServerExited,
                 else => error.Unavailable,
             };
         };
@@ -495,6 +547,7 @@ pub const DeepenWorker = struct {
     active: ?*DeepenRun = null,
     original_draft: ?[]u8 = null,
     retired: std.ArrayList(*DeepenRun) = .empty,
+    provider_timeout_ms: i64 = default_provider_timeout_ms,
 
     pub fn deinit(self: *DeepenWorker, allocator: std.mem.Allocator) void {
         if (self.active) |run| {
@@ -565,6 +618,7 @@ pub const DeepenWorker = struct {
             .messages = snapshot,
             .helper_task = helper_task,
             .notify_write_fd = notify_write_fd,
+            .provider_timeout_ms = self.provider_timeout_ms,
         };
 
         run.thread = try std.Thread.spawn(.{}, DeepenRun.run, .{run});
@@ -804,4 +858,284 @@ test "DeepenWorker preserves exact conversation prefix and tools for warm cache,
     const journal_bytes_after = try tmp.dir.readFileAlloc(io, session_path, allocator, .limited(64 * 1024));
     defer allocator.free(journal_bytes_after);
     try std.testing.expectEqualStrings(journal_bytes_before, journal_bytes_after);
+}
+
+const fake_acp_deepen_py =
+    \\import json, os, socket, sys, time
+    \\mode = sys.argv[1]
+    \\sid = str(os.getpid())
+    \\model = 'model-a'
+    \\effort = 'high'
+    \\def send(**fields):
+    \\    print(json.dumps(dict(jsonrpc='2.0', **fields)), flush=True)
+    \\def options():
+    \\    return [dict(id='model', currentValue=model, options=[dict(value='model-a')]),
+    \\            dict(id='thought_level', currentValue=effort, options=[dict(value='low'), dict(value='high')])]
+    \\for line in sys.stdin:
+    \\    msg = json.loads(line)
+    \\    mid = msg.get('id')
+    \\    method = msg.get('method')
+    \\    params = msg.get('params', {})
+    \\    if method == 'initialize':
+    \\        caps = dict(_meta=dict(antigravity=dict(systemPrompt=dict(append=mode != 'no-capability'))))
+    \\        send(id=mid, result=dict(protocolVersion=1, agentCapabilities=caps))
+    \\    elif method == 'session/new':
+    \\        send(id=mid, result=dict(sessionId=sid, configOptions=options()))
+    \\    elif method == 'session/set_config_option':
+    \\        if params['configId'] == 'model':
+    \\            model = params['value']
+    \\        if params['configId'] == 'thought_level':
+    \\            effort = params['value']
+    \\        send(id=mid, result=dict(configOptions=options()))
+    \\    elif method == 'session/prompt':
+    \\        if mode == 'stall':
+    \\            time.sleep(30)
+    \\        sock_path = os.environ['SIMPLEX_ACP_WORKER_SOCKET']
+    \\        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    \\        s.connect(sock_path)
+    \\        req = json.dumps(dict(method='codemode', args=['return readFile("notes.txt").trim();'])) + '\n'
+    \\        s.sendall(req.encode())
+    \\        data = b''
+    \\        while b'\n' not in data:
+    \\            chunk = s.recv(4096)
+    \\            if not chunk:
+    \\                break
+    \\            data += chunk
+    \\        s.close()
+    \\        bridge_res = json.loads(data.decode())
+    \\        token = bridge_res['json']
+    \\        reply = (
+    \\            "(1) Inspect notes.txt.\n(2) Raw notes.txt.\n(3) zig build test.\n(4) Test passes.\n\n"
+    \\            "<improved-prompt>\nDeepened ACP prompt grounded in " + token + ".\n</improved-prompt>"
+    \\        )
+    \\        send(method='session/update', params=dict(sessionId=sid, update=dict(
+    \\            sessionUpdate='agent_message_chunk', content=dict(type='text', text=reply))))
+    \\        send(id=mid, result=dict(stopReason='end_turn'))
+;
+
+fn runDeepenToOutcome(
+    allocator: std.mem.Allocator,
+    worker: *DeepenWorker,
+    wake: *WakePipe,
+    max_wait_ms: usize,
+) !Outcome {
+    var pfd = [1]std.posix.pollfd{.{ .fd = wake.readFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+    var waited: usize = 0;
+    while (waited < max_wait_ms) : (waited += 25) {
+        _ = try std.posix.poll(&pfd, 25);
+        wake.drain();
+        var polled = try worker.poll(allocator);
+        if (polled.outcome) |out| {
+            polled.outcome = null;
+            polled.deinit(allocator);
+            return out;
+        }
+        polled.deinit(allocator);
+    }
+    return error.TimedOut;
+}
+
+test "ACP deepen succeeds via worker bridge, preserves capability and timeout errors, and bounds waits" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "acp_deepen.py", .data = fake_acp_deepen_py });
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.txt", .data = "RAW_SOURCE_FACT\n" });
+
+    const event_log_mod = @import("../journal/event_log.zig");
+    var journal = try event_log_mod.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "model-a" });
+    defer journal.close();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path_len = try tmp.dir.realPath(io, &path_buf);
+    const tmp_path = path_buf[0..tmp_path_len];
+
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+
+    const DummyProvider = struct {
+        fn complete(_: *anyopaque, _: std.mem.Allocator, _: std.Io, _: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            return error.Unavailable;
+        }
+        fn provider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+        }
+    };
+    var dummy: DummyProvider = .{};
+
+    {
+        var live_acp = try acp_client.AcpClient.init(allocator, io, .{
+            .binary = "python3",
+            .extra_args = &.{ "acp_deepen.py", "ok" },
+            .cwd = tmp_path,
+            .host_environ = &env,
+            .mcp_recall_exe = "/usr/bin/true",
+        });
+        defer live_acp.deinit();
+
+        var session = Session.init(allocator);
+        defer session.deinit();
+        session.use_acp = true;
+        session.acp = &live_acp;
+        session.journal = &journal;
+        session.environ_map = &env;
+
+        var wake = WakePipe.init();
+        defer wake.deinit();
+        var worker: DeepenWorker = .{ .provider_timeout_ms = 5_000 };
+        defer worker.deinit(allocator);
+
+        try std.testing.expect(try worker.start(allocator, io, &session, dummy.provider(), "improve docs", wake.write_fd));
+        const out = try runDeepenToOutcome(allocator, &worker, &wake, 5_000);
+        defer out.deinit(allocator);
+
+        try std.testing.expect(out == .improved);
+        try std.testing.expectEqualStrings("Deepened ACP prompt grounded in RAW_SOURCE_FACT.", out.improved.prompt);
+        try std.testing.expectEqualStrings("improve docs", out.improved.original_draft);
+    }
+
+    {
+        var live_acp = try acp_client.AcpClient.init(allocator, io, .{
+            .binary = "python3",
+            .extra_args = &.{ "acp_deepen.py", "no-capability" },
+            .cwd = tmp_path,
+            .host_environ = &env,
+            .mcp_recall_exe = "/usr/bin/true",
+        });
+        defer live_acp.deinit();
+
+        var session = Session.init(allocator);
+        defer session.deinit();
+        session.use_acp = true;
+        session.acp = &live_acp;
+        session.journal = &journal;
+        session.environ_map = &env;
+
+        var wake = WakePipe.init();
+        defer wake.deinit();
+        var worker: DeepenWorker = .{ .provider_timeout_ms = 5_000 };
+        defer worker.deinit(allocator);
+
+        try std.testing.expect(try worker.start(allocator, io, &session, dummy.provider(), "keep my draft", wake.write_fd));
+        const out = try runDeepenToOutcome(allocator, &worker, &wake, 5_000);
+        defer out.deinit(allocator);
+
+        try std.testing.expect(out == .failed);
+        try std.testing.expect(std.mem.indexOf(u8, out.failed.message, "worker bridge") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out.failed.message, "model provider unavailable") == null);
+        try std.testing.expectEqualStrings("keep my draft", out.failed.original_draft);
+    }
+
+    {
+        var live_acp = try acp_client.AcpClient.init(allocator, io, .{
+            .binary = "python3",
+            .extra_args = &.{ "acp_deepen.py", "stall" },
+            .cwd = tmp_path,
+            .host_environ = &env,
+            .mcp_recall_exe = "/usr/bin/true",
+        });
+        defer live_acp.deinit();
+
+        var session = Session.init(allocator);
+        defer session.deinit();
+        session.use_acp = true;
+        session.acp = &live_acp;
+        session.journal = &journal;
+        session.environ_map = &env;
+
+        var wake = WakePipe.init();
+        defer wake.deinit();
+        var worker: DeepenWorker = .{ .provider_timeout_ms = 180 };
+        defer worker.deinit(allocator);
+
+        try std.testing.expect(try worker.start(allocator, io, &session, dummy.provider(), "keep stalled draft", wake.write_fd));
+        const out = try runDeepenToOutcome(allocator, &worker, &wake, 4_000);
+        defer out.deinit(allocator);
+
+        try std.testing.expect(out == .failed);
+        try std.testing.expect(std.mem.indexOf(u8, out.failed.message, "timed out") != null);
+        try std.testing.expectEqualStrings("keep stalled draft", out.failed.original_draft);
+    }
+
+    {
+        const StallNative = struct {
+            fn complete(_: *anyopaque, _: std.mem.Allocator, test_io: std.Io, _: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+                test_io.sleep(.fromMilliseconds(5_000), .awake) catch return error.Cancelled;
+                return error.Unavailable;
+            }
+            fn provider(self: *@This()) ChatProvider {
+                return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+            }
+        };
+        var stall: StallNative = .{};
+        var session = Session.init(allocator);
+        defer session.deinit();
+
+        var wake = WakePipe.init();
+        defer wake.deinit();
+        var worker: DeepenWorker = .{ .provider_timeout_ms = 120 };
+        defer worker.deinit(allocator);
+
+        try std.testing.expect(try worker.start(allocator, io, &session, stall.provider(), "keep native draft", wake.write_fd));
+        const out = try runDeepenToOutcome(allocator, &worker, &wake, 3_000);
+        defer out.deinit(allocator);
+
+        try std.testing.expect(out == .failed);
+        try std.testing.expect(std.mem.indexOf(u8, out.failed.message, "timed out") != null);
+        try std.testing.expectEqualStrings("keep native draft", out.failed.original_draft);
+    }
+}
+
+test "native deepen fails cleanly without bypassing timeout on ConcurrencyUnavailable" {
+    const allocator = std.testing.allocator;
+    var single_threaded = std.Io.Threaded.init(allocator, .{ .concurrent_limit = .nothing });
+    defer single_threaded.deinit();
+    const no_concurrency_io = single_threaded.io();
+
+    const CountingProvider = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn complete(
+            ptr: *anyopaque,
+            _: std.mem.Allocator,
+            test_io: std.Io,
+            _: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            test_io.sleep(.fromMilliseconds(5_000), .awake) catch return error.Cancelled;
+            return error.Unavailable;
+        }
+
+        fn provider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+        }
+    };
+
+    var counting: CountingProvider = .{};
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    var wake = WakePipe.init();
+    defer wake.deinit();
+    var worker: DeepenWorker = .{ .provider_timeout_ms = 150 };
+    defer worker.deinit(allocator);
+
+    try std.testing.expect(try worker.start(
+        allocator,
+        no_concurrency_io,
+        &session,
+        counting.provider(),
+        "keep draft when concurrency unavailable",
+        wake.write_fd,
+    ));
+    const out = try runDeepenToOutcome(allocator, &worker, &wake, 2_000);
+    defer out.deinit(allocator);
+
+    try std.testing.expect(out == .failed);
+    try std.testing.expectEqual(@as(usize, 0), counting.calls.load(.acquire));
+    try std.testing.expect(std.mem.indexOf(u8, out.failed.message, "unavailable") != null);
+    try std.testing.expectEqualStrings("keep draft when concurrency unavailable", out.failed.original_draft);
 }

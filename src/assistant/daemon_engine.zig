@@ -1,6 +1,7 @@
 const std = @import("std");
 const acp_client_mod = @import("../acp/client.zig");
 const app_mod = @import("../tui/app.zig");
+const better_prompt_mod = @import("../agent/better_prompt.zig");
 const chat_mod = @import("../agent/chat.zig");
 const commands_mod = @import("../agent/commands.zig");
 const daemon_hub_mod = @import("daemon_hub.zig");
@@ -35,12 +36,25 @@ pub const MetadataHook = struct {
     refresh: *const fn (ctx: *anyopaque) error{OutOfMemory}!void,
 };
 
+pub const SetupNoticeHook = struct {
+    ctx: *anyopaque,
+    current: *const fn (ctx: *anyopaque) ?[]const u8,
+};
+
 const DaemonCommand = union(enum) {
     submit: struct {
         prompt: []u8,
         client_id: []u8,
     },
     cancel_turn: struct {
+        client_id: []u8,
+    },
+    deepen_start: struct {
+        draft: []u8,
+        draft_rev: u64,
+        client_id: []u8,
+    },
+    deepen_cancel: struct {
         client_id: []u8,
     },
 
@@ -51,6 +65,11 @@ const DaemonCommand = union(enum) {
                 allocator.free(s.client_id);
             },
             .cancel_turn => |c| allocator.free(c.client_id),
+            .deepen_start => |d| {
+                allocator.free(d.draft);
+                allocator.free(d.client_id);
+            },
+            .deepen_cancel => |c| allocator.free(c.client_id),
         }
     }
 };
@@ -308,12 +327,15 @@ pub const DaemonEngine = struct {
     user_profile_sync: ?UserProfileSync = null,
     command_executor: ?CommandExecutor = null,
     metadata_hook: ?MetadataHook = null,
+    setup_notice_hook: ?SetupNoticeHook = null,
     setup_notice: ?[]const u8 = null,
     external_stop: ?*const std.atomic.Value(bool) = null,
     command_pipe: WakePipe,
     cmd_mutex: Io.Mutex = .init,
     pending_cmds: std.ArrayList(DaemonCommand) = .empty,
     shutdown_requested: std.atomic.Value(bool) = .init(false),
+    deepen: better_prompt_mod.DeepenWorker = .{},
+    deepen_origin_rev: ?u64 = null,
     mirror: HubMirror,
     last_work_version: u64 = 0,
     attention_snapshot_version: ?u64 = null,
@@ -329,6 +351,7 @@ pub const DaemonEngine = struct {
         user_profile_sync: ?UserProfileSync = null,
         command_executor: ?CommandExecutor = null,
         metadata_hook: ?MetadataHook = null,
+        setup_notice_hook: ?SetupNoticeHook = null,
         setup_notice: ?[]const u8 = null,
         external_stop: ?*const std.atomic.Value(bool) = null,
     };
@@ -346,6 +369,7 @@ pub const DaemonEngine = struct {
             .user_profile_sync = opts.user_profile_sync,
             .command_executor = opts.command_executor,
             .metadata_hook = opts.metadata_hook,
+            .setup_notice_hook = opts.setup_notice_hook,
             .setup_notice = opts.setup_notice,
             .external_stop = opts.external_stop,
             .command_pipe = WakePipe.init(),
@@ -355,6 +379,8 @@ pub const DaemonEngine = struct {
     }
 
     pub fn deinit(self: *DaemonEngine) void {
+        self.runner.setDaemonCallbacks(.{});
+        self.deepen.deinit(self.allocator);
         self.cmd_mutex.lockUncancelable(self.io);
         for (self.pending_cmds.items) |cmd| cmd.deinit(self.allocator);
         self.pending_cmds.deinit(self.allocator);
@@ -372,6 +398,8 @@ pub const DaemonEngine = struct {
             .ctx = self,
             .on_submit = onSubmitCallback,
             .on_cancel_turn = onCancelTurnCallback,
+            .on_deepen_start = onDeepenStartCallback,
+            .on_deepen_cancel = onDeepenCancelCallback,
             .on_shutdown = onShutdownCallback,
         });
     }
@@ -399,6 +427,9 @@ pub const DaemonEngine = struct {
             self.waitForActivity(100);
             try self.step();
         }
+        if (self.deepen.isBusy()) {
+            if (self.deepen.cancel(self.allocator) catch null) |orig| self.allocator.free(orig);
+        }
         if (self.worker.isBusy()) {
             _ = self.worker.cancel(self.session, self.app) catch {};
         }
@@ -409,6 +440,7 @@ pub const DaemonEngine = struct {
         self.runner.drainWake();
 
         try self.processPendingCommands();
+        try self.pollDeepen();
 
         if (try self.worker.pollCompletion(self.session, self.app)) {
             if (self.metadata_hook) |hook| {
@@ -502,9 +534,57 @@ pub const DaemonEngine = struct {
         return true;
     }
 
+    fn onDeepenStartCallback(ctx: *anyopaque, draft: []const u8, draft_rev: u64, client_id: []const u8) bool {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const draft_copy = self.allocator.dupe(u8, draft) catch return false;
+        const client_copy = self.allocator.dupe(u8, client_id) catch {
+            self.allocator.free(draft_copy);
+            return false;
+        };
+
+        self.cmd_mutex.lockUncancelable(self.io);
+        self.pending_cmds.append(self.allocator, .{
+            .deepen_start = .{
+                .draft = draft_copy,
+                .draft_rev = draft_rev,
+                .client_id = client_copy,
+            },
+        }) catch {
+            self.cmd_mutex.unlock(self.io);
+            self.allocator.free(draft_copy);
+            self.allocator.free(client_copy);
+            return false;
+        };
+        self.cmd_mutex.unlock(self.io);
+        self.command_pipe.notify();
+        return true;
+    }
+
+    fn onDeepenCancelCallback(ctx: *anyopaque, client_id: []const u8) bool {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const client_copy = self.allocator.dupe(u8, client_id) catch return false;
+
+        self.cmd_mutex.lockUncancelable(self.io);
+        self.pending_cmds.append(self.allocator, .{
+            .deepen_cancel = .{ .client_id = client_copy },
+        }) catch {
+            self.cmd_mutex.unlock(self.io);
+            self.allocator.free(client_copy);
+            return false;
+        };
+        self.cmd_mutex.unlock(self.io);
+        self.command_pipe.notify();
+        return true;
+    }
+
     fn onShutdownCallback(ctx: *anyopaque) void {
         const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
         self.requestStop();
+    }
+
+    fn activeSetupNotice(self: *const DaemonEngine) ?[]const u8 {
+        if (self.setup_notice_hook) |hook| return hook.current(hook.ctx);
+        return self.setup_notice;
     }
 
     fn processPendingCommands(self: *DaemonEngine) !void {
@@ -522,6 +602,8 @@ pub const DaemonEngine = struct {
             switch (cmd) {
                 .submit => |s| try self.handleSubmit(s.prompt),
                 .cancel_turn => try self.handleCancelTurn(),
+                .deepen_start => |d| try self.handleDeepenStart(d.draft, d.draft_rev),
+                .deepen_cancel => try self.handleDeepenCancel(),
             }
         }
     }
@@ -529,6 +611,85 @@ pub const DaemonEngine = struct {
     fn handleCancelTurn(self: *DaemonEngine) !void {
         if (try self.worker.cancel(self.session, self.app)) {
             self.mirror.resetActiveStreams();
+        }
+    }
+
+    fn handleDeepenStart(self: *DaemonEngine, draft: []const u8, draft_rev: u64) !void {
+        const hub = self.runner.surfaceHub();
+        if (self.deepen.isBusy()) return;
+        if (self.worker.isBusy()) {
+            if (hub) |h| {
+                try h.finishDeepenFailed(draft_rev, "Wait for the current turn to finish (or press Ctrl+C) before deepening a prompt.");
+            }
+            return;
+        }
+        if (self.activeSetupNotice()) |notice| {
+            if (hub) |h| try h.finishDeepenFailed(draft_rev, notice);
+            return;
+        }
+        const started = self.deepen.start(
+            self.allocator,
+            self.io,
+            self.session,
+            self.provider,
+            draft,
+            self.command_pipe.write_fd,
+        ) catch |err| {
+            if (hub) |h| {
+                const msg: []const u8 = switch (err) {
+                    error.OutOfMemory => "Deepen failed to start: out of memory.",
+                    else => "Deepen failed to start background worker.",
+                };
+                try h.finishDeepenFailed(draft_rev, msg);
+            }
+            return;
+        };
+        if (!started) {
+            if (hub) |h| {
+                try h.finishDeepenFailed(draft_rev, "Type a draft prompt first, then press Ctrl+D or run /deepen <draft>.");
+            }
+            return;
+        }
+        self.deepen_origin_rev = draft_rev;
+    }
+
+    fn handleDeepenCancel(self: *DaemonEngine) !void {
+        const origin_rev = self.deepen_origin_rev;
+        self.deepen_origin_rev = null;
+        if (try self.deepen.cancel(self.allocator)) |orig| {
+            self.allocator.free(orig);
+        }
+        if (origin_rev) |rev| {
+            if (self.runner.surfaceHub()) |hub| {
+                try hub.finishDeepenCancelled(rev);
+            }
+        }
+    }
+
+    fn pollDeepen(self: *DaemonEngine) !void {
+        const res = try self.deepen.poll(self.allocator);
+        defer res.deinit(self.allocator);
+        const origin_rev = self.deepen_origin_rev orelse return;
+        if (res.progress_changed) {
+            if (self.runner.surfaceHub()) |hub| {
+                try hub.updateDeepenProgress(origin_rev, res.progress.activity, res.progress.tool_count);
+            }
+        }
+        if (res.outcome) |deepen_out| {
+            self.deepen_origin_rev = null;
+            if (self.runner.surfaceHub()) |hub| {
+                switch (deepen_out) {
+                    .improved => |v| {
+                        _ = try hub.finishDeepenImproved(origin_rev, v.prompt, v.original_draft);
+                    },
+                    .failed => |v| {
+                        try hub.finishDeepenFailed(origin_rev, v.message);
+                    },
+                    .cancelled => {
+                        try hub.finishDeepenCancelled(origin_rev);
+                    },
+                }
+            }
         }
     }
 
@@ -562,7 +723,7 @@ pub const DaemonEngine = struct {
                     },
                     .deepen => |draft| {
                         self.allocator.free(draft);
-                        try self.app.appendNotice("Use Ctrl+D in an interactive surface to deepen drafts.");
+                        try self.app.appendNotice("Use Ctrl+D or /deepen in an interactive pane (or the deepen_start control op) to deepen drafts.");
                         return;
                     },
                     .prompt => |expanded| {
@@ -588,7 +749,7 @@ pub const DaemonEngine = struct {
             }
         }
 
-        if (self.setup_notice) |notice| {
+        if (self.activeSetupNotice()) |notice| {
             try self.app.appendNotice(notice);
             return;
         }

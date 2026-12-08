@@ -3,6 +3,7 @@ const app_mod = @import("../tui/app.zig");
 const chat_mod = @import("../agent/chat.zig");
 const control_socket_mod = @import("control_socket.zig");
 const daemon_engine_mod = @import("daemon_engine.zig");
+const daemon_hub_mod = @import("daemon_hub.zig");
 const provider_mod = @import("../providers/provider.zig");
 const runner_mod = @import("runner.zig");
 const store_mod = @import("store.zig");
@@ -45,6 +46,7 @@ pub const AttachClient = struct {
     daemon_epoch: u64 = 0,
     last_seq: u64 = 0,
     draft_rev: u64 = 0,
+    deepen_origin_is_self: bool = false,
     draft_debounce_ms: i64 = default_draft_debounce_ms,
     last_synced_composer_rev: u64 = 0,
     draft_dirty: bool = false,
@@ -227,10 +229,60 @@ pub const AttachClient = struct {
         };
     }
 
+    pub fn isLocalDeepenOrigin(self: *const AttachClient) bool {
+        return self.deepen_origin_is_self;
+    }
+
     pub fn sendCancelTurn(self: *AttachClient) !void {
         if (!self.connected) return;
         self.sub.sendCommand(.{
             .op = "cancel_turn",
+            .client_id = self.client_id,
+        }) catch {
+            self.connected = false;
+        };
+    }
+
+    pub fn sendDeepenStart(self: *AttachClient, app: *App, draft: []const u8) !void {
+        if (!self.connected) return error.AssistantUnavailable;
+        if (draft.len > daemon_hub_mod.max_draft_bytes) return error.DraftTooLong;
+        if (!std.mem.eql(u8, app.composer.text(), draft)) {
+            app.setComposerDraftAndCursor(draft, draft.len);
+        }
+        self.last_synced_composer_rev = app.composer.revision;
+        self.draft_dirty = false;
+        self.last_sent_text.clearRetainingCapacity();
+        try self.last_sent_text.appendSlice(self.allocator, app.composer.text());
+        self.last_sent_cursor = app.composer.cursor;
+
+        self.sub.sendCommand(.{
+            .op = "deepen_start",
+            .text = draft,
+            .base_rev = self.draft_rev,
+            .client_id = self.client_id,
+        }) catch |err| {
+            self.connected = false;
+            return err;
+        };
+        self.deepen_origin_is_self = true;
+        app.beginDeepen(std.Io.Clock.awake.now(self.io).toMilliseconds());
+    }
+
+    pub fn sendDeepenCancel(self: *AttachClient) !void {
+        if (!self.connected) return;
+        self.sub.sendCommand(.{
+            .op = "deepen_cancel",
+            .client_id = self.client_id,
+        }) catch {
+            self.connected = false;
+        };
+    }
+
+    pub fn sendDeepenUndo(self: *AttachClient) !void {
+        if (!self.connected) return;
+        self.sub.sendCommand(.{
+            .op = "deepen_undo",
+            .base_rev = self.draft_rev,
             .client_id = self.client_id,
         }) catch {
             self.connected = false;
@@ -314,6 +366,9 @@ pub const AttachClient = struct {
             if (try self.applyDraftUpdate(app, obj, false)) {
                 result.dirty = true;
             }
+        } else if (std.mem.eql(u8, event_type, "deepen_state")) {
+            try self.applyDeepenState(app, obj);
+            result.dirty = true;
         } else if (std.mem.eql(u8, event_type, "notice")) {
             if (getStr(obj, "text")) |text| {
                 try app.appendNotice(text);
@@ -378,6 +433,18 @@ pub const AttachClient = struct {
             if (dv == .object) {
                 _ = try self.applyDraftUpdate(app, dv.object, true);
             }
+        }
+
+        if (obj.get("deepen")) |dv| {
+            if (dv == .object) {
+                try self.applyDeepenState(app, dv.object);
+            } else {
+                self.deepen_origin_is_self = false;
+                app.setDeepenAvailable(false);
+            }
+        } else {
+            self.deepen_origin_is_self = false;
+            app.setDeepenAvailable(false);
         }
 
         self.refreshObserverStore(app);
@@ -537,6 +604,18 @@ pub const AttachClient = struct {
         }
 
         const clamped_cursor = @min(cursor, text.len);
+        const has_unsent_local = !is_snapshot and (self.draft_dirty or app.composer.revision != self.last_synced_composer_rev);
+        if (has_unsent_local) {
+            if (!self.draft_dirty and !app.composer.paste_active) {
+                self.draft_dirty = true;
+                self.draft_dirty_since_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+            }
+            self.last_sent_text.clearRetainingCapacity();
+            try self.last_sent_text.appendSlice(self.allocator, text);
+            self.last_sent_cursor = clamped_cursor;
+            return false;
+        }
+
         const already_same = clamped_cursor == app.composer.cursor and std.mem.eql(u8, text, app.composer.text());
         if (!already_same) {
             app.setComposerDraftAndCursor(text, clamped_cursor);
@@ -547,6 +626,25 @@ pub const AttachClient = struct {
         try self.last_sent_text.appendSlice(self.allocator, app.composer.text());
         self.last_sent_cursor = app.composer.cursor;
         return !already_same;
+    }
+
+    fn applyDeepenState(self: *AttachClient, app: *App, obj: std.json.ObjectMap) !void {
+        const available = getBool(obj, "available") orelse true;
+        const running = getBool(obj, "running") orelse false;
+        const can_undo = getBool(obj, "can_undo") orelse false;
+        const activity = getStr(obj, "activity");
+        const tool_count: usize = if (getInt(obj, "tool_count")) |tc| (if (tc >= 0) @intCast(tc) else 0) else 0;
+        const origin = getStr(obj, "origin_client_id") orelse "";
+        if (getInt(obj, "draft_rev")) |r| {
+            if (r >= 0) {
+                const rev: u64 = @intCast(r);
+                if (rev > self.draft_rev) self.draft_rev = rev;
+            }
+        }
+
+        self.deepen_origin_is_self = running and origin.len > 0 and std.mem.eql(u8, origin, self.client_id);
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        try app.applyRemoteDeepenState(available, running, activity, tool_count, can_undo and !self.draft_dirty, now_ms);
     }
 
     fn resetStreamingState(self: *AttachClient) void {
@@ -994,8 +1092,6 @@ test "two attached TUI surfaces mirror live draft, single foreground streaming t
     const poll_after = try client_b.pollEvents(&app_b);
     try std.testing.expect(poll_after.disconnected or !client_b.connected);
 }
-
-const daemon_hub_mod = @import("daemon_hub.zig");
 
 test "attached surface routes work rail approve, steer, done, and cancel RPCs over control.sock" {
     const allocator = std.testing.allocator;
