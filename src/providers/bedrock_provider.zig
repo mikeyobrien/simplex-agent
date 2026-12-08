@@ -311,6 +311,7 @@ pub const BedrockProvider = struct {
             }
             const can_fallback = self.config.api_mode == .auto and
                 err == error.InvalidResponse and
+                !provider_mod.isContextOverflowError(converse_request.error_detail.?.slice()) and
                 (self.config.runtime_endpoint == null or self.config.mantle_endpoint != null);
             if (!can_fallback) return err;
             const response = try self.completeMantle(allocator, io, auth, request);
@@ -2525,6 +2526,40 @@ test "Converse reports a refused maxTokens by name after one lower retry and nev
     );
     try std.testing.expect(!provider_mod.isContextOverflowError(detail.slice()));
     try std.testing.expect(!provider.routesToMantle(io, "us.anthropic.claude-fable-5-2"));
+}
+
+test "Converse input-too-long rejection in auto mode returns the overflow error for compaction instead of trying Mantle" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const replies = [_]ScriptedConverseServer.Reply{
+        .{ .status = .bad_request, .body = "{\"message\":\"Input is too long for requested model.\"}" },
+    };
+    var srv = try ScriptedConverseServer.listen(io, &replies);
+    defer srv.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, ScriptedConverseServer.serve, .{&srv});
+    const runtime_endpoint = try srv.endpoint(allocator);
+    defer allocator.free(runtime_endpoint);
+
+    var provider = BedrockProvider.init(allocator, .{
+        .region = "us-east-1",
+        .model = "us.anthropic.claude-sonnet-4-5-20250929-v1:0",
+        .api_mode = .auto,
+        .runtime_endpoint = runtime_endpoint,
+        .mantle_endpoint = closed_mantle_endpoint,
+        .auth = .{ .bearer_token = "tok", .allow_cli_credentials = false },
+    });
+    defer provider.deinit();
+
+    var detail: provider_mod.ErrorDetail = .{};
+    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
+    const result = provider.complete(allocator, io, .{ .messages = &msgs, .error_detail = &detail });
+    thread.join();
+
+    try std.testing.expectError(error.InvalidResponse, result);
+    try std.testing.expectEqual(@as(usize, 1), srv.hits);
+    try std.testing.expectEqualStrings("HTTP 400: Input is too long for requested model.", detail.slice());
+    try std.testing.expect(provider_mod.isContextOverflowError(detail.slice()));
+    try std.testing.expect(!provider.routesToMantle(io, "us.anthropic.claude-sonnet-4-5-20250929-v1:0"));
 }
 
 test "converseModelLimits matches region prefixes, ARNs, and versioned ids exactly and ignores unknown models" {
