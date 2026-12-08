@@ -454,6 +454,9 @@ pub const AttachClient = struct {
         const role = getStr(entry_obj, "role") orelse return;
         const text = getStr(entry_obj, "text") orelse "";
         const hub_id: ?u64 = if (getInt(entry_obj, "id")) |id_i| (if (id_i >= 0) @intCast(id_i) else null) else null;
+        if (hub_id) |id| {
+            if (self.hub_entry_map.contains(id)) return;
+        }
 
         if (std.mem.eql(u8, role, "user")) {
             const idx = app.entries.items.len;
@@ -1279,4 +1282,552 @@ test "daemon automatically mirrors delegation_ready handback to all attached sur
     }.check);
 
     try std.testing.expectEqual(@as(usize, 1), fake_provider.call_count.load(.acquire));
+}
+
+test "mid-turn submit during active thinking and streaming renders each user message exactly once across attached panes and reconnect snapshot" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const GatedProvider = struct {
+        entered_thinking: std.atomic.Value(bool) = .init(false),
+        release_thinking: std.atomic.Value(bool) = .init(false),
+        entered_streaming: std.atomic.Value(bool) = .init(false),
+        release_streaming: std.atomic.Value(bool) = .init(false),
+        saw_both_mid_turn_messages: std.atomic.Value(bool) = .init(false),
+        call_count: std.atomic.Value(usize) = .init(0),
+
+        const vtable = provider_mod.ChatProvider.VTable{
+            .complete = complete,
+        };
+
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: Allocator,
+            call_io: Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const idx = self.call_count.fetchAdd(1, .acq_rel);
+            if (idx == 0) {
+                if (request.reasoning_sink) |rs| {
+                    _ = rs.emit("");
+                    _ = rs.emit("Comparing voice sample quality.\n\n");
+                }
+                self.entered_thinking.store(true, .release);
+                while (!self.release_thinking.load(.acquire)) {
+                    call_io.sleep(.fromMilliseconds(2), .awake) catch {};
+                }
+                if (request.stream_sink) |ss| {
+                    _ = ss.emit("Generating voice samples now.\n\n");
+                }
+                self.entered_streaming.store(true, .release);
+                while (!self.release_streaming.load(.acquire)) {
+                    call_io.sleep(.fromMilliseconds(2), .awake) catch {};
+                }
+                return .{
+                    .model = try alloc.dupe(u8, "fake/stream-1"),
+                    .reasoning = try alloc.dupe(u8, "Comparing voice sample quality."),
+                    .text = try alloc.dupe(u8, "Generating voice samples now."),
+                };
+            }
+
+            var saw_first = false;
+            var saw_second = false;
+            for (request.messages) |msg| {
+                if (msg.role == .user and std.mem.eql(u8, msg.content, "The sidebar isn't great, can you take inspiration from T3Code?")) {
+                    saw_first = true;
+                }
+                if (msg.role == .user and std.mem.eql(u8, msg.content, "Also tighten spacing.")) {
+                    saw_second = true;
+                }
+            }
+            if (saw_first and saw_second) {
+                self.saw_both_mid_turn_messages.store(true, .release);
+            }
+            return .{
+                .model = try alloc.dupe(u8, "fake/stream-1"),
+                .text = try alloc.dupe(u8, "Handled both follow-ups."),
+            };
+        }
+    };
+
+    var fake_provider = GatedProvider{};
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    var daemon_app = App.init(allocator);
+    defer daemon_app.deinit();
+    daemon_app.setAssistantMode(true);
+    try daemon_app.setModelLabel("fake/stream-1");
+    daemon_app.setEffortLabel("high");
+
+    var session = chat_mod.Session.init(allocator);
+    defer session.deinit();
+    session.model_name = "fake/stream-1";
+
+    var worker = turn_worker_mod.TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &daemon_app,
+        .provider = fake_provider.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const sock_path = runner.controlSocketPath().?;
+    const daemon_thread = try std.Thread.spawn(.{}, struct {
+        fn run(eng: *daemon_engine_mod.DaemonEngine) void {
+            eng.run() catch {};
+        }
+    }.run, .{&engine});
+    var daemon_joined = false;
+    defer {
+        if (!daemon_joined) {
+            engine.requestStop();
+            daemon_thread.join();
+        }
+    }
+
+    var app_a = App.init(allocator);
+    defer app_a.deinit();
+    app_a.setAssistantMode(true);
+    app_a.setAttachedDaemonMode(true);
+
+    var app_b = App.init(allocator);
+    defer app_b.deinit();
+    app_b.setAssistantMode(true);
+    app_b.setAttachedDaemonMode(true);
+
+    var client_a = try AttachClient.connectAndApply(allocator, io, sock_path, "surface-a", &app_a, null);
+    defer client_a.deinit();
+    var client_b = try AttachClient.connectAndApply(allocator, io, sock_path, "surface-b", &app_b, null);
+    defer client_b.deinit();
+
+    const prompt_1 = "can you just send me some voice audio samples";
+    const prompt_2 = "The sidebar isn't great, can you take inspiration from T3Code?";
+    const prompt_3 = "Also tighten spacing.";
+
+    try client_a.sendSubmit(&app_a, prompt_1);
+
+    const ThinkingCtx = struct {
+        provider: *GatedProvider,
+        ca: *AttachClient,
+        aa: *App,
+        cb: *AttachClient,
+        ab: *App,
+    };
+    var think_ctx = ThinkingCtx{ .provider = &fake_provider, .ca = &client_a, .aa = &app_a, .cb = &client_b, .ab = &app_b };
+    try waitUntil(io, 3000, &think_ctx, struct {
+        fn check(c: *ThinkingCtx) !bool {
+            _ = try c.ca.pollEvents(c.aa);
+            _ = try c.cb.pollEvents(c.ab);
+            return c.provider.entered_thinking.load(.acquire) and c.ca.reasoning_entry_index != null;
+        }
+    }.check);
+
+    try client_a.sendSubmit(&app_a, prompt_2);
+    try waitUntil(io, 3000, &think_ctx, struct {
+        fn check(c: *ThinkingCtx) !bool {
+            _ = try c.ca.pollEvents(c.aa);
+            _ = try c.cb.pollEvents(c.ab);
+            for (c.aa.entries.items) |e| {
+                if (e.kind == .user_prose and std.mem.eql(u8, e.text, "The sidebar isn't great, can you take inspiration from T3Code?")) return true;
+            }
+            return false;
+        }
+    }.check);
+    io.sleep(.fromMilliseconds(40), .awake) catch {};
+
+    fake_provider.release_thinking.store(true, .release);
+    try waitUntil(io, 3000, &think_ctx, struct {
+        fn check(c: *ThinkingCtx) !bool {
+            _ = try c.ca.pollEvents(c.aa);
+            _ = try c.cb.pollEvents(c.ab);
+            return c.provider.entered_streaming.load(.acquire) and c.ca.streaming_entry_index != null;
+        }
+    }.check);
+
+    try client_b.sendSubmit(&app_b, prompt_3);
+    try waitUntil(io, 3000, &think_ctx, struct {
+        fn check(c: *ThinkingCtx) !bool {
+            _ = try c.ca.pollEvents(c.aa);
+            _ = try c.cb.pollEvents(c.ab);
+            for (c.ab.entries.items) |e| {
+                if (e.kind == .user_prose and std.mem.eql(u8, e.text, "Also tighten spacing.")) return true;
+            }
+            return false;
+        }
+    }.check);
+    io.sleep(.fromMilliseconds(40), .awake) catch {};
+
+    fake_provider.release_streaming.store(true, .release);
+
+    const DoneCtx = struct {
+        ca: *AttachClient,
+        aa: *App,
+        cb: *AttachClient,
+        ab: *App,
+
+        fn hasFinal(app: *const App) bool {
+            if (app.isBusy()) return false;
+            for (app.entries.items) |e| {
+                if (e.kind == .assistant_prose and std.mem.eql(u8, e.text, "Handled both follow-ups.")) return true;
+            }
+            return false;
+        }
+    };
+    var done_ctx = DoneCtx{ .ca = &client_a, .aa = &app_a, .cb = &client_b, .ab = &app_b };
+    try waitUntil(io, 4000, &done_ctx, struct {
+        fn check(c: *DoneCtx) !bool {
+            _ = try c.ca.pollEvents(c.aa);
+            _ = try c.cb.pollEvents(c.ab);
+            return DoneCtx.hasFinal(c.aa) and DoneCtx.hasFinal(c.ab);
+        }
+    }.check);
+
+    try std.testing.expect(fake_provider.saw_both_mid_turn_messages.load(.acquire));
+
+    var app_c = App.init(allocator);
+    defer app_c.deinit();
+    app_c.setAssistantMode(true);
+    app_c.setAttachedDaemonMode(true);
+    var client_c = try AttachClient.connectAndApply(allocator, io, sock_path, "surface-c", &app_c, null);
+    defer client_c.deinit();
+
+    const expectSingleUserEntries = struct {
+        fn check(app: *const App, p1: []const u8, p2: []const u8, p3: []const u8) !void {
+            var total_users: usize = 0;
+            var c1: usize = 0;
+            var c2: usize = 0;
+            var c3: usize = 0;
+            for (app.entries.items) |e| {
+                if (e.kind != .user_prose) continue;
+                total_users += 1;
+                if (std.mem.eql(u8, e.text, p1)) c1 += 1;
+                if (std.mem.eql(u8, e.text, p2)) c2 += 1;
+                if (std.mem.eql(u8, e.text, p3)) c3 += 1;
+            }
+            try std.testing.expectEqual(@as(usize, 3), total_users);
+            try std.testing.expectEqual(@as(usize, 1), c1);
+            try std.testing.expectEqual(@as(usize, 1), c2);
+            try std.testing.expectEqual(@as(usize, 1), c3);
+        }
+    }.check;
+
+    try expectSingleUserEntries(&app_a, prompt_1, prompt_2, prompt_3);
+    try expectSingleUserEntries(&app_b, prompt_1, prompt_2, prompt_3);
+    try expectSingleUserEntries(&app_c, prompt_1, prompt_2, prompt_3);
+
+    engine.requestStop();
+    daemon_thread.join();
+    daemon_joined = true;
+    try expectSingleUserEntries(&daemon_app, prompt_1, prompt_2, prompt_3);
+}
+
+test "closing-turn follow-up prompt is retained until completion and delivered once to provider with single copy per pane and reconnect snapshot" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const prompt_1 = "draft the initial release note";
+    const prompt_2 = "also mention the daemon reconnect fix";
+    const reply_1 = "Initial reply finished.";
+    const reply_2 = "Handled closing follow-up.";
+
+    const ClosingGate = struct {
+        io: Io,
+        hold_first_turn: std.atomic.Value(bool) = .init(true),
+        entered_closing: std.atomic.Value(bool) = .init(false),
+        release_closing: std.atomic.Value(bool) = .init(false),
+
+        fn gate(self: *@This()) turn_worker_mod.TurnWorker.TestClosingGate {
+            return .{
+                .ctx = self,
+                .on_closing = onClosing,
+            };
+        }
+
+        fn onClosing(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.hold_first_turn.swap(false, .acq_rel)) {
+                self.entered_closing.store(true, .release);
+                while (!self.release_closing.load(.acquire)) {
+                    self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+                }
+            }
+        }
+    };
+
+    const CountingProvider = struct {
+        call_count: std.atomic.Value(usize) = .init(0),
+        followup_deliveries: std.atomic.Value(usize) = .init(0),
+        followup_in_turn1: std.atomic.Value(bool) = .init(false),
+        followup_count_in_turn2: std.atomic.Value(usize) = .init(0),
+
+        const vtable = provider_mod.ChatProvider.VTable{
+            .complete = complete,
+        };
+
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: Allocator,
+            _: Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const idx = self.call_count.fetchAdd(1, .acq_rel);
+
+            var followup_hits: usize = 0;
+            for (request.messages) |msg| {
+                if (msg.role == .user and std.mem.eql(u8, msg.content, prompt_2)) {
+                    followup_hits += 1;
+                }
+            }
+            if (followup_hits > 0) {
+                _ = self.followup_deliveries.fetchAdd(followup_hits, .acq_rel);
+            }
+
+            if (idx == 0) {
+                if (followup_hits > 0) {
+                    self.followup_in_turn1.store(true, .release);
+                }
+                if (request.reasoning_sink) |rs| {
+                    _ = rs.emit("");
+                    _ = rs.emit("Drafting initial response.\n\n");
+                }
+                if (request.stream_sink) |ss| {
+                    _ = ss.emit("Initial reply finished.\n\n");
+                }
+                return .{
+                    .model = try alloc.dupe(u8, "fake/closing-1"),
+                    .reasoning = try alloc.dupe(u8, "Drafting initial response."),
+                    .text = try alloc.dupe(u8, reply_1),
+                };
+            }
+
+            if (idx == 1) {
+                self.followup_count_in_turn2.store(followup_hits, .release);
+                if (request.stream_sink) |ss| {
+                    _ = ss.emit("Handled closing follow-up.\n\n");
+                }
+                return .{
+                    .model = try alloc.dupe(u8, "fake/closing-1"),
+                    .text = try alloc.dupe(u8, reply_2),
+                };
+            }
+
+            return .{
+                .model = try alloc.dupe(u8, "fake/closing-1"),
+                .text = try alloc.dupe(u8, "Unexpected extra turn."),
+            };
+        }
+    };
+
+    var closing_gate = ClosingGate{ .io = io };
+    var fake_provider = CountingProvider{};
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    var daemon_app = App.init(allocator);
+    defer daemon_app.deinit();
+    daemon_app.setAssistantMode(true);
+    try daemon_app.setModelLabel("fake/closing-1");
+    daemon_app.setEffortLabel("high");
+
+    var session = chat_mod.Session.init(allocator);
+    defer session.deinit();
+    session.model_name = "fake/closing-1";
+
+    var worker = turn_worker_mod.TurnWorker.init(allocator);
+    defer worker.deinit();
+    worker.test_closing_gate = closing_gate.gate();
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &daemon_app,
+        .provider = fake_provider.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const sock_path = runner.controlSocketPath().?;
+    const daemon_thread = try std.Thread.spawn(.{}, struct {
+        fn run(eng: *daemon_engine_mod.DaemonEngine) void {
+            eng.run() catch {};
+        }
+    }.run, .{&engine});
+    var daemon_joined = false;
+    defer {
+        if (!daemon_joined) {
+            engine.requestStop();
+            daemon_thread.join();
+        }
+    }
+    defer closing_gate.release_closing.store(true, .release);
+
+    var app_a = App.init(allocator);
+    defer app_a.deinit();
+    app_a.setAssistantMode(true);
+    app_a.setAttachedDaemonMode(true);
+
+    var app_b = App.init(allocator);
+    defer app_b.deinit();
+    app_b.setAssistantMode(true);
+    app_b.setAttachedDaemonMode(true);
+
+    var client_a = try AttachClient.connectAndApply(allocator, io, sock_path, "surface-a", &app_a, null);
+    defer client_a.deinit();
+    var client_b = try AttachClient.connectAndApply(allocator, io, sock_path, "surface-b", &app_b, null);
+    defer client_b.deinit();
+
+    try client_a.sendSubmit(&app_a, prompt_1);
+
+    const ClosingCtx = struct {
+        gate: *ClosingGate,
+        engine: *daemon_engine_mod.DaemonEngine,
+        ca: *AttachClient,
+        aa: *App,
+        cb: *AttachClient,
+        ab: *App,
+
+        fn hasPrompt(app: *const App, text: []const u8) bool {
+            for (app.entries.items) |e| {
+                if (e.kind == .user_prose and std.mem.eql(u8, e.text, text)) return true;
+            }
+            return false;
+        }
+    };
+    var closing_ctx = ClosingCtx{
+        .gate = &closing_gate,
+        .engine = &engine,
+        .ca = &client_a,
+        .aa = &app_a,
+        .cb = &client_b,
+        .ab = &app_b,
+    };
+    try waitUntil(io, 3000, &closing_ctx, struct {
+        fn check(c: *ClosingCtx) !bool {
+            _ = try c.ca.pollEvents(c.aa);
+            _ = try c.cb.pollEvents(c.ab);
+            return c.gate.entered_closing.load(.acquire);
+        }
+    }.check);
+
+    try client_b.sendSubmit(&app_b, prompt_2);
+
+    try waitUntil(io, 3000, &closing_ctx, struct {
+        fn check(c: *ClosingCtx) !bool {
+            _ = try c.ca.pollEvents(c.aa);
+            _ = try c.cb.pollEvents(c.ab);
+            return c.engine.pendingSubmitCount() == 1 and
+                ClosingCtx.hasPrompt(c.aa, prompt_2) and
+                ClosingCtx.hasPrompt(c.ab, prompt_2);
+        }
+    }.check);
+
+    try std.testing.expectEqual(@as(usize, 1), fake_provider.call_count.load(.acquire));
+
+    closing_gate.release_closing.store(true, .release);
+
+    const DoneCtx = struct {
+        ca: *AttachClient,
+        aa: *App,
+        cb: *AttachClient,
+        ab: *App,
+
+        fn hasFinal(app: *const App) bool {
+            if (app.isBusy()) return false;
+            for (app.entries.items) |e| {
+                if (e.kind == .assistant_prose and std.mem.eql(u8, e.text, reply_2)) return true;
+            }
+            return false;
+        }
+    };
+    var done_ctx = DoneCtx{ .ca = &client_a, .aa = &app_a, .cb = &client_b, .ab = &app_b };
+    try waitUntil(io, 4000, &done_ctx, struct {
+        fn check(c: *DoneCtx) !bool {
+            _ = try c.ca.pollEvents(c.aa);
+            _ = try c.cb.pollEvents(c.ab);
+            return DoneCtx.hasFinal(c.aa) and DoneCtx.hasFinal(c.ab);
+        }
+    }.check);
+
+    try std.testing.expectEqual(@as(usize, 2), fake_provider.call_count.load(.acquire));
+    try std.testing.expect(!fake_provider.followup_in_turn1.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), fake_provider.followup_count_in_turn2.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 1), fake_provider.followup_deliveries.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), engine.pendingSubmitCount());
+
+    var app_c = App.init(allocator);
+    defer app_c.deinit();
+    app_c.setAssistantMode(true);
+    app_c.setAttachedDaemonMode(true);
+    var client_c = try AttachClient.connectAndApply(allocator, io, sock_path, "surface-c", &app_c, null);
+    defer client_c.deinit();
+
+    const expectExactTranscript = struct {
+        fn check(app: *const App) !void {
+            var total_users: usize = 0;
+            var user_1_count: usize = 0;
+            var user_2_count: usize = 0;
+            var total_assistants: usize = 0;
+            var reply_1_count: usize = 0;
+            var reply_2_count: usize = 0;
+            for (app.entries.items) |e| {
+                switch (e.kind) {
+                    .user_prose => {
+                        total_users += 1;
+                        if (std.mem.eql(u8, e.text, prompt_1)) user_1_count += 1;
+                        if (std.mem.eql(u8, e.text, prompt_2)) user_2_count += 1;
+                    },
+                    .assistant_prose => {
+                        total_assistants += 1;
+                        if (std.mem.eql(u8, e.text, reply_1)) reply_1_count += 1;
+                        if (std.mem.eql(u8, e.text, reply_2)) reply_2_count += 1;
+                    },
+                    else => {},
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 2), total_users);
+            try std.testing.expectEqual(@as(usize, 1), user_1_count);
+            try std.testing.expectEqual(@as(usize, 1), user_2_count);
+            try std.testing.expectEqual(@as(usize, 2), total_assistants);
+            try std.testing.expectEqual(@as(usize, 1), reply_1_count);
+            try std.testing.expectEqual(@as(usize, 1), reply_2_count);
+        }
+    }.check;
+
+    try expectExactTranscript(&app_a);
+    try expectExactTranscript(&app_b);
+    try expectExactTranscript(&app_c);
+
+    engine.requestStop();
+    daemon_thread.join();
+    daemon_joined = true;
+    try expectExactTranscript(&daemon_app);
 }

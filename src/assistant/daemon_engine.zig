@@ -97,6 +97,7 @@ const TurnPhase = enum {
 pub const HubMirror = struct {
     allocator: Allocator,
     synced_entry_count: usize = 0,
+    skipped_entries: std.AutoHashMapUnmanaged(usize, void) = .empty,
     active_stream_idx: ?usize = null,
     sent_stream_len: usize = 0,
     active_reasoning_idx: ?usize = null,
@@ -112,6 +113,7 @@ pub const HubMirror = struct {
     }
 
     pub fn deinit(self: *HubMirror) void {
+        self.skipped_entries.deinit(self.allocator);
         self.tool_cards.deinit(self.allocator);
         if (self.last_model) |m| self.allocator.free(m);
         if (self.last_effort) |e| self.allocator.free(e);
@@ -122,13 +124,20 @@ pub const HubMirror = struct {
             try self.publishFinalEntry(entry, hub);
         }
         self.synced_entry_count = app.entries.items.len;
+        self.skipped_entries.clearRetainingCapacity();
         _ = try self.syncMetadata(app, hub);
     }
 
-    pub fn skipPublishedEntry(self: *HubMirror, expected_index: usize) void {
+    pub fn skipPublishedEntry(self: *HubMirror, expected_index: usize) Allocator.Error!void {
+        if (expected_index < self.synced_entry_count) return;
         if (self.synced_entry_count == expected_index) {
             self.synced_entry_count = expected_index + 1;
+            while (self.skipped_entries.fetchRemove(self.synced_entry_count) != null) {
+                self.synced_entry_count += 1;
+            }
+            return;
         }
+        try self.skipped_entries.put(self.allocator, expected_index, {});
     }
 
     pub fn resetActiveStreams(self: *HubMirror) void {
@@ -141,8 +150,11 @@ pub const HubMirror = struct {
     pub fn sync(self: *HubMirror, app: *const App, session: *const Session, hub: *SurfaceHub) Allocator.Error!void {
         const meta_changed = try self.syncMetadata(app, hub);
 
-        if (app.entries.items.len < self.synced_entry_count) {
+        if (app.entries.items.len < self.synced_entry_count or
+            (app.entries.items.len == 0 and self.skipped_entries.count() > 0))
+        {
             self.synced_entry_count = 0;
+            self.skipped_entries.clearRetainingCapacity();
             self.resetActiveStreams();
             self.tool_cards.clearRetainingCapacity();
             try hub.clearEntries();
@@ -180,6 +192,10 @@ pub const HubMirror = struct {
 
         while (self.synced_entry_count < app.entries.items.len) {
             const idx = self.synced_entry_count;
+            if (self.skipped_entries.fetchRemove(idx) != null) {
+                self.synced_entry_count += 1;
+                continue;
+            }
             if (session.streaming_entry_index != null and session.streaming_entry_index.? == idx) break;
             if (session.reasoning_entry_index != null and
                 session.reasoning_entry_index.? == idx and
@@ -333,6 +349,8 @@ pub const DaemonEngine = struct {
     command_pipe: WakePipe,
     cmd_mutex: Io.Mutex = .init,
     pending_cmds: std.ArrayList(DaemonCommand) = .empty,
+    pending_submits: std.ArrayList([]u8) = .empty,
+    pending_submit_count: std.atomic.Value(usize) = .init(0),
     shutdown_requested: std.atomic.Value(bool) = .init(false),
     deepen: better_prompt_mod.DeepenWorker = .{},
     deepen_origin_rev: ?u64 = null,
@@ -385,6 +403,8 @@ pub const DaemonEngine = struct {
         for (self.pending_cmds.items) |cmd| cmd.deinit(self.allocator);
         self.pending_cmds.deinit(self.allocator);
         self.cmd_mutex.unlock(self.io);
+        self.clearPendingSubmits();
+        self.pending_submits.deinit(self.allocator);
         self.shown_attention.deinit(self.allocator);
         self.mirror.deinit();
         self.command_pipe.deinit();
@@ -447,6 +467,7 @@ pub const DaemonEngine = struct {
                 hook.refresh(hook.ctx) catch {};
             }
         }
+        try self.drainPendingSubmits();
 
         const current_work_version = self.runner.store.currentVersion();
         if (current_work_version != self.last_work_version) {
@@ -608,7 +629,35 @@ pub const DaemonEngine = struct {
         }
     }
 
+    pub fn pendingSubmitCount(self: *const DaemonEngine) usize {
+        return self.pending_submit_count.load(.acquire);
+    }
+
+    fn clearPendingSubmits(self: *DaemonEngine) void {
+        for (self.pending_submits.items) |prompt| self.allocator.free(prompt);
+        self.pending_submits.clearRetainingCapacity();
+        self.pending_submit_count.store(0, .release);
+    }
+
+    fn enqueuePendingSubmit(self: *DaemonEngine, trimmed: []const u8) Allocator.Error!void {
+        const copy = try self.allocator.dupe(u8, trimmed);
+        errdefer self.allocator.free(copy);
+        try self.pending_submits.append(self.allocator, copy);
+        self.pending_submit_count.store(self.pending_submits.items.len, .release);
+    }
+
+    fn drainPendingSubmits(self: *DaemonEngine) !void {
+        while (self.pending_submits.items.len > 0) {
+            const next = self.pending_submits.items[0];
+            if (!try self.tryDispatchSubmit(next)) break;
+            _ = self.pending_submits.orderedRemove(0);
+            self.pending_submit_count.store(self.pending_submits.items.len, .release);
+            self.allocator.free(next);
+        }
+    }
+
     fn handleCancelTurn(self: *DaemonEngine) !void {
+        self.clearPendingSubmits();
         if (try self.worker.cancel(self.session, self.app)) {
             self.mirror.resetActiveStreams();
         }
@@ -617,7 +666,7 @@ pub const DaemonEngine = struct {
     fn handleDeepenStart(self: *DaemonEngine, draft: []const u8, draft_rev: u64) !void {
         const hub = self.runner.surfaceHub();
         if (self.deepen.isBusy()) return;
-        if (self.worker.isBusy()) {
+        if (self.worker.isBusy() or self.pending_submits.items.len > 0) {
             if (hub) |h| {
                 try h.finishDeepenFailed(draft_rev, "Wait for the current turn to finish (or press Ctrl+C) before deepening a prompt.");
             }
@@ -705,56 +754,79 @@ pub const DaemonEngine = struct {
             return;
         }
 
-        if (trimmed[0] == '/' and !self.worker.isBusy()) {
+        if (self.pending_submits.items.len > 0) {
+            try self.enqueuePendingSubmit(trimmed);
+            try self.drainPendingSubmits();
+            return;
+        }
+
+        if (!try self.tryDispatchSubmit(trimmed)) {
+            try self.enqueuePendingSubmit(trimmed);
+        }
+    }
+
+    fn tryDispatchSubmit(self: *DaemonEngine, trimmed: []const u8) !bool {
+        if (self.worker.isBusy()) {
+            if (self.worker.isAdvisoryTurn()) {
+                try self.app.appendNotice("Waiting for scheduled wake turn to finish before accepting new prompts.");
+                return true;
+            }
+            const pre_len = self.app.entries.items.len;
+            const enqueued = self.worker.enqueueUserMessage(trimmed) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => false,
+            };
+            if (enqueued) {
+                try self.app.appendQueuedUserWithImages(trimmed, &.{});
+                try self.mirror.skipPublishedEntry(pre_len);
+                return true;
+            }
+            if (try self.worker.pollCompletion(self.session, self.app)) {
+                if (self.metadata_hook) |hook| {
+                    hook.refresh(hook.ctx) catch {};
+                }
+            }
+            if (self.worker.isBusy()) return false;
+        }
+
+        if (trimmed[0] == '/') {
             if (self.command_executor) |exec| {
                 switch (try exec.execute(exec.ctx, trimmed)) {
                     .not_a_command => {},
                     .handled => {
                         if (self.metadata_hook) |hook| hook.refresh(hook.ctx) catch {};
-                        return;
+                        return true;
                     },
-                    .quit => return,
+                    .quit => return true,
                     .shutdown => {
                         if (self.runner.surfaceHub()) |hub| {
                             hub.publishNotice("Assistant daemon shutting down.") catch {};
                         }
                         self.requestStop();
-                        return;
+                        return true;
                     },
                     .deepen => |draft| {
                         self.allocator.free(draft);
                         try self.app.appendNotice("Use Ctrl+D or /deepen in an interactive pane (or the deepen_start control op) to deepen drafts.");
-                        return;
+                        return true;
                     },
                     .prompt => |expanded| {
                         defer expanded.deinit(self.allocator);
-                        try self.startForegroundTurn(expanded.display_text, expanded.model_text, true);
-                        return;
+                        _ = try self.startForegroundTurn(expanded.display_text, expanded.model_text, true);
+                        return true;
                     },
                 }
             }
         }
 
-        if (self.worker.isBusy()) {
-            if (self.worker.isAdvisoryTurn()) {
-                try self.app.appendNotice("Waiting for scheduled wake turn to finish before accepting new prompts.");
-                return;
-            }
-            const pre_len = self.app.entries.items.len;
-            const enqueued = self.worker.enqueueUserMessage(trimmed) catch false;
-            if (enqueued) {
-                try self.app.appendQueuedUserWithImages(trimmed, &.{});
-                self.mirror.skipPublishedEntry(pre_len);
-                return;
-            }
-        }
-
         if (self.activeSetupNotice()) |notice| {
             try self.app.appendNotice(notice);
-            return;
+            return true;
         }
 
-        try self.startForegroundTurn(trimmed, trimmed, true);
+        const started = try self.startForegroundTurn(trimmed, trimmed, true);
+        if (!started and self.worker.isBusy()) return false;
+        return true;
     }
 
     fn startForegroundTurn(
@@ -762,7 +834,7 @@ pub const DaemonEngine = struct {
         display_text: []const u8,
         model_text: []const u8,
         user_already_in_hub: bool,
-    ) !void {
+    ) !bool {
         if (self.user_profile_sync) |up| {
             try up.sync(up.ctx);
         }
@@ -776,8 +848,9 @@ pub const DaemonEngine = struct {
             model_text,
         );
         if (started and user_already_in_hub and self.app.entries.items.len > pre_len and self.app.entries.items[pre_len].kind == .user_prose) {
-            self.mirror.skipPublishedEntry(pre_len);
+            try self.mirror.skipPublishedEntry(pre_len);
         }
+        return started;
     }
 
     fn showWorkAttention(self: *DaemonEngine) !void {
@@ -840,3 +913,64 @@ pub const DaemonEngine = struct {
         }
     }
 };
+
+test "HubMirror skips already-published user entries preceded by unsynced reasoning or notice entries and clears skips on transcript reset" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var hub = try SurfaceHub.start(allocator, io, "/tmp/test-hub-mirror");
+    defer hub.stop();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var mirror = HubMirror.init(allocator);
+    defer mirror.deinit();
+
+    app.setBusy(true);
+    app.setBusyPhase(.thinking);
+    try session.applyReasoningPrefix(&app, "thinking through options");
+    try mirror.sync(&app, &session, hub);
+    try std.testing.expectEqual(@as(usize, 0), mirror.synced_entry_count);
+
+    const queued_idx = app.entries.items.len;
+    try app.appendQueuedUserWithImages("follow-up during thinking", &.{});
+    try mirror.skipPublishedEntry(queued_idx);
+
+    try app.appendNotice("background note");
+    const second_user_idx = app.entries.items.len;
+    try app.appendQueuedUserWithImages("second follow-up", &.{});
+    try mirror.skipPublishedEntry(second_user_idx);
+
+    session.reasoning_entry_index = null;
+    app.setBusyPhase(.working);
+    try mirror.sync(&app, &session, hub);
+
+    try std.testing.expectEqual(@as(usize, 4), mirror.synced_entry_count);
+    try std.testing.expectEqual(@as(usize, 0), mirror.skipped_entries.count());
+
+    {
+        hub.mutex.lockUncancelable(io);
+        defer hub.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 2), hub.entries.items.len);
+        try std.testing.expectEqualStrings("reasoning", hub.entries.items[0].role);
+        try std.testing.expectEqualStrings("notice", hub.entries.items[1].role);
+    }
+
+    try mirror.skipPublishedEntry(app.entries.items.len + 1);
+    app.clearTranscript();
+    app.setBusy(false);
+    try mirror.sync(&app, &session, hub);
+    try std.testing.expectEqual(@as(usize, 0), mirror.synced_entry_count);
+    try std.testing.expectEqual(@as(usize, 0), mirror.skipped_entries.count());
+
+    try app.appendNotice("post-clear notice");
+    try mirror.sync(&app, &session, hub);
+    {
+        hub.mutex.lockUncancelable(io);
+        defer hub.mutex.unlock(io);
+        try std.testing.expectEqual(@as(usize, 1), hub.entries.items.len);
+        try std.testing.expectEqualStrings("post-clear notice", hub.entries.items[0].text);
+    }
+}
