@@ -14,6 +14,7 @@ const daemon_hub_mod = @import("daemon_hub.zig");
 const gates = @import("gates.zig");
 const worker_context = @import("worker_context.zig");
 const workflow_options = @import("workflow_options.zig");
+const worktree_gc = @import("worktree_gc.zig");
 const RemoteBoundary = @import("remote_boundary.zig");
 const ToolContext = @import("tool_context.zig");
 const hooks_mod = @import("../hooks.zig");
@@ -113,6 +114,9 @@ pub const RunnerOptions = struct {
     provider_idle_timeout_ms: i64 = default_provider_idle_timeout_ms,
     provider_request_timeout_ms: ?i64 = null,
     review_cdp: config_mod.ReviewConfig = .{},
+    worktree_gc_enabled: bool = true,
+    worktree_gc_interval_ms: i64 = 24 * 60 * 60 * 1000,
+    worktree_gc_boot_delay_ms: i64 = 60 * 1000,
 };
 
 const Selection = struct {
@@ -493,6 +497,10 @@ pub const AssistantRunner = struct {
     wake_pipe: WakePipe,
     scheduler_pipe: WakePipe,
     scheduler_thread: ?std.Thread = null,
+    gc_thread_mutex: Io.Mutex = .init,
+    gc_thread: ?std.Thread = null,
+    gc_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    next_worktree_gc_ms: i64 = 0,
     control_socket_mutex: Io.Mutex = .init,
     control_socket: ?*control_socket_mod.Server = null,
     shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -546,6 +554,7 @@ pub const AssistantRunner = struct {
     pub fn deinit(self: *AssistantRunner) void {
         self.stopControlSocket();
         self.stopWorkers();
+        self.joinWorktreeGc();
         if (!self.unconfirmed_disconnect.load(.acquire)) self.store.closeCleanly();
         self.store.deinit();
         self.wake_pipe.deinit();
@@ -739,6 +748,7 @@ pub const AssistantRunner = struct {
         const id_copy = try self.allocator.dupe(u8, tr.id);
         errdefer self.allocator.free(id_copy);
         _ = try self.store.markHandled(tr.id);
+        self.cleanupJobWorktreeBestEffort(tr.id, false);
         self.signalWake();
         return .{
             .id = id_copy,
@@ -779,10 +789,14 @@ pub const AssistantRunner = struct {
     }
 
     pub fn cancelJobUpdate(self: *AssistantRunner, id_or_handle: []const u8) !Store.CancelUpdate {
-        self.active_jobs_mutex.lockUncancelable(self.io);
-        defer self.active_jobs_mutex.unlock(self.io);
-        const update = try self.store.cancelJobUpdate(id_or_handle);
-        self.cancelClosedAttemptsLocked(update.id);
+        const update = blk: {
+            self.active_jobs_mutex.lockUncancelable(self.io);
+            defer self.active_jobs_mutex.unlock(self.io);
+            const result = try self.store.cancelJobUpdate(id_or_handle);
+            self.cancelClosedAttemptsLocked(result.id);
+            break :blk result;
+        };
+        self.cleanupJobWorktreeBestEffort(update.id, true);
         self.signalWake();
         return update;
     }
@@ -932,6 +946,9 @@ pub const AssistantRunner = struct {
 
     fn schedulerLoop(self: *AssistantRunner) void {
         var seen_version: u64 = 0;
+        if (self.opts.worktree_gc_enabled and self.opts.assistant_dir != null and self.opts.worktree_gc_interval_ms > 0) {
+            self.next_worktree_gc_ms = self.store.nowMs() + @max(@as(i64, 0), self.opts.worktree_gc_boot_delay_ms);
+        }
         while (!self.shutdown.load(.acquire)) {
             self.scheduler_pipe.drain();
             const version = self.store.currentVersion();
@@ -941,6 +958,7 @@ pub const AssistantRunner = struct {
                 self.notifyControlSocketWorkUpdate();
             }
             const tick = if (!self.draining.load(.acquire)) (self.tickWakes() catch null) else null;
+            self.maybeStartPeriodicWorktreeGc();
             const timeout_ms = if (tick) |result| blk: {
                 const due = result.next_due_ms orelse break :blk 1000;
                 break :blk @min(1000, @max(0, due -| self.store.nowMs()));
@@ -958,6 +976,144 @@ pub const AssistantRunner = struct {
         if (self.scheduler_thread) |thread| thread.join();
         self.scheduler_thread = null;
         self.store.setSchedulerNotifyFd(-1);
+        self.joinWorktreeGc();
+    }
+
+    fn joinWorktreeGc(self: *AssistantRunner) void {
+        self.gc_thread_mutex.lockUncancelable(self.io);
+        const thread = self.gc_thread;
+        self.gc_thread = null;
+        self.gc_thread_mutex.unlock(self.io);
+        if (thread) |t| t.join();
+    }
+
+    fn maybeStartPeriodicWorktreeGc(self: *AssistantRunner) void {
+        if (!self.opts.worktree_gc_enabled or self.opts.assistant_dir == null) return;
+        if (self.opts.worktree_gc_interval_ms <= 0) return;
+        if (self.draining.load(.acquire) or self.shutdown.load(.acquire)) return;
+        if (self.gc_running.load(.acquire)) return;
+        const now_ms = self.store.nowMs();
+        if (now_ms < self.next_worktree_gc_ms) return;
+        self.next_worktree_gc_ms = now_ms + self.opts.worktree_gc_interval_ms;
+
+        self.gc_thread_mutex.lockUncancelable(self.io);
+        const previous = self.gc_thread;
+        self.gc_thread = null;
+        self.gc_thread_mutex.unlock(self.io);
+        if (previous) |t| t.join();
+
+        if (self.shutdown.load(.acquire)) return;
+        self.gc_running.store(true, .release);
+        const spawned = std.Thread.spawn(.{}, backgroundWorktreeGcLoop, .{self}) catch {
+            self.gc_running.store(false, .release);
+            return;
+        };
+        self.gc_thread_mutex.lockUncancelable(self.io);
+        self.gc_thread = spawned;
+        self.gc_thread_mutex.unlock(self.io);
+    }
+
+    fn backgroundWorktreeGcLoop(self: *AssistantRunner) void {
+        defer self.gc_running.store(false, .release);
+        if (self.shutdown.load(.acquire)) return;
+        const dir = self.opts.assistant_dir orelse return;
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const assistant_dir_path = dir_buf[0..(dir.realPath(self.io, &dir_buf) catch return)];
+
+        const extra_active = self.snapshotRunningWorktreePaths() catch return;
+        defer worktree_gc.freeOwnedStringSlice(self.allocator, extra_active);
+
+        const active_refs = self.allocator.alloc([]const u8, extra_active.len) catch return;
+        defer self.allocator.free(active_refs);
+        for (extra_active, active_refs) |p, *dst| dst.* = p;
+
+        _ = worktree_gc.sweepWorktrees(self.allocator, self.io, assistant_dir_path, &self.store, .{
+            .dry_run = false,
+            .fetch = true,
+            .environ_map = self.opts.environ_map,
+            .extra_active_paths = active_refs,
+        }) catch {};
+    }
+
+    fn snapshotRunningWorktreePaths(self: *AssistantRunner) Allocator.Error![][]u8 {
+        var ids: std.ArrayList([]u8) = .empty;
+        defer {
+            for (ids.items) |id| self.allocator.free(id);
+            ids.deinit(self.allocator);
+        }
+        {
+            self.active_jobs_mutex.lockUncancelable(self.io);
+            defer self.active_jobs_mutex.unlock(self.io);
+            try ids.ensureTotalCapacity(self.allocator, self.active_jobs.items.len);
+            for (self.active_jobs.items) |slot| {
+                ids.appendAssumeCapacity(try self.allocator.dupe(u8, slot.job_id));
+            }
+        }
+        const id_refs = try self.allocator.alloc([]const u8, ids.items.len);
+        defer self.allocator.free(id_refs);
+        for (ids.items, id_refs) |id, *dst| dst.* = id;
+        return worktree_gc.collectActiveWorktreePaths(self.allocator, &self.store, id_refs);
+    }
+
+    fn cleanupJobWorktreeBestEffort(self: *AssistantRunner, job_id: []const u8, is_cancelled: bool) void {
+        if (!self.opts.worktree_gc_enabled) return;
+        const dir = self.opts.assistant_dir orelse return;
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const assistant_dir_path = dir_buf[0..(dir.realPath(self.io, &dir_buf) catch return)];
+
+        const tr = (self.store.snapshotTranscript(job_id) catch return) orelse return;
+        defer tr.deinit(self.allocator);
+        if (tr.worktree_path.len == 0) return;
+
+        const active_owned = self.snapshotRunningWorktreePaths() catch return;
+        defer worktree_gc.freeOwnedStringSlice(self.allocator, active_owned);
+        const active_refs = self.allocator.alloc([]const u8, active_owned.len) catch return;
+        defer self.allocator.free(active_refs);
+        for (active_owned, active_refs) |p, *dst| dst.* = p;
+
+        const base_commit: ?[]const u8 = if (is_cancelled)
+            (if (tr.target) |t| t.baseCommit else null)
+        else
+            null;
+
+        const result = worktree_gc.tryCleanupJobWorktreeWithOptions(
+            self.allocator,
+            self.io,
+            assistant_dir_path,
+            tr.repo_root,
+            tr.worktree_path,
+            if (tr.branch_name.len > 0) tr.branch_name else null,
+            active_refs,
+            .{
+                .allow_cancelled_base_commit = base_commit,
+                .environ_map = self.opts.environ_map,
+            },
+        );
+
+        switch (result.status) {
+            .removed => {
+                var size_buf: [64]u8 = undefined;
+                const size_str = worktree_gc.formatBytes(&size_buf, result.reclaimed_bytes);
+                const msg = if (result.branch_deleted)
+                    std.fmt.allocPrint(self.allocator, "Cleaned up worktree and merged branch (reclaimed {s}).", .{size_str})
+                else
+                    std.fmt.allocPrint(self.allocator, "Cleaned up worktree (reclaimed {s}).", .{size_str});
+                if (msg) |text| {
+                    defer self.allocator.free(text);
+                    _ = self.store.appendEvent(tr.id, .status, text) catch {};
+                } else |_| {}
+            },
+            .skipped_dirty => {
+                _ = self.store.appendEvent(tr.id, .status, "Retained worktree (uncommitted changes present).") catch {};
+            },
+            .skipped_unpushed => {
+                _ = self.store.appendEvent(tr.id, .status, "Retained worktree (unpushed local commits).") catch {};
+            },
+            .failed => {
+                _ = self.store.appendEvent(tr.id, .status, "Retained worktree (automatic cleanup failed).") catch {};
+            },
+            .skipped_active, .skipped_invalid_path => {},
+        }
     }
 
     pub fn notifyControlSocketWorkUpdate(self: *AssistantRunner) void {
@@ -1759,6 +1915,7 @@ pub const AssistantRunner = struct {
             return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "done failed: {s}", .{delegationErrorName(err)}) } };
         };
         defer self.allocator.free(handled_id);
+        self.cleanupJobWorktreeBestEffort(handled_id, false);
         self.signalWake();
         return .{ .json = try std.json.Stringify.valueAlloc(allocator, .{
             .ok = true,
@@ -1802,7 +1959,12 @@ pub const AssistantRunner = struct {
         var job_cancel = std.atomic.Value(bool).init(false);
         const snap = (try self.claimWork(&job_cancel, scheduled_only)) orelse return false;
         defer snap.deinit(self.allocator);
-        defer self.unregisterActiveJob(&job_cancel);
+        defer {
+            self.unregisterActiveJob(&job_cancel);
+            if (job_cancel.load(.acquire) and !self.shutdown.load(.acquire)) {
+                self.cleanupJobWorktreeBestEffort(snap.id, true);
+            }
+        }
         self.signalWake();
 
         self.runWorkSnapshot(snap, &job_cancel) catch |err| {
@@ -6446,4 +6608,133 @@ test "AssistantRunner review.cdp defaults to false with zero browser spawn and a
     try std.testing.expectEqual(@as(usize, 1), resumed_user_msg.images.len);
     try std.testing.expectEqual(image.Format.png, resumed_user_msg.images[0].format);
     try std.testing.expectEqualSlices(u8, &cdp_mod.test_png_1x1, resumed_user_msg.images[0].bytes);
+}
+
+test "doneJob and cancelJob hooks safely clean up worktrees and periodic sweeper runs in background" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Dir = std.Io.Dir;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "assistant/worktrees");
+    const assistant_dir = try tmp.dir.openDir(io, "assistant", .{});
+    defer assistant_dir.close(io);
+
+    const origin_dir = try std.fs.path.join(allocator, &.{ root, "origin.git" });
+    defer allocator.free(origin_dir);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+    const worktrees_dir = try std.fs.path.join(allocator, &.{ root, "assistant", "worktrees" });
+    defer allocator.free(worktrees_dir);
+
+    const runGit = struct {
+        fn call(alloc: Allocator, io_arg: Io, argv: []const []const u8) ![]u8 {
+            const res = try std.process.run(alloc, io_arg, .{
+                .argv = argv,
+                .stdout_limit = .limited(64 * 1024),
+                .stderr_limit = .limited(64 * 1024),
+            });
+            defer alloc.free(res.stderr);
+            errdefer alloc.free(res.stdout);
+            if (res.term != .exited or res.term.exited != 0) return error.GitFailed;
+            return res.stdout;
+        }
+    }.call;
+
+    allocator.free(try runGit(allocator, io, &.{ "git", "init", "-q", "--bare", origin_dir }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "init", "-q", repo_dir }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "config", "user.email", "t@simplex.local" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "config", "user.name", "Test" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "remote", "add", "origin", origin_dir }));
+
+    const readme = try std.fs.path.join(allocator, &.{ repo_dir, "README.md" });
+    defer allocator.free(readme);
+    try Dir.cwd().writeFile(io, .{ .sub_path = readme, .data = "init\n" });
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "add", "README.md" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "commit", "-q", "-m", "init" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "branch", "-M", "main" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "push", "-q", "-u", "origin", "main" }));
+
+    const base_raw = try runGit(allocator, io, &.{ "git", "-C", repo_dir, "rev-parse", "HEAD" });
+    defer allocator.free(base_raw);
+    const base_sha = std.mem.trim(u8, base_raw, " \t\r\n");
+
+    var runner = try AssistantRunner.init(allocator, io, assistant_dir, .{
+        .worktree_gc_boot_delay_ms = 0,
+        .worktree_gc_interval_ms = 60 * 60 * 1000,
+    });
+    defer runner.deinit();
+
+    const wt_done = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_1" });
+    defer allocator.free(wt_done);
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_1", wt_done }));
+
+    const j_done = try runner.store.createJob(.{
+        .goal = "Pushed work",
+        .isolation = .worktree,
+        .target = .{ .repo = repo_dir, .baseCommit = base_sha },
+    });
+    defer j_done.deinit(allocator);
+    {
+        const work = (try runner.store.claimNextQueued()).?;
+        defer work.deinit(allocator);
+        const gen = try runner.store.beginBoundaryPrepare(j_done.id, work.rev);
+        try runner.store.setJobWorktree(j_done.id, gen, wt_done, "simplex/dlg_1");
+        try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(j_done.id, work.rev, .{ .finish = "Done" }));
+    }
+
+    const done_receipt = try runner.doneJob(j_done.id, null);
+    defer done_receipt.deinit(allocator);
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wt_done, .{ .follow_symlinks = false }));
+
+    const wt_dirty = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_2" });
+    defer allocator.free(wt_dirty);
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_2", wt_dirty }));
+    const dirty_file = try std.fs.path.join(allocator, &.{ wt_dirty, "wip.txt" });
+    defer allocator.free(dirty_file);
+    try Dir.cwd().writeFile(io, .{ .sub_path = dirty_file, .data = "unsaved\n" });
+
+    const j_dirty = try runner.store.createJob(.{
+        .goal = "Dirty work",
+        .isolation = .worktree,
+        .target = .{ .repo = repo_dir, .baseCommit = base_sha },
+    });
+    defer j_dirty.deinit(allocator);
+    {
+        const work = (try runner.store.claimNextQueued()).?;
+        defer work.deinit(allocator);
+        const gen = try runner.store.beginBoundaryPrepare(j_dirty.id, work.rev);
+        try runner.store.setJobWorktree(j_dirty.id, gen, wt_dirty, "simplex/dlg_2");
+    }
+    const cancelled_id = try runner.cancelJob(j_dirty.id);
+    defer allocator.free(cancelled_id);
+    _ = try Dir.cwd().statFile(io, wt_dirty, .{ .follow_symlinks = false });
+
+    const tr_dirty = (try runner.store.snapshotTranscript(j_dirty.id)).?;
+    defer tr_dirty.deinit(allocator);
+    var saw_retained = false;
+    for (tr_dirty.events) |ev| {
+        if (std.mem.indexOf(u8, ev.text, "Retained worktree") != null) saw_retained = true;
+    }
+    try std.testing.expect(saw_retained);
+
+    const wt_bg = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_stale_bg" });
+    defer allocator.free(wt_bg);
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_stale_bg", wt_bg }));
+
+    try runner.startWorkers();
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
+    while (true) {
+        if (Dir.cwd().statFile(io, wt_bg, .{ .follow_symlinks = false })) |_| {} else |err| {
+            if (err == error.FileNotFound) break;
+        }
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    runner.stopWorkers();
+    _ = try Dir.cwd().statFile(io, wt_dirty, .{ .follow_symlinks = false });
 }

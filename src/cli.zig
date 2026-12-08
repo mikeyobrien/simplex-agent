@@ -34,6 +34,7 @@ const cli_help_text =
     \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--tailscale] [--json]
     \\  simplex-agent assistant upgrade [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant reload [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant gc [--dry-run] [--no-fetch] [--include-local-merged] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
     \\  simplex-agent wake --due [--assistant-dir <dir>]
     \\  simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]
@@ -384,6 +385,7 @@ fn isAssistantControlSubcommand(sub: []const u8) bool {
         std.mem.eql(u8, sub, "upgrade") or
         std.mem.eql(u8, sub, "reload") or
         std.mem.eql(u8, sub, "restart") or
+        std.mem.eql(u8, sub, "gc") or
         std.mem.eql(u8, sub, "web-url");
 }
 
@@ -458,13 +460,14 @@ pub const assistant_control_usage =
     \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--payload <text>] [--isolation <readonly|worktree>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant gc [--dry-run] [--no-fetch] [--include-local-merged] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--tailscale] [--json]
     \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
     \\
 ;
 
 pub const AssistantControlFlags = struct {
-    action: enum { status, trigger, approve, cancel, stop, upgrade, web_url, help },
+    action: enum { status, trigger, approve, cancel, stop, upgrade, gc, web_url, help },
     assistant_dir: ?[]const u8 = null,
     json: bool = false,
     goal: ?[]const u8 = null,
@@ -481,6 +484,9 @@ pub const AssistantControlFlags = struct {
     wait_idle_ms: ?u64 = null,
     force: bool = false,
     tailscale: bool = false,
+    dry_run: bool = false,
+    no_fetch: bool = false,
+    include_local_merged: bool = false,
 };
 
 pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlFlags {
@@ -497,6 +503,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         .{ "upgrade", .upgrade },
         .{ "reload", .upgrade },
         .{ "restart", .upgrade },
+        .{ "gc", .gc },
         .{ "web-url", .web_url },
     }).get(args[0]) orelse return null;
 
@@ -549,6 +556,15 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         } else if (std.mem.eql(u8, arg, "--tailscale")) {
             if (flags.action != .web_url) return null;
             flags.tailscale = true;
+        } else if (std.mem.eql(u8, arg, "--dry-run")) {
+            if (flags.action != .gc) return null;
+            flags.dry_run = true;
+        } else if (std.mem.eql(u8, arg, "--no-fetch")) {
+            if (flags.action != .gc) return null;
+            flags.no_fetch = true;
+        } else if (std.mem.eql(u8, arg, "--include-local-merged")) {
+            if (flags.action != .gc) return null;
+            flags.include_local_merged = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return null;
         } else {
@@ -572,7 +588,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
     }
 
     switch (flags.action) {
-        .status, .stop, .upgrade, .web_url, .help => {},
+        .status, .stop, .upgrade, .gc, .web_url, .help => {},
         .trigger => if (flags.goal == null) return null,
         .approve => if (flags.id == null or flags.answer == null) return null,
         .cancel => if (flags.id == null) return null,
@@ -2831,6 +2847,33 @@ test "assistant upgrade, reload, and restart flags parse and reject invalid boun
     try std.testing.expect(parseAssistantControlFlags(&.{ "upgrade", "--wait-idle-ms", "-1" }) == null);
     try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--bin", "/bin/sh" }) == null);
     try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--force" }) == null);
+}
+
+test "assistant gc flags parse and reject misplaced gc options" {
+    const gc_args = [_][:0]const u8{
+        "simplex-agent",   "assistant",  "gc",
+        "--dry-run",       "--no-fetch", "--include-local-merged",
+        "--assistant-dir", "/tmp/asst",  "--json",
+    };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&gc_args));
+    const flags = parseAssistantControlFlags(gc_args[2..]).?;
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .gc), flags.action);
+    try std.testing.expect(flags.dry_run);
+    try std.testing.expect(flags.no_fetch);
+    try std.testing.expect(flags.include_local_merged);
+    try std.testing.expectEqualStrings("/tmp/asst", flags.assistant_dir.?);
+    try std.testing.expect(flags.json);
+
+    const basic = parseAssistantControlFlags(&.{"gc"}).?;
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .gc), basic.action);
+    try std.testing.expect(!basic.dry_run);
+    try std.testing.expect(!basic.no_fetch);
+    try std.testing.expect(!basic.include_local_merged);
+
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--dry-run" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--no-fetch" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--include-local-merged" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "gc", "extra" }) == null);
 }
 
 test "hooks CLI list and test support before_turn, before_turn_end retry cap, and redacted webhook targets" {
