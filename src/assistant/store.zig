@@ -1441,7 +1441,12 @@ pub const Store = struct {
             try self.resolveLineageCapsLocked(parent, root, now_ms, reschedule, persist, &workflow_input);
         }
 
-        if (workflow_input.wake) |wake| try self.validateWakeTriggerLocked(wake);
+        if (workflow_input.wake) |*wake| {
+            try self.validateWakeTriggerLocked(wake.*);
+            if (wake.trigger.barrier) |barrier| {
+                if (barrier.evidence_only) wake.trigger.fresh_context = true;
+            }
+        }
 
         const clean_goal = try sanitizePublicText(self.allocator, if (workflow_input.handoff_packet) |packet| packet.goal else opts.goal);
         errdefer self.allocator.free(clean_goal);
@@ -1680,7 +1685,7 @@ pub const Store = struct {
             const barrier = trigger.barrier.?;
             for (barrier.after[0..@min(barrier.after.len, outcomes.len)]) |id| {
                 const dep = &self.jobs.items[self.findJobIndexLocked(id).?];
-                outcomes[count] = try self.formatDependencyOutcomeLocked(dep);
+                outcomes[count] = try self.formatDependencyOutcomeLocked(dep, barrier.evidence_only);
                 count += 1;
             }
         }
@@ -1865,14 +1870,19 @@ pub const Store = struct {
         return self.publishWakeLocked(job, now_ms, .{ .reason = reason, .watch_evidence = evidence }, dependency);
     }
 
-    fn formatDependencyOutcomeLocked(self: *Store, dep: *const JobRecord) ![]u8 {
+    fn formatDependencyOutcomeLocked(self: *Store, dep: *const JobRecord, evidence_only: bool) ![]u8 {
         var line: std.ArrayList(u8) = .empty;
         errdefer line.deinit(self.allocator);
-        const outcome = if (dep.outcome.len > 0) dep.outcome else dep.blocker_text;
-        const clipped = instructions.truncateUtf8(outcome, 512);
-        try line.print(self.allocator, "{s} [#{d}, {s}]: {s}", .{ dep.id, dep.numeric_id, if (dep.settled_failed) "failed/cancelled" else dep.state.shortLabel(), clipped });
+        if (evidence_only) {
+            try line.print(self.allocator, "{s} [#{d}, {s}]", .{ dep.id, dep.numeric_id, if (dep.settled_failed) "failed/cancelled" else dep.state.shortLabel() });
+        } else {
+            const outcome = if (dep.outcome.len > 0) dep.outcome else dep.blocker_text;
+            const clipped = instructions.truncateUtf8(outcome, 512);
+            try line.print(self.allocator, "{s} [#{d}, {s}]: {s}", .{ dep.id, dep.numeric_id, if (dep.settled_failed) "failed/cancelled" else dep.state.shortLabel(), clipped });
+        }
         if (dep.result) |result| {
-            for (result.evidence[0..@min(result.evidence.len, 4)]) |evidence| {
+            const limit = if (evidence_only) result.evidence.len else @min(result.evidence.len, 4);
+            for (result.evidence[0..limit]) |evidence| {
                 switch (evidence) {
                     .git_commit => |sha| try line.print(self.allocator, " · commit {s}", .{sha}),
                     .artifact => |ref| try line.print(self.allocator, " · artifact {s}", .{ref}),
@@ -6200,4 +6210,133 @@ test "dependency wake firing and legacy wake replay avoid barrier jargon" {
         }
     }
     try std.testing.expect(saw_normalized);
+}
+
+test "evidenceOnly barrier starts fresh, forwards commit/patch/artifact refs without upstream prose, and survives journal replay" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const commit_sha = "0123456789abcdef0123456789abcdef01234567";
+    const base_sha = "fedcba9876543210fedcba9876543210fedcba98";
+    const patch_digest = "patch_digest_abcd1234";
+    const artifact_digest = "artifact_digest_ef5678";
+
+    var dep_id: []u8 = &.{};
+    defer allocator.free(dep_id);
+    var failed_dep_id: []u8 = &.{};
+    defer allocator.free(failed_dep_id);
+    var reviewer_id: []u8 = &.{};
+    defer allocator.free(reviewer_id);
+    var normal_id: []u8 = &.{};
+    defer allocator.free(normal_id);
+
+    {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+        store.now_ms_override = 1000;
+
+        const dep = try store.createJob(.{ .title = "Implement fix", .goal = "Write patch" });
+        defer dep.deinit(allocator);
+        dep_id = try allocator.dupe(u8, dep.id);
+
+        const dep_fail = try store.createJob(.{ .title = "Failed check", .goal = "Run check" });
+        defer dep_fail.deinit(allocator);
+        failed_dep_id = try allocator.dupe(u8, dep_fail.id);
+
+        const deps = [_][]const u8{ dep.id, dep_fail.id };
+        const reviewer = try store.createJob(.{
+            .title = "Independent reviewer",
+            .goal = "Audit only the concrete evidence",
+            .workflow = .{
+                .wake = .{
+                    .trigger = .{
+                        .fresh_context = false,
+                        .barrier = .{ .after = &deps, .evidence_only = true },
+                    },
+                },
+            },
+        });
+        defer reviewer.deinit(allocator);
+        reviewer_id = try allocator.dupe(u8, reviewer.id);
+
+        const normal = try store.createJob(.{
+            .title = "Normal joiner",
+            .goal = "Receive full prose outcomes",
+            .workflow = .{
+                .wake = .{
+                    .trigger = .{
+                        .barrier = .{ .after = &deps, .evidence_only = false },
+                    },
+                },
+            },
+        });
+        defer normal.deinit(allocator);
+        normal_id = try allocator.dupe(u8, normal.id);
+
+        const snap1 = (try store.claimNextQueued()).?;
+        defer snap1.deinit(allocator);
+        try std.testing.expectEqualStrings(dep.id, snap1.id);
+        const evidence = [_]isolation.Evidence{
+            .{ .git_commit = commit_sha },
+            .{ .patch = .{ .baseCommit = base_sha, .digest = patch_digest } },
+            .{ .artifact = artifact_digest },
+        };
+        try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(dep.id, snap1.rev, .{
+            .finish_with_evidence = .{
+                .generation = snap1.boundary.generation,
+                .summary = "UPSTREAM_PROSE_RATIONALE_DO_NOT_FORWARD",
+                .evidence = &evidence,
+            },
+        }));
+
+        const snap2 = (try store.claimNextQueued()).?;
+        defer snap2.deinit(allocator);
+        try std.testing.expectEqualStrings(dep_fail.id, snap2.id);
+        try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(dep_fail.id, snap2.rev, .{
+            .failed = "UPSTREAM_FAILURE_RATIONALE_DO_NOT_FORWARD",
+        }));
+    }
+
+    {
+        var reopened = try Store.open(allocator, io, tmp.dir);
+        defer reopened.deinit();
+        reopened.now_ms_override = 2000;
+
+        const pre = (try reopened.snapshotTranscript(reviewer_id)).?;
+        defer pre.deinit(allocator);
+        try std.testing.expect(pre.workflow.wake.?.trigger.fresh_context);
+        try std.testing.expect(pre.workflow.wake.?.trigger.barrier.?.evidence_only);
+
+        const tick = try reopened.evaluateWakes();
+        try std.testing.expect(tick.changed);
+    }
+
+    {
+        var after_fire = try Store.open(allocator, io, tmp.dir);
+        defer after_fire.deinit();
+        after_fire.now_ms_override = 3000;
+
+        const first_snap = (try after_fire.claimNextQueued()).?;
+        defer first_snap.deinit(allocator);
+        const second_snap = (try after_fire.claimNextQueued()).?;
+        defer second_snap.deinit(allocator);
+
+        const reviewer_snap = if (std.mem.eql(u8, first_snap.id, reviewer_id)) first_snap else second_snap;
+        const normal_snap = if (std.mem.eql(u8, first_snap.id, normal_id)) first_snap else second_snap;
+
+        try std.testing.expect(reviewer_snap.workflow.wake.?.trigger.fresh_context);
+        try std.testing.expect(reviewer_snap.workflow.wake.?.trigger.barrier.?.evidence_only);
+        try std.testing.expectEqual(@as(usize, 2), reviewer_snap.child_outcomes.len);
+        const ev_line = reviewer_snap.child_outcomes[0];
+        try std.testing.expect(std.mem.indexOf(u8, ev_line, "commit " ++ commit_sha) != null);
+        try std.testing.expect(std.mem.indexOf(u8, ev_line, "patch " ++ patch_digest) != null);
+        try std.testing.expect(std.mem.indexOf(u8, ev_line, "artifact " ++ artifact_digest) != null);
+        try std.testing.expect(std.mem.indexOf(u8, ev_line, "UPSTREAM_PROSE_RATIONALE_DO_NOT_FORWARD") == null);
+        try std.testing.expect(std.mem.indexOf(u8, reviewer_snap.child_outcomes[1], "UPSTREAM_FAILURE_RATIONALE_DO_NOT_FORWARD") == null);
+
+        try std.testing.expect(std.mem.indexOf(u8, normal_snap.child_outcomes[0], "UPSTREAM_PROSE_RATIONALE_DO_NOT_FORWARD") != null);
+        try std.testing.expect(std.mem.indexOf(u8, normal_snap.child_outcomes[1], "UPSTREAM_FAILURE_RATIONALE_DO_NOT_FORWARD") != null);
+    }
 }

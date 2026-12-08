@@ -24,6 +24,7 @@ pub const ServerContext = struct {
     delegation: ?codemode_mod.DelegationBridge = null,
     job_bridge: ?codemode_mod.DelegationBridge = null,
     worker: ?codemode_mod.DelegationBridge = null,
+    disable_recall: bool = false,
     cancelled: ?*const std.atomic.Value(bool) = null,
 };
 
@@ -360,7 +361,15 @@ pub fn runStdio(
         if (path.len == 0) return error.WorkerBridgeUnavailable;
         var client = try event_bus.DelegationClient.initUnboundedFromPath(allocator, io, path);
         defer client.deinit();
-        return serveStdioSession(allocator, io, shutdown, .{ .workspace = workspace, .worker = client.bridge() });
+        const disable_recall = if (environ_map.get(event_bus.worker_disable_recall_env_var_name)) |v|
+            v.len > 0 and !std.mem.eql(u8, v, "0")
+        else
+            false;
+        return serveStdioSession(allocator, io, shutdown, .{
+            .workspace = workspace,
+            .worker = client.bridge(),
+            .disable_recall = disable_recall,
+        });
     }
 
     var mcp_cfg = mcp_config_mod.loadForWorkspace(allocator, io, environ_map) catch mcp_config_mod.LoadedConfig{};
@@ -515,6 +524,9 @@ fn dispatchToolCall(
     }
     if (std.mem.eql(u8, tool_name, "park")) {
         return handleParkTool(allocator, io, ctx, args_obj);
+    }
+    if (std.mem.startsWith(u8, tool_name, "recall_") and ctx.disable_recall) {
+        return errorToolOutput(allocator, "recall tools are disabled for evidence-only review workers");
     }
     if (std.mem.eql(u8, tool_name, "recall_search")) {
         return handleRecallSearchTool(allocator, io, ctx.workspace, args_obj);
@@ -822,7 +834,7 @@ fn buildToolsListResponse(
     defer if (inventory) |inv| allocator.free(inv);
 
     const base_desc: []const u8 = if (ctx.worker != null)
-        worker_tool_description
+        (if (ctx.disable_recall) worker_tool_description_no_recall else worker_tool_description)
     else if (ctx.delegation != null)
         assistant_codemode_tool_description
     else
@@ -840,11 +852,16 @@ fn buildToolsListResponse(
     });
     defer allocator.free(codemode_tool);
 
-    const tools_array = if (ctx.worker != null) try std.fmt.allocPrint(allocator, "[{s}]", .{codemode_tool}) else try std.fmt.allocPrint(
-        allocator,
-        "[{s},{s},{s}]",
-        .{ codemode_tool, park_tool_schema_json, recall_tools_schema_json },
-    );
+    const tools_array = if (ctx.worker != null)
+        try std.fmt.allocPrint(allocator, "[{s}]", .{codemode_tool})
+    else if (ctx.disable_recall)
+        try std.fmt.allocPrint(allocator, "[{s},{s}]", .{ codemode_tool, park_tool_schema_json })
+    else
+        try std.fmt.allocPrint(
+            allocator,
+            "[{s},{s},{s}]",
+            .{ codemode_tool, park_tool_schema_json, recall_tools_schema_json },
+        );
     defer allocator.free(tools_array);
 
     return buildResultResponse(allocator, id_json, .{
@@ -859,10 +876,13 @@ const park_tool_schema_json =
 const worker_tool_description =
     "Run async JavaScript through the job's Simplex workspace tools: bash, readFile, writeFile, recall, mcp, and delegate.progress, delegate.question, delegate.split, delegate.finish, delegate.wake, delegate.wakeNow, delegate.snooze, and delegate.handoff. Return a value to send it back as the tool result.";
 
+const worker_tool_description_no_recall =
+    "Run async JavaScript through the job's Simplex workspace tools: bash, readFile, writeFile, mcp, and delegate.progress, delegate.question, delegate.split, delegate.finish, delegate.wake, delegate.wakeNow, delegate.snooze, and delegate.handoff. Return a value to send it back as the tool result.";
+
 const assistant_codemode_tool_description =
     "Run an async JavaScript function body in Simplex Assistant's QuickJS sandbox (top-level await, Promise.all, Promise.allSettled). " ++
     "Primary Assistant API (keep the foreground chat unblocked — delegate code edits, builds, tests, git ops, external fetches, and multi-step work immediately): " ++
-    "delegate.{start({title?, goal, place?, cwd?, recipient?, nextAction?, isolation?, model?, thinking?}), list(), open(id), steer(id, instruction), done(id), cancel(id), status(), models({provider?}?), wake({goal, inMs?, at?, after?, when?}), wakeNow(id), snooze(id, inMs), handoff({goal, refs?, stopCondition?, stateFile?})}. " ++
+    "delegate.{start({title?, goal, place?, cwd?, recipient?, nextAction?, isolation?, model?, thinking?}), list(), open(id), steer(id, instruction), done(id), cancel(id), status(), models({provider?}?), wake({goal, place?, recipient?, nextAction?, inMs?, at?, after?, evidenceOnly?, when?}), wakeNow(id), snooze(id, inMs), handoff({goal, place?, recipient?, nextAction?, refs?, stopCondition?, stateFile?})}. " ++
     "Quick inline helpers (<15s read-only lookups or explicit USER.md edits only): " ++
     "await bash(command, opts?), await recall(query, limit = 5), await mcp.{servers(), search(query, opts?), describe(server, tool), call(server, tool, args?)}, readFile(path), and writeFile(path, content). " ++
     "Return a value to pass back as the tool result.";
@@ -1372,4 +1392,56 @@ test "mcp tools/list advertises delegate-first codemode description when foregro
     defer allocator.free(worker_reply);
     try std.testing.expect(std.mem.indexOf(u8, worker_reply, "delegate.finish") != null);
     try std.testing.expect(std.mem.indexOf(u8, worker_reply, "recall_search") == null);
+}
+
+test "mcp worker with disable_recall omits recall_* tools, omits recall from codemode description, and rejects recall calls" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const DummyBridge = struct {
+        fn onCall(_: *anyopaque, alloc: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode_mod.DelegationCallResult {
+            return .{ .json = try alloc.dupe(u8, "{}") };
+        }
+    };
+    var token: u8 = 0;
+    const bridge: codemode_mod.DelegationBridge = .{ .ctx = &token, .onCall = DummyBridge.onCall };
+
+    const list_req = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}";
+    const worker_reply = (try handleRequestLineWithContext(allocator, io, .{
+        .workspace = tmp.dir,
+        .worker = bridge,
+        .disable_recall = true,
+    }, list_req)).?;
+    defer allocator.free(worker_reply);
+    try std.testing.expect(std.mem.indexOf(u8, worker_reply, "codemode") != null);
+    try std.testing.expect(std.mem.indexOf(u8, worker_reply, "delegate.finish") != null);
+    try std.testing.expect(std.mem.indexOf(u8, worker_reply, "recall_search") == null);
+    try std.testing.expect(std.mem.indexOf(u8, worker_reply, "recall_read_event") == null);
+    try std.testing.expect(std.mem.indexOf(u8, worker_reply, "recall_read_turn") == null);
+    try std.testing.expect(std.mem.indexOf(u8, worker_reply, "recall") == null);
+
+    for ([_][]const u8{
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":{\"name\":\"recall_search\",\"arguments\":{\"query\":\"x\"}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"recall_read_event\",\"arguments\":{\"session_id\":\"s1\",\"offset\":0}}}",
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"tools/call\",\"params\":{\"name\":\"recall_read_turn\",\"arguments\":{\"session_id\":\"s1\",\"turn_id\":0}}}",
+    }) |call_req| {
+        const call_reply = (try handleRequestLineWithContext(allocator, io, .{
+            .workspace = tmp.dir,
+            .worker = bridge,
+            .disable_recall = true,
+        }, call_req)).?;
+        defer allocator.free(call_reply);
+        try std.testing.expect(std.mem.indexOf(u8, call_reply, "\"isError\":true") != null);
+    }
+
+    const non_worker_reply = (try handleRequestLineWithContext(allocator, io, .{
+        .workspace = tmp.dir,
+        .disable_recall = true,
+    }, list_req)).?;
+    defer allocator.free(non_worker_reply);
+    try std.testing.expect(std.mem.indexOf(u8, non_worker_reply, "recall_search") == null);
+    try std.testing.expect(std.mem.indexOf(u8, non_worker_reply, "recall_read_event") == null);
+    try std.testing.expect(std.mem.indexOf(u8, non_worker_reply, "recall_read_turn") == null);
 }

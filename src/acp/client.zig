@@ -17,6 +17,7 @@ const cancel_grace_ms: i64 = 2_500;
 
 const bridge_env_var_names = [_][]const u8{
     event_bus.worker_env_var_name,
+    event_bus.worker_disable_recall_env_var_name,
     event_bus.env_var_name,
     event_bus.delegate_env_var_name,
     event_bus.shell_job_env_var_name,
@@ -85,6 +86,7 @@ pub const Worker = struct {
     deadline_ms: ?i64 = null,
     advisory_only: bool = false,
     allow_default_model: bool = false,
+    disable_recall: bool = false,
 };
 
 pub const Config = struct {
@@ -537,8 +539,16 @@ pub const AcpClient = struct {
 
     fn collectBridgeEnvVarsLocked(self: *const AcpClient, env_buf: *[3]protocol.McpEnvVar) []const protocol.McpEnvVar {
         if (self.worker_server) |server| {
-            env_buf[0] = .{ .name = event_bus.worker_env_var_name, .value = server.socketPath() };
-            return env_buf[0..1];
+            var env_len: usize = 0;
+            env_buf[env_len] = .{ .name = event_bus.worker_env_var_name, .value = server.socketPath() };
+            env_len += 1;
+            if (self.worker) |worker| {
+                if (worker.disable_recall) {
+                    env_buf[env_len] = .{ .name = event_bus.worker_disable_recall_env_var_name, .value = "1" };
+                    env_len += 1;
+                }
+            }
+            return env_buf[0..env_len];
         }
         var env_len: usize = 0;
         if (self.event_server) |*ev_srv| {

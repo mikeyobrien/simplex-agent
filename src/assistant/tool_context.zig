@@ -263,6 +263,7 @@ container: ?Container = null,
 remote_config: ?config.LoadedConfig = null,
 remote: ?Remote = null,
 readonly_hat: bool = false,
+disable_recall: bool = false,
 
 fn containerId(prepared: Boundary) ?[]const u8 {
     const runtime = prepared.runtime orelse return null;
@@ -393,8 +394,9 @@ pub fn execute(self: *ToolContext, code: []const u8, execution: Execution) codem
     if (self.boundary.kind == .remote) return Remote.execute(self.remote orelse return error.BashOutcomeUnknown, code, call);
     return codemode.execute(self.backend.allocator, self.backend.io, code, .{
         .readonly = self.readonly_hat,
+        .disable_recall = self.disable_recall,
         .workspace = self.workspace(),
-        .recall_workspace = self.recall_root orelse self.checkout orelse self.workspace(),
+        .recall_workspace = if (self.disable_recall) null else self.recall_root orelse self.checkout orelse self.workspace(),
         .blob_workspace = self.backend.state_dir,
         .environ_map = self.backend.environ_map,
         .call_id = call.call_id,
@@ -886,4 +888,74 @@ test "attached container and remote ToolContexts execute bash argv arrays verbat
     try std.testing.expect(!remote_pwd.failed);
     try tmp.dir.access(io, "remote/remote-argv-only.txt", .{});
     try std.testing.expectError(error.FileNotFound, local_dir.access(io, "remote-argv-only.txt", .{}));
+}
+
+test "ToolContext with disable_recall blocks codemode recall() even when workspace logs exist" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try journal.SessionWriter.open(allocator, io, tmp.dir);
+    defer writer.close();
+    _ = try writer.append(.{ .user_request = .{ .text = "EVIDENCE_ONLY_RECALL_SECRET_42" } });
+
+    const backend: Backend = .{
+        .allocator = allocator,
+        .io = io,
+        .state_dir = tmp.dir,
+        .workspace = tmp.dir,
+        .environ_map = null,
+        .mcp = null,
+    };
+    var prepared = try backend.prepare(null, .{ .kind = .shared }, null);
+    defer prepared.deinit(allocator);
+    var ctx = try backend.attach(null, prepared);
+    defer _ = ctx.teardown();
+
+    const cancelled = std.atomic.Value(bool).init(false);
+    const noop_observer: codemode.HostObserver = .{
+        .ctx = @constCast(&cancelled),
+        .onToolStarted = struct {
+            fn cb(_: *anyopaque, card: @import("../agent/tools.zig").ToolCard) void {
+                card.deinit(std.testing.allocator);
+            }
+        }.cb,
+        .onToolFinished = struct {
+            fn cb(_: *anyopaque, card: @import("../agent/tools.zig").ToolCard) void {
+                card.deinit(std.testing.allocator);
+            }
+        }.cb,
+    };
+    const noop_bridge: codemode.DelegationBridge = .{
+        .ctx = @constCast(&cancelled),
+        .onCall = struct {
+            fn cb(_: *anyopaque, alloc: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
+                return .{ .json = try alloc.dupe(u8, "{}") };
+            }
+        }.cb,
+    };
+
+    const allowed = try ctx.execute("const hits = await recall('EVIDENCE_ONLY_RECALL_SECRET_42', 5); return hits.length;", .{
+        .call_id = "tc_recall_allowed",
+        .cancelled = &cancelled,
+        .observer = noop_observer,
+        .delegation = noop_bridge,
+    });
+    defer allowed.deinit(allocator);
+    try std.testing.expect(!allowed.failed);
+    try std.testing.expect(allowed.invoked_recall);
+    try std.testing.expectEqualStrings("1", allowed.value);
+
+    ctx.disable_recall = true;
+    const blocked = try ctx.execute("return await recall('EVIDENCE_ONLY_RECALL_SECRET_42', 5);", .{
+        .call_id = "tc_recall_blocked",
+        .cancelled = &cancelled,
+        .observer = noop_observer,
+        .delegation = noop_bridge,
+    });
+    defer blocked.deinit(allocator);
+    try std.testing.expect(blocked.failed);
+    try std.testing.expect(!blocked.invoked_recall);
+    try std.testing.expect(std.mem.indexOf(u8, blocked.value, "disabled") != null);
 }

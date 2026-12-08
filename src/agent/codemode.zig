@@ -162,6 +162,7 @@ pub fn parseDelegationIsolation(value: std.json.Value) error{InvalidIsolation}!B
 pub const HostOptions = struct {
     readonly: bool = false,
     inspection_only: bool = false,
+    disable_recall: bool = false,
     workspace: ?std.Io.Dir = null,
     recall_workspace: ?std.Io.Dir = null,
     blob_workspace: ?std.Io.Dir = null,
@@ -728,6 +729,10 @@ const HostContext = struct {
         }
         if (self.opts.inspection_only and isInspectionForbiddenCall(name)) {
             self.setCallError(out, "Prompt deepening is inspection-only: writeFile, jobs, MCP, and delegation tools are disabled", false);
+            return;
+        }
+        if (self.opts.disable_recall and std.mem.eql(u8, name, "recall")) {
+            self.setCallError(out, "recall() is disabled for evidence-only review workers", false);
             return;
         }
 
