@@ -62,6 +62,17 @@ Maintain a fixed ring buffer of the last `window = 8` `StepSig` entries plus a `
      > `[loop-guard] 3 consecutive JavaScript errors in codemode. Avoid nested quotes by using template literals, a single-quoted heredoc (<<'EOF'), or writing a small script file.`
    - At `consecutive_js_errors >= 8`: terminate the turn cleanly (prevents `build-pmars`-style 88-error spirals).
 
+4. **Rejected tool calls (`recordInvalidCall`):**
+   - A call rejected before it runs (unknown tool, batched calls, or codemode arguments that fail `parseCodemodeArguments`) counts toward `consecutive_js_errors` as above and also toward `consecutive_invalid_calls`.
+   - The rejection names the reason (`invalid_json`, `not_an_object`, `unknown_key`, `missing_code`, `code_not_string`, `blank_code`, `reasoning_not_string`), the argument size in bytes, and a hint for that reason. For invalid JSON, the hint says a large file or script was probably cut off and should be written in smaller pieces.
+   - From the 2nd rejected call in a row, the result carries the `[loop-guard]` invalid-call nudge in place of the JavaScript hint.
+   - When a background job stops on a rejected call, its failure record reads `Stopped after repeated invalid tool calls (N in a row). Last rejection: <reason>; its arguments were <bytes> bytes.`
+
+5. **Cut-off replies (`recordTruncatedReply`):**
+   - A reply whose tool call was cut off at the output token limit (`stop_reason == .max_tokens`) is answered with the truncation error and never run. It does not count toward the invalid-call or JavaScript-error streaks.
+   - `consecutive_truncations` counts these replies. From the 2nd in a row, the first truncation error carries the `[loop-guard]` truncation nudge. On the 4th in a row, the turn or background job stops with `Stopped after 4 replies in a row were cut off at the output token limit (N tokens) ...`, which also tells the user how to raise the limit.
+   - The streak resets when a reply's tool call arrives whole and is recorded (run or rejected for another reason), and on `reset()`. A model that writes in chunks between cut-off replies is not stopped.
+
 #### Reset Conditions
 
 - **User steering / inbox drain:** whenever `drainInboxInto` injects a new user message mid-turn, call `loop_guard.reset()` so the user can redirect the agent without tripping stale counters.
