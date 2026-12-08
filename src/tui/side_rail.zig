@@ -75,8 +75,7 @@ pub fn dock(cols: usize, assistant: bool, visibility: Override, projection: ?sto
 }
 
 pub fn footerActionAt(cols: usize, col: usize) FooterAction {
-    const split: usize = if (cols < wide_footer_width_min) 10 else 14;
-    return if (col < @min(split, cols / 2)) .open_work else .hide_rail;
+    return if (col < cols / 2) .open_work else .hide_rail;
 }
 
 pub const DividerClick = struct {
@@ -877,8 +876,11 @@ test "flowing layout places RECENT directly after ACTIVE without dead void and s
     try std.testing.expectEqual(FooterAction.open_work, footerActionAt(21, 3));
     try std.testing.expectEqual(FooterAction.hide_rail, footerActionAt(21, 14));
     try std.testing.expectEqual(FooterAction.open_work, footerActionAt(34, 5));
+    try std.testing.expectEqual(FooterAction.open_work, footerActionAt(34, 16));
+    try std.testing.expectEqual(FooterAction.hide_rail, footerActionAt(34, 17));
     try std.testing.expectEqual(FooterAction.hide_rail, footerActionAt(34, 20));
-    try std.testing.expectEqual(FooterAction.hide_rail, footerActionAt(42, 16));
+    try std.testing.expectEqual(FooterAction.open_work, footerActionAt(42, 16));
+    try std.testing.expectEqual(FooterAction.hide_rail, footerActionAt(42, 21));
 }
 
 test "multi-space active jobs group under repoLabel folders and show #id · age at >=38 cols" {
