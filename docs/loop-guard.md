@@ -72,7 +72,7 @@ Maintain a fixed ring buffer of the last `window = 8` `StepSig` entries plus a `
 5. **Cut-off replies (`recordTruncatedReply`):**
    - A reply whose tool call was cut off at the output token limit (`stop_reason == .max_tokens`) is answered with the truncation error and never run. It does not count toward the invalid-call or JavaScript-error streaks.
    - `consecutive_truncations` counts these replies. From the 2nd in a row, the first truncation error carries the `[loop-guard]` truncation nudge. On the 4th in a row, the turn or background job stops with `Stopped after 4 replies in a row were cut off at the output token limit (N tokens) ...`, which also tells the user how to raise the limit.
-   - The streak resets when a reply's tool call arrives whole and is recorded (run or rejected for another reason), and on `reset()`. A model that writes in chunks between cut-off replies is not stopped.
+   - The streak resets when a reply's tool call arrives whole, whichever tool it names (a `codemode` call that runs, a `park` call, or a call rejected for another reason), and on `reset()`. A model that writes in chunks between cut-off replies is not stopped.
 
 #### Reset Conditions
 
