@@ -228,6 +228,7 @@ const PendingFileLinkPress = struct {
     rendered_width: usize,
     first_visible_row: usize,
     window: Window,
+    in_thread: bool = false,
 };
 
 pub const FrameStateKey = struct {
@@ -402,6 +403,7 @@ pub const DelegationThread = struct {
     rendered_prose_measure: ?usize = null,
     rendered_color: bool = true,
     rendered_tools_expanded: bool = false,
+    rendered_rex_file_links: bool = false,
     rendered_store_version: u64 = 0,
     rendered_wall_ms: i64 = 0,
     needs_rebuild: bool = true,
@@ -724,6 +726,10 @@ pub const App = struct {
             if (!effective_active) {
                 self.focused_file_link = null;
             }
+            if (self.active_thread) |*thread| {
+                thread.needs_rebuild = true;
+                thread.revision += 1;
+            }
             self.needs_full_layout = true;
             self.version += 1;
         }
@@ -749,8 +755,12 @@ pub const App = struct {
         self.pending_file_link_press = null;
     }
 
+    fn activeRenderedFileLinksConst(self: *const App) []const RenderedFileLinkSpan {
+        return if (self.active_thread) |*thread| thread.rendered_file_links.items else self.rendered_file_links.items;
+    }
+
     fn fileLinkSpanAt(self: *const App, rendered_row: usize, col: usize) ?RenderedFileLinkSpan {
-        for (self.rendered_file_links.items) |span| {
+        for (self.activeRenderedFileLinksConst()) |span| {
             if (span.contains(rendered_row, col)) return span;
         }
         return null;
@@ -1245,6 +1255,7 @@ pub const App = struct {
             thread.rendered_prose_measure != prose_measure or
             thread.rendered_color != self.color or
             thread.rendered_tools_expanded != self.tools_expanded or
+            thread.rendered_rex_file_links != self.rex_file_links_active or
             thread.rendered_store_version != store_version or
             thread.header_width != safe_width;
     }
@@ -1318,18 +1329,64 @@ pub const App = struct {
         return self.handleMouseAt(window, action, row, col, self.work_wall_ms);
     }
 
+    const PrePressThreadState = struct {
+        guard: assistant_store_mod.WorkGuard,
+        actions: assistant_store_mod.WorkActions,
+        obligation: ?assistant_store_mod.WorkObligation,
+        work_read_only: bool,
+        header_action: ?ThreadAction = null,
+        choice_index: ?usize = null,
+    };
+
     pub fn handleMouseAt(self: *App, window: Window, action: MouseAction, row: usize, col: usize, now_ms: i64) bool {
         self.last_window = window;
-        const stale_controls = action == .press and self.active_thread != null and !self.workProjectionCurrent();
+        var pre_thread_state: ?PrePressThreadState = null;
+        if (action == .press) {
+            if (self.active_thread) |thread| {
+                const store_stale = !self.workProjectionCurrent() or
+                    (if (self.delegation_store) |store| thread.rendered_store_version != store.currentVersion() else false);
+                if (store_stale) {
+                    var pre: PrePressThreadState = .{
+                        .guard = thread.guard,
+                        .actions = thread.actions,
+                        .obligation = thread.obligation,
+                        .work_read_only = thread.work_read_only,
+                    };
+                    const pre_offset = self.workDock(window.cols).chatOffset();
+                    if (col >= pre_offset) {
+                        const pre_chat_col = col -| pre_offset;
+                        const pre_layout = self.layoutFor(window);
+                        if (row < pre_layout.header_rows) {
+                            for (thread.header_hits.items) |hit| {
+                                if (hit.row == row and pre_chat_col >= hit.start_col and pre_chat_col < hit.end_col) {
+                                    pre.header_action = hit.action;
+                                    break;
+                                }
+                            }
+                        } else if (row < pre_layout.prompt_start_row) {
+                            if (self.renderedIndexAt(window, row)) |pre_rendered_idx| {
+                                for (thread.choice_hits.items) |choice_hit| {
+                                    if (choice_hit.rendered_row == pre_rendered_idx and pre_chat_col >= choice_hit.start_col and pre_chat_col < choice_hit.end_col) {
+                                        pre.choice_index = choice_hit.choice_index;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    pre_thread_state = pre;
+                }
+            }
+        }
+        const refreshed_stale = pre_thread_state != null;
         self.prepareLayout(window.cols) catch {};
-        if (stale_controls) return true;
 
         if (self.overlay.isActive()) {
             self.invalidatePendingFilePress();
             self.rail.resizing = false;
             self.rail.resize_dragged = false;
             if (action != .press) return false;
-            return self.handleOverlayClick(window, row, col);
+            return self.handleOverlayClick(window, row, col) or refreshed_stale;
         }
 
         const dock = self.workDock(window.cols);
@@ -1384,7 +1441,7 @@ pub const App = struct {
                     if (now_ms >= prev.at_ms and elapsed <= side_rail.double_click_ms and row_delta <= 1) {
                         self.rail.last_divider_click = null;
                         const reset_changed = self.setWorkRailPreferredWidth(window, null);
-                        return reset_changed or cleared_sel;
+                        return reset_changed or cleared_sel or refreshed_stale;
                     }
                 }
                 self.rail.last_divider_click = null;
@@ -1398,18 +1455,19 @@ pub const App = struct {
             self.rail.last_divider_click = null;
             if (col < offset) {
                 const view = side_rail.View.init(dock.mode, window.rows, self.work_projection, self.railHeaderContext());
-                return switch (view.rowAt(self.rail, row)) {
+                const handled = switch (view.rowAt(self.rail, row)) {
                     .assistant, .header => self.closeDelegationThread(window) or self.clearSelection(),
                     .job => |job| self.selectRailJob(window, job.entry) catch false,
                     .footer => switch (side_rail.footerActionAt(dock.cols, col)) {
                         .open_work => blk: {
-                            self.openWorkList(window) catch return false;
+                            self.openWorkList(window) catch break :blk false;
                             break :blk true;
                         },
                         .hide_rail => self.toggleWorkRail(window),
                     },
                     else => self.clearSelection(),
                 };
+                return handled or refreshed_stale;
             }
         }
         if (col < offset and action != .release) return false;
@@ -1422,37 +1480,72 @@ pub const App = struct {
                     if (row < layout.header_rows) {
                         for (thread.header_hits.items) |hit| {
                             if (hit.row == row and chat_col >= hit.start_col and chat_col < hit.end_col) {
-                                const res = self.applyThreadAction(window, hit.action) catch return false;
-                                return res.dirty;
+                                if (hit.action != .back) {
+                                    if (pre_thread_state) |pre| {
+                                        const same_target = std.meta.eql(thread.guard, pre.guard) and
+                                            std.meta.eql(thread.actions, pre.actions) and
+                                            std.meta.eql(thread.obligation, pre.obligation) and
+                                            thread.work_read_only == pre.work_read_only and
+                                            pre.header_action == hit.action;
+                                        if (!same_target) return true;
+                                    }
+                                }
+                                const res = self.applyThreadAction(window, hit.action) catch return refreshed_stale;
+                                return res.dirty or refreshed_stale;
                             }
                         }
-                        return self.clearSelection();
+                        return self.clearSelection() or refreshed_stale;
                     }
-                    if (row >= layout.prompt_start_row) return false;
+                    if (row >= layout.prompt_start_row) return refreshed_stale;
                     const clicked_index = self.renderedIndexAt(window, row);
                     if (clicked_index) |rendered_index| {
                         for (thread.rendered_links.items) |span| {
                             if (span.contains(rendered_index, chat_col)) {
-                                const id_copy = self.allocator.dupe(u8, span.delegation_id) catch return false;
+                                const id_copy = self.allocator.dupe(u8, span.delegation_id) catch return refreshed_stale;
                                 defer self.allocator.free(id_copy);
-                                _ = self.openDelegationThread(window, id_copy, null) catch return false;
+                                _ = self.openDelegationThread(window, id_copy, null) catch return refreshed_stale;
                                 return true;
                             }
                         }
                         if (!thread.work_read_only and thread.input_mode == .none and thread.actions.answer) {
                             for (thread.choice_hits.items) |choice_hit| {
                                 if (choice_hit.rendered_row == rendered_index and chat_col >= choice_hit.start_col and chat_col < choice_hit.end_col) {
-                                    const res = self.submitThreadQuickPick(window, choice_hit.choice_index) catch return false;
-                                    return res.dirty;
+                                    if (pre_thread_state) |pre| {
+                                        const same_target = std.meta.eql(thread.guard, pre.guard) and
+                                            std.meta.eql(thread.actions, pre.actions) and
+                                            std.meta.eql(thread.obligation, pre.obligation) and
+                                            thread.work_read_only == pre.work_read_only and
+                                            pre.choice_index == choice_hit.choice_index;
+                                        if (!same_target) return true;
+                                    }
+                                    const res = self.submitThreadQuickPick(window, choice_hit.choice_index) catch return refreshed_stale;
+                                    return res.dirty or refreshed_stale;
                                 }
                             }
                         }
+                        if (pre_thread_state) |pre| {
+                            if (pre.choice_index != null) return true;
+                        }
+                        if (self.rex_file_links_active) {
+                            if (self.fileLinkSpanAt(rendered_index, chat_col)) |file_span| {
+                                self.pending_file_link_press = .{
+                                    .anchor = file_span.anchor(),
+                                    .rendered_row = rendered_index,
+                                    .press_col = chat_col,
+                                    .layout_version = thread.revision,
+                                    .rendered_width = thread.rendered_width,
+                                    .first_visible_row = self.firstVisibleRow(layout.history_rows),
+                                    .window = window,
+                                    .in_thread = true,
+                                };
+                            }
+                        }
                     }
-                    const rendered_index = clicked_index orelse return self.clearSelection();
+                    const rendered_index = clicked_index orelse return self.clearSelection() or refreshed_stale;
                     const target = &thread.rendered_rows.items[rendered_index];
-                    const entry_index = target.entry_index orelse return self.clearSelection();
+                    const entry_index = target.entry_index orelse return self.clearSelection() or refreshed_stale;
                     const plain_cols = displayWidth(target.plain);
-                    if (plain_cols == 0) return self.clearSelection();
+                    if (plain_cols == 0) return self.clearSelection() or refreshed_stale;
                     const clamped_col = @min(chat_col, plain_cols - 1);
                     thread.selection = .{
                         .entry_index = entry_index,
@@ -1605,9 +1698,13 @@ pub const App = struct {
                 if (collapsed_or_none and self.rex_file_links_active and col >= offset) {
                     if (pending_press) |press| {
                         const layout = self.layoutFor(window);
-                        const not_stale = press.window.eql(window) and
-                            press.rendered_width == self.rendered_width and
-                            press.layout_version == self.rendered_version and
+                        const in_thread = self.active_thread != null;
+                        const active_width = if (self.active_thread) |thread| thread.rendered_width else self.rendered_width;
+                        const active_version = if (self.active_thread) |thread| thread.revision else self.rendered_version;
+                        const not_stale = press.in_thread == in_thread and
+                            press.window.eql(window) and
+                            press.rendered_width == active_width and
+                            press.layout_version == active_version and
                             press.first_visible_row == self.firstVisibleRow(layout.history_rows);
                         if (not_stale) {
                             if (self.renderedIndexAt(window, row)) |rendered_index| {
@@ -1859,6 +1956,8 @@ pub const App = struct {
                             entry_index,
                             row_idx,
                             &rex_state,
+                            &self.rendered_file_links,
+                            self.focused_file_link,
                         );
                         self.allocator.free(fin.text);
                         fin.text = rewritten;
@@ -1901,6 +2000,8 @@ pub const App = struct {
                             entry_index,
                             rendered_row_idx,
                             &rex_state,
+                            &self.rendered_file_links,
+                            self.focused_file_link,
                         );
                         self.allocator.free(row.text);
                     }
@@ -1953,6 +2054,8 @@ pub const App = struct {
         entry_index: usize,
         rendered_row: usize,
         state: *RexFileRowState,
+        out_links: *std.ArrayList(RenderedFileLinkSpan),
+        focused_file_link: ?FileLinkAnchor,
     ) error{OutOfMemory}![]u8 {
         if (std.mem.indexOf(u8, styled_in, "\x1b]8;") == null) {
             state.deinit(self.allocator);
@@ -2008,7 +2111,7 @@ pub const App = struct {
                                 state.next_occurrence += 1;
                                 break :blk fresh;
                             };
-                            const is_focused = if (self.focused_file_link) |focused|
+                            const is_focused = if (focused_file_link) |focused|
                                 focused.eql(.{ .entry_index = entry_index, .occurrence_index = occ })
                             else
                                 false;
@@ -2032,7 +2135,7 @@ pub const App = struct {
                     .close => {
                         if (active) |span| {
                             if (col > span.start_col) {
-                                try self.rendered_file_links.append(self.allocator, .{
+                                try out_links.append(self.allocator, .{
                                     .rendered_row = rendered_row,
                                     .start_col = span.start_col,
                                     .end_col = col,
@@ -2088,7 +2191,7 @@ pub const App = struct {
 
         if (active) |span| {
             if (col > span.start_col) {
-                try self.rendered_file_links.append(self.allocator, .{
+                try out_links.append(self.allocator, .{
                     .rendered_row = rendered_row,
                     .start_col = span.start_col,
                     .end_col = col,
@@ -2369,20 +2472,22 @@ pub const App = struct {
 
     fn capturePreparedViewportAnchor(self: *const App, window: Window) ViewportAnchor {
         const layout = self.layoutFor(window);
-        const total = self.rendered_rows.items.len;
+        const rows = self.activeRenderedRowsConst();
+        const total = rows.len;
         const first = self.firstVisibleRow(layout.history_rows);
+        const scroll = self.activeScrollConst();
         const was_at_bottom = total <= first + layout.history_rows;
-        const was_auto = self.scroll == .auto;
+        const was_auto = scroll == .auto;
 
         var anchor_entry: ?usize = null;
         var anchor_offset: usize = 0;
-        if (!was_at_bottom and !was_auto and self.scroll != .follow_bottom and first < total) {
+        if (!was_at_bottom and !was_auto and scroll != .follow_bottom and first < total) {
             var row_idx = first;
             while (row_idx < total) : (row_idx += 1) {
-                if (self.rendered_rows.items[row_idx].entry_index) |entry_idx| {
+                if (rows[row_idx].entry_index) |entry_idx| {
                     anchor_entry = entry_idx;
                     var start_idx = row_idx;
-                    while (start_idx > 0 and self.rendered_rows.items[start_idx - 1].entry_index == entry_idx) {
+                    while (start_idx > 0 and rows[start_idx - 1].entry_index == entry_idx) {
                         start_idx -= 1;
                     }
                     anchor_offset = if (row_idx == first) first - start_idx else 0;
@@ -2402,22 +2507,24 @@ pub const App = struct {
         self.last_window = window;
         self.prepareLayout(window.cols) catch {};
         const layout = self.layoutFor(window);
-        const total = self.rendered_rows.items.len;
+        const rows = self.activeRenderedRowsConst();
+        const total = rows.len;
         const max_scroll = total -| layout.history_rows;
+        const scroll = self.activeScrollPtr();
 
-        if (self.scroll == .follow_bottom) {
+        if (scroll.* == .follow_bottom) {
             return;
         }
         if (anchor.was_at_bottom) {
-            const eff_anchor = self.effectiveAutoAnchorRow(layout.history_rows);
+            const eff_anchor = self.activeAutoAnchorRow(layout.history_rows);
             if (max_scroll == 0 or (anchor.was_auto and (eff_anchor == null or max_scroll <= eff_anchor.?))) {
-                self.scroll.pinAuto();
+                scroll.pinAuto();
             } else {
-                self.scroll.pinBottom();
+                scroll.pinBottom();
             }
         } else if (anchor.entry_index) |entry_idx| {
             var entry_start: ?usize = null;
-            for (self.rendered_rows.items, 0..) |*row, row_idx| {
+            for (rows, 0..) |*row, row_idx| {
                 if (row.entry_index == entry_idx) {
                     entry_start = row_idx;
                     break;
@@ -2426,13 +2533,13 @@ pub const App = struct {
             if (entry_start) |start| {
                 var entry_len: usize = 1;
                 while (start + entry_len < total and
-                    self.rendered_rows.items[start + entry_len].entry_index == entry_idx)
+                    rows[start + entry_len].entry_index == entry_idx)
                 {
                     entry_len += 1;
                 }
                 const clamped_offset = @min(anchor.row_offset, entry_len - 1);
                 const target = @min(start + clamped_offset, max_scroll);
-                self.scroll = .{ .manual = .{ .top = target, .target = target } };
+                scroll.* = .{ .manual = .{ .top = target, .target = target } };
             }
         }
     }
@@ -3679,6 +3786,7 @@ pub const App = struct {
             }
         }
         if (has_main_tool) {
+            self.selection = null;
             self.needs_full_layout = true;
             self.version += 1;
         }
@@ -3691,7 +3799,7 @@ pub const App = struct {
                 }
             }
             if (has_thread_tool) {
-                thread.needs_rebuild = true;
+                thread.selection = null;
                 thread.revision += 1;
                 return true;
             }
@@ -3701,12 +3809,6 @@ pub const App = struct {
     }
 
     pub fn toggleToolsExpandedInWindow(self: *App, window: Window) bool {
-        if (self.active_thread != null) {
-            self.last_window = window;
-            if (!self.toggleToolsExpanded()) return false;
-            self.prepareLayout(window.cols) catch {};
-            return true;
-        }
         const anchor = self.captureViewportAnchor(window);
         if (!self.toggleToolsExpanded()) return false;
         self.restoreViewportAnchor(window, anchor);
@@ -4360,7 +4462,7 @@ pub const App = struct {
         self.rail.resizing = false;
         self.rail.resize_dragged = false;
         self.rail.last_divider_click = null;
-        self.rail.selected = if (self.active_thread) |thread| thread.numeric_id else null;
+        self.rail.selected = if (self.active_thread) |thread| (if (thread.numeric_id != 0) thread.numeric_id else null) else null;
         self.work_cue_revision += 1;
         if (self.active_thread) |*thread| {
             thread.header_width = 0;
@@ -4395,13 +4497,16 @@ pub const App = struct {
     fn selectRailJob(self: *App, window: Window, entry: assistant_store_mod.WorkEntry) error{OutOfMemory}!bool {
         const id = try self.allocator.dupe(u8, entry.id);
         defer self.allocator.free(id);
-        if (self.active_thread) |thread| {
+        if (self.active_thread) |*thread| {
             if (std.mem.eql(u8, thread.delegation_id, id)) {
-                self.rail.selected = thread.numeric_id;
+                if (thread.numeric_id == 0 and entry.numeric_id != 0) {
+                    thread.numeric_id = entry.numeric_id;
+                }
+                self.rail.selected = if (thread.numeric_id != 0) thread.numeric_id else null;
                 return false;
             }
         }
-        _ = try self.openDelegationThread(window, id, null);
+        _ = try self.openDelegationThreadWithNumericId(window, id, null, entry.numeric_id);
         return true;
     }
 
@@ -5385,7 +5490,7 @@ pub const App = struct {
                 const id_copy = try allocator.dupe(u8, entry.id);
                 defer allocator.free(id_copy);
                 const anchor = wl.return_anchor;
-                _ = try self.openDelegationThread(window, id_copy, anchor);
+                _ = try self.openDelegationThreadWithNumericId(window, id_copy, anchor, entry.numeric_id);
                 return .{ .dirty = true };
             },
             .char => |byte| switch (byte) {
@@ -5511,18 +5616,41 @@ pub const App = struct {
         id_or_handle: []const u8,
         anchor_override: ?delegation_ui.ChatReturnAnchor,
     ) error{OutOfMemory}!bool {
+        return self.openDelegationThreadWithNumericId(window, id_or_handle, anchor_override, null);
+    }
+
+    fn openDelegationThreadWithNumericId(
+        self: *App,
+        window: Window,
+        id_or_handle: []const u8,
+        anchor_override: ?delegation_ui.ChatReturnAnchor,
+        fallback_numeric_id: ?u64,
+    ) error{OutOfMemory}!bool {
         const store = self.delegation_store orelse return false;
         const maybe_tr = try store.snapshotTranscript(id_or_handle);
         defer if (maybe_tr) |tr| tr.deinit(self.allocator);
 
         _ = self.dismissSlashMenu();
         _ = self.clearSelection();
+        self.invalidatePendingFilePress();
 
         const canonical_id = if (maybe_tr) |tr| blk: {
             _ = store.markSeen(tr.id) catch {};
             break :blk try self.allocator.dupe(u8, tr.id);
         } else try self.allocator.dupe(u8, id_or_handle);
         errdefer self.allocator.free(canonical_id);
+
+        const resolved_numeric_id: ?u64 = if (maybe_tr) |tr|
+            (if (tr.numeric_id != 0) tr.numeric_id else null)
+        else if (fallback_numeric_id) |num|
+            (if (num != 0) num else null)
+        else if (self.work_projection) |projection|
+            if (projection.find(canonical_id)) |entry|
+                (if (entry.numeric_id != 0) entry.numeric_id else null)
+            else
+                null
+        else
+            null;
 
         if (self.active_thread) |*existing| {
             if (std.mem.eql(u8, existing.delegation_id, canonical_id)) {
@@ -5535,7 +5663,8 @@ pub const App = struct {
                     }
                     self.overlay_revision += 1;
                 }
-                self.rail.selected = existing.numeric_id;
+                if (resolved_numeric_id) |num| existing.numeric_id = num;
+                self.rail.selected = if (existing.numeric_id != 0) existing.numeric_id else null;
                 return maybe_tr != null;
             }
         }
@@ -5563,14 +5692,15 @@ pub const App = struct {
 
         const next_rev: u64 = if (self.active_thread) |existing| existing.revision + 1 else 1;
         if (self.active_thread) |*old| old.deinit(self.allocator);
+        const numeric_id: u64 = resolved_numeric_id orelse 0;
         self.active_thread = .{
             .delegation_id = canonical_id,
-            .numeric_id = if (maybe_tr) |tr| tr.numeric_id else 0,
+            .numeric_id = numeric_id,
             .scroll = initial_scroll,
             .return_anchor = anchor,
             .revision = next_rev,
         };
-        self.rail.selected = if (maybe_tr) |tr| tr.numeric_id else null;
+        self.rail.selected = if (numeric_id != 0) numeric_id else null;
         self.work_cue_revision += 1;
         try self.prepareLayout(window.cols);
         return maybe_tr != null;
@@ -5579,6 +5709,7 @@ pub const App = struct {
     pub fn closeDelegationThread(self: *App, window: Window) bool {
         var thread = self.active_thread orelse return false;
         const anchor = thread.return_anchor;
+        self.invalidatePendingFilePress();
         thread.deinit(self.allocator);
         self.active_thread = null;
         self.rail.selected = null;
@@ -5609,7 +5740,8 @@ pub const App = struct {
             thread.rendered_width != safe_width or
             thread.rendered_prose_measure != prose_measure or
             thread.rendered_color != self.color or
-            thread.rendered_tools_expanded != self.tools_expanded;
+            thread.rendered_tools_expanded != self.tools_expanded or
+            thread.rendered_rex_file_links != self.rex_file_links_active;
         const needs_header = needs_entries or thread.header_width != safe_width or thread.rendered_color != self.color;
 
         if (!needs_entries and !needs_rows and !needs_header) return;
@@ -5623,14 +5755,29 @@ pub const App = struct {
             thread.rendered_store_version = store_version;
             thread.rendered_wall_ms = self.work_wall_ms;
             if (maybe_tr) |tr| {
-                self.rail.selected = tr.numeric_id;
+                if (tr.numeric_id != 0) {
+                    thread.numeric_id = tr.numeric_id;
+                    self.rail.selected = tr.numeric_id;
+                }
+            } else if (work_entry) |entry| {
+                if (entry.numeric_id != 0) {
+                    thread.numeric_id = entry.numeric_id;
+                    self.rail.selected = entry.numeric_id;
+                }
+            } else if (thread.numeric_id != 0) {
+                self.rail.selected = thread.numeric_id;
             }
         }
         if (needs_header) {
             try self.rebuildThreadHeader(thread, maybe_tr, work_entry, safe_width);
         }
         if (needs_rows) {
-            if (thread.rendered_width != safe_width or thread.rendered_prose_measure != prose_measure) {
+            self.invalidatePendingFilePress();
+            if (needs_entries or
+                thread.rendered_width != safe_width or
+                thread.rendered_prose_measure != prose_measure or
+                thread.rendered_tools_expanded != self.tools_expanded)
+            {
                 thread.selection = null;
             }
             try self.renderThreadEntries(thread, safe_width, prose_measure);
@@ -5638,6 +5785,7 @@ pub const App = struct {
             thread.rendered_prose_measure = prose_measure;
             thread.rendered_color = self.color;
             thread.rendered_tools_expanded = self.tools_expanded;
+            thread.rendered_rex_file_links = self.rex_file_links_active;
         }
         thread.needs_rebuild = false;
     }
@@ -6076,14 +6224,27 @@ pub const App = struct {
                 self.allocator.free(composed);
             }
 
+            if ((entry.kind == .assistant_prose or entry.kind == .user_prose) and !self.saw_file_uri) {
+                if (rex_mod.containsIgnoreCase(entry.text, "file://")) {
+                    self.saw_file_uri = true;
+                }
+            }
+
             try thread.rendered_rows.ensureUnusedCapacity(self.allocator, composed.len);
+            const process_rex_files = self.rex_file_links_active and
+                self.rex_io != null and
+                self.rex_workspace_root != null and
+                (entry.kind == .assistant_prose or entry.kind == .user_prose);
+            var rex_state: RexFileRowState = .{};
+            defer rex_state.deinit(self.allocator);
+
             if (maybe_prep) |prep| {
                 var active_occ: ?usize = null;
                 var next_occ: usize = 0;
                 var active_unavail = false;
                 for (composed) |row| {
                     const row_idx = thread.rendered_rows.items.len;
-                    const fin = try delegation_ui.finalizeLinkRow(
+                    var fin = try delegation_ui.finalizeLinkRow(
                         self.allocator,
                         row.text,
                         row.plain,
@@ -6099,6 +6260,18 @@ pub const App = struct {
                     );
                     self.allocator.free(row.text);
                     self.allocator.free(row.plain);
+                    if (process_rex_files) {
+                        const rewritten = try self.processRexFileLinksRow(
+                            fin.text,
+                            entry_index,
+                            row_idx,
+                            &rex_state,
+                            &thread.rendered_file_links,
+                            null,
+                        );
+                        self.allocator.free(fin.text);
+                        fin.text = rewritten;
+                    }
                     thread.rendered_rows.appendAssumeCapacity(.{
                         .text = fin.text,
                         .plain = fin.plain,
@@ -6125,6 +6298,17 @@ pub const App = struct {
                             self.allocator.free(row.text);
                             final_text = styled;
                         }
+                    } else if (process_rex_files) {
+                        const rewritten = try self.processRexFileLinksRow(
+                            final_text,
+                            entry_index,
+                            row_idx,
+                            &rex_state,
+                            &thread.rendered_file_links,
+                            null,
+                        );
+                        self.allocator.free(final_text);
+                        final_text = rewritten;
                     }
                     thread.rendered_rows.appendAssumeCapacity(.{
                         .text = final_text,
@@ -9899,4 +10083,274 @@ test "Main-pane thread swap reuses main-chat Markdown and collapsible tool cards
     try std.testing.expectEqual(@as(?u64, null), app.rail.selected);
     try std.testing.expectEqualStrings("preserve my exact draft", app.pendingText());
     try std.testing.expectEqual(saved_cursor, app.composer.cursor);
+}
+
+test "live store refresh before mouse press still processes navigation clicks while ignoring stale contextual actions" {
+    const allocator = std.testing.allocator;
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    store.now_ms_override = 10_000;
+
+    const job1 = try store.createJob(.{ .title = "Worker one", .goal = "First job" });
+    defer job1.deinit(allocator);
+    const claimed1 = (try store.claimNextQueued()).?;
+    defer claimed1.deinit(allocator);
+
+    const job2 = try store.createJob(.{ .title = "Worker two", .goal = "Second job" });
+    defer job2.deinit(allocator);
+    const claimed2 = (try store.claimNextQueued()).?;
+    defer claimed2.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+
+    const window: Window = .{ .rows = 24, .cols = 124 };
+    try app.prepareLayout(window.cols);
+    const dock = app.workDock(window.cols);
+    const offset = dock.chatOffset();
+
+    const findRailRows = struct {
+        fn call(a: *const App, win: Window, n1: u64, n2: u64) struct { asst: usize, j1: usize, j2: usize } {
+            const view = side_rail.View.init(.wide, win.rows, a.work_projection, a.railHeaderContext());
+            var asst: ?usize = null;
+            var j1: ?usize = null;
+            var j2: ?usize = null;
+            for (0..win.rows) |r| {
+                switch (view.rowAt(a.rail, r)) {
+                    .assistant => asst = r,
+                    .job => |j| {
+                        if (j.detail) continue;
+                        if (j.entry.numeric_id == n1) j1 = r;
+                        if (j.entry.numeric_id == n2) j2 = r;
+                    },
+                    else => {},
+                }
+            }
+            return .{ .asst = asst.?, .j1 = j1.?, .j2 = j2.? };
+        }
+    }.call;
+
+    const rows0 = findRailRows(&app, window, job1.numeric_id, job2.numeric_id);
+    try std.testing.expect(app.handleMouse(window, .press, rows0.j1, 3));
+    try std.testing.expectEqualStrings(job1.id, app.activeThreadId().?);
+
+    _ = try store.appendEvent(job2.id, .progress, "Live update on job2");
+    try std.testing.expect(!app.workProjectionCurrent());
+    try std.testing.expect(app.handleMouse(window, .press, rows0.asst, 3));
+    try std.testing.expect(!app.hasActiveThread());
+    try std.testing.expectEqual(@as(?u64, null), app.rail.selected);
+
+    const rows1 = findRailRows(&app, window, job1.numeric_id, job2.numeric_id);
+    try std.testing.expect(app.handleMouse(window, .press, rows1.j1, 3));
+    try std.testing.expectEqualStrings(job1.id, app.activeThreadId().?);
+    const rows1_open = findRailRows(&app, window, job1.numeric_id, job2.numeric_id);
+    _ = try store.appendEvent(job1.id, .progress, "Live update on job1");
+    try std.testing.expect(!app.workProjectionCurrent());
+    try std.testing.expect(app.handleMouse(window, .press, rows1_open.j2, 3));
+    try std.testing.expectEqualStrings(job2.id, app.activeThreadId().?);
+    try std.testing.expectEqual(@as(?u64, job2.numeric_id), app.rail.selected);
+
+    var back_hit: ?ThreadActionHit = null;
+    for (app.active_thread.?.header_hits.items) |hit| {
+        if (hit.action == .back) {
+            back_hit = hit;
+            break;
+        }
+    }
+    try std.testing.expect(back_hit != null);
+    _ = try store.appendEvent(job2.id, .progress, "Another live update");
+    try std.testing.expect(!app.workProjectionCurrent());
+    try std.testing.expect(app.handleMouse(window, .press, back_hit.?.row, offset + back_hit.?.start_col + 1));
+    try std.testing.expect(!app.hasActiveThread());
+    try std.testing.expectEqual(@as(?u64, null), app.rail.selected);
+
+    const rows2 = findRailRows(&app, window, job1.numeric_id, job2.numeric_id);
+    try std.testing.expect(app.handleMouse(window, .press, rows2.j2, 3));
+    var steer_hit_job2: ?ThreadActionHit = null;
+    for (app.active_thread.?.header_hits.items) |hit| {
+        if (hit.action == .steer) {
+            steer_hit_job2 = hit;
+            break;
+        }
+    }
+    try std.testing.expect(steer_hit_job2 != null);
+    _ = try store.appendEvent(job1.id, .progress, "Unrelated job1 update");
+    try std.testing.expect(!app.workProjectionCurrent());
+    try std.testing.expect(app.handleMouse(window, .press, steer_hit_job2.?.row, offset + steer_hit_job2.?.start_col + 1));
+    try std.testing.expect(app.activeThreadAcceptsText());
+    _ = try app.handleThreadKey(window, .escape);
+    try std.testing.expect(!app.activeThreadAcceptsText());
+
+    const rows3 = findRailRows(&app, window, job1.numeric_id, job2.numeric_id);
+    try std.testing.expect(app.handleMouse(window, .press, rows3.j1, 3));
+    var steer_hit_job1: ?ThreadActionHit = null;
+    for (app.active_thread.?.header_hits.items) |hit| {
+        if (hit.action == .steer) {
+            steer_hit_job1 = hit;
+            break;
+        }
+    }
+    try std.testing.expect(steer_hit_job1 != null);
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(job1.id, claimed1.rev, .{
+        .finish = "Completed cleanly",
+    }));
+    try std.testing.expect(!app.workProjectionCurrent());
+    try std.testing.expect(app.handleMouse(window, .press, steer_hit_job1.?.row, offset + steer_hit_job1.?.start_col + 1));
+    try std.testing.expect(!app.activeThreadAcceptsText());
+    const snap1 = (try store.snapshotTranscript(job1.id)).?;
+    defer snap1.deinit(allocator);
+    try std.testing.expectEqual(assistant_store_mod.JobState.ready, snap1.state);
+}
+
+test "clicking a rail row retains numeric_id highlight when transcript snapshot is absent" {
+    const allocator = std.testing.allocator;
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+
+    const job1 = try store.createJob(.{ .title = "First job", .goal = "First goal" });
+    defer job1.deinit(allocator);
+    const job2 = try store.createJob(.{ .title = "Second job", .goal = "Second goal" });
+    defer job2.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+
+    const window: Window = .{ .rows = 24, .cols = 124 };
+    try app.prepareLayout(window.cols);
+    const view = side_rail.View.init(.wide, window.rows, app.work_projection, app.railHeaderContext());
+    var job2_row: ?usize = null;
+    for (0..window.rows) |r| {
+        switch (view.rowAt(app.rail, r)) {
+            .job => |j| if (!j.detail and j.entry.numeric_id == job2.numeric_id) {
+                job2_row = r;
+                break;
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(job2_row != null);
+
+    for (store.jobs.items) |*j| {
+        if (std.mem.eql(u8, j.id, job2.id)) {
+            j.authorized = false;
+            break;
+        }
+    }
+    try std.testing.expect((try store.snapshotTranscript(job2.id)) == null);
+
+    try std.testing.expect(app.handleMouse(window, .press, job2_row.?, 3));
+    try std.testing.expect(app.hasActiveThread());
+    try std.testing.expectEqualStrings(job2.id, app.activeThreadId().?);
+    try std.testing.expectEqual(job2.numeric_id, app.active_thread.?.numeric_id);
+    try std.testing.expectEqual(@as(?u64, job2.numeric_id), app.rail.selected);
+
+    try std.testing.expect(!app.handleMouse(window, .press, job2_row.?, 3));
+    try std.testing.expectEqual(@as(?u64, job2.numeric_id), app.rail.selected);
+    try std.testing.expect(app.toggleWorkRail(window));
+    try std.testing.expectEqual(@as(?u64, job2.numeric_id), app.rail.selected);
+    try std.testing.expect(app.toggleWorkRail(window));
+    try std.testing.expectEqual(@as(?u64, job2.numeric_id), app.rail.selected);
+}
+
+test "swapped thread tool card expand preserves manual viewport anchor, clears stale selection, and supports Rex file links" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.zig", .data = "pub const ok = true;\n" });
+    var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ws_path = ws_buf[0..try tmp.dir.realPath(io, &ws_buf)];
+
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+    const job = try store.createJob(.{ .title = "Audit cards", .goal = "Inspect tool card expansion" });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+
+    _ = try store.appendEvent(job.id, .progress, "λ Inspect first module (exit 0 · 12ms)");
+    _ = try store.appendEvent(job.id, .progress, "λ Inspect second module (exit 0 · 24ms)");
+    _ = try store.appendEvent(job.id, .progress, "$ zig build test (exit 0 · 88ms)");
+    _ = try store.appendEvent(job.id, .progress, "Paragraph one before anchor.");
+    _ = try store.appendEvent(job.id, .progress, "Paragraph two before anchor.");
+    _ = try store.appendEvent(job.id, .progress, "ANCHOR_SENTINEL_ROW stays pinned.");
+    const link_msg = try std.fmt.allocPrint(allocator, "See [notes.zig](file://{s}/notes.zig#L1) for details.", .{ws_path});
+    defer allocator.free(link_msg);
+    _ = try store.appendEvent(job.id, .progress, link_msg);
+    _ = try store.appendEvent(job.id, .progress, "Tail line 1.");
+    _ = try store.appendEvent(job.id, .progress, "Tail line 2.");
+    _ = try store.appendEvent(job.id, .progress, "Tail line 3.");
+    _ = try store.appendEvent(job.id, .progress, "Tail line 4.");
+    _ = try store.appendEvent(job.id, .progress, "Tail line 5.");
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(job.id, claimed.rev, .{
+        .finish = "Final tail summary.",
+    }));
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    try app.setRexFileLinks(io, ws_path, true);
+    app.attachDelegationStore(&store);
+
+    const window: Window = .{ .rows = 12, .cols = 112 };
+    try std.testing.expect(try app.openDelegationThread(window, job.id, null));
+    try app.prepareLayout(window.cols);
+
+    const layout = app.layoutFor(window);
+    const thread = &app.active_thread.?;
+    var anchor_row_idx: ?usize = null;
+    for (thread.rendered_rows.items, 0..) |row, idx| {
+        if (std.mem.indexOf(u8, row.plain, "ANCHOR_SENTINEL_ROW") != null) {
+            anchor_row_idx = idx;
+            break;
+        }
+    }
+    try std.testing.expect(anchor_row_idx != null);
+    try std.testing.expect(anchor_row_idx.? > 0);
+    try std.testing.expect(thread.rendered_rows.items.len > anchor_row_idx.? + layout.history_rows);
+
+    thread.scroll = .{ .manual = .{ .top = anchor_row_idx.?, .target = anchor_row_idx.? } };
+    try std.testing.expect(app.rowsBelowViewport(window) > 0);
+
+    const offset = app.workDock(window.cols).chatOffset();
+    const anchor_screen_row = layout.first_message_row;
+    try std.testing.expect(app.handleMouse(window, .press, anchor_screen_row, offset + 1));
+    try std.testing.expect(app.handleMouse(window, .drag, anchor_screen_row, offset + 10));
+    try std.testing.expect(app.handleMouse(window, .release, anchor_screen_row, offset + 10));
+    try std.testing.expect(app.hasSelection());
+
+    const rows_before_expand = thread.rendered_rows.items.len;
+    try std.testing.expect(app.toggleToolsExpandedInWindow(window));
+    try std.testing.expect(app.active_thread.?.rendered_rows.items.len > rows_before_expand);
+    try std.testing.expect(!app.hasSelection());
+    try std.testing.expect(app.active_thread.?.selection == null);
+
+    const top_after_expand = app.firstVisibleRow(app.layoutFor(window).history_rows);
+    try std.testing.expect(top_after_expand > anchor_row_idx.?);
+    try std.testing.expect(std.mem.indexOf(u8, app.active_thread.?.rendered_rows.items[top_after_expand].plain, "ANCHOR_SENTINEL_ROW") != null);
+
+    try std.testing.expect(app.toggleToolsExpandedInWindow(window));
+    const top_after_collapse = app.firstVisibleRow(app.layoutFor(window).history_rows);
+    try std.testing.expectEqual(anchor_row_idx.?, top_after_collapse);
+    try std.testing.expect(std.mem.indexOf(u8, app.active_thread.?.rendered_rows.items[top_after_collapse].plain, "ANCHOR_SENTINEL_ROW") != null);
+
+    try std.testing.expectEqual(@as(usize, 1), app.active_thread.?.rendered_file_links.items.len);
+    const link_span = app.active_thread.?.rendered_file_links.items[0];
+    const visible_first = app.firstVisibleRow(app.layoutFor(window).history_rows);
+    try std.testing.expect(link_span.rendered_row >= visible_first);
+    const link_screen_row = app.layoutFor(window).first_message_row + (link_span.rendered_row - visible_first);
+    const link_screen_col = offset + link_span.start_col;
+    try std.testing.expect(app.handleMouse(window, .press, link_screen_row, link_screen_col));
+    try std.testing.expect(app.handleMouse(window, .release, link_screen_row, link_screen_col));
+    const opened = app.takePendingFileOpen() orelse return error.TestUnexpectedResult;
+    defer allocator.free(opened);
+    const expected_uri = try std.fmt.allocPrint(allocator, "file://{s}/notes.zig#L1", .{ws_path});
+    defer allocator.free(expected_uri);
+    try std.testing.expectEqualStrings(expected_uri, opened);
 }
