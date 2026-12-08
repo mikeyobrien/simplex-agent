@@ -772,6 +772,8 @@ pub const HookSpec = struct {
     timeout_ms: u32 = default_hook_timeout_ms,
     enabled: bool = true,
     fail_mode: HookFailMode = .closed,
+    source_path: ?[]const u8 = null,
+    source_sha256: ?[32]u8 = null,
 
     pub fn valid(self: HookSpec) bool {
         if (self.name) |n| {
@@ -930,6 +932,8 @@ fn cloneHookSpecSlice(arena: std.mem.Allocator, specs: []const HookSpec) error{O
             .timeout_ms = spec.timeout_ms,
             .enabled = spec.enabled,
             .fail_mode = spec.fail_mode,
+            .source_path = if (spec.source_path) |p| try arena.dupe(u8, p) else null,
+            .source_sha256 = spec.source_sha256,
         };
     }
     return copied;
@@ -1287,6 +1291,9 @@ pub const LoadedConfig = struct {
     hooks_storage: ?std.heap.ArenaAllocator = null,
     ignored_workspace_hooks: bool = false,
     ignored_workspace_hooks_paths: [][]u8 = &.{},
+    repo_hook_statuses: []const RepoHookStatus = &.{},
+    repo_hook_status_storage: ?std.heap.ArenaAllocator = null,
+    hooks_trust_store_path: ?[]u8 = null,
     container_profiles: []const ContainerProfile = &.{},
     remote_profiles: []const RemoteProfile = &.{},
     profile_storage: ?std.heap.ArenaAllocator = null,
@@ -1316,6 +1323,20 @@ pub const LoadedConfig = struct {
         };
     }
 
+    pub fn hasUntrustedOrModifiedRepoHooks(self: *const LoadedConfig) bool {
+        for (self.repo_hook_statuses) |status| {
+            if (status.state != .trusted) return true;
+        }
+        return false;
+    }
+
+    pub fn hasTrustedRepoHooks(self: *const LoadedConfig) bool {
+        for (self.repo_hook_statuses) |status| {
+            if (status.state == .trusted) return true;
+        }
+        return false;
+    }
+
     pub fn deinit(self: LoadedConfig, allocator: std.mem.Allocator) void {
         if (self.model) |v| allocator.free(v);
         if (self.base_url) |v| allocator.free(v);
@@ -1337,6 +1358,11 @@ pub const LoadedConfig = struct {
             var owned = storage;
             owned.deinit();
         }
+        if (self.repo_hook_status_storage) |storage| {
+            var owned = storage;
+            owned.deinit();
+        }
+        if (self.hooks_trust_store_path) |p| allocator.free(p);
         if (self.profile_storage) |storage| {
             var owned = storage;
             owned.deinit();
@@ -1477,6 +1503,14 @@ pub fn load(
         }
         try mergeLayer(allocator, &result, layer, options.validate_worker_limits);
         try loaded_paths.append(allocator, try allocator.dupe(u8, path));
+    }
+
+    if (options.global_dir) |global_dir| {
+        result.hooks_trust_store_path = try hooksTrustPathForGlobalDir(allocator, global_dir);
+    }
+
+    if (options.cwd) |cwd| {
+        try loadVerifiedRepoHooks(allocator, io, &result, cwd);
     }
 
     result.paths = try loaded_paths.toOwnedSlice(allocator);
@@ -1948,6 +1982,869 @@ fn appendUniqueExisting(
         if (std.mem.eql(u8, existing, canonical)) return;
     }
     try out.append(allocator, try allocator.dupe(u8, canonical));
+}
+
+pub const hooks_trust_filename = "hooks-trust.json";
+pub const repo_hooks_rel_path = ".simplex/hooks.json";
+pub const sha256_hex_len: usize = 64;
+
+pub const RepoHookTrustState = enum {
+    trusted,
+    untrusted,
+    modified,
+    invalid,
+
+    pub fn name(self: RepoHookTrustState) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const RepoHookStatus = struct {
+    path: []const u8,
+    state: RepoHookTrustState,
+    sha256: [sha256_hex_len]u8,
+    expected_sha256: ?[sha256_hex_len]u8 = null,
+    approved_at_ms: ?i64 = null,
+    hook_count: usize = 0,
+};
+
+pub const HookTrustEntry = struct {
+    path: []u8,
+    sha256: [sha256_hex_len]u8,
+    approved_at_ms: i64,
+};
+
+pub const HookTrustStore = struct {
+    entries: []HookTrustEntry = &.{},
+
+    pub fn deinit(self: HookTrustStore, allocator: std.mem.Allocator) void {
+        for (self.entries) |entry| allocator.free(entry.path);
+        if (self.entries.len > 0) allocator.free(self.entries);
+    }
+
+    pub fn find(self: HookTrustStore, canonical_path: []const u8) ?HookTrustEntry {
+        for (self.entries) |entry| {
+            if (std.mem.eql(u8, entry.path, canonical_path)) return entry;
+        }
+        return null;
+    }
+};
+
+pub const RepoHookTrustResult = struct {
+    path: []u8,
+    sha256: [sha256_hex_len]u8,
+    approved_at_ms: i64,
+    hook_count: usize,
+    trust_store_path: []u8,
+
+    pub fn deinit(self: RepoHookTrustResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+        allocator.free(self.trust_store_path);
+    }
+};
+
+pub const RepoHookUntrustResult = struct {
+    path: []u8,
+    removed: bool,
+    trust_store_path: []u8,
+
+    pub fn deinit(self: RepoHookUntrustResult, allocator: std.mem.Allocator) void {
+        allocator.free(self.path);
+        allocator.free(self.trust_store_path);
+    }
+};
+
+pub const MergeHooksFileResult = struct {
+    added: usize = 0,
+    already_present: usize = 0,
+    skipped_capacity: usize = 0,
+};
+
+pub fn computeSha256(bytes: []const u8) [32]u8 {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(bytes, &digest, .{});
+    return digest;
+}
+
+pub fn formatSha256Hex(digest: [32]u8) [sha256_hex_len]u8 {
+    return std.fmt.bytesToHex(digest, .lower);
+}
+
+pub fn parseSha256Hex(hex: []const u8) ?[32]u8 {
+    if (hex.len != sha256_hex_len) return null;
+    var out: [32]u8 = undefined;
+    for (0..32) |idx| {
+        const hi = std.fmt.charToDigit(hex[idx * 2], 16) catch return null;
+        const lo = std.fmt.charToDigit(hex[idx * 2 + 1], 16) catch return null;
+        out[idx] = (@as(u8, hi) << 4) | @as(u8, lo);
+    }
+    return out;
+}
+
+pub fn sha256EqlConstantTime(a: [32]u8, b: [32]u8) bool {
+    return std.crypto.timing_safe.eql([32]u8, a, b);
+}
+
+pub fn hooksTrustPathForGlobalDir(
+    allocator: std.mem.Allocator,
+    global_dir: []const u8,
+) error{OutOfMemory}![]u8 {
+    return std.fs.path.join(allocator, &.{ global_dir, hooks_trust_filename });
+}
+
+pub fn resolveHooksTrustPath(
+    allocator: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+) error{OutOfMemory}!?[]u8 {
+    const dir = try instructions_mod.resolveGlobalDir(allocator, environ_map) orelse return null;
+    defer allocator.free(dir);
+    return try hooksTrustPathForGlobalDir(allocator, dir);
+}
+
+pub fn countHooks(cfg: HooksConfig) usize {
+    return cfg.before_bash.len +
+        cfg.before_write.len +
+        cfg.before_mcp.len +
+        cfg.turn_done.len +
+        cfg.delegation_ready.len +
+        cfg.delegation_failed.len +
+        cfg.needs_you.len;
+}
+
+pub fn parseRepoHooksJson(
+    allocator: std.mem.Allocator,
+    bytes: []const u8,
+) error{ OutOfMemory, InvalidHooksFile }!struct { arena: std.heap.ArenaAllocator, hooks: HooksConfig } {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+
+    const parsed_value = std.json.parseFromSliceLeaky(std.json.Value, aa, bytes, .{
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidHooksFile,
+    };
+    if (parsed_value != .object) return error.InvalidHooksFile;
+
+    const root_obj = parsed_value.object;
+    const hooks_obj = if (root_obj.get("hooks")) |nested| blk: {
+        if (nested != .object) return error.InvalidHooksFile;
+        break :blk nested.object;
+    } else root_obj;
+
+    const hooks = try parseHooksObject(aa, hooks_obj);
+    return .{ .arena = arena, .hooks = hooks };
+}
+
+fn parseHooksObject(allocator: std.mem.Allocator, obj: std.json.ObjectMap) error{OutOfMemory}!HooksConfig {
+    var result = HooksConfig{};
+    if (obj.get("before_bash")) |v| {
+        result.before_bash = try parseHookSpecList(allocator, v);
+    }
+    if (obj.get("before_write")) |v| {
+        result.before_write = try parseHookSpecList(allocator, v);
+    }
+    if (obj.get("before_mcp")) |v| {
+        result.before_mcp = try parseHookSpecList(allocator, v);
+    }
+    if (obj.get("turn_done")) |v| {
+        result.turn_done = try parseHookSpecList(allocator, v);
+    }
+    if (obj.get("delegation_ready")) |v| {
+        result.delegation_ready = try parseHookSpecList(allocator, v);
+    }
+    if (obj.get("delegation_failed")) |v| {
+        if (v != .null) {
+            result.has_delegation_failed = true;
+            result.delegation_failed = try parseHookSpecList(allocator, v);
+        }
+    }
+    if (obj.get("needs_you")) |v| {
+        result.needs_you = try parseHookSpecList(allocator, v);
+    }
+    return result;
+}
+
+pub fn loadHookTrustStore(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+) error{OutOfMemory}!HookTrustStore {
+    const content = (readFileAll(allocator, io, path) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{},
+    }) orelse return .{};
+    defer allocator.free(content);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, content, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .{},
+    };
+    defer parsed.deinit();
+
+    if (parsed.value != .object) return .{};
+    const entries_val = parsed.value.object.get("entries") orelse return .{};
+    if (entries_val != .object) return .{};
+
+    var list: std.ArrayList(HookTrustEntry) = .empty;
+    errdefer {
+        for (list.items) |entry| allocator.free(entry.path);
+        list.deinit(allocator);
+    }
+
+    var it = entries_val.object.iterator();
+    while (it.next()) |kv| {
+        const key = kv.key_ptr.*;
+        if (key.len == 0 or !std.fs.path.isAbsolute(key) or hasControlChars(key)) continue;
+        if (kv.value_ptr.* != .object) continue;
+        const entry_obj = kv.value_ptr.object;
+        const sha_val = entry_obj.get("sha256") orelse continue;
+        if (sha_val != .string) continue;
+        const digest = parseSha256Hex(sha_val.string) orelse continue;
+        const approved_at_ms: i64 = if (entry_obj.get("approved_at_ms")) |ts_val| switch (ts_val) {
+            .integer => ts_val.integer,
+            else => 0,
+        } else 0;
+        try list.append(allocator, .{
+            .path = try allocator.dupe(u8, key),
+            .sha256 = formatSha256Hex(digest),
+            .approved_at_ms = approved_at_ms,
+        });
+    }
+
+    return .{ .entries = try list.toOwnedSlice(allocator) };
+}
+
+fn lessThanTrustEntry(_: void, a: HookTrustEntry, b: HookTrustEntry) bool {
+    return std.mem.order(u8, a.path, b.path) == .lt;
+}
+
+pub fn writeFile0600Atomic(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    bytes: []const u8,
+) !void {
+    const parent = std.fs.path.dirname(path) orelse return error.InvalidPath;
+    const base = std.fs.path.basename(path);
+    if (parent.len == 0 or base.len == 0) return error.InvalidPath;
+
+    try std.Io.Dir.cwd().createDirPath(io, parent);
+    var dir = try std.Io.Dir.openDirAbsolute(io, parent, .{});
+    defer dir.close(io);
+
+    const tmp_name = try std.fmt.allocPrint(allocator, ".{s}.tmp.{d}", .{ base, std.Io.Clock.awake.now(io).nanoseconds });
+    defer allocator.free(tmp_name);
+
+    const file = try dir.createFile(io, tmp_name, .{
+        .truncate = true,
+        .permissions = std.Io.File.Permissions.fromMode(0o600),
+    });
+    errdefer {
+        dir.deleteFile(io, tmp_name) catch {};
+    }
+    {
+        defer file.close(io);
+        file.setPermissions(io, std.Io.File.Permissions.fromMode(0o600)) catch {};
+        var write_buf: [4096]u8 = undefined;
+        var writer = file.writer(io, &write_buf);
+        try writer.interface.writeAll(bytes);
+        try writer.interface.flush();
+    }
+
+    try std.Io.Dir.rename(dir, tmp_name, dir, base, io);
+}
+
+pub fn saveHookTrustStore(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []const u8,
+    entries: []const HookTrustEntry,
+) !void {
+    const sorted = try allocator.dupe(HookTrustEntry, entries);
+    defer allocator.free(sorted);
+    std.mem.sort(HookTrustEntry, sorted, {}, lessThanTrustEntry);
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    var jw: std.json.Stringify = .{
+        .writer = &out.writer,
+        .options = .{ .whitespace = .indent_2 },
+    };
+    try jw.beginObject();
+    try jw.objectField("version");
+    try jw.write(@as(u32, 1));
+    try jw.objectField("entries");
+    try jw.beginObject();
+    for (sorted) |entry| {
+        try jw.objectField(entry.path);
+        try jw.beginObject();
+        try jw.objectField("sha256");
+        try jw.write(entry.sha256[0..]);
+        try jw.objectField("approved_at_ms");
+        try jw.write(entry.approved_at_ms);
+        try jw.endObject();
+    }
+    try jw.endObject();
+    try jw.endObject();
+    try out.writer.writeAll("\n");
+
+    try writeFile0600Atomic(allocator, io, path, out.written());
+}
+
+fn resolveRepoHookTargetPath(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    cwd: []const u8,
+    maybe_path: ?[]const u8,
+    require_existing: bool,
+) ![]u8 {
+    const raw_abs = if (maybe_path) |p| blk: {
+        if (std.fs.path.isAbsolute(p)) {
+            break :blk try allocator.dupe(u8, p);
+        }
+        break :blk try std.fs.path.join(allocator, &.{ cwd, p });
+    } else try std.fs.path.join(allocator, &.{ cwd, ".simplex", "hooks.json" });
+    defer allocator.free(raw_abs);
+
+    const file_candidate = if (std.Io.Dir.openDirAbsolute(io, raw_abs, .{})) |opened_dir| blk: {
+        var d = opened_dir;
+        d.close(io);
+        break :blk try std.fs.path.join(allocator, &.{ raw_abs, ".simplex", "hooks.json" });
+    } else |_| try allocator.dupe(u8, raw_abs);
+    defer allocator.free(file_candidate);
+
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (std.Io.Dir.cwd().realPathFile(io, file_candidate, &real_buf)) |len| {
+        return try allocator.dupe(u8, real_buf[0..len]);
+    } else |err| {
+        if (require_existing) return err;
+        if (std.fs.path.dirname(file_candidate)) |parent| {
+            const base = std.fs.path.basename(file_candidate);
+            if (std.Io.Dir.cwd().realPathFile(io, parent, &real_buf)) |plen| {
+                return try std.fs.path.join(allocator, &.{ real_buf[0..plen], base });
+            } else |_| {}
+        }
+        return try allocator.dupe(u8, file_candidate);
+    }
+}
+
+pub fn trustRepoHooksFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    global_dir: []const u8,
+    cwd: []const u8,
+    maybe_path: ?[]const u8,
+) !RepoHookTrustResult {
+    const canonical_path = try resolveRepoHookTargetPath(allocator, io, cwd, maybe_path, true);
+    errdefer allocator.free(canonical_path);
+
+    const file = try std.Io.Dir.openFileAbsolute(io, canonical_path, .{});
+    const content = blk: {
+        defer file.close(io);
+        const stat = try file.stat(io);
+        if (stat.kind != .file) return error.InvalidHooksFile;
+        var read_buf: [4096]u8 = undefined;
+        var reader = file.reader(io, &read_buf);
+        var out: std.Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        _ = try reader.interface.streamRemaining(&out.writer);
+        break :blk try out.toOwnedSlice();
+    };
+    defer allocator.free(content);
+
+    const digest = computeSha256(content);
+    const hex = formatSha256Hex(digest);
+    var parsed = try parseRepoHooksJson(allocator, content);
+    defer parsed.arena.deinit();
+    const hook_count = countHooks(parsed.hooks);
+
+    const trust_store_path = try hooksTrustPathForGlobalDir(allocator, global_dir);
+    errdefer allocator.free(trust_store_path);
+
+    const store = try loadHookTrustStore(allocator, io, trust_store_path);
+    defer store.deinit(allocator);
+
+    const approved_at_ms = std.Io.Clock.real.now(io).toMilliseconds();
+    var updated: std.ArrayList(HookTrustEntry) = .empty;
+    defer {
+        for (updated.items) |entry| allocator.free(entry.path);
+        updated.deinit(allocator);
+    }
+
+    var replaced = false;
+    for (store.entries) |entry| {
+        if (std.mem.eql(u8, entry.path, canonical_path)) {
+            try updated.append(allocator, .{
+                .path = try allocator.dupe(u8, canonical_path),
+                .sha256 = hex,
+                .approved_at_ms = approved_at_ms,
+            });
+            replaced = true;
+        } else {
+            try updated.append(allocator, .{
+                .path = try allocator.dupe(u8, entry.path),
+                .sha256 = entry.sha256,
+                .approved_at_ms = entry.approved_at_ms,
+            });
+        }
+    }
+    if (!replaced) {
+        try updated.append(allocator, .{
+            .path = try allocator.dupe(u8, canonical_path),
+            .sha256 = hex,
+            .approved_at_ms = approved_at_ms,
+        });
+    }
+
+    try saveHookTrustStore(allocator, io, trust_store_path, updated.items);
+
+    return .{
+        .path = canonical_path,
+        .sha256 = hex,
+        .approved_at_ms = approved_at_ms,
+        .hook_count = hook_count,
+        .trust_store_path = trust_store_path,
+    };
+}
+
+pub fn untrustRepoHooksFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    global_dir: []const u8,
+    cwd: []const u8,
+    maybe_path: ?[]const u8,
+) !RepoHookUntrustResult {
+    const canonical_path = try resolveRepoHookTargetPath(allocator, io, cwd, maybe_path, false);
+    errdefer allocator.free(canonical_path);
+
+    const trust_store_path = try hooksTrustPathForGlobalDir(allocator, global_dir);
+    errdefer allocator.free(trust_store_path);
+
+    const store = try loadHookTrustStore(allocator, io, trust_store_path);
+    defer store.deinit(allocator);
+
+    var updated: std.ArrayList(HookTrustEntry) = .empty;
+    defer {
+        for (updated.items) |entry| allocator.free(entry.path);
+        updated.deinit(allocator);
+    }
+
+    var removed = false;
+    for (store.entries) |entry| {
+        if (std.mem.eql(u8, entry.path, canonical_path)) {
+            removed = true;
+            continue;
+        }
+        try updated.append(allocator, .{
+            .path = try allocator.dupe(u8, entry.path),
+            .sha256 = entry.sha256,
+            .approved_at_ms = entry.approved_at_ms,
+        });
+    }
+
+    if (removed) {
+        try saveHookTrustStore(allocator, io, trust_store_path, updated.items);
+    }
+
+    return .{
+        .path = canonical_path,
+        .removed = removed,
+        .trust_store_path = trust_store_path,
+    };
+}
+
+fn appendUniqueExistingRegularFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    out: *std.ArrayList([]u8),
+    raw_path: []const u8,
+) error{OutOfMemory}!void {
+    const file = std.Io.Dir.openFileAbsolute(io, raw_path, .{}) catch return;
+    defer file.close(io);
+    const stat = file.stat(io) catch return;
+    if (stat.kind != .file) return;
+
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const canonical = if (std.Io.Dir.cwd().realPathFile(io, raw_path, &real_buf)) |len|
+        real_buf[0..len]
+    else |_|
+        raw_path;
+
+    for (out.items) |existing| {
+        if (std.mem.eql(u8, existing, canonical)) return;
+    }
+    try out.append(allocator, try allocator.dupe(u8, canonical));
+}
+
+fn appendTaggedSpecs(
+    arena: std.mem.Allocator,
+    existing: []const HookSpec,
+    incoming: []const HookSpec,
+    source_path: []const u8,
+    source_sha256: [32]u8,
+) error{OutOfMemory}![]const HookSpec {
+    const total = @min(existing.len + incoming.len, max_hooks_per_event);
+    if (total == 0) return &.{};
+    const out = try arena.alloc(HookSpec, total);
+    var idx: usize = 0;
+    for (existing) |spec| {
+        if (idx >= total) break;
+        out[idx] = .{
+            .name = if (spec.name) |n| try arena.dupe(u8, n) else null,
+            .argv = try cloneStringSlice(arena, spec.argv),
+            .match = try spec.match.cloneIntoArena(arena),
+            .timeout_ms = spec.timeout_ms,
+            .enabled = spec.enabled,
+            .fail_mode = spec.fail_mode,
+            .source_path = if (spec.source_path) |p| try arena.dupe(u8, p) else null,
+            .source_sha256 = spec.source_sha256,
+        };
+        idx += 1;
+    }
+    const path_copy = try arena.dupe(u8, source_path);
+    for (incoming) |spec| {
+        if (idx >= total) break;
+        out[idx] = .{
+            .name = if (spec.name) |n| try arena.dupe(u8, n) else null,
+            .argv = try cloneStringSlice(arena, spec.argv),
+            .match = try spec.match.cloneIntoArena(arena),
+            .timeout_ms = spec.timeout_ms,
+            .enabled = spec.enabled,
+            .fail_mode = spec.fail_mode,
+            .source_path = path_copy,
+            .source_sha256 = source_sha256,
+        };
+        idx += 1;
+    }
+    return out[0..idx];
+}
+
+fn mergeVerifiedRepoHooksConfig(
+    allocator: std.mem.Allocator,
+    dst: *LoadedConfig,
+    repo_hooks: HooksConfig,
+    canonical_path: []const u8,
+    digest: [32]u8,
+) error{OutOfMemory}!void {
+    var storage = std.heap.ArenaAllocator.init(allocator);
+    errdefer storage.deinit();
+    const aa = storage.allocator();
+
+    const merged: HooksConfig = .{
+        .before_bash = try appendTaggedSpecs(aa, dst.hooks.before_bash, repo_hooks.before_bash, canonical_path, digest),
+        .before_write = try appendTaggedSpecs(aa, dst.hooks.before_write, repo_hooks.before_write, canonical_path, digest),
+        .before_mcp = try appendTaggedSpecs(aa, dst.hooks.before_mcp, repo_hooks.before_mcp, canonical_path, digest),
+        .turn_done = try appendTaggedSpecs(aa, dst.hooks.turn_done, repo_hooks.turn_done, canonical_path, digest),
+        .delegation_ready = try appendTaggedSpecs(aa, dst.hooks.delegation_ready, repo_hooks.delegation_ready, canonical_path, digest),
+        .delegation_failed = try appendTaggedSpecs(aa, dst.hooks.delegation_failed, repo_hooks.delegation_failed, canonical_path, digest),
+        .has_delegation_failed = dst.hooks.has_delegation_failed or repo_hooks.has_delegation_failed,
+        .needs_you = try appendTaggedSpecs(aa, dst.hooks.needs_you, repo_hooks.needs_you, canonical_path, digest),
+    };
+
+    if (dst.hooks_storage) |*previous| previous.deinit();
+    dst.hooks_storage = storage;
+    dst.hooks = merged;
+}
+
+fn loadVerifiedRepoHooks(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    result: *LoadedConfig,
+    cwd: []const u8,
+) error{OutOfMemory}!void {
+    var candidates: std.ArrayList([]u8) = .empty;
+    defer {
+        for (candidates.items) |p| allocator.free(p);
+        candidates.deinit(allocator);
+    }
+
+    if (findGitRoot(allocator, io, cwd)) |git_root| {
+        defer allocator.free(git_root);
+        if (!std.mem.eql(u8, git_root, cwd)) {
+            const root_hooks = try std.fs.path.join(allocator, &.{ git_root, ".simplex", "hooks.json" });
+            defer allocator.free(root_hooks);
+            try appendUniqueExistingRegularFile(allocator, io, &candidates, root_hooks);
+        }
+    }
+
+    const cwd_hooks = try std.fs.path.join(allocator, &.{ cwd, ".simplex", "hooks.json" });
+    defer allocator.free(cwd_hooks);
+    try appendUniqueExistingRegularFile(allocator, io, &candidates, cwd_hooks);
+
+    if (candidates.items.len == 0) return;
+
+    const trust_store = if (result.hooks_trust_store_path) |trust_path|
+        try loadHookTrustStore(allocator, io, trust_path)
+    else
+        HookTrustStore{};
+    defer trust_store.deinit(allocator);
+
+    var status_arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer status_arena.deinit();
+    const sa = status_arena.allocator();
+
+    var statuses: std.ArrayList(RepoHookStatus) = .empty;
+    defer statuses.deinit(allocator);
+
+    for (candidates.items) |canonical_path| {
+        const content = (readFileAll(allocator, io, canonical_path) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        }) orelse continue;
+        defer allocator.free(content);
+
+        const actual_digest = computeSha256(content);
+        const actual_hex = formatSha256Hex(actual_digest);
+        const owned_path = try sa.dupe(u8, canonical_path);
+
+        const trust_entry = trust_store.find(canonical_path) orelse {
+            try statuses.append(allocator, .{
+                .path = owned_path,
+                .state = .untrusted,
+                .sha256 = actual_hex,
+            });
+            continue;
+        };
+
+        const expected_digest = parseSha256Hex(trust_entry.sha256[0..]) orelse {
+            try statuses.append(allocator, .{
+                .path = owned_path,
+                .state = .modified,
+                .sha256 = actual_hex,
+                .expected_sha256 = trust_entry.sha256,
+                .approved_at_ms = trust_entry.approved_at_ms,
+            });
+            continue;
+        };
+
+        if (!sha256EqlConstantTime(actual_digest, expected_digest)) {
+            try statuses.append(allocator, .{
+                .path = owned_path,
+                .state = .modified,
+                .sha256 = actual_hex,
+                .expected_sha256 = trust_entry.sha256,
+                .approved_at_ms = trust_entry.approved_at_ms,
+            });
+            continue;
+        }
+
+        var parsed_repo = parseRepoHooksJson(allocator, content) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.InvalidHooksFile => {
+                try statuses.append(allocator, .{
+                    .path = owned_path,
+                    .state = .invalid,
+                    .sha256 = actual_hex,
+                    .expected_sha256 = trust_entry.sha256,
+                    .approved_at_ms = trust_entry.approved_at_ms,
+                });
+                continue;
+            },
+        };
+        defer parsed_repo.arena.deinit();
+
+        try mergeVerifiedRepoHooksConfig(allocator, result, parsed_repo.hooks, canonical_path, actual_digest);
+        try statuses.append(allocator, .{
+            .path = owned_path,
+            .state = .trusted,
+            .sha256 = actual_hex,
+            .expected_sha256 = trust_entry.sha256,
+            .approved_at_ms = trust_entry.approved_at_ms,
+            .hook_count = countHooks(parsed_repo.hooks),
+        });
+    }
+
+    if (statuses.items.len > 0) {
+        const final_statuses = try sa.dupe(RepoHookStatus, statuses.items);
+        if (result.repo_hook_status_storage) |*prev| prev.deinit();
+        result.repo_hook_status_storage = status_arena;
+        result.repo_hook_statuses = final_statuses;
+    } else {
+        status_arena.deinit();
+    }
+}
+
+fn stringSliceEql(a: []const []const u8, b: []const []const u8) bool {
+    if (a.len != b.len) return false;
+    for (a, b) |x, y| {
+        if (!std.mem.eql(u8, x, y)) return false;
+    }
+    return true;
+}
+
+fn optStringEql(a: ?[]const u8, b: ?[]const u8) bool {
+    if (a == null and b == null) return true;
+    if (a == null or b == null) return false;
+    return std.mem.eql(u8, a.?, b.?);
+}
+
+fn hookMatchEql(a: HookMatch, b: HookMatch) bool {
+    return stringSliceEql(a.command_prefix, b.command_prefix) and
+        optStringEql(a.command_glob, b.command_glob) and
+        optStringEql(a.command_contains, b.command_contains) and
+        optStringEql(a.path_glob, b.path_glob) and
+        optStringEql(a.mcp_server, b.mcp_server) and
+        optStringEql(a.mcp_tool, b.mcp_tool) and
+        optStringEql(a.cwd_prefix, b.cwd_prefix) and
+        stringSliceEql(a.status, b.status);
+}
+
+fn hookSpecEquivalent(a: HookSpec, b: HookSpec) bool {
+    return stringSliceEql(a.argv, b.argv) and hookMatchEql(a.match, b.match);
+}
+
+fn hookSpecToJsonValue(allocator: std.mem.Allocator, spec: HookSpec) error{OutOfMemory}!std.json.Value {
+    var obj: std.json.ObjectMap = .empty;
+    if (spec.name) |n| {
+        try obj.put(allocator, "name", .{ .string = try allocator.dupe(u8, n) });
+    }
+    if (!spec.match.isEmpty()) {
+        var mobj: std.json.ObjectMap = .empty;
+        if (spec.match.command_prefix.len > 0) {
+            var arr = std.json.Array.init(allocator);
+            for (spec.match.command_prefix) |w| try arr.append(.{ .string = try allocator.dupe(u8, w) });
+            try mobj.put(allocator, "command_prefix", .{ .array = arr });
+        }
+        if (spec.match.command_glob) |v| try mobj.put(allocator, "command_glob", .{ .string = try allocator.dupe(u8, v) });
+        if (spec.match.command_contains) |v| try mobj.put(allocator, "command_contains", .{ .string = try allocator.dupe(u8, v) });
+        if (spec.match.path_glob) |v| try mobj.put(allocator, "path_glob", .{ .string = try allocator.dupe(u8, v) });
+        if (spec.match.mcp_server) |v| try mobj.put(allocator, "mcp_server", .{ .string = try allocator.dupe(u8, v) });
+        if (spec.match.mcp_tool) |v| try mobj.put(allocator, "mcp_tool", .{ .string = try allocator.dupe(u8, v) });
+        if (spec.match.cwd_prefix) |v| try mobj.put(allocator, "cwd_prefix", .{ .string = try allocator.dupe(u8, v) });
+        if (spec.match.status.len > 0) {
+            var arr = std.json.Array.init(allocator);
+            for (spec.match.status) |s| try arr.append(.{ .string = try allocator.dupe(u8, s) });
+            try mobj.put(allocator, "status", .{ .array = arr });
+        }
+        try obj.put(allocator, "match", .{ .object = mobj });
+    }
+    var argv_arr = std.json.Array.init(allocator);
+    for (spec.argv) |arg| try argv_arr.append(.{ .string = try allocator.dupe(u8, arg) });
+    try obj.put(allocator, "argv", .{ .array = argv_arr });
+    if (spec.timeout_ms != default_hook_timeout_ms) {
+        try obj.put(allocator, "timeout_ms", .{ .integer = spec.timeout_ms });
+    }
+    if (!spec.enabled) {
+        try obj.put(allocator, "enabled", .{ .bool = false });
+    }
+    if (spec.fail_mode != .closed) {
+        try obj.put(allocator, "fail_mode", .{ .string = try allocator.dupe(u8, spec.fail_mode.name()) });
+    }
+    return .{ .object = obj };
+}
+
+fn mergeEventHooksIntoJsonObject(
+    arena: std.mem.Allocator,
+    hooks_obj: *std.json.ObjectMap,
+    event_key: []const u8,
+    incoming: []const HookSpec,
+    stats: *MergeHooksFileResult,
+) error{OutOfMemory}!void {
+    if (incoming.len == 0) return;
+
+    var arr = std.json.Array.init(arena);
+    var existing_specs: std.ArrayList(HookSpec) = .empty;
+
+    if (hooks_obj.get(event_key)) |existing_val| {
+        switch (existing_val) {
+            .array => |existing_arr| {
+                for (existing_arr.items) |item| {
+                    try arr.append(item);
+                    if (item == .object) {
+                        if (try parseHookSpecObject(arena, item.object)) |parsed_spec| {
+                            try existing_specs.append(arena, parsed_spec);
+                        }
+                    }
+                }
+            },
+            .object => |existing_obj| {
+                try arr.append(existing_val);
+                if (try parseHookSpecObject(arena, existing_obj)) |parsed_spec| {
+                    try existing_specs.append(arena, parsed_spec);
+                }
+            },
+            else => {},
+        }
+    }
+
+    for (incoming) |spec| {
+        var duplicate = false;
+        for (existing_specs.items) |ex| {
+            if (hookSpecEquivalent(ex, spec)) {
+                duplicate = true;
+                break;
+            }
+        }
+        if (duplicate) {
+            stats.already_present += 1;
+            continue;
+        }
+        if (arr.items.len >= max_hooks_per_event) {
+            stats.skipped_capacity += 1;
+            continue;
+        }
+        try arr.append(try hookSpecToJsonValue(arena, spec));
+        try existing_specs.append(arena, spec);
+        stats.added += 1;
+    }
+
+    try hooks_obj.put(arena, try arena.dupe(u8, event_key), .{ .array = arr });
+}
+
+pub fn mergeHooksIntoConfigFile(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    config_path: []const u8,
+    incoming: HooksConfig,
+) !MergeHooksFileResult {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const aa = arena.allocator();
+
+    var root_obj: std.json.ObjectMap = .empty;
+    if (try readFileAll(allocator, io, config_path)) |existing| {
+        defer allocator.free(existing);
+        const trimmed = std.mem.trim(u8, existing, " \t\r\n");
+        if (trimmed.len > 0) {
+            const parsed_value = std.json.parseFromSliceLeaky(std.json.Value, aa, existing, .{
+                .allocate = .alloc_always,
+            }) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => return error.InvalidConfigFile,
+            };
+            if (parsed_value != .object) return error.InvalidConfigFile;
+            root_obj = parsed_value.object;
+        }
+    }
+
+    var hooks_obj: std.json.ObjectMap = if (root_obj.get("hooks")) |hv| switch (hv) {
+        .object => hv.object,
+        .null => .empty,
+        else => return error.InvalidConfigFile,
+    } else .empty;
+
+    var stats: MergeHooksFileResult = .{};
+    try mergeEventHooksIntoJsonObject(aa, &hooks_obj, "before_bash", incoming.before_bash, &stats);
+    try mergeEventHooksIntoJsonObject(aa, &hooks_obj, "before_write", incoming.before_write, &stats);
+    try mergeEventHooksIntoJsonObject(aa, &hooks_obj, "before_mcp", incoming.before_mcp, &stats);
+    try mergeEventHooksIntoJsonObject(aa, &hooks_obj, "turn_done", incoming.turn_done, &stats);
+    try mergeEventHooksIntoJsonObject(aa, &hooks_obj, "delegation_ready", incoming.delegation_ready, &stats);
+    try mergeEventHooksIntoJsonObject(aa, &hooks_obj, "delegation_failed", incoming.delegation_failed, &stats);
+    try mergeEventHooksIntoJsonObject(aa, &hooks_obj, "needs_you", incoming.needs_you, &stats);
+
+    try root_obj.put(aa, "hooks", .{ .object = hooks_obj });
+
+    var json_out: std.Io.Writer.Allocating = .init(allocator);
+    defer json_out.deinit();
+    try std.json.Stringify.value(std.json.Value{ .object = root_obj }, .{
+        .whitespace = .indent_2,
+    }, &json_out.writer);
+    try json_out.writer.writeAll("\n");
+
+    try writeFile0600Atomic(allocator, io, config_path, json_out.written());
+    return stats;
 }
 
 fn readFileAll(

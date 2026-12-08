@@ -233,6 +233,7 @@ pub const Context = struct {
     hooks_config: config_mod.HooksConfig = .{},
     ignored_workspace_hooks: bool = false,
     ignored_workspace_hooks_paths: []const []const u8 = &.{},
+    repo_hook_statuses: []const config_mod.RepoHookStatus = &.{},
     set_provider: ?ProviderSetter = null,
     set_model: ?ModelSetter = null,
     list_models: ?ModelLister = null,
@@ -644,11 +645,12 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
         },
         .config => |action| try handleConfigCommand(ctx, action),
         .hooks => {
-            const text = try hooks_mod.formatHooksListText(
+            const text = try hooks_mod.formatHooksListTextWithRepoStatus(
                 ctx.allocator,
                 ctx.hooks_config,
                 ctx.ignored_workspace_hooks,
                 ctx.ignored_workspace_hooks_paths,
+                ctx.repo_hook_statuses,
             );
             defer ctx.allocator.free(text);
             try ctx.app.appendEntry(.literal, std.mem.trimEnd(u8, text, "\n"));
