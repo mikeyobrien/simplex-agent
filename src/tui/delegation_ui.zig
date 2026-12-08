@@ -1733,19 +1733,86 @@ pub fn workActionLineWithChoices(allocator: Allocator, actions: store_mod.WorkAc
     });
 }
 
+fn isDiffHeaderLine(trimmed: []const u8) bool {
+    return std.mem.startsWith(u8, trimmed, "diff --git ") or
+        std.mem.startsWith(u8, trimmed, "@@ ") or
+        std.mem.startsWith(u8, trimmed, "+++ ") or
+        std.mem.startsWith(u8, trimmed, "--- ");
+}
+
+fn isRepoRelativePath(trimmed: []const u8) bool {
+    if (trimmed.len < 3) return false;
+    if (std.mem.indexOf(u8, trimmed, "://") != null) return false;
+
+    var path = trimmed;
+    if (std.mem.indexOfScalar(u8, trimmed, ':')) |colon_idx| {
+        const suffix = trimmed[colon_idx + 1 ..];
+        if (suffix.len == 0) return false;
+        var has_digit = false;
+        for (suffix) |ch| {
+            if (std.ascii.isDigit(ch)) {
+                has_digit = true;
+            } else if (ch != ':' and ch != '-' and ch != ',') {
+                return false;
+            }
+        }
+        if (!has_digit) return false;
+        path = trimmed[0..colon_idx];
+    }
+
+    if (path.len < 3) return false;
+    if (!(std.ascii.isAlphanumeric(path[0]) or path[0] == '.')) return false;
+
+    var slash_count: usize = 0;
+    var has_alpha = false;
+    var has_sep_char = false;
+    var prev_slash = false;
+    for (path) |ch| {
+        const allowed = std.ascii.isAlphanumeric(ch) or ch == '/' or ch == '.' or ch == '_' or ch == '-' or ch == '@' or ch == '+';
+        if (!allowed) return false;
+        if (ch == '/') {
+            if (prev_slash) return false;
+            slash_count += 1;
+            prev_slash = true;
+        } else {
+            prev_slash = false;
+            if (std.ascii.isAlphabetic(ch)) has_alpha = true;
+            if (ch == '_' or ch == '-') has_sep_char = true;
+        }
+    }
+    if (slash_count == 0 or !has_alpha) return false;
+    if (path[path.len - 1] == '/') return true;
+    if (path[0] == '.' or slash_count >= 2 or has_sep_char) return true;
+
+    const last_slash = std.mem.lastIndexOfScalar(u8, path, '/') orelse return false;
+    const base = path[last_slash + 1 ..];
+    if (std.mem.lastIndexOfScalar(u8, base, '.')) |dot_idx| {
+        if (dot_idx > 0 and dot_idx + 1 < base.len and
+            std.ascii.isAlphanumeric(base[dot_idx - 1]) and
+            std.ascii.isAlphanumeric(base[dot_idx + 1]))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 fn isLiteralTranscriptLine(raw_line: []const u8) bool {
     const trimmed = std.mem.trim(u8, raw_line, " \t");
     if (trimmed.len == 0) return false;
     if (std.mem.startsWith(u8, trimmed, "$ ")) return true;
-    if (std.mem.startsWith(u8, trimmed, "diff --git ") or
-        std.mem.startsWith(u8, trimmed, "@@ ") or
-        std.mem.startsWith(u8, trimmed, "+++ ") or
-        std.mem.startsWith(u8, trimmed, "--- "))
+    if (isDiffHeaderLine(trimmed)) return true;
+    if (raw_line.len >= 2 and raw_line[0] == '+' and
+        (raw_line[1] != ' ' or (raw_line.len >= 3 and (raw_line[2] == ' ' or raw_line[2] == '\t'))))
     {
         return true;
     }
-    if (raw_line.len >= 2 and raw_line[0] == '+' and raw_line[1] != ' ') return true;
-    if (raw_line.len >= 2 and raw_line[0] == '-' and raw_line[1] != ' ' and raw_line[1] != '-') return true;
+    if (raw_line.len >= 2 and raw_line[0] == '-' and
+        ((raw_line[1] != ' ' and raw_line[1] != '-') or
+            (raw_line[1] == ' ' and raw_line.len >= 3 and (raw_line[2] == ' ' or raw_line[2] == '\t'))))
+    {
+        return true;
+    }
     if (trimmed.len >= 2 and ((trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') or (trimmed[0] == '[' and trimmed[trimmed.len - 1] == ']'))) {
         return true;
     }
@@ -1755,9 +1822,11 @@ fn isLiteralTranscriptLine(raw_line: []const u8) bool {
     {
         return true;
     }
-    const starts_like_path = trimmed[0] == '/' or std.mem.startsWith(u8, trimmed, "./") or std.mem.startsWith(u8, trimmed, "../");
-    if (starts_like_path and std.mem.indexOfAny(u8, trimmed, " \t") == null and std.mem.indexOfScalar(u8, trimmed, '/') != null) {
-        return true;
+    if (std.mem.indexOfAny(u8, trimmed, " \t") == null and std.mem.indexOfScalar(u8, trimmed, '/') != null) {
+        const starts_like_path = trimmed[0] == '/' or std.mem.startsWith(u8, trimmed, "./") or std.mem.startsWith(u8, trimmed, "../");
+        if (starts_like_path or isRepoRelativePath(trimmed)) {
+            return true;
+        }
     }
     return false;
 }
@@ -1810,6 +1879,7 @@ fn appendCodeShapedMixed(
     defer prose_buf.deinit(allocator);
 
     var fence: ?FenceMarker = null;
+    var in_diff = false;
     var split = std.mem.splitScalar(u8, text, '\n');
     while (split.next()) |raw| {
         const line = std.mem.trimEnd(u8, raw, "\r");
@@ -1828,13 +1898,22 @@ fn appendCodeShapedMixed(
         }
 
         if (matchFenceMarker(trimmed)) |opening| {
+            in_diff = false;
             fence = opening;
             if (prose_buf.items.len > 0) try prose_buf.append(allocator, '\n');
             try prose_buf.appendSlice(allocator, line);
             continue;
         }
 
-        if (isLiteralTranscriptLine(line)) {
+        if (isDiffHeaderLine(trimmed)) {
+            in_diff = true;
+        } else if (in_diff) {
+            if (line.len == 0 or (line[0] != '+' and line[0] != '-' and line[0] != ' ' and line[0] != '\\')) {
+                in_diff = false;
+            }
+        }
+
+        if (in_diff or isLiteralTranscriptLine(line)) {
             const had_trailing_blank = prose_buf.items.len >= 2 and
                 prose_buf.items[prose_buf.items.len - 1] == '\n' and
                 prose_buf.items[prose_buf.items.len - 2] == '\n';
@@ -1846,8 +1925,8 @@ fn appendCodeShapedMixed(
             const wrapped = try codeshape.formatLiteral(allocator, line, inner_width);
             defer codeshape.freeRows(allocator, wrapped);
             const is_cmd = std.mem.startsWith(u8, trimmed, "$ ");
-            const is_diff_add = line.len >= 2 and line[0] == '+' and !std.mem.startsWith(u8, trimmed, "+++ ");
-            const is_diff_del = line.len >= 2 and line[0] == '-' and !std.mem.startsWith(u8, trimmed, "--- ");
+            const is_diff_add = line.len >= 1 and line[0] == '+' and !std.mem.startsWith(u8, trimmed, "+++ ");
+            const is_diff_del = line.len >= 1 and line[0] == '-' and !std.mem.startsWith(u8, trimmed, "--- ");
             for (wrapped) |w| {
                 const formatted = if (color and is_cmd)
                     try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ prefix, pal.inline_code, w, ansi_reset })
@@ -5620,4 +5699,85 @@ test "Work v2 filter intersection (@space, area:, remote:, container:), zero-mat
     const recent_ro = try renderWorkLenses(allocator, proj, &wl_recent, roots, 20, 100, false, false, .{}, .codeshape);
     defer recent_ro.deinit(allocator);
     try std.testing.expect(std.mem.indexOf(u8, recent_ro.rows[2], "◆ 1 need you outside Recent") != null);
+}
+
+test "Transcript Peek keeps indented diff lines and repo-relative paths literal under CodeShape" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expect(isLiteralTranscriptLine("+    return result;"));
+    try std.testing.expect(isLiteralTranscriptLine("-    return old;"));
+    try std.testing.expect(isLiteralTranscriptLine("+\treturn result;"));
+    try std.testing.expect(isLiteralTranscriptLine("+  const x = 1;"));
+    try std.testing.expect(isLiteralTranscriptLine("src/tui/app.zig"));
+    try std.testing.expect(isLiteralTranscriptLine("src/tui/app.zig:5687-5690"));
+    try std.testing.expect(isLiteralTranscriptLine("docs/README.md"));
+    try std.testing.expect(isLiteralTranscriptLine(".github/workflows/ci.yml"));
+    try std.testing.expect(isLiteralTranscriptLine("src/tui/"));
+
+    try std.testing.expect(!isLiteralTranscriptLine("- Keep bullet lists as prose"));
+    try std.testing.expect(!isLiteralTranscriptLine("+ Keep plus bullets as prose"));
+    try std.testing.expect(!isLiteralTranscriptLine("---"));
+    try std.testing.expect(!isLiteralTranscriptLine("yes/no"));
+    try std.testing.expect(!isLiteralTranscriptLine("and/or"));
+    try std.testing.expect(!isLiteralTranscriptLine("UI/UX"));
+    try std.testing.expect(!isLiteralTranscriptLine("2026/12/08"));
+    try std.testing.expect(!isLiteralTranscriptLine("3/5"));
+    try std.testing.expect(!isLiteralTranscriptLine("Check src/tui/app.zig for details."));
+
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const outcome_text =
+        "Updated the stale-guard handler because obsolete actions should clear immediately.\n" ++
+        "src/tui/app.zig\n" ++
+        "+    return result;\n" ++
+        "-    return old;";
+
+    const job = try store.createJob(.{
+        .title = "Literal diff and path check",
+        .goal = "Verify literal lines stay verbatim.",
+    });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = outcome_text });
+
+    const tr = (try store.snapshotTranscript(job.id)).?;
+    defer tr.deinit(allocator);
+
+    for ([_]bool{ false, true }) |color| {
+        var tp = TranscriptPeekState{
+            .delegation_id = try allocator.dupe(u8, job.id),
+            .scroll_top = 0,
+            .follow_bottom = false,
+            .initialized_scroll = true,
+        };
+        defer tp.deinit(allocator);
+
+        const overlay = try renderTranscriptPeekOverlay(allocator, tr, &tp, 34, 88, color, .codeshape);
+        defer overlay.deinit(allocator);
+
+        var saw_prose_clause = false;
+        var saw_repo_path = false;
+        var saw_diff_add = false;
+        var saw_diff_del = false;
+        var saw_bulletized_diff = false;
+
+        for (overlay.rows) |row| {
+            const plain = try codeshape.stripAnsi(allocator, row);
+            defer allocator.free(plain);
+            if (std.mem.indexOf(u8, plain, "│   because obsolete actions") != null) saw_prose_clause = true;
+            if (std.mem.indexOf(u8, plain, "│ src/tui/app.zig") != null) saw_repo_path = true;
+            if (std.mem.indexOf(u8, plain, "+    return result;") != null) saw_diff_add = true;
+            if (std.mem.indexOf(u8, plain, "-    return old;") != null) saw_diff_del = true;
+            if (std.mem.indexOf(u8, plain, "• return result;") != null) saw_bulletized_diff = true;
+        }
+
+        try std.testing.expect(saw_prose_clause);
+        try std.testing.expect(saw_repo_path);
+        try std.testing.expect(saw_diff_add);
+        try std.testing.expect(saw_diff_del);
+        try std.testing.expect(!saw_bulletized_diff);
+    }
 }

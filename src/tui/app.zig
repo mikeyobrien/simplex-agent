@@ -5684,8 +5684,10 @@ pub const App = struct {
                     const entry = choices[index];
                     if (byte == 'd' and entry.actions.handle) {
                         if (self.work_action_bridge) |bridge| {
-                            const message = bridge.done(bridge.ctx, allocator, entry.id, entry.guard.rev) catch {
-                                try wl.setStatusBanner(allocator, "Could not handle. Nothing changed.");
+                            const message = bridge.done(bridge.ctx, allocator, entry.id, entry.guard.rev) catch |err| {
+                                const stale = err == error.StaleWorkTarget or err == error.DelegationUnavailable or err == error.StaleRevision;
+                                if (stale) try self.refreshWorkProjection();
+                                try wl.setStatusBanner(allocator, if (stale) "Target changed. Nothing changed." else "Could not handle. Nothing changed.");
                                 return self.workDirty(false);
                             };
                             defer allocator.free(message);
@@ -5697,8 +5699,10 @@ pub const App = struct {
                             }
                             return self.workDirty(true);
                         }
-                        const receipt = store.handleAtRevision(entry.id, entry.guard, self.work_now_ms) catch {
-                            try wl.setStatusBanner(allocator, "Could not handle. Nothing changed.");
+                        const receipt = store.handleAtRevision(entry.id, entry.guard, self.work_now_ms) catch |err| {
+                            const stale = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
+                            if (stale) try self.refreshWorkProjection();
+                            try wl.setStatusBanner(allocator, if (stale) "Target changed. Nothing changed." else "Could not handle. Nothing changed.");
                             return self.workDirty(false);
                         };
                         self.clearWorkUndo();
@@ -5955,16 +5959,26 @@ pub const App = struct {
                 }
                 if (byte == 'd' and entry.actions.handle) {
                     if (self.work_action_bridge) |bridge| {
-                        const message = bridge.done(bridge.ctx, self.allocator, entry.id, entry.guard.rev) catch {
-                            try peek.setStatusBanner(self.allocator, "Could not handle. Nothing changed.");
+                        const message = bridge.done(bridge.ctx, self.allocator, entry.id, entry.guard.rev) catch |err| {
+                            const stale = err == error.StaleWorkTarget or err == error.DelegationUnavailable or err == error.StaleRevision;
+                            if (stale) {
+                                try self.refreshWorkProjection();
+                                peek.work_entry = if (self.work_projection) |updated| updated.find(peek.delegation_id) else null;
+                            }
+                            try peek.setStatusBanner(self.allocator, if (stale) "Target changed. Nothing changed." else "Could not handle. Nothing changed.");
                             return self.workDirty(false);
                         };
                         defer self.allocator.free(message);
                         try self.returnAfterInspectorMutation(window, entry.id, message);
                         return self.workDirty(true);
                     }
-                    const receipt = store.handleAtRevision(entry.id, entry.guard, self.work_now_ms) catch {
-                        try peek.setStatusBanner(self.allocator, "Could not handle. Nothing changed.");
+                    const receipt = store.handleAtRevision(entry.id, entry.guard, self.work_now_ms) catch |err| {
+                        const stale = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
+                        if (stale) {
+                            try self.refreshWorkProjection();
+                            peek.work_entry = if (self.work_projection) |updated| updated.find(peek.delegation_id) else null;
+                        }
+                        try peek.setStatusBanner(self.allocator, if (stale) "Target changed. Nothing changed." else "Could not handle. Nothing changed.");
                         return self.workDirty(false);
                     };
                     self.clearWorkUndo();
@@ -8856,4 +8870,91 @@ test "Work v2 single-owner key routing, searchable p Place picker, / filter past
     _ = try app.handleOverlayKey(win, .escape);
     try std.testing.expect(!app.hasOverlay());
     try std.testing.expectEqualStrings("composer draft", app.pendingText());
+}
+
+test "Work v2 pressing d on a stale entry refreshes projection and clears obsolete action" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const j1 = try store.createJob(.{ .title = "Review report", .goal = "Generate report", .repo_root = "/repos/simple-agent", .recipient_kind = .user });
+    defer j1.deinit(allocator);
+    const c1 = (try store.claimNextQueued()).?;
+    defer c1.deinit(allocator);
+    _ = try store.applyStepOutcome(c1.id, c1.rev, .{ .finish = "Report ready for review." });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.attachDelegationStore(&store);
+
+    const win: Window = .{ .rows = 24, .cols = 120 };
+    try app.openWorkList(win);
+    try std.testing.expectEqualStrings(j1.id, app.overlay.work_list.mark().selected.?);
+    try std.testing.expect(app.work_projection.?.find(j1.id).?.actions.handle);
+
+    {
+        var fresh = try store.workProjection();
+        defer fresh.deinit();
+        const entry = fresh.find(j1.id).?;
+        const receipt = try store.handleAtRevision(j1.id, entry.guard, 1_000);
+        receipt.deinit(allocator);
+    }
+
+    const stale_store_res = try app.handleOverlayKey(win, .{ .char = 'd' });
+    try std.testing.expect(stale_store_res.dirty);
+    try std.testing.expect(!stale_store_res.mutated_store);
+    try std.testing.expectEqual(store.currentVersion(), app.work_projection.?.version);
+    try std.testing.expectEqualStrings("Target changed. Nothing changed.", app.overlay.work_list.status_banner.?);
+    try std.testing.expect(!app.work_projection.?.find(j1.id).?.actions.handle);
+    try std.testing.expect(app.work_projection.?.find(j1.id).?.recent);
+
+    const j2 = try store.createJob(.{ .title = "Bridge review", .goal = "Inspect patch", .repo_root = "/repos/simple-agent", .recipient_kind = .user });
+    defer j2.deinit(allocator);
+    const c2 = (try store.claimNextQueued()).?;
+    defer c2.deinit(allocator);
+    _ = try store.applyStepOutcome(c2.id, c2.rev, .{ .finish = "Patch verified." });
+    _ = try app.handleOverlayKey(win, .escape);
+    try app.openWorkList(win);
+    try std.testing.expectEqualStrings(j2.id, app.overlay.work_list.mark().selected.?);
+
+    const BridgeCtx = struct {
+        store: *assistant_store_mod.Store,
+        allocator: std.mem.Allocator,
+        fn noopAnswer(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: u64, _: []const u8) anyerror![]u8 {
+            return error.DelegationUnavailable;
+        }
+        fn noopSteer(_: *anyopaque, _: std.mem.Allocator, _: []const u8, _: u64, _: []const u8) anyerror![]u8 {
+            return error.DelegationUnavailable;
+        }
+        fn staleDone(raw: *anyopaque, alloc: std.mem.Allocator, id: []const u8, _: u64) anyerror![]u8 {
+            const ctx: *@This() = @ptrCast(@alignCast(raw));
+            var fresh = try ctx.store.workProjection();
+            defer fresh.deinit();
+            const entry = fresh.find(id).?;
+            const receipt = try ctx.store.handleAtRevision(id, entry.guard, 2_000);
+            receipt.deinit(alloc);
+            return error.StaleRevision;
+        }
+        fn noopCancel(_: *anyopaque, _: std.mem.Allocator, _: []const u8) anyerror![]u8 {
+            return error.DelegationUnavailable;
+        }
+    };
+    var bctx = BridgeCtx{ .store = &store, .allocator = allocator };
+    app.work_action_bridge = .{
+        .ctx = &bctx,
+        .answer = BridgeCtx.noopAnswer,
+        .steer = BridgeCtx.noopSteer,
+        .done = BridgeCtx.staleDone,
+        .cancel = BridgeCtx.noopCancel,
+    };
+
+    const stale_bridge_res = try app.handleOverlayKey(win, .{ .char = 'd' });
+    try std.testing.expect(stale_bridge_res.dirty);
+    try std.testing.expect(!stale_bridge_res.mutated_store);
+    try std.testing.expectEqual(store.currentVersion(), app.work_projection.?.version);
+    try std.testing.expectEqualStrings("Target changed. Nothing changed.", app.overlay.work_list.status_banner.?);
+    try std.testing.expect(!app.work_projection.?.find(j2.id).?.actions.handle);
+    try std.testing.expect(app.work_projection.?.find(j2.id).?.recent);
 }

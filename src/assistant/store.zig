@@ -1579,7 +1579,7 @@ pub const Store = struct {
         }
         if (!try self.checkActiveBudgetLocked(job, tick.now_ms, false)) return true;
         return self.publishWakeLocked(job, tick.now_ms, .{
-            .reason = if (trigger.barrier != null) "Dependency barrier settled" else "Scheduled wake due",
+            .reason = if (trigger.barrier != null) "Waiting dependencies satisfied" else "Scheduled wake due",
         }, first);
     }
 
@@ -2028,7 +2028,10 @@ pub const Store = struct {
         var duration_buffer: [96]u8 = undefined;
         const text = try sanitizePublicText(self.allocator, switch (event) {
             .wake_disposition => |value| if (value.reason.len > 0) value.reason else kind.label(),
-            .wake_fired => |value| value.reason,
+            .wake_fired => |value| if (std.mem.eql(u8, value.reason, "Dependency barrier settled"))
+                "Waiting dependencies satisfied"
+            else
+                value.reason,
             .wake_overdue => |value| try std.fmt.bufPrint(&duration_buffer, "Overdue by {f}", .{wakeDuration(value.overdue_ms)}),
             .gate_evaluated => |value| value.summary,
             else => kind.label(),
@@ -5716,4 +5719,64 @@ test "workProjection projects arena-owned boundary profile, canceled flag, and n
     const x = proj.find(canceled_job.id).?;
     try std.testing.expect(x.canceled);
     try std.testing.expect(x.recent);
+}
+
+test "dependency wake firing and legacy wake replay avoid barrier jargon" {
+    const allocator = std.testing.allocator;
+    var store = Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+
+    const dep = try store.createJob(.{ .title = "Upstream build", .goal = "Build artifacts" });
+    defer dep.deinit(allocator);
+    const waiter = try store.createJob(.{
+        .title = "Deploy after build",
+        .goal = "Deploy artifacts",
+        .workflow = .{ .wake = .{ .trigger = .{ .barrier = .{ .after = &.{dep.id} } } } },
+    });
+    defer waiter.deinit(allocator);
+
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = "Build green" });
+
+    _ = try store.evaluateWakes();
+    const tr = (try store.snapshotTranscript(waiter.id)).?;
+    defer tr.deinit(allocator);
+
+    var saw_satisfied = false;
+    for (tr.events) |ev| {
+        const lower = try std.ascii.allocLowerString(allocator, ev.text);
+        defer allocator.free(lower);
+        try std.testing.expect(std.mem.indexOf(u8, lower, "barrier") == null);
+        if (ev.kind == .wake_fired) {
+            try std.testing.expectEqualStrings("Waiting dependencies satisfied", ev.text);
+            try std.testing.expectEqualStrings("Waiting dependencies satisfied", ev.workflow.?.wake_fired.reason);
+            saw_satisfied = true;
+        }
+    }
+    try std.testing.expect(saw_satisfied);
+
+    const legacy_waiter = try store.createJob(.{
+        .title = "Legacy wake",
+        .goal = "Replay check",
+        .workflow = .{ .wake = .{ .trigger = .{ .barrier = .{ .after = &.{dep.id} } } } },
+    });
+    defer legacy_waiter.deinit(allocator);
+    try std.testing.expect(try store.recordWorkflowEvent(legacy_waiter.id, 0, .{
+        .wake_fired = .{ .reason = "Dependency barrier settled" },
+    }));
+    const legacy_tr = (try store.snapshotTranscript(legacy_waiter.id)).?;
+    defer legacy_tr.deinit(allocator);
+
+    var saw_normalized = false;
+    for (legacy_tr.events) |ev| {
+        const lower = try std.ascii.allocLowerString(allocator, ev.text);
+        defer allocator.free(lower);
+        try std.testing.expect(std.mem.indexOf(u8, lower, "barrier") == null);
+        if (ev.kind == .wake_fired) {
+            try std.testing.expectEqualStrings("Waiting dependencies satisfied", ev.text);
+            saw_normalized = true;
+        }
+    }
+    try std.testing.expect(saw_normalized);
 }
