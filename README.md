@@ -36,6 +36,8 @@ simplex-agent --model chatgpt/gpt-6.2-sol
 
 Try asking **“How do I run the tests in this repository?”** Expand a tool run with `Ctrl+O` to see what Simplex checked. For a single answer without opening the interactive interface, use `simplex-agent -p "Summarize the changes in this checkout"` with your configured model.
 
+To refine a prompt before sending it, press `Ctrl+D` on your draft or type `/deepen <draft>`. Review the rewrite, or press `Ctrl+Z` to restore the original.
+
 ### Providers and configuration
 
 - **OpenAI:** Set `OPENAI_API_KEY`. For a local or third-party OpenAI-compatible endpoint, set `SIMPLEX_BASE_URL` and, if needed, `SIMPLEX_API_KEY`. Select the model as `openai/<model-id>`.
@@ -49,7 +51,7 @@ Try asking **“How do I run the tests in this repository?”** Expand a tool ru
 | --- | --- |
 | **CodeMode** | Ask Simplex to combine file edits, shell commands, and checks in one task. For example, ask it to run a failing test, find the cause, and verify the fix. |
 | **Recall** | Use `/recall <query>` to find an earlier decision or test result in this workspace’s past sessions. |
-| **Skills** | Turn a repeatable workflow into a skill with `/learn Capture our release checklist`. List skills with `/skills` and run one with `/skill:<name>`. |
+| **Skills** | Turn a repeatable workflow into a skill with `/learn Capture our release checklist`. List skills with `/skills`, or use slash autocomplete to run `/skill:<name>`. Skill changes reload without restarting. |
 | **MCP** | Connect external tools and resources using the Model Context Protocol. Configure project servers in `.mcp.json` or personal servers in `~/.simplex/mcp.json`; inspect them with `/mcp`. |
 | **Hooks** | Run your own commands at lifecycle events. Use `/hooks` to see which global hooks apply; a project cannot enable hooks on your behalf. |
 

@@ -67,7 +67,8 @@ Opens a persistent server-to-client NDJSON event stream for an attached surface:
        { "id": 1, "role": "user", "text": "Summarize open delegations", "ts_ms": 1733595841000 }
      ],
      "work": { "counts": { "outstanding": 1, "...": 0 }, "jobs": [ "..." ] },
-     "draft": { "text": "", "cursor": 0, "rev": 3, "origin_client_id": "rex-pane-1" }
+     "draft": { "text": "", "cursor": 0, "rev": 3, "origin_client_id": "rex-pane-1" },
+     "deepen": { "available": true, "running": false, "activity": null, "tool_count": 0, "can_undo": false, "draft_rev": 3, "origin_client_id": "" }
    }
    ```
    Because registration and snapshot capture happen atomically under the same mutex, the subscriber is guaranteed to receive every delta with `seq' > snapshot.seq` in order, with no gaps and no duplicates.
@@ -78,12 +79,13 @@ Opens a persistent server-to-client NDJSON event stream for an attached surface:
    - `turn_state`: `{"type":"turn_state","seq":N,"busy":true,"phase":"thinking|streaming|running_tools|idle","model":"...","effort":"..."}`
    - `work_update`: `{"type":"work_update","seq":N,"counts":{...},"jobs":[...]}`
    - `draft_update`: `{"type":"draft_update","seq":N,"text":"...","cursor":C,"rev":R,"origin_client_id":"..."}`
+   - `deepen_state`: carries the same fields as `snapshot.deepen`, plus `type` and `seq`; the rewritten text arrives via `draft_update`.
    - `notice`: `{"type":"notice","seq":N,"text":"..."}`
 
 3. **Backpressure and slow-client isolation:**
    - All subscriber sockets are non-blocking (`O_NONBLOCK`, `SO_NOSIGPIPE` / `MSG_NOSIGNAL`) and serviced by a single dedicated poll-based pump thread in `SurfaceHub`.
    - Each subscriber has a bounded outbound queue (256 frames / 2 MiB max). If a slow or stalled client fills its queue or disconnects, the daemon evicts and closes only that subscriber—never blocking the daemon, worker pool, or healthy surfaces.
-   - Subscribers may send mutating operations (`draft_update`, `submit`, `cancel_turn`) either over short-lived one-shot `control.sock` connections or inline over their open `subscribe` stream.
+   - Subscribers may send mutating operations (`draft_update`, `submit`, `cancel_turn`, and the deepen operations below) either over short-lived one-shot `control.sock` connections or inline over their open `subscribe` stream.
 
 #### `draft_update` (Shared Live Composer Synchronization)
 
@@ -95,6 +97,16 @@ Synchronizes composer text and cursor position across all attached surfaces in n
 
 - **Monotonic revision + echo suppression:** Each accepted update increments `draft.rev` and records `origin_client_id`. The daemon broadcasts a `draft_update` event to all subscribers. Each surface ignores echoed events where `origin_client_id == self.client_id && rev <= self.local_rev`, preventing typing feedback loops.
 - **LWW & optimistic revision:** When `base_rev` is omitted (or `>= current rev`), last-write-wins accepts the update. When `base_rev < current rev`, the daemon rejects the stale write (`"accepted":false`) and returns the current canonical `{text, cursor, rev, origin_client_id}` so the surface reconciles cleanly without clobbering newer input.
+
+#### Draft deepening
+
+| Operation | Effect on the shared composer |
+| --- | --- |
+| `deepen_start` (`text`, optional `base_rev`, `client_id`) | Start one read-only rewrite while the foreground is idle. A conflicting stale draft from another client is rejected. |
+| `deepen_cancel` (optional `client_id`) | Stop the rewrite without submitting or replacing the draft. |
+| `deepen_undo` (optional `base_rev`, `client_id`) | Restore the original draft when `can_undo` is true. If supplied, `base_rev` must match the current revision. |
+
+`SurfaceHub` captures `draft_rev` at start and applies the rewrite only if the shared draft still has that revision. A newer draft is never overwritten by a late result. Editing the rewritten text or submitting it clears undo.
 
 #### `submit` (Foreground Prompt / Slash Command Dispatch)
 

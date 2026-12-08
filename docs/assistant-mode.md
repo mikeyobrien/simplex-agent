@@ -20,6 +20,10 @@ A user can ask an unrelated question, request status, or steer a running task fr
 
 In the shipped TUI (Option D left Work rail in `src/tui/side_rail.zig`), **Work** docks on the left at **98 columns** and expands to the wide rail at **118 columns** to show **Needs You**, live progress, armed wakes, and recent outcomes. It hides automatically when no work is active or waiting on you. Press **`Ctrl+B`** to pin or collapse the rail, or **`Ctrl+T`** (or `/work`) to open the full grouped Work inspector at any width. Clicking a job in the wide rail opens a quick peek; **`Esc`** closes it without losing your draft.
 
+In Work, press `[` for **Active** (work in progress or needing attention) or `]` for **Recent** (past outcomes). Use `j`/`k` to select an item and `Tab` to focus its preview. There, `j`/`k` scroll one line, `PgDn`/`PgUp` scroll a page, and `g`/`G` jump to the top/bottom. `Tab` returns to the list. Press `y` to copy the selected item’s full text and evidence, not just the visible lines.
+
+Back in the composer, `Ctrl+W` deletes the previous word. With the foreground turn idle, press `Ctrl+D` on a draft or enter `/deepen <draft>` to refine it in a read-only turn. The rewrite stays in the composer for review; `Ctrl+Z` restores the original before you edit or submit it.
+
 Below rail width (or in compact summaries), the attention summary follows the same single-line hierarchy without stacking progress lines:
 
 ~~~text
