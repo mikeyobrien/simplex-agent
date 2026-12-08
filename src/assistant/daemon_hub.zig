@@ -29,6 +29,8 @@ pub const Callbacks = struct {
     ctx: ?*anyopaque = null,
     on_submit: ?*const fn (ctx: *anyopaque, prompt: []const u8, client_id: []const u8) bool = null,
     on_cancel_turn: ?*const fn (ctx: *anyopaque, client_id: []const u8) bool = null,
+    on_deepen_start: ?*const fn (ctx: *anyopaque, draft: []const u8, draft_rev: u64, client_id: []const u8) bool = null,
+    on_deepen_cancel: ?*const fn (ctx: *anyopaque, client_id: []const u8) bool = null,
     on_shutdown: ?*const fn (ctx: *anyopaque) void = null,
 };
 
@@ -159,6 +161,36 @@ pub const CancelTurnResult = struct {
     cancelled: bool,
     busy: bool,
     seq: u64,
+};
+
+pub const DeepenStartResult = struct {
+    accepted: bool,
+    running: bool,
+    seq: u64,
+    draft_rev: u64,
+    reason: ?[]const u8 = null,
+};
+
+pub const DeepenCancelResult = struct {
+    cancelled: bool,
+    running: bool,
+    seq: u64,
+    draft_rev: u64,
+};
+
+pub const DeepenUndoResult = struct {
+    accepted: bool,
+    seq: u64,
+    draft_rev: u64,
+};
+
+const DeepenUndoState = struct {
+    original_draft: []u8,
+    expected_rev: u64,
+
+    fn deinit(self: DeepenUndoState, allocator: Allocator) void {
+        allocator.free(self.original_draft);
+    }
 };
 
 const OutboundChunk = struct {
@@ -368,6 +400,12 @@ pub const SurfaceHub = struct {
     streaming_text: std.ArrayList(u8) = .empty,
     streaming_reasoning: std.ArrayList(u8) = .empty,
     draft: DraftState,
+    deepen_running: bool = false,
+    deepen_origin_rev: u64 = 0,
+    deepen_origin_client_id: []u8,
+    deepen_activity: ?[]u8 = null,
+    deepen_tool_count: usize = 0,
+    deepen_undo: ?DeepenUndoState = null,
     subscribers: std.ArrayList(Subscriber) = .empty,
     callbacks: Callbacks = .{},
     inline_handler: ?InlineHandler = null,
@@ -388,6 +426,8 @@ pub const SurfaceHub = struct {
         errdefer allocator.free(draft_text);
         const draft_origin = try allocator.dupe(u8, "");
         errdefer allocator.free(draft_origin);
+        const deepen_origin = try allocator.dupe(u8, "");
+        errdefer allocator.free(deepen_origin);
 
         const now_ms = std.Io.Clock.real.now(io).toMilliseconds();
         const epoch: u64 = if (now_ms > 0) @intCast(now_ms) else 1;
@@ -408,6 +448,7 @@ pub const SurfaceHub = struct {
                 .rev = 0,
                 .origin_client_id = draft_origin,
             },
+            .deepen_origin_client_id = deepen_origin,
         };
         errdefer self.wake.deinit();
 
@@ -432,6 +473,9 @@ pub const SurfaceHub = struct {
         self.streaming_text.deinit(allocator);
         self.streaming_reasoning.deinit(allocator);
         self.draft.deinit(allocator);
+        allocator.free(self.deepen_origin_client_id);
+        if (self.deepen_activity) |act| allocator.free(act);
+        if (self.deepen_undo) |undo| undo.deinit(allocator);
         allocator.free(self.assistant_dir_path);
         allocator.free(self.model_label);
         allocator.free(self.effort_label);
@@ -447,9 +491,24 @@ pub const SurfaceHub = struct {
     }
 
     pub fn setCallbacks(self: *SurfaceHub, callbacks: Callbacks) void {
+        var should_wake = false;
         self.mutex.lockUncancelable(self.io);
-        defer self.mutex.unlock(self.io);
-        self.callbacks = callbacks;
+        {
+            defer self.mutex.unlock(self.io);
+            const prev_avail = self.callbacks.on_deepen_start != null;
+            self.callbacks = callbacks;
+            const next_avail = self.callbacks.on_deepen_start != null;
+            if (prev_avail != next_avail and self.subscribers.items.len > 0) {
+                const next_seq = self.seq + 1;
+                if (self.encodeDeepenStateLocked(next_seq)) |line| {
+                    defer self.allocator.free(line);
+                    self.seq = next_seq;
+                    self.broadcastLocked(line);
+                    should_wake = true;
+                } else |_| {}
+            }
+        }
+        if (should_wake) self.wake.notify();
     }
 
     pub fn setInlineHandler(self: *SurfaceHub, handler: ?InlineHandler) void {
@@ -573,9 +632,13 @@ pub const SurfaceHub = struct {
                 }
             }
 
+            const prev_rev = self.draft.rev;
+            const text_changed = !std.mem.eql(u8, text, self.draft.text);
+            const clears_undo = text_changed and self.deepen_undo != null;
             const cursor = @min(cursor_opt orelse text.len, text.len);
-            const next_rev = self.draft.rev + 1;
-            const next_seq = self.seq + 1;
+            const next_rev = prev_rev + 1;
+            const draft_seq = self.seq + 1;
+            const final_seq = if (clears_undo) draft_seq + 1 else draft_seq;
 
             const new_text = try self.allocator.dupe(u8, text);
             errdefer self.allocator.free(new_text);
@@ -588,7 +651,7 @@ pub const SurfaceHub = struct {
 
             const event_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
                 .type = "draft_update",
-                .seq = next_seq,
+                .seq = draft_seq,
                 .text = text,
                 .cursor = cursor,
                 .rev = next_rev,
@@ -596,19 +659,47 @@ pub const SurfaceHub = struct {
             });
             defer self.allocator.free(event_line);
 
+            const deepen_event: ?[]u8 = if (clears_undo)
+                try stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .type = "deepen_state",
+                    .seq = final_seq,
+                    .available = self.callbacks.on_deepen_start != null,
+                    .running = self.deepen_running,
+                    .activity = self.deepen_activity,
+                    .tool_count = self.deepen_tool_count,
+                    .can_undo = false,
+                    .draft_rev = next_rev,
+                    .origin_client_id = self.deepen_origin_client_id,
+                })
+            else
+                null;
+            defer if (deepen_event) |line| self.allocator.free(line);
+
             self.allocator.free(self.draft.text);
             self.allocator.free(self.draft.origin_client_id);
             self.draft.text = new_text;
             self.draft.cursor = cursor;
             self.draft.rev = next_rev;
             self.draft.origin_client_id = new_origin;
-            self.seq = next_seq;
+            if (!text_changed) {
+                if (self.deepen_running and self.deepen_origin_rev == prev_rev) {
+                    self.deepen_origin_rev = next_rev;
+                }
+                if (self.deepen_undo) |*undo| {
+                    if (undo.expected_rev == prev_rev) undo.expected_rev = next_rev;
+                }
+            } else if (self.deepen_undo) |undo| {
+                undo.deinit(self.allocator);
+                self.deepen_undo = null;
+            }
+            self.seq = final_seq;
             self.broadcastLocked(event_line);
+            if (deepen_event) |line| self.broadcastLocked(line);
             should_wake = true;
 
             break :blk .{
                 .accepted = true,
-                .seq = next_seq,
+                .seq = final_seq,
                 .rev = next_rev,
                 .cursor = cursor,
                 .text = res_text,
@@ -636,9 +727,11 @@ pub const SurfaceHub = struct {
             const entry_text = try self.allocator.dupe(u8, text);
             errdefer self.allocator.free(entry_text);
 
+            const clears_undo = self.deepen_undo != null;
             const next_draft_rev = self.draft.rev + 1;
             const draft_seq = self.seq + 1;
             const entry_seq = self.seq + 2;
+            const final_seq = if (clears_undo) entry_seq + 1 else entry_seq;
             const entry_id = self.next_entry_id;
 
             const draft_event = try stdio_rpc.encodeJsonLine(self.allocator, .{
@@ -663,6 +756,22 @@ pub const SurfaceHub = struct {
             });
             defer self.allocator.free(entry_event);
 
+            const deepen_event: ?[]u8 = if (clears_undo)
+                try stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .type = "deepen_state",
+                    .seq = final_seq,
+                    .available = self.callbacks.on_deepen_start != null,
+                    .running = self.deepen_running,
+                    .activity = self.deepen_activity,
+                    .tool_count = self.deepen_tool_count,
+                    .can_undo = false,
+                    .draft_rev = next_draft_rev,
+                    .origin_client_id = self.deepen_origin_client_id,
+                })
+            else
+                null;
+            defer if (deepen_event) |line| self.allocator.free(line);
+
             try self.entries.ensureUnusedCapacity(self.allocator, 1);
 
             self.allocator.free(self.draft.text);
@@ -671,6 +780,10 @@ pub const SurfaceHub = struct {
             self.draft.cursor = 0;
             self.draft.rev = next_draft_rev;
             self.draft.origin_client_id = draft_origin;
+            if (self.deepen_undo) |undo| {
+                undo.deinit(self.allocator);
+                self.deepen_undo = null;
+            }
 
             self.next_entry_id += 1;
             self.entries.appendAssumeCapacity(.{
@@ -681,14 +794,15 @@ pub const SurfaceHub = struct {
             });
             self.trimEntriesLocked();
 
-            self.seq = entry_seq;
+            self.seq = final_seq;
             self.broadcastLocked(draft_event);
             self.broadcastLocked(entry_event);
+            if (deepen_event) |line| self.broadcastLocked(line);
             cb = self.callbacks;
 
             break :blk .{
                 .accepted = true,
-                .seq = entry_seq,
+                .seq = final_seq,
                 .draft_rev = next_draft_rev,
                 .entry_id = entry_id,
             };
@@ -1007,6 +1121,611 @@ pub const SurfaceHub = struct {
         return result;
     }
 
+    pub fn startDeepen(
+        self: *SurfaceHub,
+        text: []const u8,
+        base_rev: ?u64,
+        client_id: []const u8,
+    ) Allocator.Error!DeepenStartResult {
+        self.mutex.lockUncancelable(self.io);
+        var cb: Callbacks = .{};
+        var should_wake = false;
+        var started_origin_rev: u64 = 0;
+        var accepted = false;
+        const result: DeepenStartResult = blk: {
+            defer self.mutex.unlock(self.io);
+            cb = self.callbacks;
+            if (cb.on_deepen_start == null or cb.ctx == null) {
+                const next_seq = self.seq + 1;
+                const state_line = try self.encodeDeepenStateLocked(next_seq);
+                defer self.allocator.free(state_line);
+                const notice_seq = next_seq + 1;
+                const notice_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .type = "notice",
+                    .seq = notice_seq,
+                    .text = "Prompt deepening is unavailable on this daemon.",
+                });
+                defer self.allocator.free(notice_line);
+                self.seq = notice_seq;
+                self.broadcastLocked(state_line);
+                self.broadcastLocked(notice_line);
+                should_wake = true;
+                break :blk .{
+                    .accepted = false,
+                    .running = self.deepen_running,
+                    .seq = notice_seq,
+                    .draft_rev = self.draft.rev,
+                    .reason = "unavailable",
+                };
+            }
+            if (self.deepen_running) {
+                break :blk .{
+                    .accepted = false,
+                    .running = true,
+                    .seq = self.seq,
+                    .draft_rev = self.draft.rev,
+                    .reason = "already_deepening",
+                };
+            }
+            if (self.turn_busy) {
+                const state_seq = self.seq + 1;
+                const state_line = try self.encodeDeepenStateLocked(state_seq);
+                defer self.allocator.free(state_line);
+                const notice_seq = state_seq + 1;
+                const notice_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .type = "notice",
+                    .seq = notice_seq,
+                    .text = "Wait for the current turn to finish (or press Ctrl+C) before deepening a prompt.",
+                });
+                defer self.allocator.free(notice_line);
+                self.seq = notice_seq;
+                self.broadcastLocked(state_line);
+                self.broadcastLocked(notice_line);
+                should_wake = true;
+                break :blk .{
+                    .accepted = false,
+                    .running = false,
+                    .seq = notice_seq,
+                    .draft_rev = self.draft.rev,
+                    .reason = "turn_busy",
+                };
+            }
+            if (base_rev) |expected| {
+                if (expected < self.draft.rev) {
+                    const same_client = client_id.len > 0 and std.mem.eql(u8, self.draft.origin_client_id, client_id);
+                    const same_text = std.mem.eql(u8, self.draft.text, text);
+                    if (!same_client and !same_text) {
+                        const draft_seq = self.seq + 1;
+                        const draft_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                            .type = "draft_update",
+                            .seq = draft_seq,
+                            .text = self.draft.text,
+                            .cursor = self.draft.cursor,
+                            .rev = self.draft.rev,
+                            .origin_client_id = "",
+                        });
+                        defer self.allocator.free(draft_line);
+                        const state_seq = draft_seq + 1;
+                        const state_line = try self.encodeDeepenStateLocked(state_seq);
+                        defer self.allocator.free(state_line);
+                        self.seq = state_seq;
+                        self.broadcastLocked(draft_line);
+                        self.broadcastLocked(state_line);
+                        should_wake = true;
+                        break :blk .{
+                            .accepted = false,
+                            .running = false,
+                            .seq = state_seq,
+                            .draft_rev = self.draft.rev,
+                            .reason = "stale_draft",
+                        };
+                    }
+                }
+            }
+
+            const needs_draft_sync = !std.mem.eql(u8, self.draft.text, text);
+            const origin_rev = if (needs_draft_sync) self.draft.rev + 1 else self.draft.rev;
+            const draft_seq = self.seq + 1;
+            const state_seq = if (needs_draft_sync) draft_seq + 1 else draft_seq;
+
+            const new_draft_text: ?[]u8 = if (needs_draft_sync) try self.allocator.dupe(u8, text) else null;
+            errdefer if (new_draft_text) |buf| self.allocator.free(buf);
+            const new_draft_origin: ?[]u8 = if (needs_draft_sync) try self.allocator.dupe(u8, "") else null;
+            errdefer if (new_draft_origin) |buf| self.allocator.free(buf);
+            const new_deepen_origin = try self.allocator.dupe(u8, client_id);
+            errdefer self.allocator.free(new_deepen_origin);
+
+            const draft_event: ?[]u8 = if (needs_draft_sync)
+                try stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .type = "draft_update",
+                    .seq = draft_seq,
+                    .text = text,
+                    .cursor = text.len,
+                    .rev = origin_rev,
+                    .origin_client_id = "",
+                })
+            else
+                null;
+            defer if (draft_event) |line| self.allocator.free(line);
+
+            const state_event = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "deepen_state",
+                .seq = state_seq,
+                .available = true,
+                .running = true,
+                .activity = @as(?[]const u8, null),
+                .tool_count = @as(usize, 0),
+                .can_undo = false,
+                .draft_rev = origin_rev,
+                .origin_client_id = client_id,
+            });
+            defer self.allocator.free(state_event);
+
+            if (needs_draft_sync) {
+                self.allocator.free(self.draft.text);
+                self.allocator.free(self.draft.origin_client_id);
+                self.draft.text = new_draft_text.?;
+                self.draft.cursor = text.len;
+                self.draft.rev = origin_rev;
+                self.draft.origin_client_id = new_draft_origin.?;
+            }
+            if (self.deepen_undo) |undo| {
+                undo.deinit(self.allocator);
+                self.deepen_undo = null;
+            }
+            if (self.deepen_activity) |act| {
+                self.allocator.free(act);
+                self.deepen_activity = null;
+            }
+            self.allocator.free(self.deepen_origin_client_id);
+            self.deepen_origin_client_id = new_deepen_origin;
+            self.deepen_running = true;
+            self.deepen_origin_rev = origin_rev;
+            self.deepen_tool_count = 0;
+            self.seq = state_seq;
+            if (draft_event) |line| self.broadcastLocked(line);
+            self.broadcastLocked(state_event);
+            should_wake = true;
+            started_origin_rev = origin_rev;
+            accepted = true;
+
+            break :blk .{
+                .accepted = true,
+                .running = true,
+                .seq = state_seq,
+                .draft_rev = origin_rev,
+                .reason = null,
+            };
+        };
+
+        if (should_wake) self.wake.notify();
+        if (accepted) {
+            const started = cb.on_deepen_start.?(cb.ctx.?, text, started_origin_rev, client_id);
+            if (!started) {
+                try self.finishDeepenFailed(started_origin_rev, "Deepen failed to start.");
+                return .{
+                    .accepted = false,
+                    .running = false,
+                    .seq = self.seq,
+                    .draft_rev = started_origin_rev,
+                    .reason = "unavailable",
+                };
+            }
+        }
+        return result;
+    }
+
+    pub fn updateDeepenProgress(
+        self: *SurfaceHub,
+        origin_rev: u64,
+        activity: ?[]const u8,
+        tool_count: usize,
+    ) Allocator.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        var should_wake = false;
+        {
+            defer self.mutex.unlock(self.io);
+            if (!self.deepen_running or self.deepen_origin_rev != origin_rev) return;
+            const act_copy: ?[]u8 = if (activity) |label| try self.allocator.dupe(u8, label) else null;
+            errdefer if (act_copy) |label| self.allocator.free(label);
+            const next_seq = self.seq + 1;
+            const state_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "deepen_state",
+                .seq = next_seq,
+                .available = self.callbacks.on_deepen_start != null,
+                .running = true,
+                .activity = activity,
+                .tool_count = tool_count,
+                .can_undo = false,
+                .draft_rev = self.draft.rev,
+                .origin_client_id = self.deepen_origin_client_id,
+            });
+            defer self.allocator.free(state_line);
+
+            if (self.deepen_activity) |old| self.allocator.free(old);
+            self.deepen_activity = act_copy;
+            self.deepen_tool_count = tool_count;
+            self.seq = next_seq;
+            self.broadcastLocked(state_line);
+            should_wake = true;
+        }
+        if (should_wake) self.wake.notify();
+    }
+
+    pub fn finishDeepenImproved(
+        self: *SurfaceHub,
+        origin_rev: u64,
+        rewritten: []const u8,
+        original_draft: []const u8,
+    ) Allocator.Error!bool {
+        self.mutex.lockUncancelable(self.io);
+        var should_wake = false;
+        const applied = blk: {
+            defer self.mutex.unlock(self.io);
+            if (!self.deepen_running or self.deepen_origin_rev != origin_rev) break :blk false;
+
+            const empty_origin = try self.allocator.dupe(u8, "");
+            errdefer self.allocator.free(empty_origin);
+
+            if (self.draft.rev != origin_rev) {
+                const state_seq = self.seq + 1;
+                const state_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .type = "deepen_state",
+                    .seq = state_seq,
+                    .available = self.callbacks.on_deepen_start != null,
+                    .running = false,
+                    .activity = @as(?[]const u8, null),
+                    .tool_count = @as(usize, 0),
+                    .can_undo = false,
+                    .draft_rev = self.draft.rev,
+                    .origin_client_id = "",
+                });
+                defer self.allocator.free(state_line);
+                const notice_seq = state_seq + 1;
+                const notice_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .type = "notice",
+                    .seq = notice_seq,
+                    .text = "Skipped deepened prompt because the draft changed while deepening.",
+                });
+                defer self.allocator.free(notice_line);
+
+                self.deepen_running = false;
+                self.deepen_tool_count = 0;
+                if (self.deepen_activity) |old| {
+                    self.allocator.free(old);
+                    self.deepen_activity = null;
+                }
+                if (self.deepen_undo) |undo| {
+                    undo.deinit(self.allocator);
+                    self.deepen_undo = null;
+                }
+                self.allocator.free(self.deepen_origin_client_id);
+                self.deepen_origin_client_id = empty_origin;
+                self.seq = notice_seq;
+                self.broadcastLocked(state_line);
+                self.broadcastLocked(notice_line);
+                should_wake = true;
+                break :blk false;
+            }
+
+            const new_text = try self.allocator.dupe(u8, rewritten);
+            errdefer self.allocator.free(new_text);
+            const new_draft_origin = try self.allocator.dupe(u8, "");
+            errdefer self.allocator.free(new_draft_origin);
+            const undo_copy = try self.allocator.dupe(u8, original_draft);
+            errdefer self.allocator.free(undo_copy);
+
+            const next_rev = self.draft.rev + 1;
+            const draft_seq = self.seq + 1;
+            const state_seq = draft_seq + 1;
+
+            const draft_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "draft_update",
+                .seq = draft_seq,
+                .text = rewritten,
+                .cursor = rewritten.len,
+                .rev = next_rev,
+                .origin_client_id = "",
+            });
+            defer self.allocator.free(draft_line);
+
+            const state_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "deepen_state",
+                .seq = state_seq,
+                .available = self.callbacks.on_deepen_start != null,
+                .running = false,
+                .activity = @as(?[]const u8, null),
+                .tool_count = @as(usize, 0),
+                .can_undo = true,
+                .draft_rev = next_rev,
+                .origin_client_id = "",
+            });
+            defer self.allocator.free(state_line);
+
+            self.allocator.free(self.draft.text);
+            self.allocator.free(self.draft.origin_client_id);
+            self.draft.text = new_text;
+            self.draft.cursor = rewritten.len;
+            self.draft.rev = next_rev;
+            self.draft.origin_client_id = new_draft_origin;
+
+            if (self.deepen_undo) |old_undo| old_undo.deinit(self.allocator);
+            self.deepen_undo = .{
+                .original_draft = undo_copy,
+                .expected_rev = next_rev,
+            };
+            if (self.deepen_activity) |old| {
+                self.allocator.free(old);
+                self.deepen_activity = null;
+            }
+            self.allocator.free(self.deepen_origin_client_id);
+            self.deepen_origin_client_id = empty_origin;
+            self.deepen_running = false;
+            self.deepen_tool_count = 0;
+            self.seq = state_seq;
+            self.broadcastLocked(draft_line);
+            self.broadcastLocked(state_line);
+            should_wake = true;
+            break :blk true;
+        };
+        if (should_wake) self.wake.notify();
+        return applied;
+    }
+
+    pub fn finishDeepenFailed(
+        self: *SurfaceHub,
+        origin_rev: u64,
+        message: []const u8,
+    ) Allocator.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        var should_wake = false;
+        {
+            defer self.mutex.unlock(self.io);
+            if (!self.deepen_running or self.deepen_origin_rev != origin_rev) return;
+            const empty_origin = try self.allocator.dupe(u8, "");
+            errdefer self.allocator.free(empty_origin);
+
+            const state_seq = self.seq + 1;
+            const state_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "deepen_state",
+                .seq = state_seq,
+                .available = self.callbacks.on_deepen_start != null,
+                .running = false,
+                .activity = @as(?[]const u8, null),
+                .tool_count = @as(usize, 0),
+                .can_undo = self.deepen_undo != null and self.deepen_undo.?.expected_rev == self.draft.rev,
+                .draft_rev = self.draft.rev,
+                .origin_client_id = "",
+            });
+            defer self.allocator.free(state_line);
+
+            const notice_seq = state_seq + 1;
+            const notice_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "notice",
+                .seq = notice_seq,
+                .text = message,
+            });
+            defer self.allocator.free(notice_line);
+
+            self.deepen_running = false;
+            self.deepen_tool_count = 0;
+            if (self.deepen_activity) |old| {
+                self.allocator.free(old);
+                self.deepen_activity = null;
+            }
+            self.allocator.free(self.deepen_origin_client_id);
+            self.deepen_origin_client_id = empty_origin;
+            self.seq = notice_seq;
+            self.broadcastLocked(state_line);
+            self.broadcastLocked(notice_line);
+            should_wake = true;
+        }
+        if (should_wake) self.wake.notify();
+    }
+
+    pub fn finishDeepenCancelled(self: *SurfaceHub, origin_rev: u64) Allocator.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        var should_wake = false;
+        {
+            defer self.mutex.unlock(self.io);
+            if (!self.deepen_running or self.deepen_origin_rev != origin_rev) return;
+            const empty_origin = try self.allocator.dupe(u8, "");
+            errdefer self.allocator.free(empty_origin);
+
+            const state_seq = self.seq + 1;
+            const state_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "deepen_state",
+                .seq = state_seq,
+                .available = self.callbacks.on_deepen_start != null,
+                .running = false,
+                .activity = @as(?[]const u8, null),
+                .tool_count = @as(usize, 0),
+                .can_undo = self.deepen_undo != null and self.deepen_undo.?.expected_rev == self.draft.rev,
+                .draft_rev = self.draft.rev,
+                .origin_client_id = "",
+            });
+            defer self.allocator.free(state_line);
+
+            self.deepen_running = false;
+            self.deepen_tool_count = 0;
+            if (self.deepen_activity) |old| {
+                self.allocator.free(old);
+                self.deepen_activity = null;
+            }
+            self.allocator.free(self.deepen_origin_client_id);
+            self.deepen_origin_client_id = empty_origin;
+            self.seq = state_seq;
+            self.broadcastLocked(state_line);
+            should_wake = true;
+        }
+        if (should_wake) self.wake.notify();
+    }
+
+    pub fn cancelDeepen(self: *SurfaceHub, client_id: []const u8) Allocator.Error!DeepenCancelResult {
+        self.mutex.lockUncancelable(self.io);
+        const cb = self.callbacks;
+        var was_running = false;
+        var result_seq: u64 = 0;
+        var result_rev: u64 = 0;
+        {
+            defer self.mutex.unlock(self.io);
+            was_running = self.deepen_running;
+            if (was_running) {
+                const empty_origin = try self.allocator.dupe(u8, "");
+                errdefer self.allocator.free(empty_origin);
+                const state_seq = self.seq + 1;
+                const state_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .type = "deepen_state",
+                    .seq = state_seq,
+                    .available = self.callbacks.on_deepen_start != null,
+                    .running = false,
+                    .activity = @as(?[]const u8, null),
+                    .tool_count = @as(usize, 0),
+                    .can_undo = self.deepen_undo != null and self.deepen_undo.?.expected_rev == self.draft.rev,
+                    .draft_rev = self.draft.rev,
+                    .origin_client_id = "",
+                });
+                defer self.allocator.free(state_line);
+
+                self.deepen_running = false;
+                self.deepen_tool_count = 0;
+                if (self.deepen_activity) |old| {
+                    self.allocator.free(old);
+                    self.deepen_activity = null;
+                }
+                self.allocator.free(self.deepen_origin_client_id);
+                self.deepen_origin_client_id = empty_origin;
+                self.seq = state_seq;
+                self.broadcastLocked(state_line);
+            }
+            result_seq = self.seq;
+            result_rev = self.draft.rev;
+        }
+        if (was_running) self.wake.notify();
+
+        var cb_cancelled = false;
+        if (cb.on_deepen_cancel) |on_cancel| {
+            if (cb.ctx) |ctx| {
+                cb_cancelled = on_cancel(ctx, client_id);
+            }
+        }
+        return .{
+            .cancelled = was_running or cb_cancelled,
+            .running = false,
+            .seq = result_seq,
+            .draft_rev = result_rev,
+        };
+    }
+
+    pub fn undoDeepen(
+        self: *SurfaceHub,
+        base_rev: ?u64,
+        client_id: []const u8,
+    ) Allocator.Error!DeepenUndoResult {
+        _ = client_id;
+        self.mutex.lockUncancelable(self.io);
+        var should_wake = false;
+        const result: DeepenUndoResult = blk: {
+            defer self.mutex.unlock(self.io);
+            if (self.deepen_running) {
+                break :blk .{ .accepted = false, .seq = self.seq, .draft_rev = self.draft.rev };
+            }
+            const undo = self.deepen_undo orelse {
+                const state_seq = self.seq + 1;
+                const state_line = try self.encodeDeepenStateLocked(state_seq);
+                defer self.allocator.free(state_line);
+                self.seq = state_seq;
+                self.broadcastLocked(state_line);
+                should_wake = true;
+                break :blk .{ .accepted = false, .seq = state_seq, .draft_rev = self.draft.rev };
+            };
+            if (self.draft.rev != undo.expected_rev) {
+                undo.deinit(self.allocator);
+                self.deepen_undo = null;
+                const state_seq = self.seq + 1;
+                const state_line = try self.encodeDeepenStateLocked(state_seq);
+                defer self.allocator.free(state_line);
+                self.seq = state_seq;
+                self.broadcastLocked(state_line);
+                should_wake = true;
+                break :blk .{ .accepted = false, .seq = state_seq, .draft_rev = self.draft.rev };
+            }
+            if (base_rev) |expected| {
+                if (expected != self.draft.rev) {
+                    break :blk .{ .accepted = false, .seq = self.seq, .draft_rev = self.draft.rev };
+                }
+            }
+
+            const new_origin = try self.allocator.dupe(u8, "");
+            errdefer self.allocator.free(new_origin);
+
+            const next_rev = self.draft.rev + 1;
+            const draft_seq = self.seq + 1;
+            const state_seq = draft_seq + 1;
+
+            const draft_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "draft_update",
+                .seq = draft_seq,
+                .text = undo.original_draft,
+                .cursor = undo.original_draft.len,
+                .rev = next_rev,
+                .origin_client_id = "",
+            });
+            defer self.allocator.free(draft_line);
+
+            const state_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "deepen_state",
+                .seq = state_seq,
+                .available = self.callbacks.on_deepen_start != null,
+                .running = false,
+                .activity = @as(?[]const u8, null),
+                .tool_count = @as(usize, 0),
+                .can_undo = false,
+                .draft_rev = next_rev,
+                .origin_client_id = "",
+            });
+            defer self.allocator.free(state_line);
+
+            self.allocator.free(self.draft.text);
+            self.allocator.free(self.draft.origin_client_id);
+            self.draft.text = undo.original_draft;
+            self.draft.cursor = self.draft.text.len;
+            self.draft.rev = next_rev;
+            self.draft.origin_client_id = new_origin;
+            self.deepen_undo = null;
+            self.seq = state_seq;
+            self.broadcastLocked(draft_line);
+            self.broadcastLocked(state_line);
+            should_wake = true;
+            break :blk .{
+                .accepted = true,
+                .seq = state_seq,
+                .draft_rev = next_rev,
+            };
+        };
+        if (should_wake) self.wake.notify();
+        return result;
+    }
+
+    fn hasDeepenUndoLocked(self: *const SurfaceHub) bool {
+        const undo = self.deepen_undo orelse return false;
+        return !self.deepen_running and undo.expected_rev == self.draft.rev;
+    }
+
+    fn encodeDeepenStateLocked(self: *const SurfaceHub, next_seq: u64) Allocator.Error![]u8 {
+        return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .type = "deepen_state",
+            .seq = next_seq,
+            .available = self.callbacks.on_deepen_start != null,
+            .running = self.deepen_running,
+            .activity = self.deepen_activity,
+            .tool_count = self.deepen_tool_count,
+            .can_undo = self.hasDeepenUndoLocked(),
+            .draft_rev = self.draft.rev,
+            .origin_client_id = self.deepen_origin_client_id,
+        });
+    }
+
     pub fn publishWorkUpdate(self: *SurfaceHub, counts_raw_json: []const u8, jobs_raw_json: []const u8) Allocator.Error!void {
         self.mutex.lockUncancelable(self.io);
         var sent = false;
@@ -1112,6 +1831,15 @@ pub const SurfaceHub = struct {
                 .cursor = self.draft.cursor,
                 .rev = self.draft.rev,
                 .origin_client_id = self.draft.origin_client_id,
+            },
+            .deepen = .{
+                .available = self.callbacks.on_deepen_start != null,
+                .running = self.deepen_running,
+                .activity = self.deepen_activity,
+                .tool_count = self.deepen_tool_count,
+                .can_undo = self.hasDeepenUndoLocked(),
+                .draft_rev = self.draft.rev,
+                .origin_client_id = self.deepen_origin_client_id,
             },
         });
     }

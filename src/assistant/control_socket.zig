@@ -452,6 +452,21 @@ pub const Server = struct {
             self.allocator.free(resp);
             return;
         }
+        if (std.mem.eql(u8, op, "deepen_start")) {
+            const resp = self.handleDeepenStart(obj, default_client_id) catch return;
+            self.allocator.free(resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "deepen_cancel")) {
+            const resp = self.handleDeepenCancel(obj, default_client_id) catch return;
+            self.allocator.free(resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "deepen_undo")) {
+            const resp = self.handleDeepenUndo(obj, default_client_id) catch return;
+            self.allocator.free(resp);
+            return;
+        }
         if (std.mem.eql(u8, op, "approve")) {
             const resp = self.handleApprove(obj) catch return;
             self.allocator.free(resp);
@@ -520,11 +535,14 @@ pub const Server = struct {
         if (std.mem.eql(u8, op, "draft_update")) return .{ .reply = try self.handleDraftUpdate(obj, "") };
         if (std.mem.eql(u8, op, "submit")) return .{ .reply = try self.handleSubmit(obj, "") };
         if (std.mem.eql(u8, op, "cancel_turn")) return .{ .reply = try self.handleCancelTurn(obj, "") };
+        if (std.mem.eql(u8, op, "deepen_start")) return .{ .reply = try self.handleDeepenStart(obj, "") };
+        if (std.mem.eql(u8, op, "deepen_cancel")) return .{ .reply = try self.handleDeepenCancel(obj, "") };
+        if (std.mem.eql(u8, op, "deepen_undo")) return .{ .reply = try self.handleDeepenUndo(obj, "") };
         if (std.mem.eql(u8, op, "shutdown")) return self.handleShutdown();
         return .{ .reply = try encodeError(
             self.allocator,
             "unsupported_op",
-            "Unsupported control operation. Supported operations: status, trigger, approve, steer, done, cancel, wake_control, subscribe, draft_update, submit, cancel_turn, shutdown.",
+            "Unsupported control operation. Supported operations: status, trigger, approve, steer, done, cancel, wake_control, subscribe, draft_update, submit, cancel_turn, deepen_start, deepen_cancel, deepen_undo, shutdown.",
         ) };
     }
 
@@ -673,6 +691,102 @@ pub const Server = struct {
             .cancelled = cancelled.cancelled,
             .busy = cancelled.busy,
             .seq = cancelled.seq,
+        });
+    }
+
+    fn handleDeepenStart(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        default_client_id: []const u8,
+    ) Allocator.Error![]u8 {
+        const text = getRequiredString(obj, "text") orelse {
+            return encodeError(self.allocator, "invalid_request", "deepen_start requires a non-empty string 'text'.");
+        };
+        if (text.len > daemon_hub.max_draft_bytes) {
+            return encodeError(self.allocator, "invalid_request", "deepen_start 'text' exceeds maximum allowed length.");
+        }
+        var base_rev: ?u64 = null;
+        if (obj.get("base_rev")) |rv| {
+            if (rv != .null) {
+                if (rv != .integer or rv.integer < 0) {
+                    return encodeError(self.allocator, "invalid_request", "deepen_start 'base_rev' must be a non-negative integer.");
+                }
+                base_rev = @intCast(rv.integer);
+            }
+        }
+        const parsed_client = parseOptionalString(obj, "client_id") catch {
+            return encodeError(self.allocator, "invalid_request", "deepen_start 'client_id' must be a string without NUL bytes.");
+        };
+        const client_id = parsed_client orelse default_client_id;
+        if (client_id.len > daemon_hub.max_client_id_bytes) {
+            return encodeError(self.allocator, "invalid_request", "deepen_start 'client_id' exceeds maximum length.");
+        }
+
+        const started = try self.hub.startDeepen(text, base_rev, client_id);
+        return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "deepen_start",
+            .accepted = started.accepted,
+            .running = started.running,
+            .seq = started.seq,
+            .draft_rev = started.draft_rev,
+            .reason = started.reason,
+        });
+    }
+
+    fn handleDeepenCancel(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        default_client_id: []const u8,
+    ) Allocator.Error![]u8 {
+        const parsed_client = parseOptionalString(obj, "client_id") catch {
+            return encodeError(self.allocator, "invalid_request", "deepen_cancel 'client_id' must be a string without NUL bytes.");
+        };
+        const client_id = parsed_client orelse default_client_id;
+        if (client_id.len > daemon_hub.max_client_id_bytes) {
+            return encodeError(self.allocator, "invalid_request", "deepen_cancel 'client_id' exceeds maximum length.");
+        }
+
+        const cancelled = try self.hub.cancelDeepen(client_id);
+        return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "deepen_cancel",
+            .cancelled = cancelled.cancelled,
+            .running = cancelled.running,
+            .seq = cancelled.seq,
+            .draft_rev = cancelled.draft_rev,
+        });
+    }
+
+    fn handleDeepenUndo(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        default_client_id: []const u8,
+    ) Allocator.Error![]u8 {
+        var base_rev: ?u64 = null;
+        if (obj.get("base_rev")) |rv| {
+            if (rv != .null) {
+                if (rv != .integer or rv.integer < 0) {
+                    return encodeError(self.allocator, "invalid_request", "deepen_undo 'base_rev' must be a non-negative integer.");
+                }
+                base_rev = @intCast(rv.integer);
+            }
+        }
+        const parsed_client = parseOptionalString(obj, "client_id") catch {
+            return encodeError(self.allocator, "invalid_request", "deepen_undo 'client_id' must be a string without NUL bytes.");
+        };
+        const client_id = parsed_client orelse default_client_id;
+        if (client_id.len > daemon_hub.max_client_id_bytes) {
+            return encodeError(self.allocator, "invalid_request", "deepen_undo 'client_id' exceeds maximum length.");
+        }
+
+        const undone = try self.hub.undoDeepen(base_rev, client_id);
+        return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "deepen_undo",
+            .accepted = undone.accepted,
+            .seq = undone.seq,
+            .draft_rev = undone.draft_rev,
         });
     }
 

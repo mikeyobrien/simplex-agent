@@ -169,6 +169,7 @@ pub const DeepenClick = enum {
 };
 
 const DeepenState = struct {
+    available: bool = true,
     running: bool = false,
     frame: usize = 0,
     started_ms: i64 = 0,
@@ -176,6 +177,7 @@ const DeepenState = struct {
     tool_count: usize = 0,
     activity: ?[]u8 = null,
     undo_draft: ?[]u8 = null,
+    remote_can_undo: bool = false,
     pending_click: DeepenClick = .none,
 
     fn deinit(self: *DeepenState, allocator: std.mem.Allocator) void {
@@ -805,16 +807,29 @@ pub const App = struct {
         }
     }
 
+    pub fn isDeepenAvailable(self: *const App) bool {
+        return self.deepen.available;
+    }
+
+    pub fn setDeepenAvailable(self: *App, available: bool) void {
+        if (self.deepen.available == available) return;
+        self.deepen.available = available;
+        if (!available) {
+            self.deepen.remote_can_undo = false;
+        }
+        self.meta_revision += 1;
+    }
+
     pub fn isDeepening(self: *const App) bool {
         return self.deepen.running;
     }
 
     pub fn hasDeepenUndo(self: *const App) bool {
-        return self.deepen.undo_draft != null;
+        return self.deepen.undo_draft != null or self.deepen.remote_can_undo;
     }
 
     pub fn canDeepenDraft(self: *const App) bool {
-        if (self.deepen.running or self.composer.isEmpty()) return false;
+        if (!self.deepen.available or self.deepen.running or self.composer.isEmpty()) return false;
         const trimmed = std.mem.trim(u8, self.composer.text(), " \t\r\n");
         return trimmed.len > 0 and trimmed[0] != '/';
     }
@@ -823,6 +838,7 @@ pub const App = struct {
         if (self.deepen.activity) |old| self.allocator.free(old);
         self.deepen.activity = null;
         self.deepen.running = true;
+        self.deepen.remote_can_undo = false;
         self.deepen.frame = 0;
         self.deepen.started_ms = now_ms;
         self.deepen.elapsed_ms = 0;
@@ -830,6 +846,35 @@ pub const App = struct {
         self.deepen.pending_click = .none;
         self.meta_revision += 1;
         self.spinner_revision += 1;
+    }
+
+    pub fn applyRemoteDeepenState(
+        self: *App,
+        available: bool,
+        running: bool,
+        activity: ?[]const u8,
+        tool_count: usize,
+        can_undo: bool,
+        now_ms: i64,
+    ) error{OutOfMemory}!void {
+        self.deepen.available = available;
+        if (running) {
+            if (!self.deepen.running) {
+                self.beginDeepen(now_ms);
+            }
+            self.deepen.remote_can_undo = false;
+            try self.updateDeepenProgress(activity, tool_count);
+            self.meta_revision += 1;
+            return;
+        }
+        if (self.deepen.activity) |old| self.allocator.free(old);
+        self.deepen.activity = null;
+        self.deepen.running = false;
+        self.deepen.elapsed_ms = 0;
+        self.deepen.tool_count = 0;
+        self.deepen.pending_click = .none;
+        self.deepen.remote_can_undo = available and can_undo;
+        self.meta_revision += 1;
     }
 
     pub fn updateDeepenProgress(self: *App, activity: ?[]const u8, tool_count: usize) error{OutOfMemory}!void {
@@ -900,11 +945,17 @@ pub const App = struct {
     }
 
     pub fn clearDeepenUndo(self: *App) void {
+        var changed = false;
         if (self.deepen.undo_draft) |old| {
             self.allocator.free(old);
             self.deepen.undo_draft = null;
-            self.meta_revision += 1;
+            changed = true;
         }
+        if (self.deepen.remote_can_undo) {
+            self.deepen.remote_can_undo = false;
+            changed = true;
+        }
+        if (changed) self.meta_revision += 1;
     }
 
     pub fn takePendingDeepenClick(self: *App) DeepenClick {
@@ -1093,10 +1144,11 @@ pub const App = struct {
                         return true;
                     }
                 }
+                const chat_cols = chatWindowForDock(window, dock).cols;
                 if (layout.separator_row) |sep_row| {
                     if (row == sep_row) {
                         const below = self.rowsBelowViewport(window);
-                        if (self.deepenSeparatorClickTarget(window.cols, below, chat_col)) |click| {
+                        if (self.deepenSeparatorClickTarget(chat_cols, below, chat_col)) |click| {
                             self.deepen.pending_click = click;
                             return true;
                         }
@@ -1109,7 +1161,7 @@ pub const App = struct {
                 }
                 if (layout.bottom_separator_row) |bot_row| {
                     if (row == bot_row) {
-                        if (self.deepenBottomSeparatorClickTarget(window.cols, chat_col)) |click| {
+                        if (self.deepenBottomSeparatorClickTarget(chat_cols, chat_col)) |click| {
                             self.deepen.pending_click = click;
                             return true;
                         }
@@ -2321,7 +2373,7 @@ pub const App = struct {
     }
 
     fn selectBottomDeepenLabel(self: *const App, cols: usize, right: ?RightBadge) ?[]const u8 {
-        if (self.activity != .idle or self.deepen.running or self.deepen.undo_draft != null or self.exit_armed or self.pendingAnnotationCount() > 0) return null;
+        if (self.activity != .idle or self.deepen.running or self.hasDeepenUndo() or self.exit_armed or self.pendingAnnotationCount() > 0) return null;
         if (!self.canDeepenDraft()) return null;
         const right_used = if (right) |badge| badge.cols + right_badge_chrome_cols else 0;
         const min_gap: usize = 6;
@@ -2359,7 +2411,7 @@ pub const App = struct {
                     }
                     break :blk self.scrollSeparatorLine(cols, below);
                 }
-                if (self.deepen.undo_draft != null) {
+                if (self.hasDeepenUndo()) {
                     break :blk self.deepenUndoSeparatorLine(cols);
                 }
                 break :blk self.plainSeparatorLine(cols, null);
@@ -2426,7 +2478,7 @@ pub const App = struct {
             return null;
         }
         if (self.activity != .idle or self.exit_armed or self.pendingAnnotationCount() > 0 or below > 0) return null;
-        if (self.deepen.undo_draft != null) {
+        if (self.hasDeepenUndo()) {
             const label = selectDeepenUndoLabel(cols) orelse return null;
             if (chat_col >= 1 and chat_col < 3 + displayWidth(label)) return .undo;
             return null;

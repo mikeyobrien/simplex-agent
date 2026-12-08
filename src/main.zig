@@ -314,25 +314,49 @@ const Runtime = struct {
         try self.startDeepen(expanded, outcome);
     }
 
+    fn formatDeepenStartError(err: anyerror) []const u8 {
+        return switch (err) {
+            error.OutOfMemory => "Deepen failed to start: out of memory.",
+            error.WorkerCapabilityUnavailable => "Prompt deepening in ACP mode requires the simplex-agent worker bridge; switch to a native provider or run from an installed simplex-agent binary.",
+            else => "Deepen failed to start background worker.",
+        };
+    }
+
     fn startDeepen(self: *Runtime, draft: []const u8, outcome: *LoopOutcome) !void {
         if (self.deepen.isBusy()) return;
+        if (self.worker.isBusy()) {
+            if (self.app.composer.isEmpty() and draft.len > 0) self.app.replacePendingText(draft);
+            try self.app.appendNotice("Wait for the current turn to finish (or press Ctrl+C) before deepening a prompt.");
+            outcome.dirty = true;
+            return;
+        }
         const trimmed = std.mem.trim(u8, draft, " \t\r\n");
         if (trimmed.len == 0) {
             try self.app.appendNotice("Type a draft prompt first, then press Ctrl+D or run /deepen <draft>.");
             outcome.dirty = true;
             return;
         }
-        if (try self.blockIfUnconfigured(outcome)) return;
-        self.app.replacePendingText(draft);
-        const started = try self.deepen.start(
+        if (self.setupNotice()) |notice| {
+            if (self.app.composer.isEmpty()) self.app.replacePendingText(draft);
+            try self.app.appendNotice(notice);
+            outcome.dirty = true;
+            return;
+        }
+        const started = self.deepen.start(
             self.allocator,
             self.io,
             self.session,
             self.provider,
             draft,
             self.worker.wake_pipe.write_fd,
-        );
+        ) catch |err| {
+            if (self.app.composer.isEmpty()) self.app.replacePendingText(draft);
+            self.app.appendNotice(formatDeepenStartError(err)) catch {};
+            outcome.dirty = true;
+            return;
+        };
         if (started) {
+            self.app.replacePendingText(draft);
             const now_ms = self.nowMs();
             self.app.beginDeepen(now_ms);
             self.last_spinner_ms = now_ms;
@@ -547,8 +571,15 @@ const Runtime = struct {
         self.dispatchPendingFileOpen(outcome) catch {};
         switch (self.app.takePendingDeepenClick()) {
             .none => {},
-            .start => self.startDeepenFromComposer(outcome) catch {},
-            .cancel => _ = self.cancelDeepen(outcome) catch false,
+            .start => self.startDeepenFromComposer(outcome) catch |err| {
+                self.app.appendNotice(formatDeepenStartError(err)) catch {};
+                outcome.dirty = true;
+            },
+            .cancel => _ = self.cancelDeepen(outcome) catch |err| blk: {
+                self.app.appendNotice(formatDeepenStartError(err)) catch {};
+                outcome.dirty = true;
+                break :blk false;
+            },
             .undo => if (self.app.undoDeepen()) {
                 outcome.dirty = true;
             },
@@ -2186,6 +2217,12 @@ const DaemonRuntimeBridge = struct {
         _ = try self.user_profile.sync(self.allocator, self.io, self.session, self.acp_client);
     }
 
+    fn currentSetupNotice(ctx: *anyopaque) ?[]const u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        if (self.session.use_acp) return null;
+        return providerSetupNotice(self.active_provider);
+    }
+
     fn refreshMetadata(ctx: *anyopaque) error{OutOfMemory}!void {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         const model_label: []const u8 = if (self.session.use_acp)
@@ -2543,6 +2580,7 @@ fn runAssistantDaemonCommand(
         .user_profile_sync = .{ .ctx = &bridge, .sync = DaemonRuntimeBridge.syncUserProfile },
         .command_executor = .{ .ctx = &bridge, .execute = DaemonRuntimeBridge.executeCommand },
         .metadata_hook = .{ .ctx = &bridge, .refresh = DaemonRuntimeBridge.refreshMetadata },
+        .setup_notice_hook = .{ .ctx = &bridge, .current = DaemonRuntimeBridge.currentSetupNotice },
         .setup_notice = setup_notice,
         .external_stop = &daemon_signal_received,
     });
@@ -2625,7 +2663,7 @@ const AttachedRuntime = struct {
         if (self.app.isScrolling()) {
             timeout = @min(timeout, smooth_scroll_tick_ms);
         }
-        if (self.app.isBusy()) {
+        if (self.app.isBusy() or self.app.isDeepening()) {
             timeout = @min(timeout, @as(i32, @intCast(spinner_tick_ms)));
         }
         if (self.exit_armed_at_ms) |armed_at| {
@@ -2834,6 +2872,16 @@ const AttachedRuntime = struct {
                     outcome.dirty = true;
                     return;
                 },
+                .deepen => |maybe_draft| {
+                    const draft = maybe_draft orelse {
+                        self.app.clearPending();
+                        try self.app.appendEntry(.literal, "Usage: /deepen <draft> (or type a draft in the composer and press Ctrl+D).");
+                        outcome.dirty = true;
+                        return;
+                    };
+                    try self.startDeepen(draft, outcome);
+                    return;
+                },
                 else => {},
             }
         }
@@ -2847,6 +2895,62 @@ const AttachedRuntime = struct {
             outcome.quit = true;
             return;
         };
+        outcome.dirty = true;
+    }
+
+    fn isLocalDeepenLocked(self: *const AttachedRuntime) bool {
+        return self.app.isDeepening() and self.client.isLocalDeepenOrigin();
+    }
+
+    fn startDeepenFromComposer(self: *AttachedRuntime, outcome: *LoopOutcome) !void {
+        if (self.app.isDeepening() or self.app.hasSelection()) return;
+        const expanded = try self.app.expandPendingText(self.allocator);
+        defer self.allocator.free(expanded);
+        try self.startDeepen(expanded, outcome);
+    }
+
+    fn startDeepen(self: *AttachedRuntime, draft: []const u8, outcome: *LoopOutcome) !void {
+        if (self.app.isDeepening()) return;
+        if (self.app.isBusy()) {
+            try self.app.appendNotice("Wait for the current turn to finish (or press Ctrl+C) before deepening a prompt.");
+            outcome.dirty = true;
+            return;
+        }
+        const trimmed = std.mem.trim(u8, draft, " \t\r\n");
+        if (trimmed.len == 0) {
+            try self.app.appendNotice("Type a draft prompt first, then press Ctrl+D or run /deepen <draft>.");
+            outcome.dirty = true;
+            return;
+        }
+        if (!self.app.isDeepenAvailable()) {
+            try self.app.appendNotice("Prompt deepening is unavailable on this daemon.");
+            outcome.dirty = true;
+            return;
+        }
+        self.client.sendDeepenStart(self.app, draft) catch {
+            self.disconnected = true;
+            try self.app.appendNotice("Assistant daemon disconnected.");
+            outcome.dirty = true;
+            outcome.quit = true;
+            return;
+        };
+        self.last_spinner_ms = self.nowMs();
+        outcome.dirty = true;
+    }
+
+    fn cancelDeepen(self: *AttachedRuntime, outcome: *LoopOutcome) !void {
+        if (!self.app.isDeepening()) return;
+        try self.client.sendDeepenCancel();
+        _ = self.disarmExit();
+        outcome.dirty = true;
+    }
+
+    fn undoDeepen(self: *AttachedRuntime, outcome: *LoopOutcome) !void {
+        if (self.app.isDeepening() or !self.app.hasDeepenUndo()) return;
+        if (self.client.draft_dirty) {
+            try self.client.flushDraftNow(self.app);
+        }
+        try self.client.sendDeepenUndo();
         outcome.dirty = true;
     }
 
@@ -2897,7 +3001,9 @@ const AttachedRuntime = struct {
 
         switch (event) {
             .ctrl_c => {
-                if (self.app.isBusy()) {
+                if (self.app.isDeepening()) {
+                    try self.cancelDeepen(&outcome);
+                } else if (self.app.isBusy()) {
                     try self.client.sendCancelTurn();
                     _ = self.disarmExit();
                     outcome.dirty = true;
@@ -2917,7 +3023,9 @@ const AttachedRuntime = struct {
                 }
             },
             .escape => {
-                if (self.app.isBusy()) {
+                if (self.app.isDeepening()) {
+                    try self.cancelDeepen(&outcome);
+                } else if (self.app.isBusy()) {
                     try self.client.sendCancelTurn();
                     _ = self.disarmExit();
                     outcome.dirty = true;
@@ -2928,6 +3036,12 @@ const AttachedRuntime = struct {
             .mouse => |mouse| {
                 if (self.app.handleMouseAt(self.window, toMouseAction(mouse.kind), mouse.row, mouse.col, self.nowMs())) {
                     outcome.dirty = true;
+                    switch (self.app.takePendingDeepenClick()) {
+                        .none => {},
+                        .start => try self.startDeepenFromComposer(&outcome),
+                        .cancel => try self.cancelDeepen(&outcome),
+                        .undo => try self.undoDeepen(&outcome),
+                    }
                 }
             },
             .wheel => |wheel| {
@@ -2960,9 +3074,17 @@ const AttachedRuntime = struct {
                     if (self.app.refreshDelegations(now_ms)) outcome.dirty = true;
                 }
                 if (self.app.tickWorkCountdown(self.window, self.wallMs())) outcome.dirty = true;
+                if (self.app.isDeepening()) {
+                    if (self.app.tickDeepenClock(now_ms)) outcome.dirty = true;
+                    if (now_ms - self.last_spinner_ms >= spinner_tick_ms) {
+                        self.app.advanceDeepenSpinner();
+                        self.last_spinner_ms = now_ms;
+                        outcome.dirty = true;
+                    }
+                }
                 if (self.app.isBusy()) {
                     if (self.app.tickToolCards(now_ms)) outcome.dirty = true;
-                    if (now_ms - self.last_spinner_ms >= spinner_tick_ms) {
+                    if (!self.app.isDeepening() and now_ms - self.last_spinner_ms >= spinner_tick_ms) {
                         self.last_spinner_ms = now_ms;
                     }
                 }
@@ -2970,9 +3092,11 @@ const AttachedRuntime = struct {
             .toggle_tools => if (self.app.toggleToolsExpandedInWindow(self.window)) {
                 outcome.dirty = true;
             },
-            .open_editor => if (try self.openExternalEditor()) {
+            .open_editor => if (!self.isLocalDeepenLocked() and try self.openExternalEditor()) {
                 outcome.dirty = true;
             },
+            .deepen_prompt => try self.startDeepenFromComposer(&outcome),
+            .undo_deepen => if (!self.app.isDeepening()) try self.undoDeepen(&outcome),
             .open_work_list, .delete_word => {
                 try self.refreshPlacesFromDisk();
                 try self.app.openWorkList(self.window);
@@ -2984,10 +3108,10 @@ const AttachedRuntime = struct {
             .focus_prev_link => if (self.app.cycleFocusedLink(self.window, false)) {
                 outcome.dirty = true;
             },
-            .paste_start => if (self.app.beginPaste()) {
+            .paste_start => if (!self.isLocalDeepenLocked() and self.app.beginPaste()) {
                 outcome.dirty = true;
             },
-            .paste_end => if (try self.app.finishPaste()) {
+            .paste_end => if (!self.isLocalDeepenLocked() and try self.app.finishPaste()) {
                 outcome.dirty = true;
             },
             .resized => |new_window| {
@@ -2995,18 +3119,18 @@ const AttachedRuntime = struct {
                 self.screen.invalidate();
                 outcome.dirty = true;
             },
-            .submit => try self.handleSubmit(&outcome),
-            .backspace => {
+            .submit => if (!self.isLocalDeepenLocked()) try self.handleSubmit(&outcome),
+            .backspace => if (!self.isLocalDeepenLocked()) {
                 self.app.backspace();
                 outcome.dirty = true;
             },
-            .delete_forward => if (self.app.deleteForward()) {
+            .delete_forward => if (!self.isLocalDeepenLocked() and self.app.deleteForward()) {
                 outcome.dirty = true;
             },
-            .delete_word_backward => if (self.app.deleteWordBackward()) {
+            .delete_word_backward => if (!self.isLocalDeepenLocked() and self.app.deleteWordBackward()) {
                 outcome.dirty = true;
             },
-            .kill_line => if (self.app.killToLineStart()) {
+            .kill_line => if (!self.isLocalDeepenLocked() and self.app.killToLineStart()) {
                 outcome.dirty = true;
             },
             .cursor_up => if (self.app.moveSlashSelection(self.window, true) or try self.app.cursorUp(self.window)) {
@@ -3027,7 +3151,7 @@ const AttachedRuntime = struct {
             .cursor_end => if (self.app.moveCursorLineEnd()) {
                 outcome.dirty = true;
             },
-            .char, .tab, .repeated_work_key => {
+            .char, .tab, .repeated_work_key => if (!self.isLocalDeepenLocked()) {
                 if (event == .tab and self.app.completeSlashCommand(self.window)) {
                     outcome.dirty = true;
                 } else if (eventByte(event)) |byte| {
@@ -3036,7 +3160,7 @@ const AttachedRuntime = struct {
                     outcome.dirty = true;
                 }
             },
-            .paste_clipboard, .deepen_prompt, .undo_deepen, .ignored, .toggle_work_rail => {},
+            .paste_clipboard, .ignored, .toggle_work_rail => {},
         }
 
         if (!outcome.quit) {
@@ -6313,6 +6437,464 @@ test "Ctrl-D, /deepen, /better, and separator pill deepen draft off-thread with 
     try std.testing.expect(!app.isExitArmed());
     try std.testing.expectEqualStrings("check slow query", app.pendingText());
     fake.release_gate.store(true, .release);
+}
+
+test "two-pane AttachedRuntime and DaemonEngine deepen via Ctrl+D, /deepen, /better, and pill with Ctrl+Z undo, cancel, and concurrent edit guard" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path_len = try tmp.dir.realPath(io, &path_buf);
+    const tmp_path = path_buf[0..tmp_path_len];
+
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+
+    const FakeAttachedDeepenProvider = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        gate_blocking: std.atomic.Value(bool) = .init(false),
+        release_gate: std.atomic.Value(bool) = .init(false),
+        entered_gate: std.atomic.Value(bool) = .init(false),
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            test_io: std.Io,
+            req: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+
+            const last_msg = req.messages[req.messages.len - 1].content;
+            if (std.mem.indexOf(u8, last_msg, "<improved-prompt>") == null) {
+                return error.InvalidResponse;
+            }
+
+            if (self.gate_blocking.load(.acquire)) {
+                self.entered_gate.store(true, .release);
+                while (!self.release_gate.load(.acquire)) {
+                    test_io.sleep(.fromMilliseconds(5), .awake) catch return error.Cancelled;
+                }
+            }
+
+            return .{
+                .model = try alloc.dupe(u8, "scripted"),
+                .text = try alloc.dupe(
+                    u8,
+                    "(1) Concrete check.\n(2) Raw files.\n(3) zig build test.\n(4) Tests pass.\n\n<improved-prompt>\nDeepened concrete prompt ready to send.\n</improved-prompt>",
+                ),
+            };
+        }
+
+        fn provider(self: *@This()) provider_mod.ChatProvider {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .complete = complete },
+            };
+        }
+    };
+
+    const Helpers = struct {
+        fn hasUserEntry(a: *const App) bool {
+            for (a.entries.items) |entry| {
+                if (entry.kind == .user_prose) return true;
+            }
+            return false;
+        }
+
+        fn drainWake(rt: *AttachedRuntime) !void {
+            const fd = rt.client.wakeFd() orelse return;
+            var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            while ((std.posix.poll(&pfd, 0) catch 0) > 0) {
+                _ = try rt.handleEvent(.wake);
+            }
+        }
+
+        fn waitUntil(
+            test_io: std.Io,
+            timeout_ms: usize,
+            rt_a: *AttachedRuntime,
+            rt_b: *AttachedRuntime,
+            ctx: anytype,
+            pred: anytype,
+        ) !void {
+            var waited: usize = 0;
+            while (waited < timeout_ms) : (waited += 5) {
+                try drainWake(rt_a);
+                try drainWake(rt_b);
+                if (pred(ctx)) return;
+                test_io.sleep(.fromMilliseconds(5), .awake) catch {};
+            }
+            return error.TimedOut;
+        }
+    };
+
+    var fake: FakeAttachedDeepenProvider = .{};
+
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    var daemon_app = App.init(allocator);
+    defer daemon_app.deinit();
+    daemon_app.setAssistantMode(true);
+    try daemon_app.setModelLabel("scripted");
+    daemon_app.setEffortLabel("high");
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.model_name = "scripted";
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &daemon_app,
+        .provider = fake.provider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const sock_path = runner.controlSocketPath().?;
+    const daemon_thread = try std.Thread.spawn(.{}, struct {
+        fn run(eng: *daemon_engine_mod.DaemonEngine) void {
+            eng.run() catch {};
+        }
+    }.run, .{&engine});
+    defer {
+        engine.requestStop();
+        daemon_thread.join();
+    }
+
+    var obs_a = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer obs_a.deinit();
+    var obs_b = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer obs_b.deinit();
+
+    var app_a = App.init(allocator);
+    defer app_a.deinit();
+    app_a.setColor(false);
+    app_a.setAssistantMode(true);
+    app_a.setAttachedDaemonMode(true);
+
+    var app_b = App.init(allocator);
+    defer app_b.deinit();
+    app_b.setColor(false);
+    app_b.setAssistantMode(true);
+    app_b.setAttachedDaemonMode(true);
+
+    var client_a = try attach_client_mod.AttachClient.connectAndApply(allocator, io, sock_path, "pane-a", &app_a, &obs_a);
+    defer client_a.deinit();
+    client_a.draft_debounce_ms = 0;
+
+    var client_b = try attach_client_mod.AttachClient.connectAndApply(allocator, io, sock_path, "pane-b", &app_b, &obs_b);
+    defer client_b.deinit();
+    client_b.draft_debounce_ms = 0;
+
+    var screen_a = Screen.init(allocator);
+    defer screen_a.deinit();
+    var screen_b = Screen.init(allocator);
+    defer screen_b.deinit();
+    const window: app_mod.Window = .{ .rows = 24, .cols = 90 };
+
+    var runtime_a = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .app = &app_a,
+        .screen = &screen_a,
+        .window = window,
+        .client = &client_a,
+        .observer_store = &obs_a,
+        .assistant_dir_path = tmp_path,
+        .launch_cwd = tmp_path,
+    };
+    var runtime_b = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .app = &app_b,
+        .screen = &screen_b,
+        .window = window,
+        .client = &client_b,
+        .observer_store = &obs_b,
+        .assistant_dir_path = tmp_path,
+        .launch_cwd = tmp_path,
+    };
+
+    try std.testing.expect(app_a.isDeepenAvailable());
+    try std.testing.expect(app_b.isDeepenAvailable());
+
+    _ = try runtime_a.handleEvent(.deepen_prompt);
+    for ("/deepen") |b| _ = try runtime_a.handleEvent(.{ .char = b });
+    _ = try runtime_a.handleEvent(.submit);
+    for ("/better   ") |b| _ = try runtime_a.handleEvent(.{ .char = b });
+    _ = try runtime_a.handleEvent(.submit);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.acquire));
+    try std.testing.expect(!Helpers.hasUserEntry(&app_a));
+    try std.testing.expect(!Helpers.hasUserEntry(&daemon_app));
+
+    for ("fix auth") |b| _ = try runtime_a.handleEvent(.{ .char = b });
+    try std.testing.expect(std.mem.indexOf(u8, app_a.bottomSeparatorLine(window.cols), "Deepen · Ctrl+D") != null);
+
+    _ = try runtime_a.handleEvent(.deepen_prompt);
+    const BothApps = struct { a: *App, b: *App };
+    const both: BothApps = .{ .a = &app_a, .b = &app_b };
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
+        fn done(ctx: BothApps) bool {
+            return !ctx.a.isDeepening() and !ctx.b.isDeepening() and
+                std.mem.eql(u8, ctx.a.pendingText(), "Deepened concrete prompt ready to send.") and
+                std.mem.eql(u8, ctx.b.pendingText(), "Deepened concrete prompt ready to send.") and
+                ctx.a.hasDeepenUndo() and ctx.b.hasDeepenUndo();
+        }
+    }.done);
+    try std.testing.expect(std.mem.indexOf(u8, app_a.separatorLine(window.cols), "Ctrl+Z undo") != null);
+    try std.testing.expect(std.mem.indexOf(u8, app_b.separatorLine(window.cols), "Ctrl+Z undo") != null);
+    try std.testing.expect(!Helpers.hasUserEntry(&app_a));
+    try std.testing.expect(!Helpers.hasUserEntry(&app_b));
+    try std.testing.expect(!Helpers.hasUserEntry(&daemon_app));
+    try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
+
+    _ = try runtime_b.handleEvent(.undo_deepen);
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
+        fn done(ctx: BothApps) bool {
+            return std.mem.eql(u8, ctx.a.pendingText(), "fix auth") and
+                std.mem.eql(u8, ctx.b.pendingText(), "fix auth") and
+                !ctx.a.hasDeepenUndo() and !ctx.b.hasDeepenUndo();
+        }
+    }.done);
+
+    const geom = app_a.frameGeometry(window);
+    const dock_offset = app_a.workDock(window.cols).chatOffset();
+    _ = try runtime_a.handleEvent(.{ .mouse = .{
+        .kind = .press,
+        .row = geom.layout.bottom_separator_row.?,
+        .col = dock_offset + 4,
+    } });
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
+        fn done(ctx: BothApps) bool {
+            return !ctx.a.isDeepening() and !ctx.b.isDeepening() and
+                std.mem.eql(u8, ctx.a.pendingText(), "Deepened concrete prompt ready to send.") and
+                ctx.a.hasDeepenUndo();
+        }
+    }.done);
+
+    const geom_undo = app_a.frameGeometry(window);
+    _ = try runtime_a.handleEvent(.{ .mouse = .{
+        .kind = .press,
+        .row = geom_undo.layout.separator_row.?,
+        .col = dock_offset + 4,
+    } });
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
+        fn done(ctx: BothApps) bool {
+            return std.mem.eql(u8, ctx.a.pendingText(), "fix auth") and
+                std.mem.eql(u8, ctx.b.pendingText(), "fix auth") and
+                !ctx.a.hasDeepenUndo();
+        }
+    }.done);
+
+    fake.gate_blocking.store(true, .release);
+    fake.release_gate.store(false, .release);
+    fake.entered_gate.store(false, .release);
+
+    app_a.clearPending();
+    for ("/deepen tighten retries") |b| _ = try runtime_a.handleEvent(.{ .char = b });
+    _ = try runtime_a.handleEvent(.submit);
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, .{ &fake, &app_b }, struct {
+        fn ready(ctx: anytype) bool {
+            return ctx[0].entered_gate.load(.acquire) and ctx[1].isDeepening();
+        }
+    }.ready);
+    _ = try runtime_a.handleEvent(.escape);
+    fake.release_gate.store(true, .release);
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
+        fn done(ctx: BothApps) bool {
+            return !ctx.a.isDeepening() and !ctx.b.isDeepening() and
+                std.mem.eql(u8, ctx.a.pendingText(), "tighten retries") and
+                std.mem.eql(u8, ctx.b.pendingText(), "tighten retries");
+        }
+    }.done);
+
+    fake.release_gate.store(false, .release);
+    fake.entered_gate.store(false, .release);
+    app_a.clearPending();
+    for ("/better check slow query") |b| _ = try runtime_a.handleEvent(.{ .char = b });
+    _ = try runtime_a.handleEvent(.submit);
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, .{ &fake, &app_b }, struct {
+        fn ready(ctx: anytype) bool {
+            return ctx[0].entered_gate.load(.acquire) and ctx[1].isDeepening();
+        }
+    }.ready);
+    const cancel_out = try runtime_a.handleEvent(.ctrl_c);
+    try std.testing.expect(!cancel_out.quit);
+    try std.testing.expect(!app_a.isExitArmed());
+    fake.release_gate.store(true, .release);
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
+        fn done(ctx: BothApps) bool {
+            return !ctx.a.isDeepening() and !ctx.b.isDeepening() and
+                std.mem.eql(u8, ctx.a.pendingText(), "check slow query") and
+                std.mem.eql(u8, ctx.b.pendingText(), "check slow query");
+        }
+    }.done);
+
+    fake.release_gate.store(false, .release);
+    fake.entered_gate.store(false, .release);
+    _ = try runtime_a.handleEvent(.deepen_prompt);
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, .{ &fake, &app_b }, struct {
+        fn ready(ctx: anytype) bool {
+            return ctx[0].entered_gate.load(.acquire) and ctx[1].isDeepening();
+        }
+    }.ready);
+
+    for (" + add index") |b| _ = try runtime_b.handleEvent(.{ .char = b });
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
+        fn synced(ctx: BothApps) bool {
+            return std.mem.eql(u8, ctx.a.pendingText(), "check slow query + add index") and
+                std.mem.eql(u8, ctx.b.pendingText(), "check slow query + add index");
+        }
+    }.synced);
+
+    fake.release_gate.store(true, .release);
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
+        fn finished(ctx: BothApps) bool {
+            return !ctx.a.isDeepening() and !ctx.b.isDeepening();
+        }
+    }.finished);
+
+    try std.testing.expectEqualStrings("check slow query + add index", app_a.pendingText());
+    try std.testing.expectEqualStrings("check slow query + add index", app_b.pendingText());
+    try std.testing.expect(!app_a.hasDeepenUndo());
+    try std.testing.expect(!app_b.hasDeepenUndo());
+    try std.testing.expect(!Helpers.hasUserEntry(&app_a));
+    try std.testing.expect(!Helpers.hasUserEntry(&app_b));
+    try std.testing.expect(!Helpers.hasUserEntry(&daemon_app));
+    try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
+}
+
+test "standalone deepen aligns Ctrl+D, /deepen, and pill click on foreground-busy rule and preserves draft on unconfigured provider" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const GatedProvider = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        entered: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            test_io: std.Io,
+            _: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            self.entered.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                test_io.sleep(.fromMilliseconds(5), .awake) catch return error.Cancelled;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "scripted"),
+                .text = try alloc.dupe(u8, "foreground done"),
+            };
+        }
+
+        fn provider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+        }
+    };
+
+    var gated: GatedProvider = .{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const window: app_mod.Window = .{ .rows = 20, .cols = 80 };
+
+    var unconfigured = ActiveProvider{
+        .allocator = allocator,
+        .io = io,
+        .inner = .unconfigured,
+    };
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = gated.provider(),
+        .active_provider = &unconfigured,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = window,
+        .last_spinner_ms = 0,
+    };
+    defer runtime.deepen.deinit(allocator);
+
+    for ("keep draft intact") |b| _ = try runtime.handleEvent(.{ .char = b });
+    const entries_0 = app.entryCount();
+    _ = try runtime.handleEvent(.deepen_prompt);
+    try std.testing.expect(!runtime.deepen.isBusy());
+    try std.testing.expectEqualStrings("keep draft intact", app.pendingText());
+    try std.testing.expect(app.entryCount() > entries_0);
+
+    const layout = app.frameGeometry(window).layout;
+    const entries_1 = app.entryCount();
+    _ = try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = layout.bottom_separator_row.?, .col = 4 } });
+    try std.testing.expect(!runtime.deepen.isBusy());
+    try std.testing.expectEqualStrings("keep draft intact", app.pendingText());
+    try std.testing.expect(app.entryCount() > entries_1);
+
+    app.clearPending();
+    for ("/deepen keep slash draft") |b| _ = try runtime.handleEvent(.{ .char = b });
+    const entries_2 = app.entryCount();
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expect(!runtime.deepen.isBusy());
+    try std.testing.expectEqualStrings("keep slash draft", app.pendingText());
+    try std.testing.expect(app.entryCount() > entries_2);
+    try std.testing.expectEqual(@as(usize, 0), gated.calls.load(.acquire));
+
+    runtime.active_provider = null;
+    app.clearPending();
+    for ("start foreground") |b| _ = try runtime.handleEvent(.{ .char = b });
+    _ = try runtime.handleEvent(.submit);
+    while (!gated.entered.load(.acquire)) {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+    try std.testing.expect(worker.isBusy());
+
+    for ("busy draft") |b| _ = try runtime.handleEvent(.{ .char = b });
+    try std.testing.expect(std.mem.indexOf(u8, app.bottomSeparatorLine(window.cols), "Deepen") == null);
+
+    const entries_busy_0 = app.entryCount();
+    _ = try runtime.handleEvent(.deepen_prompt);
+    try std.testing.expect(!runtime.deepen.isBusy());
+    try std.testing.expectEqualStrings("busy draft", app.pendingText());
+    try std.testing.expect(app.entryCount() > entries_busy_0);
+
+    app.clearPending();
+    for ("/deepen busy slash") |b| _ = try runtime.handleEvent(.{ .char = b });
+    const entries_busy_1 = app.entryCount();
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expect(!runtime.deepen.isBusy());
+    try std.testing.expectEqualStrings("/deepen busy slash", app.pendingText());
+    try std.testing.expect(app.entryCount() > entries_busy_1);
+
+    gated.release.store(true, .release);
+    _ = try worker.cancel(&session, &app);
 }
 
 test "concurrent named provider profiles route foreground and delegated workers to distinct endpoints with headers, max_context, and no secret persistence" {
