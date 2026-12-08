@@ -88,7 +88,7 @@ Assistant mode registers these commands in `src/agent/commands.zig` (all availab
 | `/cancel <#N\|id>` | Cancel a delegation or disarm a wake |
 | `/recap [space\|global]` | Summarize where you left off for a Space or globally |
 | `/space ...`, `/spaces` | Manage registered Assistant Spaces in `spaces.json` (aliases: `/area`, `/project`, `/areas`) |
-| `/wake ...`, `/handoff <goal>` | Schedule wakes/watch probes or run fresh-context handoffs (see [Scheduled Wakes & Backpressure Gates](wakes-and-loops.md)) |
+| `/wake ...`, `/handoff <goal>` | Set a wake: **Scheduled** for a timer (`inMs` / `at`), **Waiting** for other delegations (`after`), or **Watching** for a shell condition (`when: { cmd }`). Use `/handoff` for a fresh-context handoff (see [Scheduled Wakes & Backpressure Gates](wakes-and-loops.md)) |
 
 ## Interaction checks
 

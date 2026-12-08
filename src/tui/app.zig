@@ -7301,7 +7301,7 @@ test "armed timers, watches, barriers and loops stay visible at all rail breakpo
                 try rendered.appendSlice(tmp, line);
             }
         }
-        for ([_][]const u8{ "◷ #1", "◎ #2", "⫘ #3", "In 30s", "1 probe · next 5s", "Barrier · 0/1 done" }) |label| {
+        for ([_][]const u8{ "◷ #1", "◎ #2", "⫘ #3", "In 30s", "1 probe · next 5s", "Waiting · 0/1 done" }) |label| {
             try std.testing.expect(std.mem.indexOf(u8, rendered.items, label) != null);
         }
     }

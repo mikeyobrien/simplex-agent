@@ -243,7 +243,7 @@ pub fn subtitle(allocator: Allocator, entry: WorkEntry, now_ms: i64) Allocator.E
         const next = countdownDeadline(entry).?;
         return try std.fmt.allocPrint(allocator, "{d} probe{s} · next {f}", .{ entry.probe_count, if (entry.probe_count == 1) "" else "s", store.wakeDuration(next -| now_ms) });
     }
-    if (trigger.barrier) |barrier| return try std.fmt.allocPrint(allocator, "Barrier · {d}/{d} done", .{ entry.barrier_done, barrier.after.len });
+    if (trigger.barrier) |barrier| return try std.fmt.allocPrint(allocator, "Waiting · {d}/{d} done", .{ entry.barrier_done, barrier.after.len });
     if (trigger.run_after_ms) |due| {
         return if (due <= now_ms) "Due" else try std.fmt.allocPrint(allocator, "In {f}", .{store.wakeDuration(due -| now_ms)});
     }

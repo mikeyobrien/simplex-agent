@@ -6,13 +6,13 @@ Simplex Assistant already separates the live foreground conversation from backgr
 
 Assistant extends that single control plane (`~/.simplex/assistant/delegations.jsonl`) with four interlocking capabilities:
 
-1. **Scheduled wakes & deterministic probes** — timers, dependency barriers, zero-token watch probes, soft budget alarms, tiered soak ladders, and idle/return-to-desk handoffs.
+1. **Scheduled wakes & deterministic probes** — timers, wakes that wait for other delegations, zero-token watch probes, soft budget alarms, tiered soak ladders, and idle/return-to-desk handoffs.
 2. **Fresh-context handoffs** — intentional zero-delay phase compaction via self-contained handoff packets with full lineage across `/open` and `recall()`.
 3. **Deterministic completion backpressure gates** — Ralph-inspired shell checks executed outside the LLM inside the job's attached `ToolContext` before accepting completion.
 4. **Ralph-style Hat & Loop workflows** — event-driven multi-hat pipelines with per-hat isolation boundaries, model/thinking pinning, deterministic gates, built-in presets, and optional `ralph.yml` import.
 
 Design invariants carried over from [docs/assistant-mode.md](assistant-mode.md) and [docs/assistant-and-isolation.md](assistant-and-isolation.md):
-- **One durable store, zero invisible ghosts.** Every armed timer, watch probe, barrier, and loop lives in `delegations.jsonl` and appears in the Work rail with live pre-fire control.
+- **One durable store, zero invisible ghosts.** Every armed timer, watch probe, dependency wait, and loop lives in `delegations.jsonl` and appears in the Work rail with live pre-fire control.
 - **No silent authority escalation.** A scheduled wake is advisory, never fresh user approval.
 - **No silent boundary downgrade.** Gates and probes execute inside the job's attached `ToolContext` (local checkout or container runtime) and never fall back to the Assistant host.
 - **Backward-compatible schema evolution.** Existing `schema: 2` journals replay without migration or data loss.
@@ -45,7 +45,7 @@ To evolve cleanly without breaking existing `~/.simplex/assistant/delegations.js
 
 ```zig
 pub const JobState = enum {
-    scheduled, // armed timer, barrier, watch probe, idle-deferred wake, or inactive ladder rung
+    scheduled, // armed timer, dependency wait, watch probe, idle-deferred wake, or inactive ladder rung
     queued,
     running,
     waiting,
@@ -125,26 +125,26 @@ pub const WakeTrigger = struct {
 
 When multiple trigger conditions are supplied on the same wake (for example, `run_after_ms` plus `idle_policy: .when_idle`), all active preconditions must be satisfied before firing, except `watch.timeout_ms` which always triggers a timeout wake.
 
-### Mode 1: Wall-Clock Timers (`inMs` / `at`)
+### Mode 1: Scheduled — wall-clock timers (`inMs` / `at`)
 - **Spec:** `{ inMs: number }` (relative duration from creation) or `{ at: string | number }` (ISO-8601 timestamp or UTC epoch ms).
 - **Behavior:** Job enters `.scheduled` with `run_after_ms`. The scheduler promotes it when `now_ms >= run_after_ms`:
   - `target: "worker"` → transitions `scheduled -> queued` so `claimNextEligible` runs it under the existing concurrency budgets (`src/assistant/concurrency.zig`).
   - `target: "main"` → enqueues a `ReadyHandoff`-equivalent advisory wake (`UserRequestSource.scheduled_wake`) dispatched by `Runtime.dispatchReadyHandoffs` (`src/main.zig`) and `TurnWorker` (`src/agent/turn_worker.zig`) at a clean turn boundary.
 - **Use cases:** CI build waits (`inMs: 10 * 60_000`), post-deploy bake checks, next-morning triage (`at: "2026-12-06T09:00:00-06:00"`).
 
-### Mode 2: Barrier / Join Wakes (`after: [ids], mode: "all" | "any"`)
+### Mode 2: Waiting — completion of other delegations (`after: [ids], mode: "all" | "any"`)
 - **Spec:**
   ```ts
   after: string[],                        // delegation IDs or #N handles
   mode?: "all" | "any",                   // default "all"
   onDependencyFailed?: "wake" | "cancel", // default "wake" (so joiner can diagnose/replan)
   ```
-- **Behavior:** Store evaluates barrier readiness whenever any dependency transitions into a settled state (`ready`, `failed`, `handled`, or cancelled):
+- **Behavior:** The store checks whether the wake can fire whenever any dependency transitions into a settled state (`ready`, `failed`, `handled`, or cancelled):
   - `mode: "all"`: fires once all listed IDs are settled (or immediately cancels if `onDependencyFailed: "cancel"` and any dependency fails).
   - `mode: "any"`: fires as soon as the first listed ID settles; records which ID triggered the wake in `wake_fired`.
 - **Payload assembly:** On fire, `Store` automatically attaches a bounded summary of each dependency's state, outcome, and evidence refs into the waking `WorkSnapshot.child_outcomes` / handoff context so the joiner wakes once instead of polling.
 
-### Mode 3: Zero-Token Deterministic Watch Probes (`when: { cmd, intervalMs, timeoutMs, onChangeOnly }`)
+### Mode 3: Watching — shell condition probes (`when: { cmd, intervalMs, timeoutMs, onChangeOnly }`)
 - **Spec:**
   ```ts
   when: {
@@ -164,7 +164,7 @@ When multiple trigger conditions are supplied on the same wake (for example, `ru
     2. `onChangeOnly: true` and either `exit_code != last_exit_code` or `output_hash != last_output_hash`, OR
     3. `now_ms >= created_at_ms + timeoutMs` (fires with `wake_reason = "watch_timeout"`).
   - A per-command timeout or execution error is recorded but is not an exit match or baseline. The overall watch deadline still fires.
-  - Persists `wake_probe` metadata, including count, start/end timestamps, next probe time, and separate blob references, so polling can resume without losing the last baseline. The Work rail can use these records for `◎ watching · 6 probes · next 22s`.
+  - Persists `wake_probe` metadata, including count, start/end timestamps, next probe time, and separate blob references, so polling can resume without losing the last baseline. The Work rail can use these records for `◎ Watching · 6 probes · next 22s`.
 - **Cost:** **0 LLM tokens** across hours of polling until a real state transition occurs.
 
 ### Mode 4: Zero-Delay Fresh-Context Handoff (`inMs: 0, fresh: true`)
@@ -175,8 +175,8 @@ When multiple trigger conditions are supplied on the same wake (for example, `ru
 
 #### Review context tiers
 
-- **`fresh` (shipped):** Use `fresh: true` or `delegate.handoff` for multi-phase builds and retries. The next phase starts from the `HandoffPacket` (`goal`, `refs`, `stopCondition`, `stateFile`) without prior turn exploration or public event history in its prompt. Upstream barrier summaries remain available, as does `recall()` where the boundary permits it.
-- **`evidenceOnly` (planned in W11):** For independent review, start fresh and forward only `commit`/`patch`/`artifact` refs from `after` barriers, not the producer’s prose `outcome`. Disable `recall()` and omit ACP `recall_*` MCP tools so the reviewer checks primary artifacts against the spec without first seeing the producer’s conclusions. Pair this tier with a `container` boundary to enforce isolation from host files and session history.
+- **`fresh` (shipped):** Use `fresh: true` or `delegate.handoff` for multi-phase builds and retries. The next phase starts from the `HandoffPacket` (`goal`, `refs`, `stopCondition`, `stateFile`) without prior turn exploration or public event history in its prompt. Summaries of completed dependencies remain available, as does `recall()` where the boundary permits it.
+- **`evidenceOnly` (planned in W11):** For independent review, start fresh and forward only `commit`/`patch`/`artifact` refs from the delegations listed in `after`, not the producer’s prose `outcome`. Disable `recall()` and omit ACP `recall_*` MCP tools so the reviewer checks primary artifacts against the spec without first seeing the producer’s conclusions. Pair this tier with a `container` boundary to enforce isolation from host files and session history.
 - **`blinded` (evaluation pattern, not a flag):** Start with `evidenceOnly` and also withhold information that would give away the answer. For example, anonymize speaker identities and labels in an A/B voice audition, or withhold the intended prompt and ask a reviewer to describe what an image actually shows.
 
 ### Mode 5: Soft Budget Alarms (`softDeadlineMs`)
@@ -197,7 +197,7 @@ When multiple trigger conditions are supplied on the same wake (for example, `ru
   ]
   ```
 - **Behavior:**
-  - Creating a ladder allocates one parent group (`ladder_group_id`) and materializes the rungs as linked child entries sharing `lineage_root_id`. Rung 0 is armed immediately (`.scheduled`); subsequent rungs remain gated behind the prior rung (barrier on rung `i - 1` + offset `inMs`) so they cannot fire out of order.
+  - Creating a ladder allocates one parent group (`ladder_group_id`) and materializes the rungs as linked child entries sharing `lineage_root_id`. Rung 0 is armed immediately (`.scheduled`); subsequent rungs remain gated behind the prior rung (wait for rung `i - 1`, then apply the `inMs` offset) so they cannot fire out of order.
   - **Healthy rung:** completes with `attention: "ambient"`, records evidence, settles quietly into `Recent`, and arms rung `i + 1`.
   - **Alert / failure / gate fail / `needs_you` on rung `i`:** `Store.cancelLadderDownstream(ladder_group_id, failed_rung_id)` **atomically cancels all downstream rungs `i+1..n`** (writing `wake_disposition: "ladder_cancelled"`) and escalates rung `i` immediately to `needs_you` with `attention: "interrupting"`.
 - **UX:** Shown as one grouped entry in the Work rail (`Deploy soak · rung 2/3 · in 24m`), never cluttering the rail with 3 independent ungrouped jobs.
@@ -255,14 +255,14 @@ A wake firing 4 hours later—possibly triggered by external CI output or a watc
 
 ### 3.3 Zero Invisible Ghosts: Option D Work Rail & Pre-Fire Control
 
-Every armed wake, watch probe, barrier, soak ladder, and hat loop is visible in the Option D 3-stage Work rail (`src/tui/side_rail.zig`, `src/tui/app.zig`) and Work overlay (`src/tui/delegation_ui.zig`).
+Every armed wake, watch probe, dependency wait, soak ladder, and hat loop is visible in the Option D 3-stage Work rail (`src/tui/side_rail.zig`, `src/tui/app.zig`) and Work overlay (`src/tui/delegation_ui.zig`).
 
 **Rail rendering (`src/tui/side_rail.zig`):**
 - `side_rail.dock()` already checks `work.need_you != 0 or work.ambient != 0`; because `.scheduled` counts toward `ambient`, the rail stays visible whenever any wake is armed.
 - New glyphs in `side_rail.glyph()`:
-  - `◷` — wall-clock timer, ladder checkpoint, or idle/return-to-desk wake (`.scheduled`)
-  - `◎` — active zero-token watch probe (`.scheduled` with `watch != null`)
-  - `⫘` — barrier waiting on dependency IDs (`.scheduled` with `barrier != null`)
+  - `◷` — **Scheduled**: wall-clock timer, ladder checkpoint, or idle/return-to-desk wake (`.scheduled`)
+  - `◎` — **Watching**: active shell condition probe (`.scheduled` with `watch != null`)
+  - `⫘` — **Waiting**: waiting for the delegations listed in `after`
   - `↻` — active Hat Loop (`loop_spec != null`)
   - `!` — overdue wake or escalated failure/question (`obligation != null`, placed in `Needs You`)
 - Example wide rail (`>= 118` cols, 30–34 col rail width):
@@ -275,16 +275,16 @@ Every armed wake, watch probe, barrier, soak ladder, and hat loop is visible in 
    ↻ #12 Auth refactor
      Builder 2/5 · gate: zig build test
    ◎ #14 Watch CI main
-     watching · 9 probes · next 18s
+     Watching · 9 probes · next 18s
    ◷ #15 Deploy soak (2/3)
-     in 24m · rung +30m armed
+     Scheduled · in 24m
    ⫘ #16 Merge batch summary
-     barrier · 2/3 done (#17,#18)
+     Waiting · 2/3 done
    Recent
    ✓ #15 Canary +5m · healthy
   ```
-- **Live pre-fire control:** Clicking any scheduled/watching/overdue row opens the existing 3-row bottom peek drawer (`side_rail.drawerRow`), extending `side_rail.Action` and `store.WorkActions`:
-  - Armed timer / probe / barrier: `[Run now]  [Steer]  [Cancel]  [Peek packet]`
+- **Live pre-fire control:** Clicking any Scheduled, Waiting, Watching, or overdue row opens the existing 3-row bottom peek drawer (`side_rail.drawerRow`), extending `side_rail.Action` and `store.WorkActions`:
+  - Scheduled / Waiting / Watching: `[Run now]  [Steer]  [Cancel]  [Peek packet]`
   - Overdue wake (`WorkObligation.overdue_wake`): `[Run now]  [Snooze 30m]  [Drop]  [Peek packet]`
   - Active loop: `[Steer]  [Cancel]  [Peek transcript]`
 - Countdown refreshes piggyback on the existing `Runtime.nextPollTimeoutMs()` UI tick (1s cadence only when a visible countdown is under 2 minutes, 15s otherwise—zero idle CPU burn).
@@ -508,15 +508,15 @@ Simplex stays honest about process liveness (consistent with `ExecutionLocation.
 Extend the existing `globalThis.delegate` object in `src/quickjs/qjs_shim.c` (preserving all existing methods `models`, `start`, `list`, `open`, `steer`, `answer`, `done`, `cancel`, `status`, `progress`, `split`, `question`, `finish`):
 
 ```ts
-// 1. Schedule a wake (timer, barrier, watch probe, fresh handoff, soak ladder, or idle-gated)
+// 1. Schedule a wake (timer, dependency wait, watch probe, fresh handoff, soak ladder, or idle-gated)
 delegate.wake({
   title?: string,
   goal: string,
   target?: "worker" | "main",              // default "worker"
   inMs?: number,                           // relative delay (0 for immediate fresh handoff)
   at?: string | number,                    // ISO-8601 or UTC epoch ms
-  after?: string[],                        // barrier dependency IDs
-  mode?: "all" | "any",                    // barrier mode (default "all")
+  after?: string[],                        // delegations to wait for
+  mode?: "all" | "any",                    // wait for all or any (default "all")
   onDependencyFailed?: "wake" | "cancel",
   when?: {
     cmd: string,
@@ -603,7 +603,7 @@ All new commands follow Simplex's strict hyphen-separated naming convention (no 
 | Command | Arguments | Behavior |
 |---|---|---|
 | `/wake` | `<duration\|time> <goal>` | Quick wall-clock wake (e.g., `/wake 15m check CI`, `/wake 09:00 morning PR triage`). |
-| `/wake list` | — | Print armed timers, watch probes, barriers, ladders, and overdue wakes with countdowns. |
+| `/wake list` | — | Print armed timers, watch probes, dependency waits, ladders, and overdue wakes with countdowns. |
 | `/wake now` | `<#N\|id>` | Fire a scheduled, watching, or overdue wake immediately. |
 | `/wake snooze` | `<#N\|id> <duration>` | Push back a scheduled or overdue wake (e.g., `/wake snooze #9 30m`). |
 | `/wake watch` | `--cmd "<cmd>" <goal>` or `<interval> <cmd> -- <goal>` | Arm a zero-token deterministic watch probe (default 30s with `--cmd`, minimum 5s with explicit interval; e.g., `/wake watch 30s "gh pr checks 42" -- report CI status`). |

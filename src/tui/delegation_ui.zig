@@ -2926,12 +2926,12 @@ fn appendWorkflowDetails(
         const trigger = wake.trigger;
         if (trigger.watch) |probe| {
             const cmd = try store_mod.sanitizePublicText(tmp, probe.cmd);
-            try appendInspectorStyledLiteral(allocator, lines, "Watch", cmd, safe_cols, color);
+            try appendInspectorStyledLiteral(allocator, lines, "Watching", cmd, safe_cols, color);
         }
         if (trigger.barrier) |barrier| {
             const ids = try std.mem.join(tmp, ", ", barrier.after);
             const safe = try store_mod.sanitizePublicText(tmp, ids);
-            const lbl = try std.fmt.allocPrint(tmp, "Barrier ({s})", .{@tagName(barrier.mode)});
+            const lbl = try std.fmt.allocPrint(tmp, "Waiting ({s})", .{@tagName(barrier.mode)});
             try appendInspectorStyledLiteral(allocator, lines, lbl, safe, safe_cols, color);
         }
     }
