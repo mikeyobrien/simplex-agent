@@ -14,6 +14,8 @@ pub const empty_reply_nudge_text =
 pub const max_leaked_tool_call_retries: usize = 2;
 pub const leaked_tool_call_nudge_text =
     "Your previous reply emitted a raw tool-call tag as plain text instead of a structured tool call, so nothing was executed. Only structured `codemode` tool calls execute (`readFile`, `writeFile`, `bash`, `recall`, and `mcp` are JavaScript helpers inside `codemode`'s `code` argument, not standalone tools). Invoke `codemode` via a structured tool call to perform the action, or reply directly with your final answer.";
+pub const leaked_tool_call_abort_message =
+    "Stopped because the model failed to invoke a valid structured tool call after retrying. No tool was executed.";
 pub const default_context_window_tokens: usize = 200_000;
 pub const proactive_compact_bytes_per_token: usize = 3;
 pub const min_proactive_compact_bytes: usize = 64 * 1024;
@@ -339,6 +341,9 @@ fn matchesLeakedToolCallAt(text: []const u8, pos: usize) bool {
 
     if (matchNamedTag(text, pos, "<function=")) |after_fn| {
         const after_fn_ws = skipAsciiSpace(text, after_fn);
+        if (std.mem.startsWith(u8, text[after_fn_ws..], "</function>")) {
+            return true;
+        }
         if (matchNamedTag(text, after_fn_ws, "<parameter=") != null and
             std.mem.indexOf(u8, text[after_fn_ws..], "</function>") != null)
         {
@@ -351,6 +356,7 @@ fn matchesLeakedToolCallAt(text: []const u8, pos: usize) bool {
 pub fn containsLeakedToolCall(text: []const u8) bool {
     var i: usize = 0;
     var at_line_start = true;
+    var can_start_indented_code = true;
     var fence_char: u8 = 0;
     var fence_len: usize = 0;
 
@@ -373,6 +379,7 @@ pub fn containsLeakedToolCall(text: []const u8) bool {
                     if (j == text.len or text[j] == '\n' or text[j] == '\r') {
                         fence_len = 0;
                         fence_char = 0;
+                        can_start_indented_code = true;
                         i = advancePastLineEnd(text, j);
                         at_line_start = true;
                         continue;
@@ -386,12 +393,26 @@ pub fn containsLeakedToolCall(text: []const u8) bool {
 
         if (at_line_start) {
             var j = i;
-            var spaces: usize = 0;
-            while (j < text.len and text[j] == ' ' and spaces < 3) : ({
-                j += 1;
-                spaces += 1;
-            }) {}
-            if (j < text.len and (text[j] == '`' or text[j] == '~')) {
+            var indent_cols: usize = 0;
+            while (j < text.len and (text[j] == ' ' or text[j] == '\t')) : (j += 1) {
+                if (text[j] == '\t') {
+                    indent_cols += 4 - (indent_cols % 4);
+                } else {
+                    indent_cols += 1;
+                }
+            }
+            if (j == text.len or text[j] == '\n' or text[j] == '\r') {
+                can_start_indented_code = true;
+                i = advancePastLineEnd(text, j);
+                at_line_start = true;
+                continue;
+            }
+            if (can_start_indented_code and indent_cols >= 4) {
+                i = advancePastLineEnd(text, j);
+                at_line_start = true;
+                continue;
+            }
+            if (indent_cols <= 3 and (text[j] == '`' or text[j] == '~')) {
                 const ch = text[j];
                 var count: usize = 0;
                 while (j < text.len and text[j] == ch) : ({
@@ -404,12 +425,14 @@ pub fn containsLeakedToolCall(text: []const u8) bool {
                     if (valid_fence) {
                         fence_char = ch;
                         fence_len = count;
+                        can_start_indented_code = false;
                         i = advancePastLineEnd(text, line_end);
                         at_line_start = true;
                         continue;
                     }
                 }
             }
+            can_start_indented_code = false;
             at_line_start = false;
         }
 
@@ -443,6 +466,7 @@ pub const NativeReplyKind = enum {
     tool_calls,
     retry_empty,
     retry_leaked_tool_call,
+    fail_leaked_tool_call,
     prose,
     empty,
 
@@ -455,8 +479,11 @@ pub const NativeReplyKind = enum {
     ) NativeReplyKind {
         if (response.tool_calls.len > 0) return .tool_calls;
         if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
-            if (has_tools and leaked_tool_call_retries < max_leaked_tool_call_retries and containsLeakedToolCall(response.text)) {
-                return .retry_leaked_tool_call;
+            if (has_tools and containsLeakedToolCall(response.text)) {
+                if (leaked_tool_call_retries < max_leaked_tool_call_retries) {
+                    return .retry_leaked_tool_call;
+                }
+                return .fail_leaked_tool_call;
             }
             return .prose;
         }
@@ -758,4 +785,68 @@ test "containsLeakedToolCall detects raw leaked tool-call envelopes and ignores 
     try std.testing.expect(!containsLeakedToolCall(
         "Normal XML like <root><item name=\"x\">hello</item></root> is fine.",
     ));
+}
+
+test "containsLeakedToolCall detects complete bare zero-argument function calls and respects code blocks" {
+    try std.testing.expect(containsLeakedToolCall("<function=list_files></function>"));
+    try std.testing.expect(containsLeakedToolCall("<function=list_files>\n</function>"));
+    try std.testing.expect(containsLeakedToolCall("Checking directory.<function=list_files></function>"));
+
+    try std.testing.expect(!containsLeakedToolCall("Call `<function=list_files></function>` as an example."));
+    try std.testing.expect(!containsLeakedToolCall("```xml\n<function=list_files></function>\n```"));
+    try std.testing.expect(!containsLeakedToolCall("Example:\n\n    <function=list_files></function>"));
+    try std.testing.expect(!containsLeakedToolCall("Example:\n\n\t<function=list_files></function>"));
+}
+
+test "containsLeakedToolCall ignores 4-space and tab indented Markdown code blocks" {
+    try std.testing.expect(!containsLeakedToolCall(
+        "Documentation prose explaining the syntax:\n\n    <tool_call><function=list_files></function></tool_call>",
+    ));
+    try std.testing.expect(!containsLeakedToolCall(
+        "Multi-line indented block:\n\n    <tool_call>\n    <function=writeFile>\n    <parameter=path>/tmp/a.py</parameter>\n    </function>\n    </tool_call>",
+    ));
+    try std.testing.expect(!containsLeakedToolCall(
+        "Tab-indented example:\n\n\t<tool_call><function=list_files></function></tool_call>",
+    ));
+    try std.testing.expect(!containsLeakedToolCall(
+        "    <tool_call><function=list_files></function></tool_call>",
+    ));
+    try std.testing.expect(!containsLeakedToolCall(
+        "\t<tool_call><function=list_files></function></tool_call>",
+    ));
+
+    try std.testing.expect(containsLeakedToolCall(
+        "Running tool now.\n    <tool_call><function=list_files></function></tool_call>",
+    ));
+    try std.testing.expect(containsLeakedToolCall(
+        "Running tool now.\n\n  <tool_call><function=list_files></function></tool_call>",
+    ));
+    try std.testing.expect(containsLeakedToolCall(
+        "Example:\n\n    <tool_call><function=list_files></function></tool_call>\n\nNow executing:\n<tool_call><function=list_files></function></tool_call>",
+    ));
+}
+
+test "NativeReplyKind.classify fails leaked tool calls after retry budget is exhausted" {
+    var model_buf = "qwen4-35b-a3b".*;
+    var text_buf = "<tool_call><function=list_files></function></tool_call>".*;
+    const leaked_reply: ChatResponse = .{
+        .model = &model_buf,
+        .text = &text_buf,
+    };
+    try std.testing.expectEqual(
+        NativeReplyKind.retry_leaked_tool_call,
+        NativeReplyKind.classify(leaked_reply, false, true, 0, 0),
+    );
+    try std.testing.expectEqual(
+        NativeReplyKind.retry_leaked_tool_call,
+        NativeReplyKind.classify(leaked_reply, false, true, 0, max_leaked_tool_call_retries - 1),
+    );
+    try std.testing.expectEqual(
+        NativeReplyKind.fail_leaked_tool_call,
+        NativeReplyKind.classify(leaked_reply, false, true, 0, max_leaked_tool_call_retries),
+    );
+    try std.testing.expectEqual(
+        NativeReplyKind.prose,
+        NativeReplyKind.classify(leaked_reply, false, false, 0, max_leaked_tool_call_retries),
+    );
 }

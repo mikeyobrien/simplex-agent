@@ -907,6 +907,7 @@ const ActiveTurn = struct {
         if (inbox_waiting) {
             _ = try self.drainInboxAndReset(working, loop_guard, empty_reply_retries, leaked_tool_call_retries);
         }
+        if (kind == .fail_leaked_tool_call) return true;
         if (kind == .retry_empty) {
             if (!inbox_waiting and empty_reply_retries.* == 2) {
                 const nudge = try self.allocator.dupe(u8, turn_policy.empty_reply_nudge_text);
@@ -1015,11 +1016,15 @@ const ActiveTurn = struct {
 
             const is_final = switch (kind) {
                 .prose, .empty => !has_parked_items and self.tryBeginCloseIfInboxEmpty(),
+                .fail_leaked_tool_call => self.tryBeginCloseIfInboxEmpty(),
                 .tool_calls, .retry_empty, .retry_leaked_tool_call => false,
             };
             const inbox_waiting = !is_final and self.hasPendingInbox();
-            const reply = try self.recordReply(response, reply_elapsed_ms, reply_ttft_ms, is_final);
+            const reply = try self.recordReply(response, reply_elapsed_ms, reply_ttft_ms, is_final and kind != .fail_leaked_tool_call);
             if (is_final) {
+                if (kind == .fail_leaked_tool_call) {
+                    return self.makeNoticeResponse(response.model, turn_policy.leaked_tool_call_abort_message);
+                }
                 keep_response = true;
                 return response;
             }
@@ -4311,9 +4316,12 @@ test "leaked raw XML tool call nudges model and recovers via structured codemode
     try std.testing.expectEqualStrings("recovered\n", written);
 }
 
-test "repeated leaked raw XML tool calls terminate cleanly after retry budget" {
+test "repeated leaked raw XML tool calls emit safe terminal notice after retry budget" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
+
+    const leaked_xml =
+        "<tool_call>\n<function=writeFile>\n<parameter=path>\n/tmp/a.py\n</parameter>\n<parameter=content>\nprint(1)\n</parameter>\n</function>\n</tool_call>";
 
     const AlwaysLeakingProvider = struct {
         calls: usize = 0,
@@ -4322,16 +4330,16 @@ test "repeated leaked raw XML tool calls terminate cleanly after retry budget" {
             ctx: *anyopaque,
             alloc: std.mem.Allocator,
             _: std.Io,
-            _: provider_mod.ChatRequest,
+            req: provider_mod.ChatRequest,
         ) ChatProvider.Error!ChatResponse {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.calls += 1;
+            if (req.stream_sink) |sink| {
+                _ = sink.onDelta(sink.ctx, leaked_xml);
+            }
             return .{
                 .model = try alloc.dupe(u8, "qwen4-35b-a3b"),
-                .text = try alloc.dupe(
-                    u8,
-                    "<tool_call>\n<function=writeFile>\n<parameter=path>\n/tmp/a.py\n</parameter>\n<parameter=content>\nprint(1)\n</parameter>\n</function>\n</tool_call>",
-                ),
+                .text = try alloc.dupe(u8, leaked_xml),
             };
         }
     };
@@ -4352,6 +4360,69 @@ test "repeated leaked raw XML tool calls terminate cleanly after retry budget" {
     try runWorkerToCompletion(&worker, &session, &app);
 
     try std.testing.expectEqual(turn_policy.max_leaked_tool_call_retries + 1, prov.calls);
+    try std.testing.expectEqualStrings(turn_policy.leaked_tool_call_abort_message, app.copyLatest().?);
+    try std.testing.expectEqualStrings(
+        turn_policy.leaked_tool_call_abort_message,
+        session.history.items[session.history.items.len - 1].contentSlice(),
+    );
+    for (app.entries.items) |entry| {
+        try std.testing.expect(std.mem.indexOf(u8, entry.text, "<tool_call>") == null);
+        try std.testing.expect(std.mem.indexOf(u8, entry.text, "<function=") == null);
+    }
+    for (session.history.items) |msg| {
+        try std.testing.expect(msg.role != .tool);
+        try std.testing.expect(std.mem.indexOf(u8, msg.contentSlice(), "<tool_call>") == null);
+        try std.testing.expect(std.mem.indexOf(u8, msg.contentSlice(), "<function=") == null);
+    }
+}
+
+test "indented Markdown code block with tool_call XML displays verbatim in one call" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const indented_answer =
+        "Here is the raw tool-call tag format in an indented Markdown code block:\n\n" ++
+        "    <tool_call><function=list_files></function></tool_call>";
+
+    const IndentedMarkdownProvider = struct {
+        calls: usize = 0,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            _: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return .{
+                .model = try alloc.dupe(u8, "qwen4-35b-a3b"),
+                .text = try alloc.dupe(u8, indented_answer),
+            };
+        }
+    };
+
+    var prov = IndentedMarkdownProvider{};
+    const chat_prov = ChatProvider{ .ptr = &prov, .vtable = &.{ .complete = IndentedMarkdownProvider.complete } };
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.tools = &tools_mod.codemode_tools;
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "show me an indented Markdown example of a tool call");
+    try std.testing.expect(try worker.start(io, &session, &app, chat_prov));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 1), prov.calls);
+    try std.testing.expectEqualStrings(indented_answer, app.copyLatest().?);
+    try std.testing.expectEqualStrings(indented_answer, session.history.items[session.history.items.len - 1].contentSlice());
+    for (session.history.items) |msg| {
+        try std.testing.expect(msg.role != .tool);
+    }
 }
 
 test "legitimate Markdown XML and Bash example displays verbatim without false nudge or tool execution" {
