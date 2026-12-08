@@ -59,8 +59,8 @@ pub const foreground_system_prompt =
     "- Omit `recipient` or use `'main_thread'` (alias `'main'`) to report here; use `'user'` for direct user review, or an existing delegation ID (or `recipient: 'delegation'` with `recipientDelegationId`) to deliver evidence to another delegation.\n" ++
     "- Workers inherit the foreground model and effort unless you set `model: 'provider/model'` or `thinking: '<effort>'` (reasoning effort, not display). Use `delegate.models({ provider })` for exact IDs and accepted effort options; `agy` worker selections are verified in a fresh ACP session.\n\n" ++
     "## Controlling, scheduling & reporting\n" ++
-    "- Control work in `codemode`: `delegate.list()`, `delegate.open(id)`, `delegate.steer(id, instruction)`, `delegate.done(id)` (for `contact_lost`, `failed`, or `paused`), `delegate.cancel(id)`, `delegate.status()`, `delegate.wake({ goal, inMs, at, after, when })`, `delegate.wakeNow(id)`, `delegate.snooze(id, inMs)`, `delegate.handoff({ goal, refs, stopCondition, stateFile })`.\n" ++
-    "- Report `delegation_ready` results in your final response with their exact `[[delegation:<id>]]` token (ready items clear only after that report is displayed). Report `delegation_failed` without hiding it. Use `delegate.steer(id, instruction)` for rework; if a user steer is ambiguous across multiple active delegations, ask which one they mean.\n" ++
+    "- Control work in `codemode`: `delegate.list()`, `delegate.open(id, opts?)`, `delegate.steer(id, instruction)`, `delegate.done(id)` (for `contact_lost`, `failed`, or `paused`), `delegate.cancel(id)`, `delegate.status()`, `delegate.wake({ goal, inMs, at, after, when })`, `delegate.wakeNow(id)`, `delegate.snooze(id, inMs)`, `delegate.handoff({ goal, refs, stopCondition, stateFile })`.\n" ++
+    "- Report `delegation_ready` results in your final response with their exact `[[delegation:<id>]]` token (ready items clear only after that report is displayed). Report `delegation_failed` without hiding it. If a handoff includes `user_steers`, those are direct human instructions given to the delegation, each with a transcript `cursor` you can inspect via `delegate.open(id, { cursor })`. Use `delegate.steer(id, instruction)` for rework; if a user steer is ambiguous across multiple active delegations, ask which one they mean.\n" ++
     "- Cite delegations in prose with exact `[[delegation:<id>]]` tokens (never inside code spans when linking; never fabricate IDs).\n" ++
     "- Worker questions appear directly for the user; never infer or submit approval. Reading or steering never resolves a pending approval (`needs_you`).\n" ++
     "- Standing user preferences live in `<assistant_dir>/USER.md` (auto-injected into foreground Assistant only; edit directly via `readFile`/`writeFile` only on explicit user-directed turns, never from advisory wakes or triggers).";
@@ -600,10 +600,24 @@ pub const AssistantRunner = struct {
     }
 
     pub fn steerJob(self: *AssistantRunner, id: []const u8, instruction: []const u8) !store_mod.SteerReceipt {
-        return self.steerJobAtRevision(id, instruction, null);
+        return self.steerJobAtRevisionAs(id, instruction, null, .assistant);
+    }
+
+    pub fn steerJobAs(self: *AssistantRunner, id: []const u8, instruction: []const u8, actor: store_mod.SteerActor) !store_mod.SteerReceipt {
+        return self.steerJobAtRevisionAs(id, instruction, null, actor);
     }
 
     pub fn steerJobAtRevision(self: *AssistantRunner, id: []const u8, instruction: []const u8, expected_rev: ?u64) !store_mod.SteerReceipt {
+        return self.steerJobAtRevisionAs(id, instruction, expected_rev, .assistant);
+    }
+
+    pub fn steerJobAtRevisionAs(
+        self: *AssistantRunner,
+        id: []const u8,
+        instruction: []const u8,
+        expected_rev: ?u64,
+        actor: store_mod.SteerActor,
+    ) !store_mod.SteerReceipt {
         if (expected_rev) |rev| {
             const tr = (try self.store.snapshotTranscript(id)) orelse return error.DelegationUnavailable;
             defer tr.deinit(self.allocator);
@@ -611,7 +625,7 @@ pub const AssistantRunner = struct {
         }
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
-        const receipt = try self.store.steer(id, instruction);
+        const receipt = try self.store.steerAs(id, instruction, actor);
         self.cancelClosedAttemptsLocked(receipt.id);
         self.signalWake();
         return receipt;
@@ -1359,9 +1373,60 @@ pub const AssistantRunner = struct {
         return .{ .json = try std.json.Stringify.valueAlloc(allocator, items, .{}) };
     }
 
+    const OpenCursorError = error{
+        InvalidCursorType,
+        InvalidCursorFormat,
+        CursorDelegationMismatch,
+    };
+
+    fn parseOpenCursor(val: std.json.Value, delegation_id: []const u8, handle: []const u8) OpenCursorError!usize {
+        switch (val) {
+            .integer => |n| {
+                if (n < 0) return error.InvalidCursorFormat;
+                return std.math.cast(usize, n) orelse error.InvalidCursorFormat;
+            },
+            .string => |raw| {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed.len == 0) return error.InvalidCursorFormat;
+                if (std.mem.indexOf(u8, trimmed, "#event:")) |sep| {
+                    const prefix = trimmed[0..sep];
+                    if (prefix.len > 0 and !std.mem.eql(u8, prefix, delegation_id) and !std.mem.eql(u8, prefix, handle)) {
+                        return error.CursorDelegationMismatch;
+                    }
+                    return std.fmt.parseInt(usize, trimmed[sep + "#event:".len ..], 10) catch error.InvalidCursorFormat;
+                }
+                if (std.mem.startsWith(u8, trimmed, "event:")) {
+                    return std.fmt.parseInt(usize, trimmed["event:".len..], 10) catch error.InvalidCursorFormat;
+                }
+                return std.fmt.parseInt(usize, trimmed, 10) catch error.InvalidCursorFormat;
+            },
+            .object => |obj| {
+                if (obj.get("delegation_id")) |did| {
+                    if (did != .null) {
+                        if (did != .string) return error.InvalidCursorType;
+                        if (!std.mem.eql(u8, did.string, delegation_id) and !std.mem.eql(u8, did.string, handle)) {
+                            return error.CursorDelegationMismatch;
+                        }
+                    }
+                }
+                const idx_val = obj.get("event_index") orelse return error.InvalidCursorFormat;
+                if (idx_val != .integer or idx_val.integer < 0) return error.InvalidCursorFormat;
+                return std.math.cast(usize, idx_val.integer) orelse error.InvalidCursorFormat;
+            },
+            else => return error.InvalidCursorType,
+        }
+    }
+
+    fn parseOptionalNonNegUsize(obj: std.json.ObjectMap, key: []const u8) error{InvalidOption}!?usize {
+        const val = obj.get(key) orelse return null;
+        if (val == .null) return null;
+        if (val != .integer or val.integer < 0) return error.InvalidOption;
+        return std.math.cast(usize, val.integer) orelse error.InvalidOption;
+    }
+
     fn handleDelegateOpen(self: *AssistantRunner, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
         if (args.len < 1 or args[0] != .string) {
-            return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open(idOrHandle) requires a string"), .is_type_error = true } };
+            return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open(idOrHandle, opts?) requires a string"), .is_type_error = true } };
         }
         const tr = (try self.store.snapshotTranscript(args[0].string)) orelse {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegation unavailable") } };
@@ -1369,19 +1434,126 @@ pub const AssistantRunner = struct {
         defer tr.deinit(self.allocator);
         _ = self.store.markSeen(tr.id) catch {};
 
-        const Ev = struct {
-            kind: []const u8,
-            rev: u64,
-            text: []const u8,
-            workflow: ?store_mod.WorkflowEvent,
-        };
-        const evs = try allocator.alloc(Ev, tr.events.len);
-        defer allocator.free(evs);
-        for (tr.events, 0..) |ev, i| {
-            evs[i] = .{ .kind = ev.kind.label(), .rev = ev.rev, .text = ev.text, .workflow = ev.workflow };
-        }
         const handle = try std.fmt.allocPrint(allocator, "#{d}", .{tr.numeric_id});
         defer allocator.free(handle);
+
+        var cursor_index: ?usize = null;
+        var from_index: ?usize = null;
+        var limit_count: ?usize = null;
+        var before_count: ?usize = null;
+        var after_count: ?usize = null;
+
+        if (args.len >= 2 and args[1] != .null) {
+            if (args[1] != .object) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open(idOrHandle, opts?) opts must be an object"), .is_type_error = true } };
+            }
+            const opts = args[1].object;
+            if (opts.get("cursor")) |cursor_val| {
+                if (cursor_val != .null) {
+                    cursor_index = parseOpenCursor(cursor_val, tr.id, handle) catch |err| switch (err) {
+                        error.InvalidCursorType => return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open cursor must be an object, string, or non-negative integer"), .is_type_error = true } },
+                        error.InvalidCursorFormat => return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open cursor has an invalid format") } },
+                        error.CursorDelegationMismatch => return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open cursor does not belong to this delegation") } },
+                    };
+                }
+            }
+            from_index = parseOptionalNonNegUsize(opts, "from") catch {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open opts.from must be a non-negative integer"), .is_type_error = true } };
+            };
+            limit_count = parseOptionalNonNegUsize(opts, "limit") catch {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open opts.limit must be a positive integer"), .is_type_error = true } };
+            };
+            if (limit_count != null and limit_count.? == 0) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open opts.limit must be at least 1"), .is_type_error = true } };
+            }
+            before_count = parseOptionalNonNegUsize(opts, "before") catch {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open opts.before must be a non-negative integer"), .is_type_error = true } };
+            };
+            after_count = parseOptionalNonNegUsize(opts, "after") catch {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open opts.after must be a non-negative integer"), .is_type_error = true } };
+            };
+        }
+
+        const total_events = tr.events.len;
+        var start_idx: usize = 0;
+        var end_idx: usize = total_events;
+
+        if (cursor_index) |c_idx| {
+            if (c_idx >= total_events) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open cursor event_index is out of range") } };
+            }
+            if (before_count != null or after_count != null) {
+                start_idx = c_idx -| (before_count orelse 0);
+                end_idx = @min(total_events, c_idx + 1 + (after_count orelse 0));
+                if (limit_count) |lim| {
+                    if (end_idx - start_idx > lim) {
+                        if (c_idx - start_idx >= lim) {
+                            start_idx = c_idx + 1 - lim;
+                        }
+                        end_idx = @min(end_idx, start_idx + lim);
+                    }
+                }
+            } else if (limit_count) |lim| {
+                const half_before = (lim - 1) / 2;
+                start_idx = c_idx -| half_before;
+                end_idx = @min(total_events, start_idx + lim);
+                if (end_idx - start_idx < lim and start_idx > 0) {
+                    start_idx = end_idx -| lim;
+                }
+            } else {
+                const default_context: usize = 5;
+                start_idx = c_idx -| default_context;
+                end_idx = @min(total_events, c_idx + default_context + 1);
+            }
+        } else if (from_index != null or limit_count != null) {
+            start_idx = @min(total_events, from_index orelse 0);
+            end_idx = if (limit_count) |lim| @min(total_events, start_idx + lim) else total_events;
+        }
+
+        const Ev = struct {
+            event_index: usize,
+            kind: []const u8,
+            rev: u64,
+            ts_ms: i64,
+            actor: ?[]const u8 = null,
+            text: []const u8,
+            workflow: ?store_mod.WorkflowEvent = null,
+
+            pub fn jsonStringify(self_ev: @This(), writer: anytype) !void {
+                try writer.beginObject();
+                try writer.objectField("event_index");
+                try writer.write(self_ev.event_index);
+                try writer.objectField("kind");
+                try writer.write(self_ev.kind);
+                try writer.objectField("rev");
+                try writer.write(self_ev.rev);
+                try writer.objectField("ts_ms");
+                try writer.write(self_ev.ts_ms);
+                if (self_ev.actor) |actor_name| {
+                    try writer.objectField("actor");
+                    try writer.write(actor_name);
+                }
+                try writer.objectField("text");
+                try writer.write(self_ev.text);
+                try writer.objectField("workflow");
+                try writer.write(self_ev.workflow);
+                try writer.endObject();
+            }
+        };
+        const visible = tr.events[start_idx..end_idx];
+        const evs = try allocator.alloc(Ev, visible.len);
+        defer allocator.free(evs);
+        for (visible, 0..) |ev, i| {
+            evs[i] = .{
+                .event_index = ev.event_index,
+                .kind = ev.kind.label(),
+                .rev = ev.rev,
+                .ts_ms = ev.timestamp_ms,
+                .actor = if (ev.actor) |actor| @tagName(actor) else null,
+                .text = ev.text,
+                .workflow = ev.workflow,
+            };
+        }
         const json = try std.json.Stringify.valueAlloc(allocator, .{
             .id = tr.id,
             .handle = handle,
@@ -1406,6 +1578,15 @@ pub const AssistantRunner = struct {
             .parentId = tr.parent_id,
             .lineageRootId = tr.lineage_root_id,
             .workflow = tr.workflow,
+            .totalEvents = total_events,
+            .window = .{
+                .startIndex = start_idx,
+                .endIndex = end_idx,
+                .cursorIndex = cursor_index,
+                .totalEvents = total_events,
+                .hasBefore = start_idx > 0,
+                .hasAfter = end_idx < total_events,
+            },
             .events = evs,
         }, .{});
         return .{ .json = json };
@@ -1415,7 +1596,7 @@ pub const AssistantRunner = struct {
         if (args.len < 2 or args[0] != .string or args[1] != .string) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.steer(idOrHandle, instruction) requires two strings"), .is_type_error = true } };
         }
-        const receipt = self.steerJob(args[0].string, args[1].string) catch |err| {
+        const receipt = self.steerJobAs(args[0].string, args[1].string, .assistant) catch |err| {
             return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "steer failed: {s}", .{delegationErrorName(err)}) } };
         };
         defer receipt.deinit(self.allocator);
@@ -5431,4 +5612,184 @@ test "worker delegate.question supports optional choices[] validation via codemo
     defer tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.needs_you, tr.state);
     try std.testing.expectEqual(@as(usize, 2), tr.question_choices.len);
+}
+
+test "delegate.steer records assistant actor and delegate.open dereferences handoff transcript cursors" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{});
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Cursor lookup", .goal = "Inspect transcript cursor" });
+    defer ref.deinit(allocator);
+    const other = try runner.store.createJob(.{ .title = "Other job", .goal = "Unrelated" });
+    defer other.deinit(allocator);
+
+    try std.testing.expect(try runner.store.appendEvent(ref.id, .progress, "Step 1: reading files"));
+    try std.testing.expect(try runner.store.appendEvent(ref.id, .progress, "Step 2: analyzing diff"));
+
+    const user_receipt = try runner.steerJobAs(ref.id, "Prefer minimal diff", .user);
+    defer user_receipt.deinit(allocator);
+
+    try std.testing.expect(try runner.store.appendEvent(ref.id, .progress, "Step 3: applying minimal diff"));
+
+    {
+        const steer_res = try runner.handleForegroundDelegateCall(allocator, "steer", &.{
+            .{ .string = ref.id },
+            .{ .string = "Also check formatting" },
+        });
+        defer switch (steer_res) {
+            .json => |b| allocator.free(b),
+            .err => |e| allocator.free(e.message),
+            .started => |s| {
+                allocator.free(s.json);
+                s.queued.deinit(allocator);
+            },
+        };
+        try std.testing.expect(steer_res == .json);
+    }
+
+    const work = (try runner.store.claimNextQueued()).?;
+    defer work.deinit(allocator);
+    try std.testing.expectEqual(
+        store_mod.StepApplyResult.applied,
+        try runner.store.applyStepOutcome(work.id, work.rev, .{ .finish = "Applied minimal diff." }),
+    );
+
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+
+    var saw_user = false;
+    var saw_assistant = false;
+    for (tr.events) |ev| {
+        if (ev.kind == .steer_sent and std.mem.eql(u8, ev.text, "Prefer minimal diff")) {
+            try std.testing.expectEqual(@as(?store_mod.SteerActor, .user), ev.actor);
+            saw_user = true;
+        }
+        if (ev.kind == .steer_sent and std.mem.eql(u8, ev.text, "Also check formatting")) {
+            try std.testing.expectEqual(@as(?store_mod.SteerActor, .assistant), ev.actor);
+            saw_assistant = true;
+        }
+    }
+    try std.testing.expect(saw_user);
+    try std.testing.expect(saw_assistant);
+
+    const handoff = (try runner.store.claimReadyHandoff(allocator, .{ .id = ref.id, .rev = tr.rev })).?;
+    defer {
+        allocator.free(handoff.evidence);
+        allocator.free(handoff.title);
+    }
+    const parsed_handoff = try std.json.parseFromSlice(std.json.Value, allocator, handoff.evidence, .{});
+    defer parsed_handoff.deinit();
+    const user_steers = parsed_handoff.value.object.get("user_steers").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), user_steers.len);
+    const cursor_val = user_steers[0].object.get("cursor").?;
+    const cursor_idx: usize = @intCast(cursor_val.object.get("event_index").?.integer);
+    const cursor_ref = cursor_val.object.get("ref").?.string;
+
+    {
+        var opts_map: std.json.ObjectMap = .empty;
+        defer opts_map.deinit(allocator);
+        try opts_map.put(allocator, "cursor", cursor_val);
+        try opts_map.put(allocator, "before", .{ .integer = 1 });
+        try opts_map.put(allocator, "after", .{ .integer = 1 });
+
+        const open_res = try runner.handleForegroundDelegateCall(allocator, "open", &.{
+            .{ .string = ref.id },
+            .{ .object = opts_map },
+        });
+        defer switch (open_res) {
+            .json => |b| allocator.free(b),
+            .err => |e| allocator.free(e.message),
+            .started => |s| {
+                allocator.free(s.json);
+                s.queued.deinit(allocator);
+            },
+        };
+        try std.testing.expect(open_res == .json);
+
+        const parsed_open = try std.json.parseFromSlice(std.json.Value, allocator, open_res.json, .{});
+        defer parsed_open.deinit();
+        const open_obj = parsed_open.value.object;
+        const win = open_obj.get("window").?.object;
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx)), win.get("cursorIndex").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx - 1)), win.get("startIndex").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx + 2)), win.get("endIndex").?.integer);
+        try std.testing.expect(win.get("hasBefore").?.bool);
+        try std.testing.expect(win.get("hasAfter").?.bool);
+
+        const events = open_obj.get("events").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), events.len);
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx - 1)), events[0].object.get("event_index").?.integer);
+        try std.testing.expect(events[0].object.get("actor") == null);
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx)), events[1].object.get("event_index").?.integer);
+        try std.testing.expectEqualStrings("user", events[1].object.get("actor").?.string);
+        try std.testing.expectEqualStrings("Prefer minimal diff", events[1].object.get("text").?.string);
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx + 1)), events[2].object.get("event_index").?.integer);
+    }
+
+    {
+        var opts_map: std.json.ObjectMap = .empty;
+        defer opts_map.deinit(allocator);
+        try opts_map.put(allocator, "cursor", .{ .string = cursor_ref });
+        try opts_map.put(allocator, "limit", .{ .integer = 3 });
+
+        const open_res = try runner.handleForegroundDelegateCall(allocator, "open", &.{
+            .{ .string = ref.id },
+            .{ .object = opts_map },
+        });
+        defer switch (open_res) {
+            .json => |b| allocator.free(b),
+            .err => |e| allocator.free(e.message),
+            .started => |s| {
+                allocator.free(s.json);
+                s.queued.deinit(allocator);
+            },
+        };
+        try std.testing.expect(open_res == .json);
+        const parsed_open = try std.json.parseFromSlice(std.json.Value, allocator, open_res.json, .{});
+        defer parsed_open.deinit();
+        const events = parsed_open.value.object.get("events").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), events.len);
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx)), events[1].object.get("event_index").?.integer);
+        try std.testing.expectEqualStrings("Prefer minimal diff", events[1].object.get("text").?.string);
+    }
+
+    {
+        var mismatch_opts: std.json.ObjectMap = .empty;
+        defer mismatch_opts.deinit(allocator);
+        try mismatch_opts.put(allocator, "cursor", cursor_val);
+        const bad_res = try runner.handleForegroundDelegateCall(allocator, "open", &.{
+            .{ .string = other.id },
+            .{ .object = mismatch_opts },
+        });
+        defer switch (bad_res) {
+            .json => |b| allocator.free(b),
+            .err => |e| allocator.free(e.message),
+            .started => |s| {
+                allocator.free(s.json);
+                s.queued.deinit(allocator);
+            },
+        };
+        try std.testing.expect(bad_res == .err);
+    }
+    {
+        var oob_opts: std.json.ObjectMap = .empty;
+        defer oob_opts.deinit(allocator);
+        try oob_opts.put(allocator, "cursor", .{ .integer = 999 });
+        const oob_res = try runner.handleForegroundDelegateCall(allocator, "open", &.{
+            .{ .string = ref.id },
+            .{ .object = oob_opts },
+        });
+        defer switch (oob_res) {
+            .json => |b| allocator.free(b),
+            .err => |e| allocator.free(e.message),
+            .started => |s| {
+                allocator.free(s.json);
+                s.queued.deinit(allocator);
+            },
+        };
+        try std.testing.expect(oob_res == .err);
+    }
 }

@@ -1432,7 +1432,7 @@ pub const Server = struct {
             }
         }
 
-        const receipt = self.runner.steerJobAtRevision(id, instr_val.string, expected_rev) catch |err| switch (err) {
+        const receipt = self.runner.steerJobAtRevisionAs(id, instr_val.string, expected_rev, .user) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
             error.DelegationUnavailable => return encodeError(self.allocator, "not_found", "Delegation not found."),
@@ -3050,4 +3050,37 @@ test "openNonBlockingUnixSocket sets O_NONBLOCK before connect and checkConnectN
         .connecting = true,
     };
     try std.testing.expectError(error.ProtocolError, bad_sub.checkConnectNonBlocking());
+}
+
+test "control socket steer op records user actor in delegation transcript" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{ .workspace = tmp.dir });
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const job = try runner.store.createJob(.{ .title = "Control steer test", .goal = "Inspect auth" });
+    defer job.deinit(allocator);
+
+    const sock_path = runner.controlSocketPath().?;
+    const resp = try sendRequest(allocator, io, sock_path, .{
+        .op = "steer",
+        .id = job.id,
+        .instruction = "Focus on auth middleware",
+    });
+    defer allocator.free(resp);
+    try std.testing.expect(std.mem.indexOf(u8, resp, "\"ok\":true") != null);
+
+    const tr = (try runner.store.snapshotTranscript(job.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 2), tr.events.len);
+    try std.testing.expectEqual(store_mod.EventKind.steer_sent, tr.events[1].kind);
+    try std.testing.expectEqual(@as(?store_mod.SteerActor, .user), tr.events[1].actor);
+    try std.testing.expectEqual(@as(usize, 1), tr.events[1].event_index);
+    try std.testing.expectEqualStrings("Focus on auth middleware", tr.events[1].text);
 }

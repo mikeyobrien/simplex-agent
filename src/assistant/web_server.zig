@@ -1163,9 +1163,11 @@ pub const WebServer = struct {
         const aa = arena.allocator();
 
         const EventView = struct {
+            event_index: usize,
             kind: []const u8,
             timestamp_ms: i64,
             rev: u64,
+            actor: ?[]const u8 = null,
             text: []const u8,
         };
 
@@ -1176,9 +1178,11 @@ pub const WebServer = struct {
         for (visible_events, 0..) |ev, i| {
             const clean_text = try store_mod.sanitizePublicText(aa, ev.text);
             event_views[i] = .{
+                .event_index = ev.event_index,
                 .kind = @tagName(ev.kind),
                 .timestamp_ms = ev.timestamp_ms,
                 .rev = ev.rev,
+                .actor = if (ev.actor) |actor| @tagName(actor) else null,
                 .text = clean_text,
             };
             if (ev.kind == .failed and clean_text.len > 0) {
@@ -1273,6 +1277,7 @@ pub const WebServer = struct {
                 .last_contact_ms = tr.last_contact_ms,
                 .seen_at_ms = tr.seen_at_ms,
             },
+            .total_events = tr.events.len,
             .events = event_views,
         });
     }
@@ -2742,5 +2747,90 @@ test "web server mirrors SurfaceHub events over WS and enforces approval guards 
         const canceled_tr = (try runner.store.snapshotTranscript(cancel_job.id)).?;
         defer canceled_tr.deinit(allocator);
         try std.testing.expectEqual(store_mod.JobState.failed, canceled_tr.state);
+    }
+}
+
+test "web server POST /api/steer records user actor and GET /api/delegations exposes event_index and actor" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+    const ctrl = runner.controlServer().?;
+
+    const job = try runner.store.createJob(.{
+        .title = "Web steer attribution",
+        .goal = "Audit web endpoints",
+        .isolation = .readonly,
+    });
+    defer job.deinit(allocator);
+
+    const asst_receipt = try runner.steerJob(job.id, "Check status codes");
+    defer asst_receipt.deinit(allocator);
+
+    const token = "steer-actor-token-0123456789abcdef";
+    const web = try WebServer.start(allocator, io, ctrl, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer web.stop();
+    const port = web.boundPort();
+
+    {
+        const body = try std.fmt.allocPrint(
+            allocator,
+            "{{\"id\":\"{s}\",\"instruction\":\"Prioritize auth routes\"}}",
+            .{job.id},
+        );
+        defer allocator.free(body);
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/steer HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"ok\":true") != null);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/delegations/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ job.id, port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const events = obj.get("events").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), events.len);
+        try std.testing.expectEqual(@as(i64, 3), obj.get("total_events").?.integer);
+
+        try std.testing.expectEqual(@as(i64, 0), events[0].object.get("event_index").?.integer);
+        try std.testing.expectEqualStrings("request", events[0].object.get("kind").?.string);
+        try std.testing.expect(events[0].object.get("actor") == null);
+
+        try std.testing.expectEqual(@as(i64, 1), events[1].object.get("event_index").?.integer);
+        try std.testing.expectEqualStrings("steer_sent", events[1].object.get("kind").?.string);
+        try std.testing.expectEqualStrings("assistant", events[1].object.get("actor").?.string);
+        try std.testing.expectEqualStrings("Check status codes", events[1].object.get("text").?.string);
+
+        try std.testing.expectEqual(@as(i64, 2), events[2].object.get("event_index").?.integer);
+        try std.testing.expectEqualStrings("steer_sent", events[2].object.get("kind").?.string);
+        try std.testing.expectEqualStrings("user", events[2].object.get("actor").?.string);
+        try std.testing.expectEqualStrings("Prioritize auth routes", events[2].object.get("text").?.string);
     }
 }
