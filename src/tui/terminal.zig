@@ -240,6 +240,19 @@ pub const Terminal = struct {
         return self.last_window;
     }
 
+    pub fn initTestBuffered(bytes: []const u8) Terminal {
+        var term = Terminal{
+            .stdin_fd = -1,
+            .saved_termios = null,
+            .resize_watcher = .{},
+            .last_window = .{},
+        };
+        const len = @min(bytes.len, term.input.data.len);
+        @memcpy(term.input.data[0..len], bytes[0..len]);
+        term.input.end = len;
+        return term;
+    }
+
     pub fn tryNextBufferedEvent(self: *Terminal) ?Event {
         if (self.input.isEmpty()) return null;
         return self.decodeBufferedEvent();
@@ -485,15 +498,19 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         if (std.mem.eql(u8, params, "5")) return .{ .scroll = .up_page };
         if (std.mem.eql(u8, params, "6")) return .{ .scroll = .down_page };
         if (std.mem.eql(u8, params, "27;2;13") or std.mem.eql(u8, params, "27;3;13")) return .{ .char = '\n' };
+        if (std.mem.eql(u8, params, "27;5;97") or std.mem.eql(u8, params, "27;5;65")) return .cursor_home;
         if (std.mem.eql(u8, params, "27;5;98") or std.mem.eql(u8, params, "27;5;66")) return .toggle_work_rail;
-        if (std.mem.eql(u8, params, "27;5;119") or std.mem.eql(u8, params, "27;5;87")) return .delete_word;
-        if (std.mem.eql(u8, params, "27;3;127") or std.mem.eql(u8, params, "27;3;8")) return .delete_word_backward;
         if (std.mem.eql(u8, params, "27;5;99") or std.mem.eql(u8, params, "27;5;67")) return .ctrl_c;
         if (std.mem.eql(u8, params, "27;5;100") or std.mem.eql(u8, params, "27;5;68")) return .deepen_prompt;
+        if (std.mem.eql(u8, params, "27;5;101") or std.mem.eql(u8, params, "27;5;69")) return .cursor_end;
         if (std.mem.eql(u8, params, "27;5;103") or std.mem.eql(u8, params, "27;5;71")) return .open_editor;
-        if (std.mem.eql(u8, params, "27;5;122") or std.mem.eql(u8, params, "27;5;90")) return .undo_deepen;
         if (std.mem.eql(u8, params, "27;5;111") or std.mem.eql(u8, params, "27;5;79")) return .toggle_tools;
         if (std.mem.eql(u8, params, "27;5;116") or std.mem.eql(u8, params, "27;5;84")) return .open_work_list;
+        if (std.mem.eql(u8, params, "27;5;117") or std.mem.eql(u8, params, "27;5;85")) return .kill_line;
+        if (std.mem.eql(u8, params, "27;5;118") or std.mem.eql(u8, params, "27;5;86")) return .paste_clipboard;
+        if (std.mem.eql(u8, params, "27;5;119") or std.mem.eql(u8, params, "27;5;87")) return .delete_word;
+        if (std.mem.eql(u8, params, "27;5;122") or std.mem.eql(u8, params, "27;5;90")) return .undo_deepen;
+        if (std.mem.eql(u8, params, "27;3;127") or std.mem.eql(u8, params, "27;3;8")) return .delete_word_backward;
         return null;
     }
 
@@ -978,4 +995,17 @@ test "Ctrl+T decodes to open_work_list across raw byte, CSI-u, and modifyOtherKe
     try std.testing.expect(parseCsiEvent("116;5:3", 'u') == null);
     try std.testing.expectEqual(Event.open_work_list, parseCsiEvent("27;5;116", '~').?);
     try std.testing.expectEqual(Event.open_work_list, parseCsiEvent("27;5;84", '~').?);
+}
+
+test "modifyOtherKeys decodes Ctrl+A/E/U/V/W for draft editing" {
+    try std.testing.expectEqual(Event.cursor_home, parseCsiEvent("27;5;97", '~').?);
+    try std.testing.expectEqual(Event.cursor_home, parseCsiEvent("27;5;65", '~').?);
+    try std.testing.expectEqual(Event.cursor_end, parseCsiEvent("27;5;101", '~').?);
+    try std.testing.expectEqual(Event.cursor_end, parseCsiEvent("27;5;69", '~').?);
+    try std.testing.expectEqual(Event.kill_line, parseCsiEvent("27;5;117", '~').?);
+    try std.testing.expectEqual(Event.kill_line, parseCsiEvent("27;5;85", '~').?);
+    try std.testing.expectEqual(Event.paste_clipboard, parseCsiEvent("27;5;118", '~').?);
+    try std.testing.expectEqual(Event.paste_clipboard, parseCsiEvent("27;5;86", '~').?);
+    try std.testing.expectEqual(Event.delete_word, parseCsiEvent("27;5;119", '~').?);
+    try std.testing.expectEqual(Event.delete_word, parseCsiEvent("27;5;87", '~').?);
 }

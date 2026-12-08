@@ -411,9 +411,14 @@ pub const WorkEntry = struct {
     reported: bool,
     recent_ms: i64,
     context: []const u8,
+    full_context: []const u8 = "",
     question_choices: []const []const u8 = &.{},
     evidence: []const u8,
     next_action: []const u8,
+
+    pub fn fullContext(self: WorkEntry) []const u8 {
+        return if (self.full_context.len != 0) self.full_context else self.context;
+    }
 };
 
 pub const WorkProjection = struct {
@@ -3322,6 +3327,14 @@ pub const Store = struct {
                         break;
                     }
                 }
+                const raw_context = if (obligation != null and guard.decision_seq != 0 and j.state == .needs_you)
+                    j.events.items[guard.decision_seq - 1].text
+                else if (j.outcome.len != 0 and !j.state.isActive())
+                    j.outcome
+                else
+                    j.last_progress;
+                const full_context = try allocator.dupe(u8, raw_context);
+                const compact_context = full_context[0..instructions.truncateUtf8(full_context, 2048).len];
                 const entry: WorkEntry = .{
                     .probe_count = probe_count,
                     .next_probe_ms = next_probe_ms,
@@ -3346,7 +3359,8 @@ pub const Store = struct {
                     .recent = recent,
                     .reported = j.state == .handled and j.events.items.len > 0 and j.events.items[j.events.items.len - 1].kind == .reported,
                     .recent_ms = j.handled_at_ms orelse j.finished_at_ms orelse j.updated_at_ms,
-                    .context = try copyWorkText(allocator, if (obligation != null and guard.decision_seq != 0 and j.state == .needs_you) j.events.items[guard.decision_seq - 1].text else if (j.outcome.len != 0 and !j.state.isActive()) j.outcome else j.last_progress),
+                    .context = compact_context,
+                    .full_context = full_context,
                     .question_choices = if (obligation == .answer and j.question_choices.len > 0) blk: {
                         const copied = try allocator.alloc([]const u8, j.question_choices.len);
                         for (j.question_choices, copied) |choice, *dst| dst.* = try copyWorkText(allocator, choice);

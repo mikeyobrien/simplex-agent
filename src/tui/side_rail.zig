@@ -329,6 +329,19 @@ pub const Action = enum {
         };
     }
 
+    pub fn compactInspectorLabel(self: Action) []const u8 {
+        return switch (self) {
+            .run_now => "[Run:n]",
+            .snooze => "[Snooze:z]",
+            .cancel => "[Cancel:c]",
+            .drop => "[Drop:c]",
+            .steer => "[Steer:s]",
+            .answer => "[Answer:a]",
+            .packet => "[Packet:g]",
+            .transcript => "[Peek]",
+        };
+    }
+
     pub fn forInspectorKey(actions: store.WorkActions, key: u8) ?Action {
         return switch (key) {
             's' => if (actions.steer) .steer else null,

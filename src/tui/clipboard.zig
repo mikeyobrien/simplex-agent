@@ -99,12 +99,25 @@ fn command(allocator: std.mem.Allocator, io: std.Io, argv: []const []const u8, l
 pub const Writer = struct {
     context: ?*anyopaque = null,
     write: *const fn (?*anyopaque, std.mem.Allocator, std.Io, []const u8) anyerror!bool = writeSystem,
+    write_osc52: *const fn (?*anyopaque, std.Io, []const u8) anyerror!bool = writeStdoutOsc52,
 
     pub fn copy(self: Writer, allocator: std.mem.Allocator, io: std.Io, text: []const u8) !bool {
         if (text.len == 0) return false;
         return self.write(self.context, allocator, io, text);
     }
+
+    pub fn sendOsc52(self: Writer, allocator: std.mem.Allocator, io: std.Io, text: []const u8) !bool {
+        if (text.len == 0) return false;
+        const osc52 = try formatOsc52(allocator, text);
+        defer allocator.free(osc52);
+        return self.write_osc52(self.context, io, osc52);
+    }
 };
+
+fn writeStdoutOsc52(_: ?*anyopaque, io: std.Io, osc52: []const u8) !bool {
+    std.Io.File.stdout().writeStreamingAll(io, osc52) catch return false;
+    return true;
+}
 
 pub fn formatOsc52(allocator: std.mem.Allocator, text: []const u8) error{OutOfMemory}![]u8 {
     const encoded_len = std.base64.standard.Encoder.calcSize(text.len);

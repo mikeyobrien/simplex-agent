@@ -678,7 +678,7 @@ const Runtime = struct {
 
     fn applyOverlayKey(self: *Runtime, key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
         const res = try self.app.handleOverlayKey(self.window, key);
-        flushPendingYank(self);
+        flushPendingYank(self, outcome);
         if (res.mutated_store) {
             if (self.assistant_runner) |runner| runner.signalWake();
         }
@@ -1206,19 +1206,7 @@ const Runtime = struct {
     }
 
     fn processBatch(self: *Runtime, terminal: *Terminal, first_event: terminal_mod.Event) !LoopOutcome {
-        var previous = first_event;
-        var outcome = try self.handleEvent(first_event);
-        while (!outcome.quit) {
-            const queued = terminal.tryNextBufferedEvent() orelse break;
-            if (self.app.hasOverlay() and !self.app.overlayAcceptsText() and previous == .char and queued == .char and
-                previous.char == queued.char and (queued.char == 'd' or queued.char == 'u')) continue;
-            previous = queued;
-            const next = try self.handleEvent(queued);
-            outcome.dirty = outcome.dirty or next.dirty;
-            outcome.quit = outcome.quit or next.quit;
-            outcome.attention = outcome.attention or next.attention;
-        }
-        return outcome;
+        return processEventBatch(self, terminal, first_event);
     }
 
     fn render(self: *Runtime) !void {
@@ -2502,15 +2490,38 @@ fn runAssistantDaemonCommand(
     return 0;
 }
 
-fn flushPendingYank(runtime: anytype) void {
-    const text = runtime.app.takePendingYank() orelse return;
-    defer runtime.allocator.free(text);
-    _ = runtime.clipboard_writer.copy(runtime.allocator, runtime.io, text) catch false;
+fn shouldSuppressRepeatedOverlayKey(app: *const App, previous: terminal_mod.Event, queued: terminal_mod.Event) bool {
+    return app.hasOverlay() and !app.overlayAcceptsText() and
+        previous == .char and queued == .char and
+        previous.char == queued.char and (queued.char == 'd' or queued.char == 'u');
+}
+
+fn processEventBatch(runtime: anytype, terminal: *Terminal, first_event: terminal_mod.Event) !LoopOutcome {
+    var previous = first_event;
+    var outcome = try runtime.handleEvent(first_event);
+    while (!outcome.quit) {
+        const queued = terminal.tryNextBufferedEvent() orelse break;
+        if (shouldSuppressRepeatedOverlayKey(runtime.app, previous, queued)) continue;
+        previous = queued;
+        const next = try runtime.handleEvent(queued);
+        outcome.dirty = outcome.dirty or next.dirty;
+        outcome.quit = outcome.quit or next.quit;
+        outcome.attention = outcome.attention or next.attention;
+    }
+    return outcome;
+}
+
+fn flushPendingYank(runtime: anytype, outcome: *LoopOutcome) void {
+    const pending = runtime.app.takePendingYank() orelse return;
+    defer pending.deinit(runtime.allocator);
+    const system_ok = runtime.clipboard_writer.copy(runtime.allocator, runtime.io, pending.text) catch false;
+    var osc52_ok = false;
     if (runtime.terminal != null) {
-        if (clipboard_mod.formatOsc52(runtime.allocator, text)) |osc52| {
-            defer runtime.allocator.free(osc52);
-            std.Io.File.stdout().writeStreamingAll(runtime.io, osc52) catch {};
-        } else |_| {}
+        osc52_ok = runtime.clipboard_writer.sendOsc52(runtime.allocator, runtime.io, pending.text) catch false;
+    }
+    const delivered = system_ok or osc52_ok;
+    if (runtime.app.reportYankResult(pending.label, delivered) catch false) {
+        outcome.dirty = true;
     }
 }
 
@@ -2550,7 +2561,7 @@ fn dispatchOverlayEvent(runtime: anytype, event: terminal_mod.Event, outcome: *L
         .ctrl_c => {
             if (runtime.app.overlayAcceptsText()) {
                 try runtime.applyOverlayKey(.escape, outcome);
-            } else if (runtime.app.closeOverlay(runtime.window)) {
+            } else if (runtime.app.closeAllOverlays(runtime.window)) {
                 outcome.dirty = true;
             }
             return true;
@@ -2581,6 +2592,14 @@ fn dispatchOverlayEvent(runtime: anytype, event: terminal_mod.Event, outcome: *L
         .kill_line => {
             if (runtime.app.overlayAcceptsText()) {
                 try runtime.applyOverlayKey(.kill_line, outcome);
+            } else if (runtime.app.overlay == .transcript_peek) {
+                try runtime.applyOverlayKey(.half_page_up, outcome);
+            }
+            return true;
+        },
+        .deepen_prompt => {
+            if (!runtime.app.overlayAcceptsText() and runtime.app.overlay == .transcript_peek) {
+                try runtime.applyOverlayKey(.half_page_down, outcome);
             }
             return true;
         },
@@ -2761,7 +2780,7 @@ const AttachedRuntime = struct {
 
     fn applyOverlayKey(self: *AttachedRuntime, key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
         const res = try self.app.handleOverlayKey(self.window, key);
-        flushPendingYank(self);
+        flushPendingYank(self, outcome);
         if (res.dirty) outcome.dirty = true;
         if (res.mutated_store) {
             _ = self.observer_store.refreshObserver() catch false;
@@ -3077,14 +3096,7 @@ const AttachedRuntime = struct {
     }
 
     fn processBatch(self: *AttachedRuntime, terminal: *Terminal, first_event: terminal_mod.Event) !LoopOutcome {
-        var outcome = try self.handleEvent(first_event);
-        while (!outcome.quit) {
-            const buffered = terminal.tryNextBufferedEvent() orelse break;
-            const next = try self.handleEvent(buffered);
-            outcome.dirty = outcome.dirty or next.dirty;
-            outcome.quit = outcome.quit or next.quit;
-        }
-        return outcome;
+        return processEventBatch(self, terminal, first_event);
     }
 
     fn render(self: *AttachedRuntime) !void {
@@ -7411,7 +7423,7 @@ test "AttachedRuntime overlay dispatch enforces paste/repeat guards and blocks C
         fn refreshPlacesFromDisk(_: *@This()) !void {}
         fn applyOverlayKey(self: *@This(), key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
             const res = try self.app.handleOverlayKey(self.window, key);
-            flushPendingYank(self);
+            flushPendingYank(self, outcome);
             if (res.dirty) outcome.dirty = true;
         }
         fn handleOverlayMouse(self: *@This(), mouse: terminal_mod.MouseEvent, outcome: *LoopOutcome) void {
@@ -7437,4 +7449,242 @@ test "AttachedRuntime overlay dispatch enforces paste/repeat guards and blocks C
     try std.testing.expect(try dispatchOverlayEvent(&attached, .ctrl_c, &out));
     try std.testing.expect(out.dirty);
     try std.testing.expect(!app.hasOverlay());
+}
+
+test "AttachedRuntime.processBatch suppresses consecutive raw destructive d in browse mode but preserves dd in draft mode" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const first = try store.createJob(.{ .title = "Review A", .goal = "Goal A", .recipient_kind = .user });
+    defer first.deinit(allocator);
+    const second = try store.createJob(.{ .title = "Review B", .goal = "Goal B", .recipient_kind = .user });
+    defer second.deinit(allocator);
+    const q_job = try store.createJob(.{ .title = "Ask C", .goal = "Goal C" });
+    defer q_job.deinit(allocator);
+
+    const c1 = (try store.claimNextQueued()).?;
+    defer c1.deinit(allocator);
+    _ = try store.applyStepOutcome(c1.id, c1.rev, .{ .finish = "Done A" });
+    const c2 = (try store.claimNextQueued()).?;
+    defer c2.deinit(allocator);
+    _ = try store.applyStepOutcome(c2.id, c2.rev, .{ .finish = "Done B" });
+    const c3 = (try store.claimNextQueued()).?;
+    defer c3.deinit(allocator);
+    _ = try store.applyStepOutcome(c3.id, c3.rev, .{ .question = "Need input?" });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    try app.openWorkList(.{ .rows = 20, .cols = 104 });
+
+    _ = try app.handleOverlayKey(.{ .rows = 20, .cols = 104 }, .down);
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var env_map = std.process.Environ.Map.init(allocator);
+    defer env_map.deinit();
+    var dummy_client: attach_client_mod.AttachClient = undefined;
+    var attached = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env_map,
+        .app = &app,
+        .screen = &screen,
+        .window = .{ .rows = 20, .cols = 104 },
+        .client = &dummy_client,
+        .observer_store = &store,
+        .assistant_dir_path = ".",
+        .launch_cwd = ".",
+    };
+
+    var term_dd = Terminal.initTestBuffered("dd");
+    const first_ev = term_dd.tryNextBufferedEvent().?;
+    const outcome = try attached.processBatch(&term_dd, first_ev);
+    try std.testing.expect(outcome.dirty);
+
+    const tr1 = (try store.snapshotTranscript(first.id)).?;
+    defer tr1.deinit(allocator);
+    const tr2 = (try store.snapshotTranscript(second.id)).?;
+    defer tr2.deinit(allocator);
+    const handled_count: usize = @as(usize, @intFromBool(tr1.state == .handled)) + @as(usize, @intFromBool(tr2.state == .handled));
+    try std.testing.expectEqual(@as(usize, 1), handled_count);
+
+    _ = try app.handleOverlayKey(.{ .rows = 20, .cols = 104 }, .top);
+    _ = try app.handleOverlayKey(.{ .rows = 20, .cols = 104 }, .{ .char = 'a' });
+    try std.testing.expect(app.overlayAcceptsText());
+    var term_draft_dd = Terminal.initTestBuffered("dd");
+    const first_draft_ev = term_draft_dd.tryNextBufferedEvent().?;
+    _ = try attached.processBatch(&term_draft_dd, first_draft_ev);
+    try std.testing.expectEqualStrings("dd", app.overlay.work_list.input_buf.items);
+}
+
+test "nested Work to TranscriptPeek Ctrl+C closes entire overlay when idle, and Ctrl+D/Ctrl+U page half-screen" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    var body: std.ArrayList(u8) = .empty;
+    defer body.deinit(allocator);
+    for (1..60) |i| {
+        try body.print(allocator, "Transcript line {d} with detail\n", .{i});
+    }
+    const ref = try store.createJob(.{ .title = "Inspect rollout", .goal = body.items });
+    defer ref.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(claimed.id, claimed.rev, .{ .question = "Proceed?" });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+
+    const win: app_mod.Window = .{ .rows = 22, .cols = 100 };
+    try app.openWorkList(win);
+    _ = try app.handleOverlayKey(win, .enter);
+    try std.testing.expect(app.overlay == .transcript_peek);
+    try std.testing.expect(app.overlay.transcript_peek.return_anchor.from_work_list);
+
+    const Harness = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        app: *App,
+        window: app_mod.Window,
+        terminal: ?*Terminal = null,
+        clipboard_writer: clipboard_mod.Writer = .{},
+        overlay_paste: bool = false,
+        fn nowMs(_: *const @This()) i64 {
+            return 1000;
+        }
+        fn refreshPlacesFromDisk(_: *@This()) !void {}
+        fn applyOverlayKey(self: *@This(), key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
+            const res = try self.app.handleOverlayKey(self.window, key);
+            flushPendingYank(self, outcome);
+            if (res.dirty) outcome.dirty = true;
+        }
+        fn handleOverlayMouse(_: *@This(), _: terminal_mod.MouseEvent, _: *LoopOutcome) void {}
+    };
+    var rt = Harness{ .allocator = allocator, .io = io, .app = &app, .window = win };
+    var out: LoopOutcome = .{};
+
+    _ = try app.handleOverlayKey(win, .top);
+    try std.testing.expectEqual(@as(usize, 0), app.overlay.transcript_peek.scroll_top);
+    try std.testing.expect(try dispatchOverlayEvent(&rt, .deepen_prompt, &out));
+    const after_ctrl_d = app.overlay.transcript_peek.scroll_top;
+    try std.testing.expect(after_ctrl_d >= 4);
+    try std.testing.expect(try dispatchOverlayEvent(&rt, .kill_line, &out));
+    try std.testing.expectEqual(@as(usize, 0), app.overlay.transcript_peek.scroll_top);
+
+    try std.testing.expect(try dispatchOverlayEvent(&rt, .{ .char = 'a' }, &out));
+    try std.testing.expect(app.overlayAcceptsText());
+    for ("draft") |b| try std.testing.expect(try dispatchOverlayEvent(&rt, .{ .char = b }, &out));
+    try std.testing.expectEqualStrings("draft", app.overlay.transcript_peek.input_buf.items);
+    try std.testing.expect(try dispatchOverlayEvent(&rt, .kill_line, &out));
+    try std.testing.expectEqualStrings("", app.overlay.transcript_peek.input_buf.items);
+
+    try std.testing.expect(try dispatchOverlayEvent(&rt, .ctrl_c, &out));
+    try std.testing.expect(!app.overlayAcceptsText());
+    try std.testing.expect(app.overlay == .transcript_peek);
+
+    try std.testing.expect(try dispatchOverlayEvent(&rt, .ctrl_c, &out));
+    try std.testing.expect(!app.hasOverlay());
+    try std.testing.expect(app.work_return == null);
+}
+
+test "yank feedback reports honest failure when clipboard and OSC 52 both fail and succeeds when either delivers" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+    const ref = try store.createJob(.{ .title = "Audit", .goal = "Inspect" });
+    defer ref.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = "Exact yanked payload" });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.attachDelegationStore(&store);
+    const win: app_mod.Window = .{ .rows = 18, .cols = 100 };
+    try app.openWorkList(win);
+
+    const Probe = struct {
+        sys_ok: bool = false,
+        osc_ok: bool = false,
+        osc_called: bool = false,
+        sys_called: bool = false,
+
+        fn writeSys(ctx: ?*anyopaque, _: std.mem.Allocator, _: std.Io, _: []const u8) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.sys_called = true;
+            return self.sys_ok;
+        }
+        fn writeOsc(ctx: ?*anyopaque, _: std.Io, _: []const u8) !bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.osc_called = true;
+            return self.osc_ok;
+        }
+    };
+    const Harness = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        app: *App,
+        window: app_mod.Window,
+        terminal: ?*Terminal = null,
+        clipboard_writer: clipboard_mod.Writer,
+        overlay_paste: bool = false,
+        fn nowMs(_: *const @This()) i64 {
+            return 1000;
+        }
+        fn refreshPlacesFromDisk(_: *@This()) !void {}
+        fn applyOverlayKey(self: *@This(), key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
+            const res = try self.app.handleOverlayKey(self.window, key);
+            flushPendingYank(self, outcome);
+            if (res.dirty) outcome.dirty = true;
+        }
+        fn handleOverlayMouse(_: *@This(), _: terminal_mod.MouseEvent, _: *LoopOutcome) void {}
+    };
+
+    var term = Terminal.initTestBuffered("");
+    var probe = Probe{ .sys_ok = false, .osc_ok = false };
+    var rt = Harness{
+        .allocator = allocator,
+        .io = io,
+        .app = &app,
+        .window = win,
+        .terminal = &term,
+        .clipboard_writer = .{ .context = &probe, .write = Probe.writeSys, .write_osc52 = Probe.writeOsc },
+    };
+
+    var out: LoopOutcome = .{};
+    try std.testing.expect(try dispatchOverlayEvent(&rt, .{ .char = 'y' }, &out));
+    try std.testing.expect(out.dirty);
+    try std.testing.expect(probe.sys_called);
+    try std.testing.expect(probe.osc_called);
+    const fail_banner = app.overlay.work_list.status_banner.?;
+    try std.testing.expect(std.mem.indexOf(u8, fail_banner, "Could not copy") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fail_banner, "Copied") == null);
+
+    probe = .{ .sys_ok = false, .osc_ok = true };
+    out = .{};
+    try std.testing.expect(try dispatchOverlayEvent(&rt, .{ .char = 'y' }, &out));
+    try std.testing.expect(out.dirty);
+    try std.testing.expect(std.mem.indexOf(u8, app.overlay.work_list.status_banner.?, "Copied output") != null);
+
+    probe = .{ .sys_ok = true, .osc_ok = false };
+    rt.terminal = null;
+    out = .{};
+    try std.testing.expect(try dispatchOverlayEvent(&rt, .{ .char = 'y' }, &out));
+    try std.testing.expect(out.dirty);
+    try std.testing.expect(std.mem.indexOf(u8, app.overlay.work_list.status_banner.?, "Copied output") != null);
 }

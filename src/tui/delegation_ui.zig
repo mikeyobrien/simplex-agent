@@ -851,10 +851,12 @@ fn makeRuleRow(allocator: Allocator, width: usize, color: bool) Allocator.Error!
 const work_cue_prefix = " Work · ";
 const work_cue_sep = " · ";
 const work_cue_suffix = " ›";
+const work_cue_suffix_hint = " · Ctrl+T ›";
 
 const CuePart = struct {
     text: []const u8,
     style: []const u8,
+    count: usize = 0,
 };
 
 const WorkCueSummary = struct {
@@ -924,6 +926,7 @@ fn renderWorkCueParts(
     allocator: Allocator,
     tmp: Allocator,
     parts: []const CuePart,
+    suffix: []const u8,
     cols: usize,
     color: bool,
 ) Allocator.Error![]u8 {
@@ -933,7 +936,7 @@ fn renderWorkCueParts(
         if (idx > 0) try appendCueSegment(&out, tmp, pal.muted, work_cue_sep, color);
         try appendCueSegment(&out, tmp, part.style, part.text, color);
     }
-    try appendCueSegment(&out, tmp, pal.muted, work_cue_suffix, color);
+    try appendCueSegment(&out, tmp, pal.muted, suffix, color);
     return try padOrClipRow(allocator, out.items, cols);
 }
 
@@ -949,6 +952,7 @@ pub fn formatWorkCueAt(allocator: Allocator, projection: store_mod.WorkProjectio
 
     const summary = summarizeWorkCue(projection);
     const chrome_cols = codeshape.displayWidth(work_cue_prefix) + codeshape.displayWidth(work_cue_suffix);
+    const chrome_hint_cols = codeshape.displayWidth(work_cue_prefix) + codeshape.displayWidth(work_cue_suffix_hint);
     const sep_cols = codeshape.displayWidth(work_cue_sep);
     const need_you_style = pal.number ++ pal.bold;
 
@@ -957,21 +961,36 @@ pub fn formatWorkCueAt(allocator: Allocator, projection: store_mod.WorkProjectio
         const status_label = if (is_need_you) "need you" else entry.guard.state.shortLabel();
         const status_style = if (is_need_you) need_you_style else stateColor(entry.guard.state);
         const safe_title = try singleLineClean(tmp, entry.title);
-        const fixed_cols = chrome_cols + sep_cols + codeshape.displayWidth(status_label);
+        const status_cols = codeshape.displayWidth(status_label);
+        const fixed_hint_cols = chrome_hint_cols + sep_cols + status_cols;
+        const fixed_cols = chrome_cols + sep_cols + status_cols;
 
+        if (safe_title.len > 0 and cols >= fixed_hint_cols + 6) {
+            const shown_title = try truncateToCols(tmp, safe_title, cols - fixed_hint_cols);
+            return try renderWorkCueParts(allocator, tmp, &.{
+                .{ .text = shown_title, .style = pal.default_fg },
+                .{ .text = status_label, .style = status_style },
+            }, work_cue_suffix_hint, cols, color);
+        }
         if (safe_title.len > 0 and cols >= fixed_cols + 6) {
             const shown_title = try truncateToCols(tmp, safe_title, cols - fixed_cols);
             return try renderWorkCueParts(allocator, tmp, &.{
                 .{ .text = shown_title, .style = pal.default_fg },
                 .{ .text = status_label, .style = status_style },
-            }, cols, color);
+            }, work_cue_suffix, cols, color);
         }
 
         const compact_label = try std.fmt.allocPrint(tmp, "1 {s}", .{status_label});
-        const compact_text = if (chrome_cols + codeshape.displayWidth(compact_label) <= cols) compact_label else "1";
+        const compact_cols = codeshape.displayWidth(compact_label);
+        if (chrome_hint_cols + compact_cols <= cols) {
+            return try renderWorkCueParts(allocator, tmp, &.{
+                .{ .text = compact_label, .style = status_style },
+            }, work_cue_suffix_hint, cols, color);
+        }
+        const compact_text = if (chrome_cols + compact_cols <= cols) compact_label else "1";
         return try renderWorkCueParts(allocator, tmp, &.{
             .{ .text = compact_text, .style = status_style },
-        }, cols, color);
+        }, work_cue_suffix, cols, color);
     }
 
     const BucketSpec = struct {
@@ -979,14 +998,7 @@ pub fn formatWorkCueAt(allocator: Allocator, projection: store_mod.WorkProjectio
         noun: []const u8,
         style: []const u8,
     };
-    var parts: std.ArrayList(CuePart) = .empty;
-    var used_cols = chrome_cols;
-    var primary_style: []const u8 = pal.muted;
-    var saw_bucket = false;
-    var overflowed = false;
-    var shown_count: usize = 0;
-
-    for ([_]BucketSpec{
+    const specs = [_]BucketSpec{
         .{ .count = summary.need_you, .noun = "need you", .style = need_you_style },
         .{ .count = summary.running, .noun = "running", .style = stateColor(.running) },
         .{ .count = summary.waiting, .noun = "waiting", .style = stateColor(.waiting) },
@@ -995,7 +1007,23 @@ pub fn formatWorkCueAt(allocator: Allocator, projection: store_mod.WorkProjectio
         .{ .count = summary.contact_lost, .noun = "contact lost", .style = stateColor(.contact_lost) },
         .{ .count = summary.other, .noun = "active", .style = pal.muted },
         .{ .count = summary.armed, .noun = "armed", .style = pal.muted },
-    }) |spec| {
+    };
+    var use_hint = false;
+    for (specs) |spec| {
+        if (spec.count == 0) continue;
+        const first_label = try std.fmt.allocPrint(tmp, "{d} {s}", .{ spec.count, spec.noun });
+        use_hint = chrome_hint_cols + codeshape.displayWidth(first_label) <= cols;
+        break;
+    }
+    const suffix = if (use_hint) work_cue_suffix_hint else work_cue_suffix;
+    var parts: std.ArrayList(CuePart) = .empty;
+    var used_cols = if (use_hint) chrome_hint_cols else chrome_cols;
+    var primary_style: []const u8 = pal.muted;
+    var saw_bucket = false;
+    var overflowed = false;
+    var shown_count: usize = 0;
+
+    for (specs) |spec| {
         if (spec.count == 0) continue;
         if (!saw_bucket) {
             primary_style = spec.style;
@@ -1007,7 +1035,7 @@ pub fn formatWorkCueAt(allocator: Allocator, projection: store_mod.WorkProjectio
             overflowed = true;
             break;
         }
-        try parts.append(tmp, .{ .text = label, .style = spec.style });
+        try parts.append(tmp, .{ .text = label, .style = spec.style, .count = spec.count });
         used_cols += extra;
         shown_count += spec.count;
     }
@@ -1016,16 +1044,22 @@ pub fn formatWorkCueAt(allocator: Allocator, projection: store_mod.WorkProjectio
         const total_label = try std.fmt.allocPrint(tmp, "{d}", .{summary.active_total});
         return try renderWorkCueParts(allocator, tmp, &.{
             .{ .text = total_label, .style = primary_style },
-        }, cols, color);
+        }, work_cue_suffix, cols, color);
     }
 
     if (overflowed) {
-        const hidden_count = summary.active_total -| shown_count;
-        if (hidden_count > 0) {
+        while (true) {
+            const hidden_count = summary.active_total -| shown_count;
+            if (hidden_count == 0) break;
             const more_label = try std.fmt.allocPrint(tmp, "+{d}", .{hidden_count});
             if (used_cols + sep_cols + codeshape.displayWidth(more_label) <= cols) {
                 try parts.append(tmp, .{ .text = more_label, .style = pal.muted });
+                break;
             }
+            if (parts.items.len <= 1) break;
+            const popped = parts.pop().?;
+            used_cols -|= sep_cols + codeshape.displayWidth(popped.text);
+            shown_count -|= popped.count;
         }
     } else if (summary.armed != 0) {
         var added_armed: usize = 0;
@@ -1052,7 +1086,7 @@ pub fn formatWorkCueAt(allocator: Allocator, projection: store_mod.WorkProjectio
         }
     }
 
-    return try renderWorkCueParts(allocator, tmp, parts.items, cols, color);
+    return try renderWorkCueParts(allocator, tmp, parts.items, suffix, cols, color);
 }
 
 pub fn buildProjectRoots(allocator: Allocator, projection: store_mod.WorkProjection) Allocator.Error![][]const u8 {
@@ -1485,7 +1519,8 @@ fn buildRecentPreviewRows(
         const pill_line = try std.fmt.allocPrint(tmp, "    {s}", .{pills});
         try preview.append(tmp, try padOrClipRow(tmp, pill_line, safe_width));
 
-        const body_src = if (entry.context.len > 0) entry.context else entry.title;
+        const full_ctx = entry.fullContext();
+        const body_src = if (full_ctx.len > 0) full_ctx else entry.title;
         const safe_body = try store_mod.sanitizePublicText(tmp, body_src);
         try appendCodeShapedMixed(
             tmp,
@@ -1545,7 +1580,8 @@ fn buildRecentPreviewRows(
         try tmp.dupe(u8, section_title);
     try preview.append(tmp, try padOrClipRow(tmp, section_hdr, safe_width));
 
-    const body_src = if (entry.context.len > 0) entry.context else entry.title;
+    const full_ctx = entry.fullContext();
+    const body_src = if (full_ctx.len > 0) full_ctx else entry.title;
     const safe_body = try store_mod.sanitizePublicText(tmp, body_src);
     try appendCodeShapedMixed(
         tmp,
@@ -1930,7 +1966,8 @@ fn buildActivePreviewRows(
         try tmp.dupe(u8, section_title);
     try pushRow(tmp, &result, try padOrClipRow(tmp, section_hdr, safe_width), null);
 
-    const body_src = if (entry.context.len == 0) entry.title else entry.context;
+    const full_ctx = entry.fullContext();
+    const body_src = if (full_ctx.len == 0) entry.title else full_ctx;
     const safe_body = try store_mod.sanitizePublicText(tmp, body_src);
     const body_start_len = result.rows.items.len;
     try appendCodeShapedMixed(
@@ -2128,6 +2165,7 @@ fn renderRecentWorkOverlay(
             preview_total = preview.items.len;
             const has_overflow = preview_total > body_height and body_height >= 3;
             preview_viewport = if (has_overflow) body_height - 1 else body_height;
+            if (preview_viewport == 0 and wl.focus == .preview) wl.focus = .list;
             const max_preview_scroll = preview_total -| preview_viewport;
             if (wl.preview_scroll > max_preview_scroll) wl.preview_scroll = max_preview_scroll;
 
@@ -2206,6 +2244,7 @@ fn renderRecentWorkOverlay(
         preview_total = full_inline.items.len;
         const truncated_inline = full_inline.items.len > max_inline and max_inline >= 2;
         preview_viewport = if (truncated_inline) max_inline - 1 else @min(full_inline.items.len, max_inline);
+        if (preview_viewport == 0 and wl.focus == .preview) wl.focus = .list;
         const max_preview_scroll = preview_total -| preview_viewport;
         if (wl.preview_scroll > max_preview_scroll) wl.preview_scroll = max_preview_scroll;
 
@@ -2351,8 +2390,10 @@ fn renderRecentWorkOverlay(
             " [/] Tab · Esc Close"
         else if (wl.focus == .preview)
             " j/k Scroll · ←/Tab List · Enter Full · y Copy · [/] Tab · Esc Back"
+        else if (preview_viewport > 0)
+            " j/k Browse · Tab/→ Output · Enter Full · y Copy · [/] Tab · Esc Close"
         else
-            " j/k Browse · Tab/→ Output · Enter Full · y Copy · [/] Tab · Esc Close";
+            " j/k Browse · Enter Full · y Copy · [/] Tab · Esc Close";
         try writeWorkRow(allocator, output, rows - 1, footer_text, cols, if (color) pal.inline_code else "");
     }
 
@@ -2467,6 +2508,7 @@ pub fn renderWorkLenses(
     const avail_preview_rows: usize = if (wide) list_height else if (dock > 0) dock -| 1 else 0;
     const has_overflow = preview_total > avail_preview_rows and avail_preview_rows >= 3;
     const preview_viewport: usize = if (has_overflow) avail_preview_rows - 1 else avail_preview_rows;
+    if (preview_viewport == 0 and wl.focus == .preview) wl.focus = .list;
     const max_preview_scroll = preview_total -| preview_viewport;
     if (wl.preview_scroll > max_preview_scroll) wl.preview_scroll = max_preview_scroll;
 
@@ -2665,8 +2707,10 @@ pub fn renderWorkLenses(
             const choice_count = if (choice) |entry| entry.question_choices.len else 0;
             const tail = if (wl.focus == .preview)
                 "j/k Scroll · ←/Tab List · Enter Open · y Copy · [/] Tab · Esc"
+            else if (preview_viewport > 0)
+                "Enter Open · Tab Preview · y Copy · [/] Tab · Esc"
             else
-                "Enter Open · Tab Preview · y Copy · [/] Tab · Esc";
+                "Enter Open · y Copy · [/] Tab · Esc";
             const footer = try workActionLineWithChoices(tmp, actions, choice_count, tail);
             try writeWorkRow(allocator, output, rows - 1, footer, cols, if (color) pal.inline_code else "");
         }
@@ -2931,48 +2975,115 @@ fn formatTranscriptEventEntry(allocator: Allocator, tmp: Allocator, ev: anytype)
     return std.fmt.allocPrint(allocator, "[{s}] {s}", .{ ev.kind.label(), ev.text });
 }
 
+const WakeFooterPlan = struct {
+    use_compact: bool,
+    tail: []const u8,
+    row_count: usize,
+};
+
+fn measureWakeButtonRows(buttons: []const side_rail.Action, use_compact: bool, tail: []const u8, safe_cols: usize) usize {
+    const tail_width = codeshape.displayWidth(tail);
+    var rows: usize = 1;
+    var col_cursor: usize = 1;
+    for (buttons) |action| {
+        const label = if (use_compact) action.compactInspectorLabel() else action.inspectorLabel();
+        const label_width = codeshape.displayWidth(label);
+        const sep_len: usize = if (col_cursor > 1) 1 else 0;
+        if (col_cursor > 1 and col_cursor + sep_len + label_width > safe_cols) {
+            rows += 1;
+            col_cursor = 1;
+        } else if (sep_len > 0) {
+            col_cursor += 1;
+        }
+        col_cursor += label_width;
+    }
+    if (tail_width > 0 and col_cursor > 1 and col_cursor + tail_width > safe_cols) {
+        rows += 1;
+    }
+    return rows;
+}
+
+fn planWakeFooter(entry: store_mod.WorkEntry, evidence_view: bool, safe_cols: usize, max_rows: usize) WakeFooterPlan {
+    const actions = side_rail.Actions.init(entry, entry.workflow.handoff_packet != null);
+    const buttons = actions.slice();
+    const full_tail = if (evidence_view) " · v Transcript · y Copy · Esc" else " · v Evidence · y Copy · Esc";
+    const compact_tail = " · v · Esc";
+
+    if (measureWakeButtonRows(buttons, false, full_tail, safe_cols) == 1) {
+        return .{ .use_compact = false, .tail = full_tail, .row_count = 1 };
+    }
+    if (measureWakeButtonRows(buttons, false, compact_tail, safe_cols) == 1) {
+        return .{ .use_compact = false, .tail = compact_tail, .row_count = 1 };
+    }
+    if (measureWakeButtonRows(buttons, true, compact_tail, safe_cols) == 1) {
+        return .{ .use_compact = true, .tail = compact_tail, .row_count = 1 };
+    }
+    const wrapped_rows = measureWakeButtonRows(buttons, true, compact_tail, safe_cols);
+    return .{
+        .use_compact = true,
+        .tail = compact_tail,
+        .row_count = @min(@max(@as(usize, 1), max_rows), wrapped_rows),
+    };
+}
+
 fn renderWakeFooterButtons(
     allocator: Allocator,
     tmp: Allocator,
     out_rows: [][]u8,
     hits: *std.ArrayList(OverlayHitRegion),
     entry: store_mod.WorkEntry,
-    evidence_view: bool,
-    f_row: usize,
+    plan: WakeFooterPlan,
+    start_row: usize,
+    row_count: usize,
     safe_cols: usize,
     color: bool,
 ) Allocator.Error!void {
     const buttons = side_rail.Actions.init(entry, entry.workflow.handoff_packet != null);
-    const full_tail = if (evidence_view) " · v Transcript · y Copy · Esc" else " · v Evidence · y Copy · Esc";
-    const compact_tail = " · v · Esc";
-    const tail = if (codeshape.displayWidth(full_tail) + 12 <= safe_cols) full_tail else compact_tail;
-    const tail_width = codeshape.displayWidth(tail);
-    const button_budget = safe_cols -| tail_width;
-
+    const style = if (color) pal.inline_code else "";
+    var row_offset: usize = 0;
     var footer: std.ArrayList(u8) = .empty;
     try footer.appendSlice(tmp, " ");
     var col_cursor: usize = 1;
+
     for (buttons.slice()) |action| {
-        const label = action.inspectorLabel();
+        const label = if (plan.use_compact) action.compactInspectorLabel() else action.inspectorLabel();
         const label_width = codeshape.displayWidth(label);
         const sep_len: usize = if (col_cursor > 1) 1 else 0;
-        if (col_cursor + sep_len + label_width > button_budget) continue;
-        if (sep_len > 0) {
+        if (col_cursor > 1 and col_cursor + sep_len + label_width > safe_cols and row_offset + 1 < row_count) {
+            try writeWorkRow(allocator, out_rows, start_row + row_offset, footer.items, safe_cols, style);
+            row_offset += 1;
+            footer.clearRetainingCapacity();
+            try footer.appendSlice(tmp, " ");
+            col_cursor = 1;
+        } else if (sep_len > 0) {
             try footer.append(tmp, ' ');
             col_cursor += 1;
         }
         const start = col_cursor;
         try footer.appendSlice(tmp, label);
         col_cursor += label_width;
-        try hits.append(allocator, .{
-            .row = f_row,
-            .start_col = start,
-            .end_col = col_cursor,
-            .action = .{ .wake_action = .{ .action = action, .guard = entry.guard } },
-        });
+        if (start < safe_cols) {
+            try hits.append(allocator, .{
+                .row = start_row + row_offset,
+                .start_col = start,
+                .end_col = @min(col_cursor, safe_cols),
+                .action = .{ .wake_action = .{ .action = action, .guard = entry.guard } },
+            });
+        }
     }
-    try footer.appendSlice(tmp, tail);
-    try writeWorkRow(allocator, out_rows, f_row, footer.items, safe_cols, if (color) pal.inline_code else "");
+
+    const tail_width = codeshape.displayWidth(plan.tail);
+    if (col_cursor + tail_width <= safe_cols) {
+        try footer.appendSlice(tmp, plan.tail);
+    } else if (row_offset + 1 < row_count) {
+        try writeWorkRow(allocator, out_rows, start_row + row_offset, footer.items, safe_cols, style);
+        row_offset += 1;
+        footer.clearRetainingCapacity();
+        const trimmed_tail = std.mem.trimStart(u8, plan.tail, " ·");
+        try footer.append(tmp, ' ');
+        try footer.appendSlice(tmp, trimmed_tail);
+    }
+    try writeWorkRow(allocator, out_rows, start_row + row_offset, footer.items, safe_cols, style);
 }
 
 fn appendChoiceLines(
@@ -3094,7 +3205,21 @@ pub fn renderTranscriptPeekOverlay(
             body_start += 1;
         }
     }
-    const footer_rows: usize = if (safe_rows >= 6) 2 else if (safe_rows >= 5) 1 else 0;
+    const wake_footer_actions = if (tp.work_read_only or tp.input_mode != .none)
+        store_mod.WorkActions{}
+    else if (tp.work_entry) |entry|
+        entry.actions
+    else
+        store_mod.WorkActions{};
+    const has_wake_footer = tp.work_entry != null and (wake_footer_actions.run_now or wake_footer_actions.snooze or wake_footer_actions.cancel or wake_footer_actions.drop);
+    const max_wake_rows: usize = if (safe_rows >= 8) 3 else if (safe_rows >= 7) 2 else 1;
+    const wake_plan: ?WakeFooterPlan = if (has_wake_footer and safe_rows >= 5)
+        planWakeFooter(tp.work_entry.?, tp.evidence_view, safe_cols, max_wake_rows)
+    else
+        null;
+    const action_rows: usize = if (wake_plan) |plan| plan.row_count else if (safe_rows >= 5) 1 else 0;
+    const has_banner_row = safe_rows >= 5 + action_rows;
+    const footer_rows: usize = action_rows + (if (has_banner_row) @as(usize, 1) else 0);
     const body_end: usize = safe_rows -| footer_rows;
     if (!tp.evidence_view and body_end -| body_start >= 3) {
         if (recorded_result) |r| {
@@ -3387,16 +3512,17 @@ pub fn renderTranscriptPeekOverlay(
 
     var cursor_row: ?usize = null;
     var cursor_col: ?usize = null;
-    if (footer_rows >= 2) {
-        allocator.free(out_rows[safe_rows - 2]);
+    if (has_banner_row) {
+        const banner_row = safe_rows - footer_rows;
+        allocator.free(out_rows[banner_row]);
         const banner = tp.status_banner orelse "";
-        out_rows[safe_rows - 2] = if (banner.len > 0)
+        out_rows[banner_row] = if (banner.len > 0)
             try padOrClipRow(allocator, banner, safe_cols)
         else
             try makeRuleRow(allocator, safe_cols, color);
     }
-    if (footer_rows >= 1) {
-        const f_row = safe_rows - 1;
+    if (action_rows >= 1) {
+        const f_row = safe_rows - action_rows;
         if (tp.input_mode != .none) {
             const label = try std.fmt.allocPrint(tmp, "{s} {s}: ", .{ if (tp.input_mode == .answer) "Answer" else "Steer", tp.target_label orelse tp.delegation_id });
             const laid = try inputLine(tmp, label, tp.input_buf.items, tp.input_cursor, safe_cols);
@@ -3405,16 +3531,14 @@ pub fn renderTranscriptPeekOverlay(
             out_rows[f_row] = rendered;
             cursor_row = f_row + 1;
             cursor_col = laid.cursor_col;
+        } else if (wake_plan) |plan| {
+            try renderWakeFooterButtons(allocator, tmp, out_rows, &hits, tp.work_entry.?, plan, f_row, action_rows, safe_cols, color);
         } else {
             const actions = if (tp.work_read_only) store_mod.WorkActions{} else if (tp.work_entry) |entry| entry.actions else store_mod.WorkActions{};
-            if (tp.work_entry != null and (actions.run_now or actions.snooze or actions.cancel or actions.drop)) {
-                try renderWakeFooterButtons(allocator, tmp, out_rows, &hits, tp.work_entry.?, tp.evidence_view, f_row, safe_cols, color);
-            } else {
-                const choice_count = if (tp.work_entry) |entry| entry.question_choices.len else 0;
-                const footer = try workActionLineWithChoices(allocator, actions, choice_count, if (tp.evidence_view) "v Transcript · y Copy · Esc back" else "v Evidence · y Copy · Esc back");
-                defer allocator.free(footer);
-                try writeWorkRow(allocator, out_rows, f_row, footer, safe_cols, if (color) pal.inline_code else "");
-            }
+            const choice_count = if (tp.work_entry) |entry| entry.question_choices.len else 0;
+            const footer = try workActionLineWithChoices(allocator, actions, choice_count, if (tp.evidence_view) "v Transcript · y Copy · Esc back" else "v Evidence · y Copy · Esc back");
+            defer allocator.free(footer);
+            try writeWorkRow(allocator, out_rows, f_row, footer, safe_cols, if (color) pal.inline_code else "");
         }
     }
 
@@ -3953,7 +4077,7 @@ test "formatWorkCueAt shows single active job title and degrades gracefully to c
 
     const wide = (try formatWorkCue(allocator, projection, 60, false)).?;
     defer allocator.free(wide);
-    try std.testing.expectEqualStrings(" Work · Fix auth 字界👋🏽 flow · running ›", wide);
+    try std.testing.expectEqualStrings(" Work · Fix auth 字界👋🏽 flow · running · Ctrl+T ›", wide);
     try std.testing.expect(std.mem.indexOfScalar(u8, wide, 0x1b) == null);
 
     const mid = (try formatWorkCue(allocator, projection, 32, false)).?;
@@ -4028,14 +4152,14 @@ test "formatWorkCueAt surfaces counts across need_you, running, waiting, queued,
     const full = (try formatWorkCueAt(allocator, projection, 96, false, 10_000)).?;
     defer allocator.free(full);
     try std.testing.expectEqualStrings(
-        " Work · 1 need you · 1 running · 1 waiting · 1 queued · 1 armed · ◷ #5 In 30s ›",
+        " Work · 1 need you · 1 running · 1 waiting · 1 queued · 1 armed · ◷ #5 In 30s · Ctrl+T ›",
         full,
     );
     try std.testing.expect(codeshape.displayWidth(full) <= 96);
 
     const narrow = (try formatWorkCueAt(allocator, projection, 42, false, 10_000)).?;
     defer allocator.free(narrow);
-    try std.testing.expectEqualStrings(" Work · 1 need you · 1 running · +3 ›", narrow);
+    try std.testing.expectEqualStrings(" Work · 1 need you · +4 · Ctrl+T ›", narrow);
     try std.testing.expect(codeshape.displayWidth(narrow) <= 42);
 
     const tiny = (try formatWorkCueAt(allocator, projection, 14, false, 10_000)).?;
@@ -4299,9 +4423,44 @@ test "TranscriptPeek opens finished tasks at top, running tasks at bottom, and w
     };
     defer wake_tp.deinit(allocator);
     try wake_tp.setStatusBanner(allocator, "Not run: lineage limit reached.");
-    const wake_overlay = try renderTranscriptPeekOverlay(allocator, wake_tr, &wake_tp, 14, 52, false);
-    defer wake_overlay.deinit(allocator);
-    try std.testing.expect(std.mem.indexOf(u8, wake_overlay.rows[12], "Not run: lineage limit reached.") != null);
-    try std.testing.expect(std.mem.indexOf(u8, wake_overlay.rows[13], "v") != null);
-    try std.testing.expect(std.mem.indexOf(u8, wake_overlay.rows[13], "Esc") != null);
+    for ([_]usize{ 52, 40 }) |cols| {
+        const wake_overlay = try renderTranscriptPeekOverlay(allocator, wake_tr, &wake_tp, 14, cols, false);
+        defer wake_overlay.deinit(allocator);
+
+        var saw_banner = false;
+        var saw_v = false;
+        var saw_esc = false;
+        for (wake_overlay.rows) |row| {
+            try std.testing.expect(codeshape.displayWidth(row) <= cols);
+            if (std.mem.indexOf(u8, row, "Not run: lineage limit reached.") != null) saw_banner = true;
+            if (std.mem.indexOf(u8, row, "v") != null and std.mem.indexOf(u8, row, "Esc") != null) {
+                saw_v = true;
+                saw_esc = true;
+            }
+        }
+        try std.testing.expect(saw_banner);
+        try std.testing.expect(saw_v);
+        try std.testing.expect(saw_esc);
+
+        const expected_actions = side_rail.Actions.init(wake_entry, wake_entry.workflow.handoff_packet != null);
+        for (expected_actions.slice()) |expected_action| {
+            var found_hit = false;
+            var hit_row: usize = 0;
+            for (wake_overlay.hits) |hit| {
+                if (hit.action == .wake_action and hit.action.wake_action.action == expected_action) {
+                    found_hit = true;
+                    hit_row = hit.row;
+                    try std.testing.expect(hit.start_col < hit.end_col);
+                    try std.testing.expect(hit.end_col <= cols);
+                    try std.testing.expect(std.mem.indexOf(u8, wake_overlay.rows[hit.row], "Not run: lineage limit reached.") == null);
+                    break;
+                }
+            }
+            try std.testing.expect(found_hit);
+            const full_label = expected_action.inspectorLabel();
+            const compact_label = expected_action.compactInspectorLabel();
+            try std.testing.expect(std.mem.indexOf(u8, wake_overlay.rows[hit_row], full_label) != null or
+                std.mem.indexOf(u8, wake_overlay.rows[hit_row], compact_label) != null);
+        }
+    }
 }
