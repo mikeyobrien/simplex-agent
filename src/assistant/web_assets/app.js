@@ -2323,9 +2323,17 @@
     const labelBySlug = new Map();
     for (const sp of catalog) labelBySlug.set(sp.slug, sp.label);
 
+    // The sidebar pins Scheduled separately; the Work Dashboard still combines it with Waiting.
+    const scheduled = [];
+    const waiting = [];
+    for (const job of (w.waiting || [])) {
+      if ((job.state || job.own_state) === "scheduled") scheduled.push(job);
+      else waiting.push(job);
+    }
+
     const nonNeedsJobs = []
       .concat(w.active || [])
-      .concat(w.waiting || [])
+      .concat(waiting)
       .concat(w.recent || []);
 
     const bySlug = new Map();
@@ -2338,6 +2346,7 @@
     const distinctSlugs = new Set();
     for (const sp of catalog) distinctSlugs.add(sp.slug);
     for (const slug of bySlug.keys()) distinctSlugs.add(slug);
+    for (const job of scheduled) distinctSlugs.add(resolveJobSpaceSlug(job));
     for (const job of (w.needs_you || [])) distinctSlugs.add(resolveJobSpaceSlug(job));
 
     const spaceCount = distinctSlugs.size;
@@ -2349,11 +2358,11 @@
     for (const [slug, jobs] of bySlug.entries()) {
       const activeCount = jobs.filter(function (j) {
         const st = j.state || j.own_state || "";
-        return st === "running" || st === "queued" || st === "paused" || st === "contact_lost" || st === "waiting" || st === "scheduled";
+        return st === "running" || st === "queued" || st === "paused" || st === "contact_lost" || st === "waiting";
       }).length;
       const sorted = jobs.slice().sort(function (a, b) {
-        const aAct = (a.state === "running" || a.state === "queued" || a.state === "waiting" || a.state === "scheduled") ? 0 : 1;
-        const bAct = (b.state === "running" || b.state === "queued" || b.state === "waiting" || b.state === "scheduled") ? 0 : 1;
+        const aAct = (a.state === "running" || a.state === "queued" || a.state === "waiting") ? 0 : 1;
+        const bAct = (b.state === "running" || b.state === "queued" || b.state === "waiting") ? 0 : 1;
         if (aAct !== bAct) return aAct - bAct;
         return compareJobsNewestFirst(a, b);
       });
@@ -2375,6 +2384,8 @@
 
     return {
       needs_you: w.needs_you || [],
+      waiting: waiting,
+      scheduled: scheduled,
       folders: folders,
       spaceCount: spaceCount,
       canToggleSpaces: spaceCount >= 2,
@@ -2721,8 +2732,14 @@
     if (Array.isArray(src.waiting)) src.waiting.forEach(addJob);
     if (Array.isArray(src.recent)) src.recent.forEach(addJob);
 
-    const jobs = Array.from(allJobsMap.values());
     const wakes = Array.isArray(src.wakes) ? src.wakes.slice() : [];
+    // A job summary is authoritative if the same wake also appears separately.
+    for (const wake of wakes) {
+      if (wake && wake.id && !allJobsMap.has(wake.id)) {
+        addJob(Object.assign({ is_wake: true }, wake, { state: wake.state || wake.own_state || "scheduled" }));
+      }
+    }
+    const jobs = Array.from(allJobsMap.values());
 
     const needs_you = [];
     const active = [];
@@ -2739,13 +2756,6 @@
         waiting.push(job);
       } else {
         recent.push(job);
-      }
-    }
-
-    // Include explicit wakes that aren't already in waiting
-    for (const wake of wakes) {
-      if (wake && wake.id && !allJobsMap.has(wake.id)) {
-        waiting.push(Object.assign({ state: "scheduled", is_wake: true }, wake));
       }
     }
 
@@ -4169,6 +4179,9 @@
       railWaitingSection: $("railWaitingSection"),
       railWaitingCount: $("railWaitingCount"),
       railWaitingList: $("railWaitingList"),
+      railScheduledSection: $("railScheduledSection"),
+      railScheduledCount: $("railScheduledCount"),
+      railScheduledList: $("railScheduledList"),
       railRecentSection: $("railRecentSection"),
       railRecentCount: $("railRecentCount"),
       railRecentList: $("railRecentList"),
@@ -5377,7 +5390,7 @@
       const useSpaces = grouped.effectiveMode === "spaces" && grouped.folders.length > 0;
 
       if (els.railGroupBar) {
-        const showToggle = grouped.canToggleSpaces && (w.active.length + w.waiting.length + w.recent.length > 0);
+        const showToggle = grouped.canToggleSpaces && grouped.folders.length > 0;
         els.railGroupBar.classList.toggle("hidden", !showToggle);
         if (els.railGroupCaption) {
           els.railGroupCaption.textContent = useSpaces ? "Spaces" : "Status";
@@ -5389,36 +5402,28 @@
 
       if (els.railSpacesList) {
         els.railSpacesList.classList.toggle("hidden", !useSpaces);
-        if (useSpaces) {
-          renderRailSpaces(grouped.folders);
-        }
+        renderRailSpaces(useSpaces ? grouped.folders : []);
       }
 
-      if (useSpaces) {
-        if (els.railActiveSection) els.railActiveSection.classList.add("hidden");
-        if (els.railWaitingSection) els.railWaitingSection.classList.add("hidden");
-        if (els.railRecentSection) els.railRecentSection.classList.add("hidden");
-      } else {
-        toggleSection(els.railActiveSection, els.railActiveCount, els.railActiveList, w.active);
-        toggleSection(els.railWaitingSection, els.railWaitingCount, els.railWaitingList, w.waiting);
+      toggleSection(els.railActiveSection, els.railActiveCount, els.railActiveList, useSpaces ? [] : w.active);
+      toggleSection(els.railWaitingSection, els.railWaitingCount, els.railWaitingList, useSpaces ? [] : grouped.waiting);
+      toggleSection(els.railScheduledSection, els.railScheduledCount, els.railScheduledList, grouped.scheduled);
 
-        if (els.railRecentSection) {
-          const recentItems = w.recent;
-          const hasRecent = recentItems.length > 0;
-          els.railRecentSection.classList.toggle("hidden", !hasRecent);
-          if (els.railRecentCount) els.railRecentCount.textContent = String(recentItems.length);
-          const overflow = recentItems.length > RECENT_RAIL_LIMIT;
-          const visibleRecent = (overflow && !recentRailExpanded)
-            ? recentItems.slice(0, RECENT_RAIL_LIMIT)
-            : recentItems;
-          const moreSpec = overflow ? {
-            key: "toggle-recent-all",
-            action: "toggle-recent-all",
-            expanded: recentRailExpanded,
-            label: recentRailExpanded ? "Show less" : ("Show all (" + recentItems.length + ")")
-          } : null;
-          renderRailList(els.railRecentList, visibleRecent, moreSpec);
-        }
+      if (els.railRecentSection) {
+        const recentItems = useSpaces ? [] : w.recent;
+        els.railRecentSection.classList.toggle("hidden", recentItems.length === 0);
+        if (els.railRecentCount) els.railRecentCount.textContent = String(recentItems.length);
+        const overflow = recentItems.length > RECENT_RAIL_LIMIT;
+        const visibleRecent = (overflow && !recentRailExpanded)
+          ? recentItems.slice(0, RECENT_RAIL_LIMIT)
+          : recentItems;
+        const moreSpec = overflow ? {
+          key: "toggle-recent-all",
+          action: "toggle-recent-all",
+          expanded: recentRailExpanded,
+          label: recentRailExpanded ? "Show less" : ("Show all (" + recentItems.length + ")")
+        } : null;
+        renderRailList(els.railRecentList, visibleRecent, moreSpec);
       }
 
       if (els.mobileNeedsDot) {

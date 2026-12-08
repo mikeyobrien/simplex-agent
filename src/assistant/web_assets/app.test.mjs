@@ -1555,6 +1555,17 @@ function createAppTestHarness(opts = {}) {
     else root.appendChild(el);
   }
 
+  if (opts.withRail) {
+    // Use the actual shared sidebar markup for both desktop and drawer tests.
+    const html = fs.readFileSync(path.join(ASSETS_DIR, "index.html"), "utf8");
+    const rail = makeEl("div");
+    rail.innerHTML = html.match(/<aside[^>]+id="rail"[\s\S]*?<\/aside>/)[0];
+    root.insertBefore(rail.firstElementChild, root.firstElementChild);
+    const header = makeEl("div");
+    header.innerHTML = html.match(/<button[^>]+id="railToggleBtn"[\s\S]*?<\/button>/)[0];
+    byId.get("mainPane").appendChild(header.firstElementChild);
+  }
+
   const doc = {
     body: root,
     documentElement: makeEl("html"),
@@ -1600,6 +1611,99 @@ function createAppTestHarness(opts = {}) {
     setWsConnected(v) { wsConnected = v; }
   };
 }
+
+test("the desktop sidebar and mobile drawer show Scheduled once in Spaces and Status", () => {
+  for (const width of [1280, 390]) {
+    const { app, doc, win } = createAppTestHarness({ withRail: true });
+    const el = (id) => doc.getElementById(id);
+    win.innerWidth = width;
+    if (width < 860) {
+      el("app").classList.add("rail-collapsed");
+      el("railToggleBtn").dispatchEvent({ type: "click" });
+      assert.equal(el("railToggleBtn").getAttribute("aria-expanded"), "true");
+      assert.equal(el("rail").inert, false);
+    }
+
+    app.handleIncomingEvent({
+      type: "work_update",
+      jobs: [
+        { id: "dlg_1", state: "running", space_slug: "alpha" },
+        { id: "dlg_2", state: "waiting", space_slug: "beta" },
+        { id: "dlg_3", state: "scheduled", space_slug: "beta", updated_at_ms: 100 },
+        { id: "dlg_4", state: "needs_you", own_state: "scheduled", space_slug: "alpha" },
+        { id: "dlg_5", state: "ready", space_slug: "alpha" }
+      ],
+      wakes: [
+        { id: "dlg_3", space_slug: "beta" },
+        { id: "wake_1", title: "Nightly check", space_slug: "wake-only", updated_at_ms: 200 },
+        { id: "wake_1", title: "Nightly check", space_slug: "wake-only", updated_at_ms: 200 }
+      ]
+    });
+
+    const idsIn = (container) => Array.from(container.querySelectorAll("[data-delegation-id]"),
+      (row) => row.getAttribute("data-delegation-id"));
+    const checkScheduled = () => {
+      assert.equal(el("railScheduledSection").closest("aside"), el("rail"));
+      assert.match(el("railScheduledSection").querySelector(".rail-section-label").textContent, /Scheduled/);
+      assert.equal(el("railScheduledSection").classList.contains("hidden"), false);
+      assert.equal(el("railScheduledCount").textContent, "2");
+      assert.deepEqual(idsIn(el("railScheduledList")), ["wake_1", "dlg_3"]);
+      assert.deepEqual(idsIn(el("rail")).sort(), ["dlg_1", "dlg_2", "dlg_3", "dlg_4", "dlg_5", "wake_1"]);
+      assert.deepEqual(idsIn(el("railNeedsYouList")), ["dlg_4"]);
+    };
+
+    assert.equal(el("railGroupCaption").textContent, "Spaces");
+    assert.deepEqual(idsIn(el("railSpacesList")), ["dlg_1", "dlg_5", "dlg_2"]);
+    assert.equal(el("railSpacesList").querySelector('[data-space-slug="beta"] .rail-count').textContent, "1");
+    checkScheduled();
+
+    el("railGroupToggleBtn").dispatchEvent({ type: "click" });
+    assert.equal(el("railGroupCaption").textContent, "Status");
+    assert.equal(el("railWaitingCount").textContent, "1");
+    assert.deepEqual(idsIn(el("railActiveList")), ["dlg_1"]);
+    assert.deepEqual(idsIn(el("railWaitingList")), ["dlg_2"]);
+    assert.deepEqual(idsIn(el("railRecentList")), ["dlg_5"]);
+    checkScheduled();
+  }
+});
+
+test("a wake remains accessible and moves out of Scheduled when a work update makes it active", () => {
+  for (const mode of ["status", "spaces"]) {
+    const { app, doc } = createAppTestHarness({ withRail: true });
+    const el = (id) => doc.getElementById(id);
+    app.store.railGroupMode = mode;
+    const wake = { id: "dlg_1", title: "Check the backups", space_slug: "alpha", rev: 1 };
+    app.handleIncomingEvent(mode === "spaces"
+      ? { type: "work_update", wakes: [wake] }
+      : { type: "work_update", jobs: [{ ...wake, state: "scheduled" }] });
+    assert.equal(el("railGroupBar").classList.contains("hidden"), true);
+    assert.equal(el("navWorkBadge").textContent, "1");
+    assert.equal(el("railScheduledCount").textContent, "1");
+    const row = el("railScheduledList").querySelector('[data-delegation-id="dlg_1"]');
+    row.dispatchEvent({ type: "click" });
+    assert.deepEqual(app.store.activeThread, { type: "delegation", id: "dlg_1" });
+    assert.equal(el("headerTitle").textContent, "Check the backups");
+    const actions = el("streamInner").querySelectorAll('[data-action="wake-control"]');
+    assert.deepEqual(actions.map((btn) => btn.getAttribute("data-wake-action")), ["run_now", "snooze", "drop"]);
+
+    for (const [state, rev] of [["queued", 2], ["running", 3]]) {
+      app.handleIncomingEvent({
+        type: "work_update",
+        jobs: [{ ...wake, state, rev }],
+        wakes: [{ id: "dlg_1" }] // A job's current state wins over a mirrored wake entry.
+      });
+      assert.equal(el("railScheduledSection").classList.contains("hidden"), true);
+      assert.equal(el("railScheduledCount").textContent, "0");
+      assert.equal(el("railScheduledList").children.length, 0);
+      assert.equal(el("navWorkBadge").textContent, "1");
+      const rows = el("rail").querySelectorAll('[data-delegation-id="dlg_1"]');
+      assert.equal(rows.length, 1);
+      assert.ok(rows[0].closest(mode === "spaces" ? "#railSpacesList" : "#railActiveList"));
+      assert.equal(rows[0].classList.contains("active"), true);
+      assert.equal(el("streamInner").querySelector('[data-action="wake-control"]'), null);
+    }
+  }
+});
 
 test("P1 #1: #failedQueueDock Retry sends failed text+attachments with reuseSubmissionId, preserves composer draft, and restores on disconnect", () => {
   const { app, doc, sentOps, setWsConnected } = createAppTestHarness();
