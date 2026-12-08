@@ -1118,6 +1118,7 @@ pub const Store = struct {
             replay.deinit();
         }
         try replay.replayAndTruncatePartialTail();
+        if (replay.replayed_length == self.replayed_length) return false;
         std.mem.swap(std.ArrayList(JobRecord), &self.jobs, &replay.jobs);
         self.next_numeric_id = replay.next_numeric_id;
         self.had_clean_shutdown = replay.had_clean_shutdown;
@@ -3887,7 +3888,7 @@ pub const Store = struct {
     fn replayAndTruncatePartialTail(self: *Store) !void {
         const file = self.file orelse return;
         const file_len = try file.length(self.io);
-        self.replayed_length = file_len;
+        self.replayed_length = 0;
         if (file_len == 0) return;
 
         var read_buf: std.ArrayList(u8) = .empty;
@@ -3927,8 +3928,8 @@ pub const Store = struct {
         if (ctx.valid_end < file_len and self.is_scheduler_owner) {
             try file.setLength(self.io, ctx.valid_end);
             try file.sync(self.io);
-            self.replayed_length = ctx.valid_end;
         }
+        self.replayed_length = ctx.valid_end;
     }
 
     fn findPersistedJobLocked(self: *Store, obj: std.json.ObjectMap) !*JobRecord {
@@ -5238,6 +5239,173 @@ test "a partial wake_scheduled append leaves earlier offsets, order, and IDs int
     const second = (try replay.snapshotTranscript(next.id)).?;
     defer second.deinit(allocator);
     try std.testing.expectEqual(acknowledged_end, second.events[1].journal_offset.?);
+}
+
+test "observer refresh interleaved with a split owner append preserves bytes, visibility, and offsets" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var prior_offsets: [2]u64 = undefined;
+    var split_event_offset: u64 = undefined;
+    var replacement_event_offset: u64 = undefined;
+    var expected_final_len: u64 = undefined;
+
+    {
+        var owner = try Store.open(allocator, io, tmp.dir);
+        defer owner.deinit();
+        owner.now_ms_override = 10_000;
+        try std.testing.expect(owner.is_scheduler_owner);
+
+        const job = try owner.createJob(.{
+            .title = "Split append job",
+            .goal = "Track durable offsets",
+            .workflow = .{ .wake = .{ .trigger = .{ .run_after_ms = 20_000 } } },
+        });
+        defer job.deinit(allocator);
+        owner.now_ms_override = 11_000;
+        try std.testing.expect(try owner.appendEvent(job.id, .progress, "Committed baseline"));
+
+        var observer = try Store.open(allocator, io, tmp.dir);
+        defer observer.deinit();
+        try std.testing.expect(!observer.is_scheduler_owner);
+
+        {
+            const snap = (try observer.snapshotTranscript(job.id)).?;
+            defer snap.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 3), snap.events.len);
+            try std.testing.expectEqual(.wake_scheduled, snap.events[1].kind);
+            try std.testing.expectEqual(.progress, snap.events[2].kind);
+            prior_offsets = .{ snap.events[1].journal_offset.?, snap.events[2].journal_offset.? };
+            try std.testing.expectEqual(@as(u64, 0), prior_offsets[0]);
+            try std.testing.expect(prior_offsets[1] > prior_offsets[0]);
+        }
+
+        const version_before_split = observer.currentVersion();
+        split_event_offset = try owner.file.?.length(io);
+
+        const split_frame = try record_codec.encodeLine(allocator, .{
+            .schema = schema_version,
+            .record = "job_event",
+            .id = job.id,
+            .kind = @tagName(EventKind.progress),
+            .timestamp_ms = @as(i64, 12_000),
+            .rev = @as(u64, 0),
+            .text = "Completed after split write",
+        });
+        defer allocator.free(split_frame.line);
+
+        const mid_split = split_frame.line.len / 2;
+        const pre_newline = split_frame.line.len - 1;
+        try std.testing.expectEqual(@as(u8, '\n'), split_frame.line[pre_newline]);
+
+        try owner.file.?.writePositionalAll(io, split_frame.line[0..mid_split], split_event_offset);
+        const bytes_mid_before = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
+        defer allocator.free(bytes_mid_before);
+
+        try std.testing.expect(!(try observer.refreshObserver()));
+        try std.testing.expectEqual(version_before_split, observer.currentVersion());
+
+        const bytes_mid_after = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
+        defer allocator.free(bytes_mid_after);
+        try std.testing.expectEqualSlices(u8, bytes_mid_before, bytes_mid_after);
+
+        {
+            const snap = (try observer.snapshotTranscript(job.id)).?;
+            defer snap.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 3), snap.events.len);
+            try std.testing.expectEqualStrings("Committed baseline", snap.events[2].text);
+            try std.testing.expectEqual(prior_offsets[0], snap.events[1].journal_offset.?);
+            try std.testing.expectEqual(prior_offsets[1], snap.events[2].journal_offset.?);
+        }
+
+        try owner.file.?.writePositionalAll(io, split_frame.line[mid_split..pre_newline], split_event_offset + mid_split);
+        const bytes_pre_nl_before = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
+        defer allocator.free(bytes_pre_nl_before);
+
+        try std.testing.expect(!(try observer.refreshObserver()));
+        try std.testing.expectEqual(version_before_split, observer.currentVersion());
+
+        const bytes_pre_nl_after = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
+        defer allocator.free(bytes_pre_nl_after);
+        try std.testing.expectEqualSlices(u8, bytes_pre_nl_before, bytes_pre_nl_after);
+
+        {
+            const snap = (try observer.snapshotTranscript(job.id)).?;
+            defer snap.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 3), snap.events.len);
+        }
+
+        try owner.file.?.writePositionalAll(io, split_frame.line[pre_newline..], split_event_offset + pre_newline);
+        try owner.file.?.sync(io);
+
+        try std.testing.expect(try observer.refreshObserver());
+        try std.testing.expect(observer.currentVersion() > version_before_split);
+
+        {
+            const snap = (try observer.snapshotTranscript(job.id)).?;
+            defer snap.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 4), snap.events.len);
+            try std.testing.expectEqual(prior_offsets[0], snap.events[1].journal_offset.?);
+            try std.testing.expectEqual(prior_offsets[1], snap.events[2].journal_offset.?);
+            try std.testing.expectEqual(split_event_offset, snap.events[3].journal_offset.?);
+            try std.testing.expectEqualStrings("Completed after split write", snap.events[3].text);
+        }
+
+        replacement_event_offset = try owner.file.?.length(io);
+        const replacement_frame = try record_codec.encodeLine(allocator, .{
+            .schema = schema_version,
+            .record = "job_event",
+            .id = job.id,
+            .kind = @tagName(EventKind.progress),
+            .timestamp_ms = @as(i64, 13_000),
+            .rev = @as(u64, 0),
+            .text = "Committed after rollback",
+        });
+        defer allocator.free(replacement_frame.line);
+
+        const aborted_partial = try allocator.alloc(u8, replacement_frame.line.len);
+        defer allocator.free(aborted_partial);
+        @memset(aborted_partial, 'x');
+        try owner.file.?.writePositionalAll(io, aborted_partial, replacement_event_offset);
+        try std.testing.expect(!(try observer.refreshObserver()));
+
+        try owner.file.?.setLength(io, replacement_event_offset);
+        try owner.file.?.writePositionalAll(io, replacement_frame.line, replacement_event_offset);
+        try owner.file.?.sync(io);
+
+        try std.testing.expect(try observer.refreshObserver());
+        {
+            const snap = (try observer.snapshotTranscript(job.id)).?;
+            defer snap.deinit(allocator);
+            try std.testing.expectEqual(@as(usize, 5), snap.events.len);
+            try std.testing.expectEqual(replacement_event_offset, snap.events[4].journal_offset.?);
+            try std.testing.expectEqualStrings("Committed after rollback", snap.events[4].text);
+        }
+
+        expected_final_len = try owner.file.?.length(io);
+    }
+
+    var reopened = try Store.openWithClock(allocator, io, tmp.dir, 14_000);
+    defer reopened.deinit();
+    try std.testing.expect(reopened.is_scheduler_owner);
+    try std.testing.expectEqual(expected_final_len, try reopened.file.?.length(io));
+
+    const snap = (try reopened.snapshotTranscript("dlg_1")).?;
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 5), snap.events.len);
+    try std.testing.expectEqual(.wake_scheduled, snap.events[1].kind);
+    try std.testing.expectEqual(.progress, snap.events[2].kind);
+    try std.testing.expectEqual(.progress, snap.events[3].kind);
+    try std.testing.expectEqual(.progress, snap.events[4].kind);
+    try std.testing.expectEqual(prior_offsets[0], snap.events[1].journal_offset.?);
+    try std.testing.expectEqual(prior_offsets[1], snap.events[2].journal_offset.?);
+    try std.testing.expectEqual(split_event_offset, snap.events[3].journal_offset.?);
+    try std.testing.expectEqual(replacement_event_offset, snap.events[4].journal_offset.?);
+    try std.testing.expectEqualStrings("Committed baseline", snap.events[2].text);
+    try std.testing.expectEqualStrings("Completed after split write", snap.events[3].text);
+    try std.testing.expectEqualStrings("Committed after rollback", snap.events[4].text);
 }
 
 test "a tighter child cap survives restart and siblings cannot reset the reschedule allowance" {

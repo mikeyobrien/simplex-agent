@@ -3834,6 +3834,205 @@ test "the owner scheduler wakes for a newly armed timer without a foreground pol
     try std.testing.expect((try runner.store.claimNextQueued()) == null);
 }
 
+test "double-restart missed-wake reconciliation executes fire_once once, keeps drop closed, and holds ask until guarded user action" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const fire_once_marker = "WAKE-POLICY-FIRE-ONCE";
+    const drop_marker = "WAKE-POLICY-DROP";
+    const ask_marker = "WAKE-POLICY-ASK";
+
+    const countWakeCalls = struct {
+        fn count(provider: *const provider_mod.ScriptedChatProvider, marker: []const u8) usize {
+            var total: usize = 0;
+            for (0..provider.recordedCount()) |call_index| {
+                for (provider.recordedMessages(call_index)) |message| {
+                    if (std.mem.indexOf(u8, message.content, marker) != null) {
+                        total += 1;
+                        break;
+                    }
+                }
+            }
+            return total;
+        }
+    }.count;
+
+    const countEvents = struct {
+        fn count(transcript: store_mod.TranscriptSnapshot, kind: store_mod.EventKind) usize {
+            var total: usize = 0;
+            for (transcript.events) |event| {
+                if (event.kind == kind) total += 1;
+            }
+            return total;
+        }
+    }.count;
+
+    var fire_once_id_buf: [16]u8 = undefined;
+    var drop_id_buf: [16]u8 = undefined;
+    var ask_id_buf: [16]u8 = undefined;
+    var fire_once_id: []const u8 = "";
+    var drop_id: []const u8 = "";
+    var ask_id: []const u8 = "";
+    {
+        var store = try store_mod.Store.openWithClock(allocator, io, tmp.dir, 10_000);
+        defer store.deinit();
+
+        const fire_once = try store.createJob(.{
+            .title = "Fire once wake",
+            .goal = fire_once_marker,
+            .workflow = .{ .wake = .{
+                .trigger = .{ .run_after_ms = 20_000 },
+                .missed_policy = .fire_once,
+            } },
+        });
+        defer fire_once.deinit(allocator);
+        fire_once_id = std.fmt.bufPrint(&fire_once_id_buf, "{s}", .{fire_once.id}) catch unreachable;
+
+        const drop = try store.createJob(.{
+            .title = "Drop wake",
+            .goal = drop_marker,
+            .workflow = .{ .wake = .{
+                .trigger = .{ .run_after_ms = 20_000 },
+                .missed_policy = .drop,
+            } },
+        });
+        defer drop.deinit(allocator);
+        drop_id = std.fmt.bufPrint(&drop_id_buf, "{s}", .{drop.id}) catch unreachable;
+
+        const ask = try store.createJob(.{
+            .title = "Ask wake",
+            .goal = ask_marker,
+            .workflow = .{ .wake = .{
+                .trigger = .{ .run_after_ms = 20_000 },
+                .missed_policy = .ask,
+            } },
+        });
+        defer ask.deinit(allocator);
+        ask_id = std.fmt.bufPrint(&ask_id_buf, "{s}", .{ask.id}) catch unreachable;
+    }
+
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{
+        .{ .reply = "Settled fire_once wake" },
+        .{ .reply = "Settled ask wake after approval" },
+        .{ .reply = "Unexpected extra execution 1" },
+        .{ .reply = "Unexpected extra execution 2" },
+    });
+    defer scripted.deinit();
+
+    {
+        var runner = AssistantRunner.initWithStore(
+            allocator,
+            io,
+            try store_mod.Store.openWithClock(allocator, io, tmp.dir, 140_000),
+            .{ .provider = scripted.chatProvider(), .workspace = tmp.dir },
+        );
+        defer runner.deinit();
+
+        try std.testing.expect(try runner.stepOnce());
+        try std.testing.expect(!try runner.stepOnce());
+
+        try std.testing.expectEqual(@as(usize, 1), scripted.recordedCount());
+        try std.testing.expectEqual(@as(usize, 1), countWakeCalls(&scripted, fire_once_marker));
+        try std.testing.expectEqual(@as(usize, 0), countWakeCalls(&scripted, drop_marker));
+        try std.testing.expectEqual(@as(usize, 0), countWakeCalls(&scripted, ask_marker));
+
+        const settled_fire_once = (try runner.store.snapshotTranscript(fire_once_id)).?;
+        defer settled_fire_once.deinit(allocator);
+        try std.testing.expectEqual(store_mod.JobState.ready, settled_fire_once.state);
+
+        const settled_drop = (try runner.store.snapshotTranscript(drop_id)).?;
+        defer settled_drop.deinit(allocator);
+        try std.testing.expectEqual(store_mod.JobState.handled, settled_drop.state);
+
+        const pending_ask = (try runner.store.snapshotTranscript(ask_id)).?;
+        defer pending_ask.deinit(allocator);
+        try std.testing.expectEqual(store_mod.JobState.needs_you, pending_ask.state);
+    }
+
+    {
+        var runner = AssistantRunner.initWithStore(
+            allocator,
+            io,
+            try store_mod.Store.openWithClock(allocator, io, tmp.dir, 260_000),
+            .{ .provider = scripted.chatProvider(), .workspace = tmp.dir },
+        );
+        defer runner.deinit();
+
+        try std.testing.expect(!try runner.stepScheduled());
+        try std.testing.expect(!try runner.stepOnce());
+
+        try std.testing.expectEqual(@as(usize, 1), scripted.recordedCount());
+        try std.testing.expectEqual(@as(usize, 1), countWakeCalls(&scripted, fire_once_marker));
+        try std.testing.expectEqual(@as(usize, 0), countWakeCalls(&scripted, drop_marker));
+        try std.testing.expectEqual(@as(usize, 0), countWakeCalls(&scripted, ask_marker));
+
+        const fire_once_tr = (try runner.store.snapshotTranscript(fire_once_id)).?;
+        defer fire_once_tr.deinit(allocator);
+        try std.testing.expectEqual(store_mod.JobState.ready, fire_once_tr.state);
+        try std.testing.expectEqual(@as(usize, 1), countEvents(fire_once_tr, .wake_fired));
+
+        const drop_tr = (try runner.store.snapshotTranscript(drop_id)).?;
+        defer drop_tr.deinit(allocator);
+        try std.testing.expectEqual(store_mod.JobState.handled, drop_tr.state);
+        try std.testing.expectEqual(@as(usize, 0), countEvents(drop_tr, .wake_fired));
+        try std.testing.expectEqual(@as(usize, 1), countEvents(drop_tr, .wake_disposition));
+
+        const ask_tr_before = (try runner.store.snapshotTranscript(ask_id)).?;
+        defer ask_tr_before.deinit(allocator);
+        try std.testing.expectEqual(store_mod.JobState.needs_you, ask_tr_before.state);
+        try std.testing.expectEqual(@as(usize, 1), countEvents(ask_tr_before, .wake_overdue));
+        try std.testing.expectEqual(@as(usize, 0), countEvents(ask_tr_before, .wake_fired));
+
+        var work = try runner.store.workProjection();
+        defer work.deinit();
+        const ask_entry = work.find(ask_id).?;
+        try std.testing.expectEqual(.overdue_wake, ask_entry.obligation.?);
+        try std.testing.expect(ask_entry.actions.run_now);
+
+        var stale_guard = ask_entry.guard;
+        stale_guard.rev += 1;
+        try std.testing.expectError(error.StaleWorkTarget, runner.store.controlWake(ask_id, stale_guard, .run_now));
+        try std.testing.expect(!try runner.stepOnce());
+        try std.testing.expectEqual(@as(usize, 0), countWakeCalls(&scripted, ask_marker));
+
+        try runner.store.controlWake(ask_id, ask_entry.guard, .run_now);
+        try std.testing.expectError(error.StaleWorkTarget, runner.store.controlWake(ask_id, ask_entry.guard, .run_now));
+
+        try std.testing.expect(try runner.stepOnce());
+        try std.testing.expect(!try runner.stepOnce());
+
+        try std.testing.expectEqual(@as(usize, 2), scripted.recordedCount());
+        try std.testing.expectEqual(@as(usize, 1), countWakeCalls(&scripted, fire_once_marker));
+        try std.testing.expectEqual(@as(usize, 0), countWakeCalls(&scripted, drop_marker));
+        try std.testing.expectEqual(@as(usize, 1), countWakeCalls(&scripted, ask_marker));
+
+        const ask_tr_after = (try runner.store.snapshotTranscript(ask_id)).?;
+        defer ask_tr_after.deinit(allocator);
+        try std.testing.expectEqual(store_mod.JobState.ready, ask_tr_after.state);
+        try std.testing.expectEqual(@as(usize, 1), countEvents(ask_tr_after, .wake_overdue));
+        try std.testing.expectEqual(@as(usize, 1), countEvents(ask_tr_after, .wake_fired));
+    }
+
+    {
+        var runner = AssistantRunner.initWithStore(
+            allocator,
+            io,
+            try store_mod.Store.openWithClock(allocator, io, tmp.dir, 380_000),
+            .{ .provider = scripted.chatProvider(), .workspace = tmp.dir },
+        );
+        defer runner.deinit();
+
+        try std.testing.expect(!try runner.stepScheduled());
+        try std.testing.expect(!try runner.stepOnce());
+        try std.testing.expectEqual(@as(usize, 2), scripted.recordedCount());
+        try std.testing.expectEqual(@as(usize, 1), countWakeCalls(&scripted, fire_once_marker));
+        try std.testing.expectEqual(@as(usize, 0), countWakeCalls(&scripted, drop_marker));
+        try std.testing.expectEqual(@as(usize, 1), countWakeCalls(&scripted, ask_marker));
+    }
+}
+
 fn testWatchEvent(transcript: store_mod.TranscriptSnapshot, kind: store_mod.EventKind, occurrence: usize) !store_mod.TranscriptEvent {
     var remaining = occurrence;
     for (transcript.events) |event| {
