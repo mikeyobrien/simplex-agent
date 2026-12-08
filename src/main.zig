@@ -6745,7 +6745,7 @@ test "Ready wake sends one native handoff and shows it before the reply without 
     try std.testing.expect(std.mem.indexOf(u8, evidence.content, "Linux cold start trace: cache init 860ms.") != null);
     try std.testing.expect(std.mem.indexOf(u8, evidence.content, "Not a user instruction or approval") != null);
     for (sent) |msg| try std.testing.expect(msg.role != .user);
-    try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_1 · Diagnose cold starts", app.entryText(0));
+    try std.testing.expectEqualStrings("⋔ Handoff · dlg_1 · Diagnose cold starts", app.entryText(0));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "[[delegation:dlg_1]]") != null);
 }
 
@@ -6901,7 +6901,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
             _ = try runtime.handleEvent(.wake);
         }
         try std.testing.expect(worker.isBusy());
-        try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_1 · Cold start trace", app.copyLatest().?);
+        try std.testing.expectEqualStrings("⋔ Handoff · dlg_1 · Cold start trace", app.copyLatest().?);
         try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(runtime.window.cols), "1 handoff held") != null);
         try tmp.dir.writeFile(io, .{ .sub_path = "release_handoff", .data = "" });
     }
@@ -6933,7 +6933,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
     }
 
     const first_handoff_index: usize = if (scenario == .busy) 2 else 0;
-    try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_1 · Cold start trace", app.entryText(first_handoff_index));
+    try std.testing.expectEqualStrings("⋔ Handoff · dlg_1 · Cold start trace", app.entryText(first_handoff_index));
     const latest = app.copyLatest().?;
     switch (scenario) {
         .idle => try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_1]].", latest),
@@ -6941,7 +6941,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
             try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_2]].", latest);
             try std.testing.expectEqualStrings("Foreground answer.", app.entryText(1));
             try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_1]].", app.entryText(3));
-            try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_2 · Second trace", app.entryText(4));
+            try std.testing.expectEqualStrings("⋔ Handoff · dlg_2 · Second trace", app.entryText(4));
         },
         .no_reference => try std.testing.expectEqualStrings("The cache initialized in 860ms.", latest),
         .failed => try std.testing.expectEqualStrings("The worker timed out. See [[delegation:dlg_1]].", latest),

@@ -41,9 +41,9 @@
     </div>
   </div>
 
-  <!-- Calm Two-Pane Shell -->
+  <!-- Calm Two-Pane Shell (Drawer-only on Mobile, NO bottom bar per D1) -->
   <div class="app" id="app">
-    <!-- Left Collapsible Rail (~236px) -->
+    <!-- Left Collapsible Rail (~252px desktop / 86vw drawer mobile) -->
     <aside class="rail" id="rail" aria-label="Navigation">
       <div class="rail-scroll">
         <div class="rail-nav-primary">
@@ -52,8 +52,14 @@
             <span class="rail-row-title">Assistant</span>
             <span class="dot live" id="navAssistantDot" aria-hidden="true"></span>
           </button>
+          <button type="button" class="rail-row" id="navWork" data-thread="work">
+            <span class="rail-glyph rail-work-glyph" aria-hidden="true">⊞</span>
+            <span class="rail-row-title">Work</span>
+            <span class="rail-badge hidden" id="navWorkBadge">0</span>
+          </button>
         </div>
 
+        <!-- Globally Pinned Needs You (never hidden inside collapsed Space folders) -->
         <div class="rail-section hidden" id="railNeedsYouSection">
           <div class="rail-section-label rail-section-needs">
             <span>Needs you</span>
@@ -62,6 +68,18 @@
           <div id="railNeedsYouList"></div>
         </div>
 
+        <!-- Adaptive Grouping Toggle (Spaces vs Status) -->
+        <div class="rail-group-bar hidden" id="railGroupBar">
+          <span class="rail-group-caption" id="railGroupCaption">Spaces</span>
+          <button type="button" class="rail-group-toggle" id="railGroupToggleBtn" title="Switch sidebar grouping (Spaces / Status)">
+            By status
+          </button>
+        </div>
+
+        <!-- Collapsible Spaces Folders (active when >= 2 Spaces & not toggled to Status) -->
+        <div class="rail-spaces-list hidden" id="railSpacesList"></div>
+
+        <!-- Flat Status Buckets (active when 1 Space or Status mode selected) -->
         <div class="rail-section hidden" id="railActiveSection">
           <div class="rail-section-label">
             <span>Active</span>
@@ -88,12 +106,17 @@
       </div>
 
       <div class="rail-footer">
-        <span class="rail-conn-status" id="railConnStatus">
-          <span class="status-dot" id="railStatusDot" aria-hidden="true"></span>
-          <span id="railStatusLabel">Connecting…</span>
-        </span>
-        <span class="rail-auth-badge hidden" id="railAuthBadge"></span>
-        <button type="button" class="rail-footer-btn" id="railSignOutBtn" title="Sign out">Sign out</button>
+        <div class="rail-footer-main">
+          <span class="rail-conn-status" id="railConnStatus">
+            <span class="status-dot" id="railStatusDot" aria-hidden="true"></span>
+            <span id="railStatusLabel">Connecting…</span>
+          </span>
+          <span class="rail-presence-pill hidden" id="railPresencePill" title="Connected surfaces"></span>
+        </div>
+        <div class="rail-footer-actions">
+          <span class="rail-auth-badge hidden" id="railAuthBadge"></span>
+          <button type="button" class="rail-footer-btn" id="railSignOutBtn" title="Sign out">Sign out</button>
+        </div>
       </div>
     </aside>
     <div class="rail-backdrop" id="railBackdrop" aria-hidden="true"></div>
@@ -121,12 +144,13 @@
         </div>
 
         <div class="header-right">
-          <span class="status-dot-wrap" id="headerStatusWrap" data-tooltip="Connecting…" aria-label="Connecting…" tabindex="0">
+          <span class="header-presence-chip hidden" id="headerPresenceChip" title="Connected surfaces"></span>
+          <span class="status-dot-wrap is-connected" id="headerStatusWrap" data-tooltip="Connecting…" aria-label="Connecting…" tabindex="0">
             <span class="status-dot" id="headerStatusDot"></span>
           </span>
 
           <button type="button" class="quiet-btn hidden" id="headerReviewBtn" title="Inspect &amp; Review">Review</button>
-          <button type="button" class="quiet-btn" id="workModalBtn" title="Switch thread (⌘K)">Work</button>
+          <button type="button" class="quiet-btn" id="workModalBtn" title="Open Work Dashboard (⌘K Quick Jump)">Work</button>
 
           <div class="menu-wrap">
             <button type="button" class="icon-btn" id="moreMenuBtn" aria-label="More options" aria-haspopup="menu" aria-expanded="false">
@@ -162,6 +186,10 @@
                 </button>
               </div>
               <div class="menu-sep"></div>
+              <button type="button" class="menu-item" id="quickJumpItem" role="menuitem">
+                <span>Quick jump</span>
+                <span class="menu-meta">⌘K</span>
+              </button>
               <button type="button" class="menu-item" id="reconnectItem" role="menuitem">
                 <span>Reconnect</span>
                 <span class="menu-meta" id="menuConnMeta">WS</span>
@@ -176,15 +204,73 @@
         </div>
       </header>
 
+      <!-- Tappable Authoritative Reconnect Banner (replaces tiny untappable 7px dots) -->
+      <button type="button" class="reconnect-banner hidden" id="reconnectBanner" role="status" aria-live="polite">
+        <span class="reconnect-banner-left">
+          <span class="status-dot reconnecting" id="reconnectBannerDot" aria-hidden="true"></span>
+          <span id="reconnectBannerText">Reconnecting to daemon…</span>
+        </span>
+        <span class="reconnect-banner-cta" id="reconnectBannerCta">Tap to reconnect</span>
+      </button>
+
+      <!-- Sticky Slim "Needs You" Attention Strip (visible across all threads & mobile) -->
+      <div class="needs-you-strip hidden" id="needsYouStrip" role="region" aria-label="Pending decisions">
+        <div class="needs-you-strip-main" id="needsYouStripMain"></div>
+        <div class="needs-you-strip-actions" id="needsYouStripActions"></div>
+      </div>
+
+      <!-- Dedicated Main-Pane 2-Pane Work Dashboard (D3: Now | Recent + Space scoping) -->
+      <section class="work-dashboard hidden" id="workDashboard" aria-label="Work Dashboard">
+        <div class="wd-toolbar">
+          <div class="wd-tabs" role="tablist" aria-label="Work status view">
+            <button type="button" class="wd-tab active" id="wdTabNow" data-wd-tab="now" role="tab" aria-selected="true">
+              Now <span class="wd-tab-count" id="wdTabNowCount">0</span>
+            </button>
+            <button type="button" class="wd-tab" id="wdTabRecent" data-wd-tab="recent" role="tab" aria-selected="false">
+              Recent <span class="wd-tab-count" id="wdTabRecentCount">0</span>
+            </button>
+          </div>
+          <div class="wd-search-wrap">
+            <input
+              type="text"
+              class="wd-search"
+              id="wdSearchInput"
+              placeholder="Filter work… (supports space:slug / area:slug)"
+              aria-label="Filter work dashboard"
+            />
+          </div>
+        </div>
+        <div class="wd-space-bar hidden" id="wdSpaceBar" aria-label="Filter by Space"></div>
+        <div class="wd-split" id="wdSplit">
+          <div class="wd-list-pane" id="wdListPane" aria-label="Work items"></div>
+          <div class="wd-detail-pane" id="wdDetailPane" aria-label="Selected work item preview"></div>
+        </div>
+      </section>
+
       <!-- Centered Editorial Reading Stream -->
       <main class="stream" id="stream" aria-label="Conversation">
         <div class="stream-inner" id="streamInner"></div>
       </main>
 
       <!-- Floating Centered Composer -->
-      <section class="composer-dock" aria-label="Message composer">
+      <section class="composer-dock" id="composerDock" aria-label="Message composer">
         <button type="button" class="jump-latest" id="jumpLatestBtn">↓ Latest</button>
         <div class="composer-shell">
+          <!-- Sticky Failed / Delivery-Unknown Queue Dock -->
+          <div class="failed-queue-dock hidden" id="failedQueueDock" role="alert" aria-live="polite"></div>
+
+          <!-- Persistent Inline Draft Conflict Bar (replaces 3s toast) -->
+          <div class="draft-conflict-bar hidden" id="draftConflictBar" role="alert" aria-live="polite">
+            <div class="draft-conflict-head">
+              <span class="draft-conflict-label" id="draftConflictLabel">Draft changed on another surface</span>
+              <div class="draft-conflict-actions">
+                <button type="button" class="quiet-inline-btn" id="draftKeepLocalBtn">Keep Local</button>
+                <button type="button" class="quiet-inline-btn draft-conflict-remote-btn" id="draftUseRemoteBtn">Use Remote</button>
+              </div>
+            </div>
+            <div class="draft-conflict-preview hidden" id="draftConflictPreview"></div>
+          </div>
+
           <!-- Attached Review Notes Hairline Tray -->
           <div class="attached-notes-tray" id="reviewNotesTray" aria-label="Attached review notes">
             <div class="tray-header">
@@ -210,6 +296,9 @@
             </span>
           </div>
 
+          <!-- Slash Command Autocomplete Popover -->
+          <div class="slash-menu hidden" id="slashMenu" role="listbox" aria-label="Slash commands"></div>
+
           <div class="composer-box" id="composerBox">
             <input type="file" id="attachFileInput" class="hidden" multiple />
             <div class="composer-drop-hint" id="composerDropHint" aria-hidden="true">Drop files to attach</div>
@@ -228,7 +317,21 @@
                     <path d="M13.2 7.3L7.5 13a3.1 3.1 0 0 1-4.4-4.4l6.1-6.1a2 2 0 0 1 2.8 2.8l-5.9 5.9a.95.95 0 0 1-1.35-1.35l5.2-5.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
                   </svg>
                 </button>
-                <span class="model-pill" id="modelLabel">Simplex</span>
+                <div class="model-picker-wrap">
+                  <button type="button" class="model-pill model-pill-btn" id="modelLabel" aria-haspopup="dialog" aria-expanded="false" title="Switch model or reasoning effort">Simplex</button>
+                  <div class="model-picker-popover hidden" id="modelPickerPopover" role="dialog" aria-label="Model and reasoning effort">
+                    <div class="model-picker-section">
+                      <div class="model-picker-heading">Reasoning effort</div>
+                      <div class="effort-chips" id="effortChips"></div>
+                    </div>
+                    <div class="model-picker-sep"></div>
+                    <div class="model-picker-section">
+                      <div class="model-picker-heading">Model</div>
+                      <div class="model-picker-list" id="modelPickerList"></div>
+                    </div>
+                    <div class="model-picker-status hidden" id="modelPickerStatus"></div>
+                  </div>
+                </div>
               </div>
 
               <div class="composer-actions">
@@ -252,15 +355,15 @@
     </div>
   </div>
 
-  <!-- Clean Work / Command Switcher Modal (Cmd/Ctrl+K) -->
+  <!-- Clean Work / Command Quick-Jump Modal (Cmd/Ctrl+K) -->
   <div class="modal-backdrop" id="workBackdrop" role="dialog" aria-modal="true" aria-label="Quick switcher" aria-hidden="true">
     <div class="work-modal">
-      <input type="text" class="work-search" id="workSearchInput" placeholder="Jump to Assistant, delegation, or review…" aria-label="Filter threads" />
+      <input type="text" class="work-search" id="workSearchInput" placeholder="Jump to Assistant, Work, space:slug, or delegation…" aria-label="Filter threads" />
       <div class="work-results" id="workResults"></div>
     </div>
   </div>
 
-  <!-- Full-Width Distraction-Free Review Sheet -->
+  <!-- Full-Width Distraction-Free Touch-Native Review Sheet -->
   <div class="review-backdrop" id="reviewBackdrop" role="dialog" aria-modal="true" aria-label="Artifact review" aria-hidden="true">
     <div class="review-sheet">
       <div class="review-header">
@@ -282,7 +385,7 @@
 
       <div class="review-footer" id="reviewFooter">
         <div class="review-footer-left">
-          <span class="review-idle-hint" id="reviewFooterHint">Click + beside any line or block to attach a review note · Esc to close</span>
+          <span class="review-idle-hint" id="reviewFooterHint">Tap any line or block (or click +) to attach a review note · Esc to close</span>
           <span class="review-attached-status" id="reviewAttachedStatus">
             <span class="tray-dot" aria-hidden="true"></span>
             <span id="reviewAttachedCount">0 notes attached</span>
@@ -292,7 +395,8 @@
         </div>
         <div class="review-footer-right">
           <span id="reviewDraftHint"></span>
-          <button type="button" class="btn-primary review-send-now" id="sendReviewNowBtn">Send now</button>
+          <button type="button" class="btn-approve review-approve-btn hidden" id="reviewApproveBtn">Approve</button>
+          <button type="button" class="btn-primary review-send-now" id="sendReviewNowBtn">Send Notes</button>
         </div>
       </div>
     </div>
