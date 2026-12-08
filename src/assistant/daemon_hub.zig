@@ -374,6 +374,7 @@ pub const SubscriberOptions = struct {
     surface_kind: ?SurfaceKind = null,
     surface_label: ?[]const u8 = null,
     spaces_raw_json: []const u8 = "[]",
+    snapshot_entry_limit: ?usize = null,
 };
 
 pub const ResolutionMetadata = struct {
@@ -491,6 +492,7 @@ pub const ToolCardView = struct {
 
 pub const TranscriptEntry = struct {
     id: u64,
+    journal_seq: ?u64 = null,
     role: []u8,
     text: []u8,
     ts_ms: i64,
@@ -860,6 +862,9 @@ pub const SurfaceHub = struct {
     next_subscriber_id: u64 = 1,
     snapshot_entry_limit: usize = default_snapshot_entries,
     evicted_entry_count: u64 = 0,
+    evicted_journalable_count: u64 = 0,
+    next_journal_seq: u64 = 0,
+    journal_anchor: ?JournalRecordAnchor = null,
     entries: std.ArrayList(TranscriptEntry) = .empty,
     turn_busy: bool = false,
     turn_phase: []u8,
@@ -944,6 +949,7 @@ pub const SurfaceHub = struct {
         self.subscribers.deinit(allocator);
         for (self.entries.items) |entry| entry.deinit(allocator);
         self.entries.deinit(allocator);
+        if (self.journal_anchor) |anchor| anchor.deinit(allocator);
         for (self.recent_submissions.items) |rec| rec.deinit(allocator);
         self.recent_submissions.deinit(allocator);
         self.streaming_text.deinit(allocator);
@@ -1022,10 +1028,11 @@ pub const SurfaceHub = struct {
         spaces_raw_json: []const u8,
         scheduler_owner: bool,
     ) Allocator.Error![]u8 {
-        const journal_has_earlier = try self.probeJournalHasEarlierUnlocked(allocator);
+        const journal_probe = try self.probeSnapshotJournalInfoUnlocked(allocator, null);
+        defer journal_probe.deinit(allocator);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const line = try self.encodeSnapshotLocked(work_raw_json, spaces_raw_json, scheduler_owner, journal_has_earlier);
+        const line = try self.encodeSnapshotLocked(work_raw_json, spaces_raw_json, scheduler_owner, null, journal_probe);
         defer self.allocator.free(line);
         const trimmed = std.mem.trimEnd(u8, line, "\r\n");
         return allocator.dupe(u8, trimmed);
@@ -1051,6 +1058,17 @@ pub const SurfaceHub = struct {
         defer arena.deinit();
         const aa = arena.allocator();
 
+        const journal = try scanJournalChain(aa, self.io, mem_copy.assistant_dir);
+        const seam = try computeJournalSeamForSlice(
+            aa,
+            journal,
+            mem_copy.entries,
+            mem_copy.evicted_journalable_count,
+            mem_copy.journal_anchor,
+        );
+        self.maybeUpdateJournalAnchorFromSlice(journal, seam, mem_copy.entries);
+        const journal_prefix = journal[0..seam];
+
         var out_views: std.ArrayList(PageEntryView) = .empty;
         var has_more = false;
         var oldest_cursor: ?[]const u8 = null;
@@ -1058,85 +1076,140 @@ pub const SurfaceHub = struct {
 
         switch (cursor) {
             .latest => {
-                const mem_len = mem_copy.entries.len;
-                const mem_start = mem_len -| limit;
-                const mem_slice = mem_copy.entries[mem_start..];
-                if (mem_start > 0) {
-                    for (mem_slice) |e| {
-                        try out_views.append(aa, makeEntryView(e));
+                try appendPageEndingAtMemIndex(
+                    aa,
+                    mem_copy.entries,
+                    journal,
+                    seam,
+                    mem_copy.entries.len,
+                    limit,
+                    &out_views,
+                    &has_more,
+                    &oldest_cursor,
+                    &oldest_entry_id,
+                );
+            },
+            .memory_bound => |mb| {
+                var matched_mem_pos: ?usize = null;
+                for (mem_copy.entries, 0..) |e, idx| {
+                    if (e.id != mb.entry_id) continue;
+                    if (findJournalTargetForSliceIndex(journal, seam, mem_copy.entries, idx)) |target| {
+                        if (target.record_offset == mb.record_offset and std.mem.eql(u8, target.session_id, mb.session_id)) {
+                            matched_mem_pos = idx;
+                        }
                     }
-                    has_more = true;
-                    oldest_entry_id = mem_slice[0].id;
-                    oldest_cursor = try std.fmt.allocPrint(aa, "{d}", .{mem_slice[0].id});
-                } else {
-                    const journal_items = try loadJournalPrefixBeforeMemory(aa, self.io, mem_copy.assistant_dir, mem_copy.entries);
-                    const need = limit - mem_slice.len;
-                    const j_start = journal_items.len -| need;
-                    const j_slice = journal_items[j_start..];
-                    for (j_slice, j_start..) |je, j_idx| {
-                        try out_views.append(aa, makeJournalEntryView(je, j_idx));
-                    }
-                    for (mem_slice) |e| {
-                        try out_views.append(aa, makeEntryView(e));
-                    }
-                    if (j_slice.len > 0) {
-                        has_more = j_start > 0;
-                        oldest_entry_id = journal_entry_id_base + @as(u64, @intCast(j_start)) + 1;
-                        oldest_cursor = try std.fmt.allocPrint(aa, "j:{d}", .{j_start});
-                    } else if (mem_slice.len > 0) {
-                        has_more = journal_items.len > 0;
-                        oldest_entry_id = mem_slice[0].id;
-                        oldest_cursor = try std.fmt.allocPrint(aa, "{d}", .{mem_slice[0].id});
+                    break;
+                }
+                if (matched_mem_pos) |mem_end| {
+                    try appendPageEndingAtMemIndex(
+                        aa,
+                        mem_copy.entries,
+                        journal,
+                        seam,
+                        mem_end,
+                        limit,
+                        &out_views,
+                        &has_more,
+                        &oldest_cursor,
+                        &oldest_entry_id,
+                    );
+                } else if (findJournalIndexByIdentity(journal, mb.session_id, mb.record_offset)) |j_idx| {
+                    if (j_idx <= seam) {
+                        try appendJournalOnlyPage(
+                            aa,
+                            journal,
+                            j_idx,
+                            limit,
+                            &out_views,
+                            &has_more,
+                            &oldest_cursor,
+                            &oldest_entry_id,
+                        );
+                    } else if (findMemIndexForJournalOrdinal(mem_copy.entries, seam, j_idx)) |mem_end| {
+                        try appendPageEndingAtMemIndex(
+                            aa,
+                            mem_copy.entries,
+                            journal,
+                            seam,
+                            mem_end,
+                            limit,
+                            &out_views,
+                            &has_more,
+                            &oldest_cursor,
+                            &oldest_entry_id,
+                        );
+                    } else {
+                        try appendJournalOnlyPage(
+                            aa,
+                            journal,
+                            j_idx,
+                            limit,
+                            &out_views,
+                            &has_more,
+                            &oldest_cursor,
+                            &oldest_entry_id,
+                        );
                     }
                 }
             },
             .memory => |before_id| {
-                var mem_end: usize = 0;
-                while (mem_end < mem_copy.entries.len and mem_copy.entries[mem_end].id < before_id) : (mem_end += 1) {}
-                const mem_start = mem_end -| limit;
-                const mem_slice = mem_copy.entries[mem_start..mem_end];
-                if (mem_start > 0) {
-                    for (mem_slice) |e| {
-                        try out_views.append(aa, makeEntryView(e));
-                    }
-                    has_more = true;
-                    oldest_entry_id = mem_slice[0].id;
-                    oldest_cursor = try std.fmt.allocPrint(aa, "{d}", .{mem_slice[0].id});
+                if (mem_copy.entries.len > 0 and before_id < mem_copy.entries[0].id) {
+                    const evicted_gap = mem_copy.entries[0].id - before_id;
+                    const gap_usize: usize = @intCast(@min(evicted_gap, @as(u64, std.math.maxInt(usize))));
+                    const j_end = journal_prefix.len -| gap_usize;
+                    try appendJournalOnlyPage(
+                        aa,
+                        journal_prefix,
+                        j_end,
+                        limit,
+                        &out_views,
+                        &has_more,
+                        &oldest_cursor,
+                        &oldest_entry_id,
+                    );
                 } else {
-                    const journal_items = try loadJournalPrefixBeforeMemory(aa, self.io, mem_copy.assistant_dir, mem_copy.entries);
-                    const need = limit - mem_slice.len;
-                    const j_start = journal_items.len -| need;
-                    const j_slice = journal_items[j_start..];
-                    for (j_slice, j_start..) |je, j_idx| {
-                        try out_views.append(aa, makeJournalEntryView(je, j_idx));
-                    }
-                    for (mem_slice) |e| {
-                        try out_views.append(aa, makeEntryView(e));
-                    }
-                    if (j_slice.len > 0) {
-                        has_more = j_start > 0;
-                        oldest_entry_id = journal_entry_id_base + @as(u64, @intCast(j_start)) + 1;
-                        oldest_cursor = try std.fmt.allocPrint(aa, "j:{d}", .{j_start});
-                    } else if (mem_slice.len > 0) {
-                        has_more = journal_items.len > 0;
-                        oldest_entry_id = mem_slice[0].id;
-                        oldest_cursor = try std.fmt.allocPrint(aa, "{d}", .{mem_slice[0].id});
-                    }
+                    var mem_end: usize = 0;
+                    while (mem_end < mem_copy.entries.len and mem_copy.entries[mem_end].id < before_id) : (mem_end += 1) {}
+                    try appendPageEndingAtMemIndex(
+                        aa,
+                        mem_copy.entries,
+                        journal,
+                        seam,
+                        mem_end,
+                        limit,
+                        &out_views,
+                        &has_more,
+                        &oldest_cursor,
+                        &oldest_entry_id,
+                    );
+                }
+            },
+            .journal_bound => |jb| {
+                if (findJournalIndexByIdentity(journal, jb.session_id, jb.record_offset)) |j_idx| {
+                    try appendJournalOnlyPage(
+                        aa,
+                        journal,
+                        j_idx,
+                        limit,
+                        &out_views,
+                        &has_more,
+                        &oldest_cursor,
+                        &oldest_entry_id,
+                    );
                 }
             },
             .journal => |before_ordinal| {
-                const journal_items = try loadJournalPrefixBeforeMemory(aa, self.io, mem_copy.assistant_dir, mem_copy.entries);
-                const j_end: usize = @min(@as(usize, @intCast(@min(before_ordinal, @as(u64, std.math.maxInt(usize))))), journal_items.len);
-                const j_start = j_end -| limit;
-                const j_slice = journal_items[j_start..j_end];
-                for (j_slice, j_start..) |je, j_idx| {
-                    try out_views.append(aa, makeJournalEntryView(je, j_idx));
-                }
-                if (j_slice.len > 0) {
-                    has_more = j_start > 0;
-                    oldest_entry_id = journal_entry_id_base + @as(u64, @intCast(j_start)) + 1;
-                    oldest_cursor = try std.fmt.allocPrint(aa, "j:{d}", .{j_start});
-                }
+                const j_end: usize = @min(@as(usize, @intCast(@min(before_ordinal, @as(u64, std.math.maxInt(usize))))), journal_prefix.len);
+                try appendJournalOnlyPage(
+                    aa,
+                    journal_prefix,
+                    j_end,
+                    limit,
+                    &out_views,
+                    &has_more,
+                    &oldest_cursor,
+                    &oldest_entry_id,
+                );
             },
         }
 
@@ -1439,7 +1512,8 @@ pub const SurfaceHub = struct {
         scheduler_owner: bool,
         initial_inbound: []const u8,
     ) (Allocator.Error || error{TooManySubscribers})!u64 {
-        const journal_has_earlier = try self.probeJournalHasEarlierUnlocked(self.allocator);
+        const journal_probe = try self.probeSnapshotJournalInfoUnlocked(self.allocator, opts.snapshot_entry_limit);
+        defer journal_probe.deinit(self.allocator);
 
         self.mutex.lockUncancelable(self.io);
         var unlocked = false;
@@ -1489,7 +1563,7 @@ pub const SurfaceHub = struct {
             removed.deinit(self.allocator);
         }
 
-        const snapshot_line = try self.encodeSnapshotLocked(work_raw_json, opts.spaces_raw_json, scheduler_owner, journal_has_earlier);
+        const snapshot_line = try self.encodeSnapshotLocked(work_raw_json, opts.spaces_raw_json, scheduler_owner, opts.snapshot_entry_limit, journal_probe);
         defer self.allocator.free(snapshot_line);
 
         if (!self.subscribers.items[sub_idx].enqueue(self.allocator, snapshot_line)) return error.OutOfMemory;
@@ -1760,9 +1834,12 @@ pub const SurfaceHub = struct {
                 self.deepen_undo = null;
             }
 
+            const entry_jseq = self.next_journal_seq;
+            self.next_journal_seq += 1;
             self.next_entry_id += 1;
             self.entries.appendAssumeCapacity(.{
                 .id = entry_id,
+                .journal_seq = entry_jseq,
                 .role = entry_role,
                 .text = entry_text,
                 .ts_ms = now_ms,
@@ -1941,9 +2018,15 @@ pub const SurfaceHub = struct {
             defer self.allocator.free(event_line);
 
             try self.entries.ensureUnusedCapacity(self.allocator, 1);
+            const entry_jseq: ?u64 = if (isJournalableRole(role_copy, delegation_copy)) blk_jseq: {
+                const jseq = self.next_journal_seq;
+                self.next_journal_seq += 1;
+                break :blk_jseq jseq;
+            } else null;
             self.next_entry_id += 1;
             self.entries.appendAssumeCapacity(.{
                 .id = id,
+                .journal_seq = entry_jseq,
                 .role = role_copy,
                 .text = text_copy,
                 .ts_ms = now_ms,
@@ -2088,6 +2171,12 @@ pub const SurfaceHub = struct {
             for (self.entries.items) |entry| entry.deinit(self.allocator);
             self.entries.clearRetainingCapacity();
             self.evicted_entry_count = 0;
+            self.evicted_journalable_count = 0;
+            self.next_journal_seq = 0;
+            if (self.journal_anchor) |anchor| {
+                anchor.deinit(self.allocator);
+                self.journal_anchor = null;
+            }
             self.streaming_text.clearRetainingCapacity();
             self.streaming_reasoning.clearRetainingCapacity();
             self.seq = next_seq;
@@ -2998,7 +3087,10 @@ pub const SurfaceHub = struct {
         if (self.entries.items.len <= max_transcript_entries) return;
         const overflow = self.entries.items.len - max_transcript_entries;
         self.evicted_entry_count += overflow;
-        for (self.entries.items[0..overflow]) |entry| entry.deinit(self.allocator);
+        for (self.entries.items[0..overflow]) |entry| {
+            if (entry.journal_seq != null) self.evicted_journalable_count += 1;
+            entry.deinit(self.allocator);
+        }
         const remaining = self.entries.items.len - overflow;
         std.mem.copyForwards(TranscriptEntry, self.entries.items[0..remaining], self.entries.items[overflow..]);
         self.entries.items.len = remaining;
@@ -3068,7 +3160,8 @@ pub const SurfaceHub = struct {
         work_raw_json: []const u8,
         spaces_raw_json: []const u8,
         scheduler_owner: bool,
-        journal_has_earlier: bool,
+        snapshot_limit_override: ?usize,
+        journal_probe: SnapshotJournalProbe,
     ) Allocator.Error![]u8 {
         const EntryView = struct {
             id: u64,
@@ -3080,7 +3173,10 @@ pub const SurfaceHub = struct {
             tool_card: ?ToolCardView = null,
             attachments: ?[]const UploadedAttachment = null,
         };
-        const limit = @max(@as(usize, 1), self.snapshot_entry_limit);
+        const limit = if (snapshot_limit_override) |override|
+            @max(@as(usize, 1), @min(override, max_transcript_entries))
+        else
+            @max(@as(usize, 1), self.snapshot_entry_limit);
         const slice_start = if (self.entries.items.len > limit) self.entries.items.len - limit else 0;
         const visible = self.entries.items[slice_start..];
 
@@ -3099,13 +3195,21 @@ pub const SurfaceHub = struct {
             };
         }
 
-        const has_more = slice_start > 0 or journal_has_earlier;
+        const has_more = slice_start > 0 or journal_probe.has_earlier;
         const oldest_entry_id: ?u64 = if (visible.len > 0) visible[0].id else null;
-        var cursor_buf: [32]u8 = undefined;
-        const oldest_cursor: ?[]const u8 = if (oldest_entry_id) |oid|
-            std.fmt.bufPrint(&cursor_buf, "{d}", .{oid}) catch null
-        else
-            null;
+        var cursor_buf: [192]u8 = undefined;
+        const oldest_cursor: ?[]const u8 = if (oldest_entry_id) |oid| blk_cur: {
+            if (journal_probe.oldest_cursor_target) |target| {
+                if (target.entry_id == oid) {
+                    break :blk_cur std.fmt.bufPrint(&cursor_buf, "m:{d}:j:{s}:{d}", .{
+                        oid,
+                        target.session_id,
+                        target.record_offset,
+                    }) catch std.fmt.bufPrint(&cursor_buf, "{d}", .{oid}) catch null;
+                }
+            }
+            break :blk_cur std.fmt.bufPrint(&cursor_buf, "{d}", .{oid}) catch null;
+        } else null;
 
         const surfaces = try self.collectSurfaceViewsLocked(self.allocator);
         defer self.allocator.free(surfaces);
@@ -3159,44 +3263,157 @@ pub const SurfaceHub = struct {
         });
     }
 
-    fn probeJournalHasEarlierUnlocked(self: *SurfaceHub, allocator: Allocator) Allocator.Error!bool {
-        self.mutex.lockUncancelable(self.io);
-        if (self.entries.items.len > self.snapshot_entry_limit) {
-            self.mutex.unlock(self.io);
-            return false;
-        }
-        const assistant_dir_copy = try allocator.dupe(u8, self.assistant_dir_path);
-        errdefer allocator.free(assistant_dir_copy);
+    fn probeSnapshotJournalInfoUnlocked(
+        self: *SurfaceHub,
+        allocator: Allocator,
+        snapshot_limit_override: ?usize,
+    ) Allocator.Error!SnapshotJournalProbe {
+        const ProbeMeta = struct {
+            assistant_dir: []u8,
+            anchors: []MemAnchorEntry,
+            evicted_journalable_count: u64,
+            journal_anchor: ?JournalRecordAnchor,
+            slice_start: usize,
+            oldest_visible_id: ?u64,
 
-        const anchor_count = @min(self.entries.items.len, 8);
-        var anchors = try allocator.alloc(MemAnchorEntry, anchor_count);
-        var copied: usize = 0;
-        errdefer {
-            for (anchors[0..copied]) |a| a.deinit(allocator);
-            allocator.free(anchors);
-        }
-        for (self.entries.items[0..anchor_count], 0..) |e, idx| {
-            anchors[idx] = .{
-                .role = try allocator.dupe(u8, e.role),
-                .text = try allocator.dupe(u8, e.text),
-                .ts_ms = e.ts_ms,
-                .delegation_id = if (e.delegation_id) |d| try allocator.dupe(u8, d) else null,
+            fn deinit(meta: @This(), alloc: Allocator) void {
+                alloc.free(meta.assistant_dir);
+                for (meta.anchors) |a| a.deinit(alloc);
+                alloc.free(meta.anchors);
+                if (meta.journal_anchor) |a| a.deinit(alloc);
+            }
+        };
+
+        const meta: ProbeMeta = blk: {
+            self.mutex.lockUncancelable(self.io);
+            defer self.mutex.unlock(self.io);
+
+            const effective_limit = if (snapshot_limit_override) |override|
+                @max(@as(usize, 1), @min(override, max_transcript_entries))
+            else
+                @max(@as(usize, 1), self.snapshot_entry_limit);
+            const slice_start = if (self.entries.items.len > effective_limit)
+                self.entries.items.len - effective_limit
+            else
+                0;
+
+            const assistant_dir_copy = try allocator.dupe(u8, self.assistant_dir_path);
+            errdefer allocator.free(assistant_dir_copy);
+
+            const anchor_copy: ?JournalRecordAnchor = if (self.journal_anchor) |a|
+                try a.clone(allocator)
+            else
+                null;
+            errdefer if (anchor_copy) |a| a.deinit(allocator);
+
+            const anchors = try allocator.alloc(MemAnchorEntry, self.entries.items.len);
+            var copied: usize = 0;
+            errdefer {
+                for (anchors[0..copied]) |a| a.deinit(allocator);
+                allocator.free(anchors);
+            }
+            for (self.entries.items, 0..) |e, idx| {
+                const role_copy = try allocator.dupe(u8, e.role);
+                errdefer allocator.free(role_copy);
+                const text_copy = try allocator.dupe(u8, e.text);
+                errdefer allocator.free(text_copy);
+                const del_copy = if (e.delegation_id) |d| try allocator.dupe(u8, d) else null;
+                errdefer if (del_copy) |d| allocator.free(d);
+                anchors[idx] = .{
+                    .id = e.id,
+                    .journal_seq = e.journal_seq,
+                    .role = role_copy,
+                    .text = text_copy,
+                    .ts_ms = e.ts_ms,
+                    .delegation_id = del_copy,
+                };
+                copied += 1;
+            }
+            break :blk .{
+                .assistant_dir = assistant_dir_copy,
+                .anchors = anchors,
+                .evicted_journalable_count = self.evicted_journalable_count,
+                .journal_anchor = anchor_copy,
+                .slice_start = slice_start,
+                .oldest_visible_id = if (slice_start < self.entries.items.len)
+                    self.entries.items[slice_start].id
+                else
+                    null,
             };
-            copied += 1;
-        }
-        self.mutex.unlock(self.io);
-
-        defer {
-            allocator.free(assistant_dir_copy);
-            for (anchors) |a| a.deinit(allocator);
-            allocator.free(anchors);
-        }
+        };
+        defer meta.deinit(allocator);
 
         var arena = std.heap.ArenaAllocator.init(allocator);
         defer arena.deinit();
         const aa = arena.allocator();
-        const journal_items = try loadJournalPrefixBeforeAnchors(aa, self.io, assistant_dir_copy, anchors);
-        return journal_items.len > 0;
+
+        const journal = try scanJournalChain(aa, self.io, meta.assistant_dir);
+        if (journal.len == 0) return .{};
+
+        const seam = try computeJournalSeamForSlice(
+            aa,
+            journal,
+            meta.anchors,
+            meta.evicted_journalable_count,
+            meta.journal_anchor,
+        );
+        self.maybeUpdateJournalAnchorFromSlice(journal, seam, meta.anchors);
+
+        var target_opt: ?JournalCursorTarget = null;
+        if (meta.oldest_visible_id) |oid| {
+            if (meta.slice_start < meta.anchors.len) {
+                if (findJournalTargetForSliceIndex(journal, seam, meta.anchors, meta.slice_start)) |target| {
+                    target_opt = .{
+                        .entry_id = oid,
+                        .session_id = try allocator.dupe(u8, target.session_id),
+                        .record_offset = target.record_offset,
+                    };
+                }
+            }
+        }
+        return .{
+            .has_earlier = seam > 0,
+            .oldest_cursor_target = target_opt,
+        };
+    }
+
+    fn recordJournalAnchor(
+        self: *SurfaceHub,
+        entry_id: u64,
+        journal_seq: u64,
+        session_id: []const u8,
+        record_offset: event_log.Offset,
+    ) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.entries.items.len == 0 or self.next_journal_seq <= journal_seq) return;
+        if (self.journal_anchor) |existing| {
+            if (existing.entry_id >= entry_id) return;
+        }
+        const sid_copy = self.allocator.dupe(u8, session_id) catch return;
+        if (self.journal_anchor) |old| old.deinit(self.allocator);
+        self.journal_anchor = .{
+            .session_id = sid_copy,
+            .record_offset = record_offset,
+            .entry_id = entry_id,
+            .journal_seq = journal_seq,
+        };
+    }
+
+    fn maybeUpdateJournalAnchorFromSlice(
+        self: *SurfaceHub,
+        journal: []const JournalTranscriptItem,
+        seam: usize,
+        items: anytype,
+    ) void {
+        if (seam >= journal.len) return;
+        for (items) |e| {
+            const jseq = e.journal_seq orelse continue;
+            if (std.mem.eql(u8, journal[seam].role, e.role) and std.mem.eql(u8, journal[seam].text, e.text)) {
+                self.recordJournalAnchor(e.id, jseq, journal[seam].session_id, journal[seam].record_offset);
+            }
+            return;
+        }
     }
 
     fn copyEntriesForPagination(self: *SurfaceHub, allocator: Allocator) Allocator.Error!PaginationSnapshot {
@@ -3205,6 +3422,12 @@ pub const SurfaceHub = struct {
 
         const dir_copy = try allocator.dupe(u8, self.assistant_dir_path);
         errdefer allocator.free(dir_copy);
+
+        const anchor_copy: ?JournalRecordAnchor = if (self.journal_anchor) |a|
+            try a.clone(allocator)
+        else
+            null;
+        errdefer if (anchor_copy) |a| a.deinit(allocator);
 
         const entries = try allocator.alloc(TranscriptEntry, self.entries.items.len);
         var count: usize = 0;
@@ -3226,6 +3449,7 @@ pub const SurfaceHub = struct {
             const atts = try cloneOwnedAttachments(allocator, e.attachments);
             entries[idx] = .{
                 .id = e.id,
+                .journal_seq = e.journal_seq,
                 .role = role,
                 .text = text,
                 .ts_ms = e.ts_ms,
@@ -3239,6 +3463,8 @@ pub const SurfaceHub = struct {
         return .{
             .assistant_dir = dir_copy,
             .entries = entries,
+            .evicted_journalable_count = self.evicted_journalable_count,
+            .journal_anchor = anchor_copy,
         };
     }
 
@@ -3405,18 +3631,62 @@ const SurfaceView = struct {
     label: []const u8,
 };
 
+const JournalRecordAnchor = struct {
+    session_id: []u8,
+    record_offset: event_log.Offset,
+    entry_id: u64,
+    journal_seq: u64,
+
+    fn clone(self: JournalRecordAnchor, allocator: Allocator) Allocator.Error!JournalRecordAnchor {
+        return .{
+            .session_id = try allocator.dupe(u8, self.session_id),
+            .record_offset = self.record_offset,
+            .entry_id = self.entry_id,
+            .journal_seq = self.journal_seq,
+        };
+    }
+
+    fn deinit(self: JournalRecordAnchor, allocator: Allocator) void {
+        allocator.free(self.session_id);
+    }
+};
+
+const JournalCursorTarget = struct {
+    entry_id: u64,
+    session_id: []u8,
+    record_offset: event_log.Offset,
+
+    fn deinit(self: JournalCursorTarget, allocator: Allocator) void {
+        allocator.free(self.session_id);
+    }
+};
+
+const SnapshotJournalProbe = struct {
+    has_earlier: bool = false,
+    oldest_cursor_target: ?JournalCursorTarget = null,
+
+    fn deinit(self: SnapshotJournalProbe, allocator: Allocator) void {
+        if (self.oldest_cursor_target) |target| target.deinit(allocator);
+    }
+};
+
 const PaginationSnapshot = struct {
     assistant_dir: []u8,
     entries: []TranscriptEntry,
+    evicted_journalable_count: u64 = 0,
+    journal_anchor: ?JournalRecordAnchor = null,
 
     fn deinit(self: PaginationSnapshot, allocator: Allocator) void {
         allocator.free(self.assistant_dir);
         for (self.entries) |e| e.deinit(allocator);
         allocator.free(self.entries);
+        if (self.journal_anchor) |anchor| anchor.deinit(allocator);
     }
 };
 
 const MemAnchorEntry = struct {
+    id: u64,
+    journal_seq: ?u64 = null,
     role: []u8,
     text: []u8,
     ts_ms: i64,
@@ -3432,15 +3702,58 @@ const MemAnchorEntry = struct {
 const TranscriptCursor = union(enum) {
     latest,
     memory: u64,
+    memory_bound: struct {
+        entry_id: u64,
+        session_id: []const u8,
+        record_offset: event_log.Offset,
+    },
     journal: u64,
+    journal_bound: struct {
+        ordinal: u64,
+        session_id: []const u8,
+        record_offset: event_log.Offset,
+    },
 };
 
 fn parseTranscriptCursor(raw_opt: ?[]const u8) error{InvalidCursor}!TranscriptCursor {
     const raw = raw_opt orelse return .latest;
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
     if (trimmed.len == 0) return .latest;
+    if (std.mem.startsWith(u8, trimmed, "m:")) {
+        const rest = trimmed["m:".len..];
+        const j_sep = std.mem.indexOf(u8, rest, ":j:") orelse return error.InvalidCursor;
+        const id = std.fmt.parseInt(u64, rest[0..j_sep], 10) catch return error.InvalidCursor;
+        const j_part = rest[j_sep + ":j:".len ..];
+        const off_sep = std.mem.indexOfScalar(u8, j_part, ':') orelse return error.InvalidCursor;
+        const sid = j_part[0..off_sep];
+        if (!event_log.isValidSessionId(sid)) return error.InvalidCursor;
+        const off_raw = j_part[off_sep + 1 ..];
+        if (std.mem.indexOfScalar(u8, off_raw, ':') != null) return error.InvalidCursor;
+        const record_offset = std.fmt.parseInt(event_log.Offset, off_raw, 10) catch return error.InvalidCursor;
+        return .{ .memory_bound = .{
+            .entry_id = id,
+            .session_id = sid,
+            .record_offset = record_offset,
+        } };
+    }
     if (std.mem.startsWith(u8, trimmed, "j:")) {
-        const ordinal = std.fmt.parseInt(u64, trimmed["j:".len..], 10) catch return error.InvalidCursor;
+        const rest = trimmed["j:".len..];
+        if (std.mem.indexOfScalar(u8, rest, ':')) |first_colon| {
+            const ord = std.fmt.parseInt(u64, rest[0..first_colon], 10) catch return error.InvalidCursor;
+            const after_ord = rest[first_colon + 1 ..];
+            const second_colon = std.mem.indexOfScalar(u8, after_ord, ':') orelse return error.InvalidCursor;
+            const sid = after_ord[0..second_colon];
+            if (!event_log.isValidSessionId(sid)) return error.InvalidCursor;
+            const off_raw = after_ord[second_colon + 1 ..];
+            if (std.mem.indexOfScalar(u8, off_raw, ':') != null) return error.InvalidCursor;
+            const record_offset = std.fmt.parseInt(event_log.Offset, off_raw, 10) catch return error.InvalidCursor;
+            return .{ .journal_bound = .{
+                .ordinal = ord,
+                .session_id = sid,
+                .record_offset = record_offset,
+            } };
+        }
+        const ordinal = std.fmt.parseInt(u64, rest, 10) catch return error.InvalidCursor;
         return .{ .journal = ordinal };
     }
     if (std.mem.startsWith(u8, trimmed, "mem:")) {
@@ -3455,6 +3768,9 @@ fn parseTranscriptCursor(raw_opt: ?[]const u8) error{InvalidCursor}!TranscriptCu
 }
 
 const JournalTranscriptItem = struct {
+    session_id: []const u8,
+    record_offset: event_log.Offset,
+    ordinal: usize = 0,
     role: []const u8,
     text: []const u8,
     ts_ms: i64,
@@ -3501,6 +3817,7 @@ fn makeJournalEntryView(item: JournalTranscriptItem, ordinal: usize) PageEntryVi
 
 const JournalScan = struct {
     allocator: Allocator,
+    session_id: []const u8,
     forked_from: ?[]const u8 = null,
     advisory_turns: std.AutoHashMapUnmanaged(event_log.Offset, void) = .empty,
     items: std.ArrayList(JournalTranscriptItem) = .empty,
@@ -3524,6 +3841,8 @@ const JournalScan = struct {
                 const trimmed = std.mem.trim(u8, req.text, " \t\r\n");
                 if (trimmed.len > 0) {
                     try self.items.append(self.allocator, .{
+                        .session_id = self.session_id,
+                        .record_offset = offset,
                         .role = "user",
                         .text = try self.allocator.dupe(u8, req.text),
                         .ts_ms = rec.timestamp_ms,
@@ -3538,6 +3857,8 @@ const JournalScan = struct {
                     const trimmed = std.mem.trim(u8, reply.text, " \t\r\n");
                     if (trimmed.len > 0) {
                         try self.items.append(self.allocator, .{
+                            .session_id = self.session_id,
+                            .record_offset = offset,
                             .role = "assistant",
                             .text = try self.allocator.dupe(u8, reply.text),
                             .ts_ms = rec.timestamp_ms,
@@ -3548,6 +3869,8 @@ const JournalScan = struct {
             .delegation_queued => |ev| {
                 const text = try std.fmt.allocPrint(self.allocator, "Delegation #{d} queued: {s}", .{ ev.queued.numeric_id, ev.queued.title });
                 try self.items.append(self.allocator, .{
+                    .session_id = self.session_id,
+                    .record_offset = offset,
                     .role = "notice",
                     .text = text,
                     .ts_ms = rec.timestamp_ms,
@@ -3578,12 +3901,12 @@ fn scanJournalChain(allocator: Allocator, io: Io, assistant_dir_path: []const u8
     defer line_arena.deinit();
 
     var latest_id: ?[]const u8 = null;
-    var latest_scan: JournalScan = .{ .allocator = allocator };
+    var latest_scan: JournalScan = .{ .allocator = allocator, .session_id = "" };
 
     var idx = ids.len;
     while (idx > 0) {
         idx -= 1;
-        var scan: JournalScan = .{ .allocator = allocator };
+        var scan: JournalScan = .{ .allocator = allocator, .session_id = ids[idx] };
         event_log.Log.scanSessionFile(
             allocator,
             io,
@@ -3624,7 +3947,7 @@ fn scanJournalChain(allocator: Allocator, io: Io, assistant_dir_path: []const u8
         if (seen) break;
         try visited.append(allocator, parent_id);
 
-        var ancestor: JournalScan = .{ .allocator = allocator };
+        var ancestor: JournalScan = .{ .allocator = allocator, .session_id = parent_id };
         event_log.Log.scanSessionFile(
             allocator,
             io,
@@ -3648,6 +3971,9 @@ fn scanJournalChain(allocator: Allocator, io: Io, assistant_dir_path: []const u8
         seg_i -= 1;
         try combined.appendSlice(allocator, segments.items[seg_i]);
     }
+    for (combined.items, 0..) |*item, ord| {
+        item.ordinal = ord;
+    }
     return combined.items;
 }
 
@@ -3657,45 +3983,104 @@ fn isJournalableRole(role: []const u8, delegation_id: ?[]const u8) bool {
         (std.mem.eql(u8, role, "notice") and delegation_id != null);
 }
 
+const SeamMemItem = struct {
+    journal_seq: ?u64,
+    role: []const u8,
+    text: []const u8,
+    ts_ms: i64,
+};
+
+fn journalMatchesMemSlice(
+    journal: []const JournalTranscriptItem,
+    pos: usize,
+    mem_items: []const SeamMemItem,
+    len: usize,
+) bool {
+    if (len == 0 or pos + len > journal.len or len > mem_items.len) return false;
+    for (0..len) |i| {
+        if (!std.mem.eql(u8, journal[pos + i].role, mem_items[i].role) or
+            !std.mem.eql(u8, journal[pos + i].text, mem_items[i].text))
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+fn findJournalIndexByIdentity(
+    journal: []const JournalTranscriptItem,
+    session_id: []const u8,
+    record_offset: event_log.Offset,
+) ?usize {
+    for (journal, 0..) |item, idx| {
+        if (item.record_offset == record_offset and std.mem.eql(u8, item.session_id, session_id)) {
+            return idx;
+        }
+    }
+    return null;
+}
+
 fn computeJournalSeam(
     journal: []const JournalTranscriptItem,
-    anchor_roles: []const []const u8,
-    anchor_texts: []const []const u8,
-    anchor_ts: []const i64,
+    mem_journalable: []const SeamMemItem,
+    evicted_journalable_count: u64,
+    journal_anchor: ?JournalRecordAnchor,
     first_mem_ts: i64,
     has_mem_entries: bool,
 ) usize {
     if (journal.len == 0) return 0;
     if (!has_mem_entries) return journal.len;
 
-    if (anchor_roles.len > 0) {
-        const win = @min(anchor_roles.len, 4);
-        if (journal.len >= win) {
-            var pos = journal.len - win + 1;
-            while (pos > 0) {
-                pos -= 1;
-                var all_match = true;
-                var j: usize = 0;
-                while (j < win) : (j += 1) {
-                    if (!std.mem.eql(u8, journal[pos + j].role, anchor_roles[j]) or
-                        !std.mem.eql(u8, journal[pos + j].text, anchor_texts[j]))
-                    {
-                        all_match = false;
-                        break;
+    if (mem_journalable.len > 0) {
+        if (journal_anchor) |anchor| {
+            if (mem_journalable[0].journal_seq) |first_jseq| {
+                if (first_jseq >= anchor.journal_seq) {
+                    if (findJournalIndexByIdentity(journal, anchor.session_id, anchor.record_offset)) |anchor_idx| {
+                        const delta_u64 = first_jseq - anchor.journal_seq;
+                        const delta: usize = @intCast(@min(delta_u64, @as(u64, std.math.maxInt(usize))));
+                        const candidate = anchor_idx +| delta;
+                        if (candidate <= journal.len) {
+                            const overlap = @min(mem_journalable.len, journal.len - candidate);
+                            if (overlap == 0 or journalMatchesMemSlice(journal, candidate, mem_journalable, overlap)) {
+                                return candidate;
+                            }
+                        }
                     }
                 }
-                if (all_match) return pos;
             }
         }
-        var k = journal.len;
-        while (k > 0) {
-            k -= 1;
-            if (std.mem.eql(u8, journal[k].role, anchor_roles[0]) and
-                std.mem.eql(u8, journal[k].text, anchor_texts[0]))
-            {
-                if (anchor_ts[0] <= 0 or journal[k].ts_ms <= 0 or journal[k].ts_ms <= anchor_ts[0] + 5_000) {
-                    return k;
+
+        if (journal.len >= mem_journalable.len) {
+            const tail_pos = journal.len - mem_journalable.len;
+            if (journalMatchesMemSlice(journal, tail_pos, mem_journalable, mem_journalable.len)) {
+                return tail_pos;
+            }
+        }
+
+        if (evicted_journalable_count > 0 and evicted_journalable_count <= journal.len) {
+            const evicted_pos: usize = @intCast(evicted_journalable_count);
+            const overlap = @min(mem_journalable.len, journal.len - evicted_pos);
+            if (overlap > 0 and journalMatchesMemSlice(journal, evicted_pos, mem_journalable, overlap)) {
+                return evicted_pos;
+            }
+        }
+
+        if (journal.len >= mem_journalable.len) {
+            var pos = journal.len - mem_journalable.len;
+            while (pos > 0) {
+                pos -= 1;
+                if (journalMatchesMemSlice(journal, pos, mem_journalable, mem_journalable.len)) {
+                    return pos;
                 }
+            }
+        }
+
+        const max_overlap = @min(journal.len, mem_journalable.len);
+        var overlap = max_overlap;
+        while (overlap > 0) : (overlap -= 1) {
+            const pos = journal.len - overlap;
+            if (journalMatchesMemSlice(journal, pos, mem_journalable, overlap)) {
+                return pos;
             }
         }
     }
@@ -3712,56 +4097,174 @@ fn computeJournalSeam(
     return 0;
 }
 
-fn loadJournalPrefixBeforeMemory(
+fn computeJournalSeamForSlice(
     allocator: Allocator,
-    io: Io,
-    assistant_dir_path: []const u8,
-    mem_entries: []const TranscriptEntry,
-) Allocator.Error![]const JournalTranscriptItem {
-    const journal = try scanJournalChain(allocator, io, assistant_dir_path);
-    if (journal.len == 0) return &.{};
+    journal: []const JournalTranscriptItem,
+    items: anytype,
+    evicted_journalable_count: u64,
+    journal_anchor: ?JournalRecordAnchor,
+) Allocator.Error!usize {
+    if (journal.len == 0) return 0;
+    if (items.len == 0) return journal.len;
 
-    var roles: [4][]const u8 = undefined;
-    var texts: [4][]const u8 = undefined;
-    var ts_list: [4]i64 = undefined;
-    var count: usize = 0;
-    for (mem_entries) |e| {
+    var mem_j: std.ArrayList(SeamMemItem) = .empty;
+    for (items) |e| {
         if (!isJournalableRole(e.role, e.delegation_id)) continue;
-        roles[count] = e.role;
-        texts[count] = e.text;
-        ts_list[count] = e.ts_ms;
-        count += 1;
-        if (count == 4) break;
+        try mem_j.append(allocator, .{
+            .journal_seq = e.journal_seq,
+            .role = e.role,
+            .text = e.text,
+            .ts_ms = e.ts_ms,
+        });
     }
-    const first_ts: i64 = if (mem_entries.len > 0) mem_entries[0].ts_ms else 0;
-    const seam = computeJournalSeam(journal, roles[0..count], texts[0..count], ts_list[0..count], first_ts, mem_entries.len > 0);
-    return journal[0..seam];
+    return computeJournalSeam(
+        journal,
+        mem_j.items,
+        evicted_journalable_count,
+        journal_anchor,
+        items[0].ts_ms,
+        true,
+    );
 }
 
-fn loadJournalPrefixBeforeAnchors(
-    allocator: Allocator,
-    io: Io,
-    assistant_dir_path: []const u8,
-    anchors: []const MemAnchorEntry,
-) Allocator.Error![]const JournalTranscriptItem {
-    const journal = try scanJournalChain(allocator, io, assistant_dir_path);
-    if (journal.len == 0) return &.{};
-
-    var roles: [4][]const u8 = undefined;
-    var texts: [4][]const u8 = undefined;
-    var ts_list: [4]i64 = undefined;
-    var count: usize = 0;
-    for (anchors) |e| {
-        if (!isJournalableRole(e.role, e.delegation_id)) continue;
-        roles[count] = e.role;
-        texts[count] = e.text;
-        ts_list[count] = e.ts_ms;
-        count += 1;
-        if (count == 4) break;
+fn findJournalTargetForSliceIndex(
+    journal: []const JournalTranscriptItem,
+    seam: usize,
+    items: anytype,
+    idx: usize,
+) ?JournalTranscriptItem {
+    if (idx >= items.len or journal.len == 0) return null;
+    var j_before: usize = 0;
+    for (items[0..idx]) |e| {
+        if (isJournalableRole(e.role, e.delegation_id)) j_before += 1;
     }
-    const first_ts: i64 = if (anchors.len > 0) anchors[0].ts_ms else 0;
-    const seam = computeJournalSeam(journal, roles[0..count], texts[0..count], ts_list[0..count], first_ts, anchors.len > 0);
-    return journal[0..seam];
+    const target_j = seam + j_before;
+    if (target_j >= journal.len) return null;
+
+    var k = idx;
+    while (k < items.len) : (k += 1) {
+        if (!isJournalableRole(items[k].role, items[k].delegation_id)) continue;
+        if (std.mem.eql(u8, journal[target_j].role, items[k].role) and
+            std.mem.eql(u8, journal[target_j].text, items[k].text))
+        {
+            return journal[target_j];
+        }
+        return null;
+    }
+    return null;
+}
+
+fn findMemIndexForJournalOrdinal(
+    entries: []const TranscriptEntry,
+    seam: usize,
+    j_idx: usize,
+) ?usize {
+    if (j_idx < seam) return null;
+    const wanted = j_idx - seam;
+    var seen: usize = 0;
+    for (entries, 0..) |e, idx| {
+        if (!isJournalableRole(e.role, e.delegation_id)) continue;
+        if (seen == wanted) return idx;
+        seen += 1;
+    }
+    return null;
+}
+
+fn formatMemCursor(
+    aa: Allocator,
+    journal: []const JournalTranscriptItem,
+    seam: usize,
+    entries: []const TranscriptEntry,
+    mem_idx: usize,
+) Allocator.Error![]const u8 {
+    if (findJournalTargetForSliceIndex(journal, seam, entries, mem_idx)) |target| {
+        return std.fmt.allocPrint(aa, "m:{d}:j:{s}:{d}", .{
+            entries[mem_idx].id,
+            target.session_id,
+            target.record_offset,
+        });
+    }
+    return std.fmt.allocPrint(aa, "{d}", .{entries[mem_idx].id});
+}
+
+fn formatJournalCursor(
+    aa: Allocator,
+    item: JournalTranscriptItem,
+    ordinal: usize,
+) Allocator.Error![]const u8 {
+    return std.fmt.allocPrint(aa, "j:{d}:{s}:{d}", .{
+        ordinal,
+        item.session_id,
+        item.record_offset,
+    });
+}
+
+fn appendJournalOnlyPage(
+    aa: Allocator,
+    journal: []const JournalTranscriptItem,
+    j_end_raw: usize,
+    limit: usize,
+    out_views: *std.ArrayList(PageEntryView),
+    has_more: *bool,
+    oldest_cursor: *?[]const u8,
+    oldest_entry_id: *?u64,
+) Allocator.Error!void {
+    const j_end = @min(j_end_raw, journal.len);
+    const j_start = j_end -| limit;
+    const j_slice = journal[j_start..j_end];
+    for (j_slice, j_start..) |je, j_idx| {
+        try out_views.append(aa, makeJournalEntryView(je, j_idx));
+    }
+    if (j_slice.len > 0) {
+        has_more.* = j_start > 0;
+        oldest_entry_id.* = journal_entry_id_base + @as(u64, @intCast(j_start)) + 1;
+        oldest_cursor.* = try formatJournalCursor(aa, j_slice[0], j_start);
+    }
+}
+
+fn appendPageEndingAtMemIndex(
+    aa: Allocator,
+    entries: []const TranscriptEntry,
+    journal: []const JournalTranscriptItem,
+    seam: usize,
+    mem_end: usize,
+    limit: usize,
+    out_views: *std.ArrayList(PageEntryView),
+    has_more: *bool,
+    oldest_cursor: *?[]const u8,
+    oldest_entry_id: *?u64,
+) Allocator.Error!void {
+    const mem_start = mem_end -| limit;
+    const mem_slice = entries[mem_start..mem_end];
+    if (mem_start > 0) {
+        for (mem_slice) |e| {
+            try out_views.append(aa, makeEntryView(e));
+        }
+        has_more.* = true;
+        oldest_entry_id.* = mem_slice[0].id;
+        oldest_cursor.* = try formatMemCursor(aa, journal, seam, entries, mem_start);
+        return;
+    }
+
+    const journal_prefix = journal[0..seam];
+    const need = limit - mem_slice.len;
+    const j_start = journal_prefix.len -| need;
+    const j_slice = journal_prefix[j_start..];
+    for (j_slice, j_start..) |je, j_idx| {
+        try out_views.append(aa, makeJournalEntryView(je, j_idx));
+    }
+    for (mem_slice) |e| {
+        try out_views.append(aa, makeEntryView(e));
+    }
+    if (j_slice.len > 0) {
+        has_more.* = j_start > 0;
+        oldest_entry_id.* = journal_entry_id_base + @as(u64, @intCast(j_start)) + 1;
+        oldest_cursor.* = try formatJournalCursor(aa, j_slice[0], j_start);
+    } else if (mem_slice.len > 0) {
+        has_more.* = journal_prefix.len > 0;
+        oldest_entry_id.* = mem_slice[0].id;
+        oldest_cursor.* = try formatMemCursor(aa, journal, seam, entries, 0);
+    }
 }
 
 fn setSocketNonBlockingForTest(fd: std.posix.fd_t) void {
@@ -4413,4 +4916,222 @@ test "surface hub setModelSelection validates inputs, guards busy turns, and bro
     try std.testing.expectEqualStrings("openai/gpt-5", obj.get("model").?.string);
     try std.testing.expectEqualStrings("high", obj.get("effort").?.string);
     try std.testing.expectEqualStrings("web-1", obj.get("origin_client_id").?.string);
+}
+
+test "surface hub releases mutex and leaks no memory when encodeSnapshotJson hits OOM" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const hub = try SurfaceHub.start(allocator, io, "/tmp/test-assistant-oom-snapshot");
+    defer hub.stop();
+
+    _ = try hub.appendEntry("user", "first prompt");
+    _ = try hub.appendEntryWithDelegation("notice", "Delegation #1 queued: check", "dlg_1");
+
+    var fail_index: usize = 0;
+    while (fail_index < 12) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(allocator, .{ .fail_index = fail_index });
+        const result = hub.encodeSnapshotJson(failing.allocator(), "{\"counts\":{},\"jobs\":[]}", true);
+        if (result) |buf| {
+            failing.allocator().free(buf);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expect(hub.mutex.tryLock());
+            hub.mutex.unlock(io);
+        }
+    }
+    try std.testing.expect(fail_index > 0);
+}
+
+test "surface hub durable cursor for evicted entry returns only older history and never newer entries" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .provider = "test",
+        .model = "test-model",
+    });
+    defer writer.close();
+
+    const hub = try SurfaceHub.start(allocator, io, dir_path);
+    defer hub.stop();
+
+    var i: usize = 1;
+    while (i <= 256) : (i += 1) {
+        var text_buf: [32]u8 = undefined;
+        const text = try std.fmt.bufPrint(&text_buf, "m{d}", .{i});
+        if (i % 2 == 1) {
+            _ = try writer.appendUserRequest(allocator, text, .prompt, &.{});
+            _ = try hub.appendEntry("user", text);
+        } else {
+            _ = try writer.append(.{
+                .model_reply = .{
+                    .model = "test-model",
+                    .kind = .answer,
+                    .text = text,
+                    .final = true,
+                },
+            });
+            _ = try hub.appendEntry("assistant", text);
+        }
+    }
+
+    const cursor_m2 = blk: {
+        const page_json = try hub.encodeTranscriptPageJson(allocator, "3", 1);
+        defer allocator.free(page_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, page_json, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const entries = obj.get("entries").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        try std.testing.expectEqualStrings("m2", entries[0].object.get("text").?.string);
+        break :blk try allocator.dupe(u8, obj.get("oldest_cursor").?.string);
+    };
+    defer allocator.free(cursor_m2);
+
+    {
+        const page_json = try hub.encodeTranscriptPageJson(allocator, cursor_m2, 2);
+        defer allocator.free(page_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, page_json, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const entries = obj.get("entries").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        try std.testing.expectEqualStrings("m1", entries[0].object.get("text").?.string);
+        try std.testing.expect(!obj.get("has_more").?.bool);
+    }
+
+    i = 257;
+    while (i <= 261) : (i += 1) {
+        var text_buf: [32]u8 = undefined;
+        const text = try std.fmt.bufPrint(&text_buf, "m{d}", .{i});
+        if (i % 2 == 1) {
+            _ = try writer.appendUserRequest(allocator, text, .prompt, &.{});
+            _ = try hub.appendEntry("user", text);
+        } else {
+            _ = try writer.append(.{
+                .model_reply = .{
+                    .model = "test-model",
+                    .kind = .answer,
+                    .text = text,
+                    .final = true,
+                },
+            });
+            _ = try hub.appendEntry("assistant", text);
+        }
+    }
+
+    const cursor_m1 = blk: {
+        const page_json = try hub.encodeTranscriptPageJson(allocator, cursor_m2, 2);
+        defer allocator.free(page_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, page_json, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const entries = obj.get("entries").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        try std.testing.expectEqualStrings("m1", entries[0].object.get("text").?.string);
+        try std.testing.expect(!obj.get("has_more").?.bool);
+        break :blk try allocator.dupe(u8, obj.get("oldest_cursor").?.string);
+    };
+    defer allocator.free(cursor_m1);
+
+    {
+        const empty_json = try hub.encodeTranscriptPageJson(allocator, cursor_m1, 2);
+        defer allocator.free(empty_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, empty_json, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expectEqual(@as(usize, 0), obj.get("entries").?.array.items.len);
+        try std.testing.expect(!obj.get("has_more").?.bool);
+        try std.testing.expect(obj.get("oldest_cursor") == null or obj.get("oldest_cursor").? == .null);
+    }
+}
+
+test "surface hub journal seam resolves exact ordinals for alternating repeated-text messages on stationary ring" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .provider = "test",
+        .model = "test-model",
+    });
+    defer writer.close();
+
+    const hub = try SurfaceHub.start(allocator, io, dir_path);
+    defer hub.stop();
+
+    var i: usize = 0;
+    while (i < 261) : (i += 1) {
+        if (i % 2 == 0) {
+            _ = try writer.appendUserRequest(allocator, "m1", .prompt, &.{});
+            _ = try hub.appendEntry("user", "m1");
+        } else {
+            _ = try writer.append(.{
+                .model_reply = .{
+                    .model = "test-model",
+                    .kind = .answer,
+                    .text = "m0",
+                    .final = true,
+                },
+            });
+            _ = try hub.appendEntry("assistant", "m0");
+        }
+    }
+
+    const cursor_ord3 = blk: {
+        const page_json = try hub.encodeTranscriptPageJson(allocator, "6", 2);
+        defer allocator.free(page_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, page_json, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const entries = obj.get("entries").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), entries.len);
+        try std.testing.expectEqual(@as(i64, @intCast(journal_entry_id_base + 4)), entries[0].object.get("id").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(journal_entry_id_base + 5)), entries[1].object.get("id").?.integer);
+        try std.testing.expectEqualStrings("m0", entries[0].object.get("text").?.string);
+        try std.testing.expectEqualStrings("m1", entries[1].object.get("text").?.string);
+        try std.testing.expect(obj.get("has_more").?.bool);
+        const cur = obj.get("oldest_cursor").?.string;
+        try std.testing.expect(std.mem.startsWith(u8, cur, "j:3:"));
+        break :blk try allocator.dupe(u8, cur);
+    };
+    defer allocator.free(cursor_ord3);
+
+    const cursor_ord1 = blk: {
+        const page_json = try hub.encodeTranscriptPageJson(allocator, cursor_ord3, 2);
+        defer allocator.free(page_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, page_json, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const entries = obj.get("entries").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), entries.len);
+        try std.testing.expectEqual(@as(i64, @intCast(journal_entry_id_base + 2)), entries[0].object.get("id").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(journal_entry_id_base + 3)), entries[1].object.get("id").?.integer);
+        try std.testing.expect(obj.get("has_more").?.bool);
+        break :blk try allocator.dupe(u8, obj.get("oldest_cursor").?.string);
+    };
+    defer allocator.free(cursor_ord1);
+
+    {
+        const page_json = try hub.encodeTranscriptPageJson(allocator, cursor_ord1, 2);
+        defer allocator.free(page_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, page_json, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const entries = obj.get("entries").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        try std.testing.expectEqual(@as(i64, @intCast(journal_entry_id_base + 1)), entries[0].object.get("id").?.integer);
+        try std.testing.expect(!obj.get("has_more").?.bool);
+    }
 }

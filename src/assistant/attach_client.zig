@@ -118,6 +118,9 @@ pub const AttachClient = struct {
     streaming_buf: std.ArrayList(u8) = .empty,
     reasoning_buf: std.ArrayList(u8) = .empty,
     hub_entry_map: std.AutoHashMapUnmanaged(u64, usize) = .empty,
+    oldest_cursor: ?[]u8 = null,
+    has_more_history: bool = false,
+    loading_older_history: bool = false,
     next_submission_seq: u64 = 1,
     pending_submissions: std.ArrayList(PendingSubmission) = .empty,
     failed_submissions: std.ArrayList(FailedSubmission) = .empty,
@@ -162,6 +165,7 @@ pub const AttachClient = struct {
             self.streaming_buf.deinit(allocator);
             self.reasoning_buf.deinit(allocator);
             self.hub_entry_map.deinit(allocator);
+            if (self.oldest_cursor) |cur| allocator.free(cur);
             for (self.pending_submissions.items) |p| p.deinit(allocator);
             self.pending_submissions.deinit(allocator);
             for (self.failed_submissions.items) |f| f.deinit(allocator);
@@ -215,6 +219,7 @@ pub const AttachClient = struct {
         self.streaming_buf.deinit(self.allocator);
         self.reasoning_buf.deinit(self.allocator);
         self.hub_entry_map.deinit(self.allocator);
+        if (self.oldest_cursor) |cur| self.allocator.free(cur);
         for (self.pending_submissions.items) |p| p.deinit(self.allocator);
         self.pending_submissions.deinit(self.allocator);
         for (self.failed_submissions.items) |f| f.deinit(self.allocator);
@@ -249,6 +254,51 @@ pub const AttachClient = struct {
 
     pub fn failedSubmissions(self: *const AttachClient) []const FailedSubmission {
         return self.failed_submissions.items;
+    }
+
+    pub fn hasMoreHistory(self: *const AttachClient) bool {
+        return self.has_more_history;
+    }
+
+    pub fn oldestCursor(self: *const AttachClient) ?[]const u8 {
+        return self.oldest_cursor;
+    }
+
+    pub fn isLoadingOlderHistory(self: *const AttachClient) bool {
+        return self.loading_older_history;
+    }
+
+    pub fn requestOlderHistoryPage(self: *AttachClient, limit_opt: ?usize) !bool {
+        if (self.connection_state != .connected or !self.has_more_history or self.loading_older_history) return false;
+        const cursor = self.oldest_cursor orelse return false;
+        const limit = limit_opt orelse daemon_hub_mod.default_snapshot_entries;
+
+        self.sub.enqueueCommandNonBlocking(.{
+            .op = "transcript_page",
+            .before = cursor,
+            .limit = limit,
+        }, .ordered) catch return false;
+        self.loading_older_history = true;
+        self.sub.flushNonBlocking() catch {};
+        return true;
+    }
+
+    pub fn loadOlderHistoryPage(self: *AttachClient, app: *App, limit_opt: ?usize) !bool {
+        if (!self.has_more_history) return false;
+        const cursor = self.oldest_cursor orelse return false;
+        const limit = limit_opt orelse daemon_hub_mod.default_snapshot_entries;
+
+        const resp_line = try control_socket_mod.sendRequest(self.allocator, self.io, self.socket_path, .{
+            .op = "transcript_page",
+            .before = cursor,
+            .limit = limit,
+        });
+        defer self.allocator.free(resp_line);
+
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, resp_line, .{}) catch return false;
+        defer parsed.deinit();
+        if (parsed.value != .object) return false;
+        return self.applyTranscriptPage(app, parsed.value.object);
     }
 
     pub fn workActionBridge(self: *AttachClient) app_mod.WorkActionBridge {
@@ -762,6 +812,21 @@ pub const AttachClient = struct {
             if (self.connection_state != .connected and !self.awaiting_reconnect_snapshot) break;
         }
 
+        if (self.connection_state == .connected and
+            self.has_more_history and
+            !self.loading_older_history and
+            self.oldest_cursor != null and
+            app.entries.items.len > 0)
+        {
+            const near_top = switch (app.scroll) {
+                .manual => |m| m.top <= 3,
+                .auto, .follow_bottom => false,
+            };
+            if (near_top) {
+                _ = self.requestOlderHistoryPage(null) catch {};
+            }
+        }
+
         if (self.connection_state == .connected and self.sub.hasPendingWrite()) {
             self.sub.flushNonBlocking() catch {
                 self.beginReconnect(app, self.nowMs());
@@ -782,7 +847,12 @@ pub const AttachClient = struct {
         defer parsed.deinit();
         if (parsed.value != .object) return result;
         const obj = parsed.value.object;
-        const event_type = getStr(obj, "type") orelse return result;
+        const event_type = getStr(obj, "type") orelse {
+            if (getBool(obj, "ok")) |ok| {
+                if (!ok) self.loading_older_history = false;
+            }
+            return result;
+        };
         if (getInt(obj, "seq")) |seq_i| {
             if (seq_i >= 0) self.last_seq = @intCast(seq_i);
         }
@@ -834,9 +904,14 @@ pub const AttachClient = struct {
                     result.dirty = true;
                 }
             }
+        } else if (std.mem.eql(u8, event_type, "transcript_page")) {
+            if (try self.applyTranscriptPage(app, obj)) {
+                result.dirty = true;
+            }
         } else if (std.mem.eql(u8, event_type, "entries_clear")) {
             self.resetStreamingState();
             self.hub_entry_map.clearRetainingCapacity();
+            self.clearHistoryCursor();
             for (self.pending_submissions.items) |*p| p.entry_index = null;
             for (self.failed_submissions.items) |*f| f.entry_index = null;
             app.clearTranscript();
@@ -1070,6 +1145,7 @@ pub const AttachClient = struct {
         if (!can_merge) {
             self.resetStreamingState();
             self.hub_entry_map.clearRetainingCapacity();
+            self.clearHistoryCursor();
             for (self.pending_submissions.items) |*p| p.entry_index = null;
             for (self.failed_submissions.items) |*f| f.entry_index = null;
             app.clearTranscript();
@@ -1100,6 +1176,24 @@ pub const AttachClient = struct {
                     }
                 }
             }
+        }
+
+        const snap_has_more = getBool(obj, "has_more") orelse getBool(obj, "has_earlier") orelse false;
+        const snap_oldest_cursor = getStr(obj, "oldest_cursor");
+        var keep_existing_cursor = false;
+        if (can_merge and self.oldest_cursor != null and snap_entries.len > 0) {
+            if (snap_entries[0] == .object) {
+                if (getInt(snap_entries[0].object, "id")) |id_i| {
+                    if (id_i >= 0) {
+                        if (self.hub_entry_map.get(@intCast(id_i))) |mapped_idx| {
+                            if (mapped_idx > 0) keep_existing_cursor = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (!keep_existing_cursor) {
+            try self.setHistoryCursor(snap_oldest_cursor, snap_has_more);
         }
 
         if (!can_merge) {
@@ -1167,6 +1261,205 @@ pub const AttachClient = struct {
         if (!self.defer_observer_refresh) {
             self.refreshObserverStore(app);
         }
+    }
+
+    fn clearHistoryCursor(self: *AttachClient) void {
+        if (self.oldest_cursor) |cur| {
+            self.allocator.free(cur);
+            self.oldest_cursor = null;
+        }
+        self.has_more_history = false;
+        self.loading_older_history = false;
+    }
+
+    fn setHistoryCursor(self: *AttachClient, cursor_opt: ?[]const u8, has_more: bool) Allocator.Error!void {
+        const next_cursor: ?[]u8 = if (cursor_opt) |cur|
+            if (cur.len > 0) try self.allocator.dupe(u8, cur) else null
+        else
+            null;
+        if (self.oldest_cursor) |old| self.allocator.free(old);
+        self.oldest_cursor = next_cursor;
+        self.has_more_history = has_more;
+    }
+
+    fn freeDetachedEntry(allocator: Allocator, entry: *const app_mod.Entry) void {
+        allocator.free(entry.text);
+        if (entry.failed_reason) |reason| allocator.free(reason);
+        if (entry.tool_card) |*card| card.deinit(allocator);
+        if (entry.delegation_id) |id| allocator.free(id);
+    }
+
+    fn buildAppEntryFromJson(app: *App, entry_obj: std.json.ObjectMap) Allocator.Error!?app_mod.Entry {
+        const role = getStr(entry_obj, "role") orelse return null;
+        const text = getStr(entry_obj, "text") orelse "";
+
+        if (std.mem.eql(u8, role, "user")) {
+            return .{ .kind = .user_prose, .text = try app.allocator.dupe(u8, text) };
+        }
+        if (std.mem.eql(u8, role, "assistant")) {
+            return .{ .kind = .assistant_prose, .text = try app.allocator.dupe(u8, text) };
+        }
+        if (std.mem.eql(u8, role, "reasoning")) {
+            return .{ .kind = .assistant_reasoning, .text = try app.allocator.dupe(u8, text) };
+        }
+        if (std.mem.eql(u8, role, "tool")) {
+            if (entry_obj.get("tool_card")) |cv| {
+                if (cv == .object) {
+                    const card = try parseToolCard(app.allocator, cv.object);
+                    errdefer card.deinit(app.allocator);
+                    return .{
+                        .kind = .tool_card,
+                        .text = try app.allocator.dupe(u8, ""),
+                        .tool_card = card,
+                    };
+                }
+            }
+            return .{ .kind = .literal, .text = try app.allocator.dupe(u8, text) };
+        }
+        if (std.mem.eql(u8, role, "turn_summary")) {
+            return .{ .kind = .turn_summary, .text = try app.allocator.dupe(u8, text) };
+        }
+        if (std.mem.eql(u8, role, "handoff_sent")) {
+            return .{ .kind = .handoff_sent, .text = try app.allocator.dupe(u8, text) };
+        }
+        if (std.mem.eql(u8, role, "delegation_queued")) {
+            const text_copy = try app.allocator.dupe(u8, text);
+            errdefer app.allocator.free(text_copy);
+            const did_copy: ?[]u8 = if (getStr(entry_obj, "delegation_id")) |did|
+                try app.allocator.dupe(u8, did)
+            else
+                null;
+            return .{ .kind = .delegation_queued, .text = text_copy, .delegation_id = did_copy };
+        }
+        return .{ .kind = .literal, .text = try app.allocator.dupe(u8, text) };
+    }
+
+    fn applyTranscriptPage(self: *AttachClient, app: *App, obj: std.json.ObjectMap) !bool {
+        self.loading_older_history = false;
+        if (getBool(obj, "ok")) |ok| {
+            if (!ok) return false;
+        }
+
+        const page_entries: []const std.json.Value = if (obj.get("entries")) |ev|
+            (if (ev == .array) ev.array.items else &.{})
+        else
+            &.{};
+        const has_more = getBool(obj, "has_more") orelse getBool(obj, "has_earlier") orelse false;
+        const next_cursor = getStr(obj, "oldest_cursor");
+
+        var new_entries: std.ArrayList(app_mod.Entry) = .empty;
+        var ownership_transferred = false;
+        defer {
+            if (!ownership_transferred) {
+                for (new_entries.items) |*e| freeDetachedEntry(app.allocator, e);
+            }
+            new_entries.deinit(self.allocator);
+        }
+
+        var new_ids: std.ArrayList(?u64) = .empty;
+        defer new_ids.deinit(self.allocator);
+
+        var batch_seen: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        defer batch_seen.deinit(self.allocator);
+
+        for (page_entries) |item| {
+            if (item != .object) continue;
+            const entry_obj = item.object;
+            const hub_id: ?u64 = if (getInt(entry_obj, "id")) |id_i| (if (id_i >= 0) @intCast(id_i) else null) else null;
+            if (hub_id) |id| {
+                if (self.hub_entry_map.contains(id) or batch_seen.contains(id)) continue;
+            }
+            const built = (try buildAppEntryFromJson(app, entry_obj)) orelse continue;
+            errdefer freeDetachedEntry(app.allocator, &built);
+
+            try new_entries.append(self.allocator, built);
+            try new_ids.append(self.allocator, hub_id);
+            if (hub_id) |id| try batch_seen.put(self.allocator, id, {});
+        }
+
+        if (next_cursor != null or !has_more) {
+            try self.setHistoryCursor(next_cursor, has_more);
+        } else {
+            self.has_more_history = has_more;
+        }
+
+        const prepended = new_entries.items.len;
+        if (prepended == 0) return false;
+
+        var manual_anchor_entry: ?usize = null;
+        var manual_anchor_row_offset: usize = 0;
+        if (app.scroll == .manual and app.rendered_rows.items.len > 0) {
+            const first = @min(app.scroll.manual.top, app.rendered_rows.items.len - 1);
+            var row_idx = first;
+            while (row_idx < app.rendered_rows.items.len) : (row_idx += 1) {
+                if (app.rendered_rows.items[row_idx].entry_index) |entry_idx| {
+                    manual_anchor_entry = entry_idx;
+                    var start_idx = row_idx;
+                    while (start_idx > 0 and app.rendered_rows.items[start_idx - 1].entry_index == entry_idx) {
+                        start_idx -= 1;
+                    }
+                    manual_anchor_row_offset = if (row_idx == first) first - start_idx else 0;
+                    break;
+                }
+            }
+        }
+
+        try self.hub_entry_map.ensureUnusedCapacity(self.allocator, @intCast(prepended));
+        try app.entries.insertSlice(app.allocator, 0, new_entries.items);
+        ownership_transferred = true;
+
+        if (self.streaming_entry_index) |*idx| idx.* += prepended;
+        if (self.reasoning_entry_index) |*idx| idx.* += prepended;
+        for (self.pending_submissions.items) |*p| {
+            if (p.entry_index) |*idx| idx.* += prepended;
+        }
+        for (self.failed_submissions.items) |*f| {
+            if (f.entry_index) |*idx| idx.* += prepended;
+        }
+
+        var map_it = self.hub_entry_map.valueIterator();
+        while (map_it.next()) |mapped_idx| {
+            mapped_idx.* += prepended;
+        }
+        for (new_ids.items, 0..) |hub_id_opt, idx| {
+            if (hub_id_opt) |id| {
+                self.hub_entry_map.putAssumeCapacity(id, idx);
+            }
+        }
+
+        if (app.auto_anchor_entry) |*idx| {
+            idx.* += prepended;
+            app.auto_anchor_row = null;
+            app.auto_anchor_end = null;
+        }
+        for (app.annotations.items) |*ann| {
+            ann.entry_index += prepended;
+        }
+        if (app.selection_anchor) |*sel| {
+            sel.entry_index += prepended;
+        }
+        if (app.focused_file_link) |*fl| {
+            fl.entry_index += prepended;
+        }
+        if (app.stream_cache.active) {
+            app.stream_cache.entry_index += prepended;
+            app.stream_cache.rendered_in_place = false;
+        }
+
+        if (manual_anchor_entry) |anchor_entry| {
+            app.pending_viewport_anchor = .{
+                .was_at_bottom = false,
+                .was_auto = false,
+                .entry_index = anchor_entry + prepended,
+                .row_offset = manual_anchor_row_offset,
+            };
+        } else if (app.pending_viewport_anchor) |*pending| {
+            if (pending.entry_index) |*eidx| eidx.* += prepended;
+        }
+
+        app.needs_full_layout = true;
+        app.version += 1;
+        return true;
     }
 
     fn applyEntryAppend(self: *AttachClient, app: *App, entry_obj: std.json.ObjectMap) !void {
@@ -3448,4 +3741,197 @@ test "daemon upgrade waits for busy foreground turn to drain on idle and cancels
     const handoff_bin = engine.takeUpgradeBinary() orelse return error.ExpectedUpgradeBinaryAfterDrain;
     defer allocator.free(handoff_bin);
     try std.testing.expectEqualStrings(fake_bin_path, handoff_bin);
+}
+
+test "attach client fresh connect on 51-message session exposes message 1 and supports control_socket transcript_page" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try event_log_mod.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .provider = "test",
+        .model = "test-model",
+    });
+    defer writer.close();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const hub = runner.surfaceHub().?;
+    var i: usize = 1;
+    while (i <= 51) : (i += 1) {
+        var text_buf: [32]u8 = undefined;
+        const text = try std.fmt.bufPrint(&text_buf, "msg-{d}", .{i});
+        if (i % 2 == 1) {
+            _ = try writer.appendUserRequest(allocator, text, .prompt, &.{});
+            _ = try hub.appendEntry("user", text);
+        } else {
+            _ = try writer.append(.{
+                .model_reply = .{
+                    .model = "test-model",
+                    .kind = .answer,
+                    .text = text,
+                    .final = true,
+                },
+            });
+            _ = try hub.appendEntry("assistant", text);
+        }
+    }
+
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    const sock_path = runner.controlSocketPath().?;
+    var client = try AttachClient.connectAndApply(allocator, io, sock_path, "tui-51", &app, null);
+    defer client.deinit();
+
+    try std.testing.expectEqual(@as(usize, 51), app.entries.items.len);
+    try std.testing.expectEqualStrings("msg-1", app.entries.items[0].text);
+    try std.testing.expectEqualStrings("msg-51", app.entries.items[50].text);
+    try std.testing.expect(!client.hasMoreHistory());
+    try std.testing.expect(client.oldestCursor() != null);
+
+    {
+        const resp = try control_socket_mod.sendRequest(allocator, io, sock_path, .{
+            .op = "transcript_page",
+            .before = "3",
+            .limit = 2,
+        });
+        defer allocator.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expect(obj.get("ok").?.bool);
+        try std.testing.expectEqualStrings("transcript_page", obj.get("op").?.string);
+        const entries = obj.get("entries").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), entries.len);
+        try std.testing.expectEqualStrings("msg-1", entries[0].object.get("text").?.string);
+        try std.testing.expectEqualStrings("msg-2", entries[1].object.get("text").?.string);
+        try std.testing.expect(!obj.get("has_more").?.bool);
+        try std.testing.expect(obj.get("oldest_cursor").? == .string);
+    }
+
+    {
+        const resp = try control_socket_mod.sendRequest(allocator, io, sock_path, .{
+            .op = "transcript_page",
+            .before = "not-a-valid-cursor",
+            .limit = 2,
+        });
+        defer allocator.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        try std.testing.expect(!obj.get("ok").?.bool);
+        try std.testing.expectEqualStrings("invalid_cursor", obj.get("error").?.string);
+    }
+}
+
+test "attach client retains cursor on >256-message session and prepends older pages without jumping viewport" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try event_log_mod.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .provider = "test",
+        .model = "test-model",
+    });
+    defer writer.close();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const hub = runner.surfaceHub().?;
+    const total_msgs: usize = 270;
+    var i: usize = 1;
+    while (i <= total_msgs) : (i += 1) {
+        var text_buf: [32]u8 = undefined;
+        const text = try std.fmt.bufPrint(&text_buf, "hist-{d}", .{i});
+        if (i % 2 == 1) {
+            _ = try writer.appendUserRequest(allocator, text, .prompt, &.{});
+            _ = try hub.appendEntry("user", text);
+        } else {
+            _ = try writer.append(.{
+                .model_reply = .{
+                    .model = "test-model",
+                    .kind = .answer,
+                    .text = text,
+                    .final = true,
+                },
+            });
+            _ = try hub.appendEntry("assistant", text);
+        }
+    }
+
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    const sock_path = runner.controlSocketPath().?;
+    var client = try AttachClient.connectAndApply(allocator, io, sock_path, "tui-270", &app, null);
+    defer client.deinit();
+
+    try std.testing.expectEqual(@as(usize, daemon_hub_mod.max_transcript_entries), app.entries.items.len);
+    try std.testing.expectEqualStrings("hist-15", app.entries.items[0].text);
+    try std.testing.expectEqualStrings("hist-270", app.entries.items[app.entries.items.len - 1].text);
+    try std.testing.expect(client.hasMoreHistory());
+    try std.testing.expect(client.oldestCursor() != null);
+
+    app.last_window = .{ .rows = 24, .cols = 80 };
+    try app.prepareLayout(80);
+    const reader_top: usize = 12;
+    app.scroll = .{ .manual = .{ .top = reader_top, .target = reader_top } };
+    var before_entry_idx: ?usize = null;
+    var scan_row = reader_top;
+    while (scan_row < app.rendered_rows.items.len) : (scan_row += 1) {
+        if (app.rendered_rows.items[scan_row].entry_index) |eidx| {
+            before_entry_idx = eidx;
+            break;
+        }
+    }
+    const anchored_before_idx = before_entry_idx orelse return error.ExpectedAnchoredEntry;
+    const anchored_text = try allocator.dupe(u8, app.entries.items[anchored_before_idx].text);
+    defer allocator.free(anchored_text);
+
+    try std.testing.expect(try client.loadOlderHistoryPage(&app, 10));
+    try std.testing.expectEqual(@as(usize, 266), app.entries.items.len);
+    try std.testing.expectEqualStrings("hist-5", app.entries.items[0].text);
+    try std.testing.expectEqualStrings("hist-14", app.entries.items[9].text);
+    try std.testing.expectEqualStrings("hist-15", app.entries.items[10].text);
+    try std.testing.expect(client.hasMoreHistory());
+
+    try app.prepareLayout(80);
+    const after_top = switch (app.scroll) {
+        .manual => |m| m.top,
+        else => return error.ExpectedManualScrollAfterPrepend,
+    };
+    try std.testing.expect(after_top > reader_top);
+    var after_entry_idx: ?usize = null;
+    var after_scan = after_top;
+    while (after_scan < app.rendered_rows.items.len) : (after_scan += 1) {
+        if (app.rendered_rows.items[after_scan].entry_index) |eidx| {
+            after_entry_idx = eidx;
+            break;
+        }
+    }
+    const anchored_after_idx = after_entry_idx orelse return error.ExpectedAnchoredEntryAfterPrepend;
+    try std.testing.expectEqualStrings(anchored_text, app.entries.items[anchored_after_idx].text);
+
+    app.scroll = .{ .manual = .{ .top = 0, .target = 0 } };
+    var waited: usize = 0;
+    while (waited < 200 and app.entries.items.len < total_msgs) : (waited += 1) {
+        _ = try client.pollEvents(&app);
+        if (app.entries.items.len < total_msgs) io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+
+    try std.testing.expectEqual(total_msgs, app.entries.items.len);
+    try std.testing.expectEqualStrings("hist-1", app.entries.items[0].text);
+    try std.testing.expectEqualStrings("hist-270", app.entries.items[total_msgs - 1].text);
+    try std.testing.expect(!client.hasMoreHistory());
 }
