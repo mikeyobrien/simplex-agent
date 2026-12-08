@@ -8277,3 +8277,230 @@ test "attached deepen rejects oversized draft cleanly on client and subscribed c
     try std.testing.expectEqualStrings("Short deepened prompt.", app.pendingText());
     try std.testing.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
 }
+
+test "second pane racing deepen_start while already deepening receives notice and stays editable" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path_len = try tmp.dir.realPath(io, &path_buf);
+    const tmp_path = path_buf[0..tmp_path_len];
+
+    var env = try std.testing.environ.createMap(allocator);
+    defer env.deinit();
+
+    const GatedCountingProvider = struct {
+        release_gate: std.atomic.Value(bool) = .init(false),
+        entered_gate: std.atomic.Value(bool) = .init(false),
+        calls: std.atomic.Value(usize) = .init(0),
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: std.mem.Allocator,
+            test_io: std.Io,
+            _: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            self.entered_gate.store(true, .release);
+            while (!self.release_gate.load(.acquire)) {
+                test_io.sleep(.fromMilliseconds(5), .awake) catch return error.Cancelled;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "scripted"),
+                .text = try alloc.dupe(
+                    u8,
+                    "<improved-prompt>\nDeepened prompt from pane A.\n</improved-prompt>",
+                ),
+            };
+        }
+
+        fn provider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+        }
+    };
+
+    const Helpers = struct {
+        fn hasNoticeContaining(a: *const App, needle: []const u8) bool {
+            for (a.entries.items) |entry| {
+                if (entry.kind == .literal and std.mem.indexOf(u8, entry.text, needle) != null) return true;
+            }
+            return false;
+        }
+
+        fn drainWake(rt: *AttachedRuntime) !void {
+            const fd = rt.client.wakeFd() orelse return;
+            var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            while ((std.posix.poll(&pfd, 0) catch 0) > 0) {
+                _ = try rt.handleEvent(.wake);
+            }
+        }
+    };
+
+    var fake: GatedCountingProvider = .{};
+
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    var daemon_app = App.init(allocator);
+    defer daemon_app.deinit();
+    daemon_app.setAssistantMode(true);
+    try daemon_app.setModelLabel("scripted");
+    daemon_app.setEffortLabel("high");
+
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.model_name = "scripted";
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &daemon_app,
+        .provider = fake.provider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const sock_path = runner.controlSocketPath().?;
+    const daemon_thread = try std.Thread.spawn(.{}, struct {
+        fn run(eng: *daemon_engine_mod.DaemonEngine) void {
+            eng.run() catch {};
+        }
+    }.run, .{&engine});
+    defer {
+        fake.release_gate.store(true, .release);
+        engine.requestStop();
+        daemon_thread.join();
+    }
+
+    var obs_a = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer obs_a.deinit();
+    var obs_b = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer obs_b.deinit();
+
+    var app_a = App.init(allocator);
+    defer app_a.deinit();
+    app_a.setColor(false);
+    app_a.setAssistantMode(true);
+    app_a.setAttachedDaemonMode(true);
+
+    var app_b = App.init(allocator);
+    defer app_b.deinit();
+    app_b.setColor(false);
+    app_b.setAssistantMode(true);
+    app_b.setAttachedDaemonMode(true);
+
+    var client_a = try attach_client_mod.AttachClient.connectAndApply(allocator, io, sock_path, "pane-a", &app_a, &obs_a);
+    defer client_a.deinit();
+    client_a.draft_debounce_ms = 0;
+
+    var client_b = try attach_client_mod.AttachClient.connectAndApply(allocator, io, sock_path, "pane-b", &app_b, &obs_b);
+    defer client_b.deinit();
+    client_b.draft_debounce_ms = 250;
+
+    var screen_a = Screen.init(allocator);
+    defer screen_a.deinit();
+    var screen_b = Screen.init(allocator);
+    defer screen_b.deinit();
+    const window: app_mod.Window = .{ .rows = 24, .cols = 90 };
+
+    var runtime_a = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .app = &app_a,
+        .screen = &screen_a,
+        .window = window,
+        .client = &client_a,
+        .observer_store = &obs_a,
+        .assistant_dir_path = tmp_path,
+        .launch_cwd = tmp_path,
+    };
+    var runtime_b = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .app = &app_b,
+        .screen = &screen_b,
+        .window = window,
+        .client = &client_b,
+        .observer_store = &obs_b,
+        .assistant_dir_path = tmp_path,
+        .launch_cwd = tmp_path,
+    };
+
+    for ("fix retry backoff") |b| _ = try runtime_a.handleEvent(.{ .char = b });
+    var waited: usize = 0;
+    while (waited < 3_000) : (waited += 5) {
+        try Helpers.drainWake(&runtime_a);
+        try Helpers.drainWake(&runtime_b);
+        if (std.mem.eql(u8, app_b.pendingText(), "fix retry backoff")) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expectEqualStrings("fix retry backoff", app_b.pendingText());
+
+    _ = try runtime_a.handleEvent(.deepen_prompt);
+    waited = 0;
+    while (waited < 3_000) : (waited += 5) {
+        try Helpers.drainWake(&runtime_a);
+        if (fake.entered_gate.load(.acquire) and app_a.isDeepening() and client_a.isLocalDeepenOrigin()) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(fake.entered_gate.load(.acquire));
+    try std.testing.expect(!app_b.isDeepening());
+    try std.testing.expect(!client_b.isLocalDeepenOrigin());
+
+    const race_out = try runtime_b.handleEvent(.deepen_prompt);
+    try std.testing.expect(race_out.dirty);
+    try std.testing.expect(!race_out.quit);
+    try std.testing.expect(app_b.isDeepening());
+    try std.testing.expect(client_b.isLocalDeepenOrigin());
+
+    waited = 0;
+    while (waited < 3_000) : (waited += 5) {
+        try Helpers.drainWake(&runtime_a);
+        try Helpers.drainWake(&runtime_b);
+        if (!client_b.isLocalDeepenOrigin() and Helpers.hasNoticeContaining(&app_b, "A prompt deepen is already running.")) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+
+    try std.testing.expect(app_b.isDeepening());
+    try std.testing.expect(!client_b.isLocalDeepenOrigin());
+    try std.testing.expect(!runtime_b.isLocalDeepenLocked());
+    try std.testing.expect(Helpers.hasNoticeContaining(&app_b, "A prompt deepen is already running."));
+    try std.testing.expect(!Helpers.hasNoticeContaining(&app_a, "A prompt deepen is already running."));
+    try std.testing.expect(app_a.isDeepening());
+    try std.testing.expect(client_a.isLocalDeepenOrigin());
+    try std.testing.expect(runtime_a.isLocalDeepenLocked());
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+
+    _ = try runtime_a.handleEvent(.{ .char = '!' });
+    try std.testing.expectEqualStrings("fix retry backoff", app_a.pendingText());
+
+    for (" now") |b| _ = try runtime_b.handleEvent(.{ .char = b });
+    try std.testing.expectEqualStrings("fix retry backoff now", app_b.pendingText());
+
+    fake.release_gate.store(true, .release);
+    waited = 0;
+    while (waited < 3_000) : (waited += 5) {
+        try Helpers.drainWake(&runtime_a);
+        try Helpers.drainWake(&runtime_b);
+        if (!app_a.isDeepening() and !app_b.isDeepening()) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(!app_a.isDeepening());
+    try std.testing.expect(!app_b.isDeepening());
+    try std.testing.expect(!runtime_a.disconnected);
+    try std.testing.expect(!runtime_b.disconnected);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+}

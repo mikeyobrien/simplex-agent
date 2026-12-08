@@ -757,7 +757,7 @@ pub const Server = struct {
         if (!started.accepted) {
             if (started.reason) |reason| {
                 if (std.mem.eql(u8, reason, "already_deepening")) {
-                    self.hub.sendDeepenRejection(subscriber_id, null) catch {};
+                    self.hub.sendDeepenRejection(subscriber_id, "A prompt deepen is already running.") catch {};
                 }
             }
         }
