@@ -1856,6 +1856,9 @@ pub const AssistantRunner = struct {
             if (resp.tool_calls.len == 0) {
                 const reply_text = std.mem.trim(u8, resp.text, " \t\r\n");
                 if (reply_text.len > 0) return self.finishWithEvidence(snap, &tool_context, reply_text, &.{}, job_cancel);
+                if (resp.stop_reason) |reason| {
+                    if (reason.isProviderBlock()) return self.failBlockedReply(snap, resp);
+                }
                 if (empty_reply_retries < turn_policy.max_empty_reply_retries) {
                     empty_reply_retries += 1;
                     try self.retryEmptyReply(snap, &messages, resp, empty_reply_retries);
@@ -2293,6 +2296,14 @@ pub const AssistantRunner = struct {
         const nudge_msg = try OwnedMessage.createUser(self.allocator, nudge, &.{});
         errdefer nudge_msg.deinit(self.allocator);
         try messages.append(self.allocator, nudge_msg);
+    }
+
+    fn failBlockedReply(self: *AssistantRunner, snap: WorkSnapshot, resp: provider_mod.ChatResponse) !void {
+        const stop = try describeReplyStop(self.allocator, resp);
+        defer self.allocator.free(stop);
+        const msg = try std.fmt.allocPrint(self.allocator, "Worker reply was blocked and was not retried: the provider ended the reply with no text and no tool call ({s}).", .{stop});
+        defer self.allocator.free(msg);
+        _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = msg });
     }
 
     fn failEmptyReply(self: *AssistantRunner, snap: WorkSnapshot, resp: provider_mod.ChatResponse) !void {
@@ -3170,6 +3181,49 @@ test "worker that keeps hitting max_tokens with no text fails with the stop reas
     defer allocator.free(log_bytes);
     try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, log_bytes, "\"model\":\"worker-model\",\"stop_reason\":\"max_tokens\",\"prompt_tokens\":150000,\"completion_tokens\":8192,\"reasoning_tokens\":null,\"text_bytes\":0,\"reasoning_bytes\":0,\"tool_calls\":0"));
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, log_bytes, "\"stop_reason\":null,\"prompt_tokens\":null,\"completion_tokens\":null,\"reasoning_tokens\":null,\"text_bytes\":0,\"reasoning_bytes\":0,\"tool_calls\":1"));
+}
+
+test "worker does not retry an empty reply the provider blocked and names the block reason in the failure" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const Case = struct { reason: []const u8, failure: []const u8 };
+    const cases = [_]Case{
+        .{
+            .reason = "content_filtered",
+            .failure = "Worker reply was blocked and was not retried: the provider ended the reply with no text and no tool call (stop reason content_filtered, 0 output tokens, 1200 input tokens).",
+        },
+        .{
+            .reason = "guardrail_intervened",
+            .failure = "Worker reply was blocked and was not retried: the provider ended the reply with no text and no tool call (stop reason guardrail_intervened, 0 output tokens, 1200 input tokens).",
+        },
+    };
+    for (cases) |case| {
+        const steps = [_]provider_mod.ScriptedChatProvider.Step{
+            .{ .tool_calls = .{ .tool_calls = &read_source_call } },
+            .{ .tool_calls = .{
+                .tool_calls = &.{},
+                .stop_reason = std.meta.stringToEnum(provider_mod.StopReason, case.reason),
+                .usage = .{ .prompt_tokens = 1200, .completion_tokens = 0 },
+            } },
+            .{ .reply = "Report that only a retry of the blocked request could produce." },
+        };
+        var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+        defer scripted.deinit();
+
+        var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+        defer runner.deinit();
+
+        const ref = try runner.store.createJob(.{ .title = "Compare post", .goal = "Write a long ranked report" });
+        defer ref.deinit(allocator);
+        try std.testing.expect(try runner.stepOnce());
+
+        try std.testing.expectEqual(@as(usize, 2), scripted.recordedCount());
+        const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+        defer tr.deinit(allocator);
+        try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
+        try std.testing.expectEqualStrings(case.failure, tr.outcome);
+    }
 }
 
 test "runner LoopGuard nudges at 3 repeats and aborts a stuck 6-repeat worker cleanly" {

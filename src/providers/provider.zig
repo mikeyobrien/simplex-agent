@@ -188,7 +188,13 @@ pub const StopReason = enum {
     end_turn,
     tool_use,
     max_tokens,
+    content_filtered,
+    guardrail_intervened,
     other,
+
+    pub fn isProviderBlock(self: StopReason) bool {
+        return self == .content_filtered or self == .guardrail_intervened;
+    }
 };
 
 pub const ChatResponse = struct {

@@ -1255,6 +1255,8 @@ fn parseBedrockStopReason(maybe_val: ?std.json.Value) ?provider_mod.StopReason {
     if (std.mem.eql(u8, val.string, "end_turn")) return .end_turn;
     if (std.mem.eql(u8, val.string, "tool_use")) return .tool_use;
     if (std.mem.eql(u8, val.string, "max_tokens")) return .max_tokens;
+    if (std.mem.eql(u8, val.string, "content_filtered")) return .content_filtered;
+    if (std.mem.eql(u8, val.string, "guardrail_intervened")) return .guardrail_intervened;
     return .other;
 }
 
@@ -1805,6 +1807,42 @@ test "ConverseStream that spends max_tokens before any content returns no text, 
     try std.testing.expectEqual(@as(?provider_mod.StopReason, .max_tokens), resp.stop_reason);
     try std.testing.expectEqual(@as(?u64, 8192), resp.usage.completion_tokens);
     try std.testing.expect(!resp.hasTruncatedToolCalls());
+}
+
+test "ConverseStream stopped by a content filter or guardrail reports that reason instead of a generic one" {
+    const allocator = std.testing.allocator;
+    const NullSink = struct {
+        fn onDelta(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+    const sink = StreamSink{ .ctx = &dummy, .onDelta = NullSink.onDelta };
+
+    const Case = struct { stop_frame: []const u8, reason: []const u8 };
+    const cases = [_]Case{
+        .{ .stop_frame = "{\"stopReason\":\"content_filtered\"}", .reason = "content_filtered" },
+        .{ .stop_frame = "{\"stopReason\":\"guardrail_intervened\"}", .reason = "guardrail_intervened" },
+        .{ .stop_frame = "{\"stopReason\":\"stop_sequence\"}", .reason = "other" },
+    };
+    for (cases) |case| {
+        var acc = ConverseStreamAccumulator.init(allocator);
+        defer acc.deinit();
+
+        const start = try buildTestEventFrame(allocator, "event", ":event-type", "messageStart", "{\"role\":\"assistant\"}");
+        defer allocator.free(start);
+        const stop = try buildTestEventFrame(allocator, "event", ":event-type", "messageStop", case.stop_frame);
+        defer allocator.free(stop);
+
+        try acc.feedFrame(start, sink, null);
+        try acc.feedFrame(stop, sink, null);
+
+        const resp = try acc.finish("us.anthropic.claude-fable-5-2");
+        defer resp.deinit(allocator);
+
+        try std.testing.expectEqualStrings("", resp.text);
+        try std.testing.expectEqualStrings(case.reason, @tagName(resp.stop_reason.?));
+    }
 }
 
 test "ConverseStream ending in max_tokens mid tool-use reports truncated tool calls with output token count" {
