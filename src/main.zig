@@ -46,6 +46,7 @@ const daemon_engine_mod = @import("assistant/daemon_engine.zig");
 const daemon_hub_mod = @import("assistant/daemon_hub.zig");
 const web_server_mod = @import("assistant/web_server.zig");
 const assistant_store_mod = @import("assistant/store.zig");
+const assistant_worktree_gc_mod = @import("assistant/worktree_gc.zig");
 const places_mod = @import("assistant/places.zig");
 const provider_mod = @import("providers/provider.zig");
 const review_cdp_mod = @import("review/cdp.zig");
@@ -2755,6 +2756,45 @@ fn runAssistantUpgradeCommand(
     );
 }
 
+fn runAssistantGcCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    assistant_dir_path: []const u8,
+    flags: cli_mod.AssistantControlFlags,
+) !u8 {
+    var summary: assistant_worktree_gc_mod.SweepSummary = .{ .dry_run = flags.dry_run };
+    const maybe_dir: ?std.Io.Dir = std.Io.Dir.openDirAbsolute(io, assistant_dir_path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => null,
+        else => return err,
+    };
+    if (maybe_dir) |dir| {
+        defer dir.close(io);
+        const has_worktrees = blk: {
+            dir.access(io, "worktrees", .{}) catch break :blk false;
+            break :blk true;
+        };
+        if (has_worktrees) {
+            var store = try assistant_store_mod.Store.openObserver(allocator, io, dir);
+            defer store.deinit();
+            summary = try assistant_worktree_gc_mod.sweepWorktrees(allocator, io, assistant_dir_path, &store, .{
+                .dry_run = flags.dry_run,
+                .fetch = !flags.no_fetch,
+                .include_local_merged = flags.include_local_merged,
+                .environ_map = environ_map,
+            });
+        }
+    }
+
+    const formatted = if (flags.json)
+        try assistant_worktree_gc_mod.formatSummaryJson(allocator, summary)
+    else
+        try assistant_worktree_gc_mod.formatSummaryHuman(allocator, summary);
+    defer allocator.free(formatted);
+    try cli_mod.writeStdout(io, formatted);
+    return 0;
+}
+
 fn runAssistantControlCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2795,6 +2835,9 @@ fn runAssistantControlCommand(
     if (flags.action == .upgrade) {
         return runAssistantUpgradeCommand(allocator, io, socket_path, flags);
     }
+    if (flags.action == .gc) {
+        return runAssistantGcCommand(allocator, io, environ_map, assistant_dir_path, flags);
+    }
 
     const response = (switch (flags.action) {
         .status => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
@@ -2823,7 +2866,7 @@ fn runAssistantControlCommand(
         .stop => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "shutdown",
         }),
-        .upgrade, .web_url, .help => unreachable,
+        .upgrade, .gc, .web_url, .help => unreachable,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.AssistantUnavailable => {
@@ -3341,6 +3384,7 @@ fn runAssistantDaemonCommand(
         .remote_profiles = loaded_config.remote_profiles,
         .remotes = loaded_config.remotes,
         .review_cdp = loaded_config.review(),
+        .worktree_gc_enabled = loaded_config.assistantWorktreeGc(),
     })) orelse {
         try printStderr(
             io,
@@ -5251,6 +5295,7 @@ pub fn main(init: std.process.Init) !u8 {
             .remote_profiles = loaded_config.remote_profiles,
             .remotes = loaded_config.remotes,
             .review_cdp = loaded_config.review(),
+            .worktree_gc_enabled = loaded_config.assistantWorktreeGc(),
         })
     else
         null;
@@ -7174,6 +7219,7 @@ test {
     std.testing.refAllDecls(web_server_mod);
     std.testing.refAllDecls(attach_client_mod);
     std.testing.refAllDecls(assistant_store_mod);
+    std.testing.refAllDecls(assistant_worktree_gc_mod);
     std.testing.refAllDecls(provider_mod);
     std.testing.refAllDecls(review_cdp_mod);
     std.testing.refAllDecls(screen_mod);

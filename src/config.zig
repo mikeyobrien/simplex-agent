@@ -1520,6 +1520,7 @@ pub const RawConfig = struct {
     max_workers: ?WorkerLimit = null,
     assistant: ?struct {
         workspace: ?[]const u8 = null,
+        worktree_gc: ?bool = null,
         container_profiles: ?[]const ContainerProfile = null,
         remote_profiles: ?[]const RemoteProfile = null,
         web: ?struct {
@@ -1572,6 +1573,7 @@ pub const LoadedConfig = struct {
     region: ?[]u8 = null,
     api_key: ?[]u8 = null,
     assistant_workspace: ?[]u8 = null,
+    assistant_worktree_gc: ?bool = null,
     assistant_web_enabled: ?bool = null,
     assistant_web_bind: ?[]u8 = null,
     assistant_web_port: ?u16 = null,
@@ -1612,6 +1614,10 @@ pub const LoadedConfig = struct {
             if (std.mem.eql(u8, profile.name, name)) return profile;
         }
         return null;
+    }
+
+    pub fn assistantWorktreeGc(self: *const LoadedConfig) bool {
+        return self.assistant_worktree_gc orelse true;
     }
 
     pub fn assistantWeb(self: *const LoadedConfig) AssistantWebConfig {
@@ -2032,8 +2038,9 @@ fn writeConfigFile(
         .remotes = if (cfg.remotes.len != 0) .{ .entries = cfg.remotes } else null,
         .hooks = if (!cfg.hooks.isEmpty()) cfg.hooks else null,
         .max_workers = if (cfg.max_workers) |count| .{ .count = count } else null,
-        .assistant = if (cfg.assistant_workspace != null or cfg.container_profiles.len != 0 or cfg.remote_profiles.len != 0 or cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null or cfg.assistant_web_allow_tailscale != null or cfg.assistant_web_tailscale_allowed_users.len != 0) .{
+        .assistant = if (cfg.assistant_workspace != null or cfg.assistant_worktree_gc != null or cfg.container_profiles.len != 0 or cfg.remote_profiles.len != 0 or cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null or cfg.assistant_web_allow_tailscale != null or cfg.assistant_web_tailscale_allowed_users.len != 0) .{
             .workspace = cfg.assistant_workspace,
+            .worktree_gc = cfg.assistant_worktree_gc,
             .container_profiles = if (cfg.container_profiles.len != 0) cfg.container_profiles else null,
             .remote_profiles = if (cfg.remote_profiles.len != 0) cfg.remote_profiles else null,
             .web = if (cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null or cfg.assistant_web_allow_tailscale != null or cfg.assistant_web_tailscale_allowed_users.len != 0) .{
@@ -2094,6 +2101,7 @@ fn mergeLayer(
     }
     if (src.assistant) |assistant| {
         if (assistant.workspace) |path| try replaceOwned(allocator, &dst.assistant_workspace, path);
+        if (assistant.worktree_gc) |enabled| dst.assistant_worktree_gc = enabled;
         if (assistant.container_profiles != null or assistant.remote_profiles != null) {
             var storage = std.heap.ArenaAllocator.init(allocator);
             errdefer storage.deinit();
