@@ -53,10 +53,13 @@ const working_border_style = "\x1b[2;36m";
 const working_label_style = "\x1b[0;36m";
 const exit_armed_border_style = "\x1b[2;33m";
 const exit_armed_label_style = "\x1b[0;33m";
+const failed_border_style = "\x1b[2;31m";
+const failed_label_style = "\x1b[0;31m";
 const done_border_style = "\x1b[2m" ++ codeshape.palette.string;
 const done_label_style = "\x1b[0m" ++ codeshape.palette.string;
 pub const user_band_bg = "\x1b[48;2;24;38;54m";
 pub const queued_user_band_bg = "\x1b[48;2;56;44;18m";
+pub const failed_user_band_bg = "\x1b[48;2;64;24;28m";
 const handoff_band_bg = "\x1b[48;2;24;44;30m";
 const placeholder_fg = "\x1b[38;2;111;111;111m";
 const default_fg = "\x1b[39m";
@@ -103,6 +106,7 @@ pub const Entry = struct {
     kind: EntryKind,
     text: []u8,
     queued: bool = false,
+    failed_reason: ?[]u8 = null,
     images: []const image.Attachment = &.{},
     image_revision: u64 = 0,
     tool_card: ?ToolCard = null,
@@ -114,6 +118,7 @@ pub const Entry = struct {
 
     fn deinit(self: *const Entry, allocator: std.mem.Allocator) void {
         allocator.free(self.text);
+        if (self.failed_reason) |reason| allocator.free(reason);
         image.free(allocator, self.images);
         if (self.tool_card) |*card| card.deinit(allocator);
         if (self.delegation_id) |id| allocator.free(id);
@@ -241,6 +246,8 @@ pub const FrameStateKey = struct {
     busy_phase: ?BusyPhase,
     pending_inputs: PendingInputs,
     exit_armed: bool,
+    reconnecting: bool = false,
+    disconnected: bool = false,
     scroll: ScrollState,
     composer_revision: u64,
     selection: ?DragSelection,
@@ -441,6 +448,8 @@ pub const App = struct {
     last_tool_tick_sec: ?u64 = null,
     pending_inputs: PendingInputs = .{},
     exit_armed: bool = false,
+    reconnecting: bool = false,
+    disconnected: bool = false,
     cwd_path: ?[]u8 = null,
     home_dir: ?[]u8 = null,
     cwd_label: ?[]u8 = null,
@@ -701,6 +710,26 @@ pub const App = struct {
 
     pub fn isExitArmed(self: *const App) bool {
         return self.exit_armed;
+    }
+
+    pub fn setReconnecting(self: *App, active: bool) bool {
+        if (self.reconnecting == active) return false;
+        self.reconnecting = active;
+        return true;
+    }
+
+    pub fn isReconnecting(self: *const App) bool {
+        return self.reconnecting;
+    }
+
+    pub fn setDisconnected(self: *App, active: bool) bool {
+        if (self.disconnected == active) return false;
+        self.disconnected = active;
+        return true;
+    }
+
+    pub fn isDisconnected(self: *const App) bool {
+        return self.disconnected;
     }
 
     pub fn isBusy(self: *const App) bool {
@@ -1062,6 +1091,8 @@ pub const App = struct {
             },
             .pending_inputs = self.pending_inputs,
             .exit_armed = self.exit_armed,
+            .reconnecting = self.reconnecting,
+            .disconnected = self.disconnected,
             .scroll = self.scroll,
             .composer_revision = self.composer.revision,
             .selection = self.selection,
@@ -1492,14 +1523,14 @@ pub const App = struct {
         return true;
     }
 
-    pub fn takePendingReview(self: *App, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+    pub fn previewPendingReview(self: *const App, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
         if (self.pendingAnnotationCount() == 0) return null;
-
         const expanded = try self.expandPendingText(allocator);
         defer allocator.free(expanded);
-        const prompt = try annotations_mod.formatReviewPrompt(allocator, self.annotations.items, expanded);
-        errdefer allocator.free(prompt);
+        return try annotations_mod.formatReviewPrompt(allocator, self.annotations.items, expanded);
+    }
 
+    pub fn commitPendingReview(self: *App) void {
         for (self.annotations.items) |*annotation| {
             if (!annotation.submitted) annotation.submitted = true;
         }
@@ -1507,6 +1538,11 @@ pub const App = struct {
         self.clearPending();
         self.needs_full_layout = true;
         self.version += 1;
+    }
+
+    pub fn takePendingReview(self: *App, allocator: std.mem.Allocator) error{OutOfMemory}!?[]u8 {
+        const prompt = (try self.previewPendingReview(allocator)) orelse return null;
+        self.commitPendingReview();
         return prompt;
     }
 
@@ -2357,8 +2393,15 @@ pub const App = struct {
     }
 
     fn formatUserWithImages(self: *App, entry: *const Entry, width: usize) error{OutOfMemory}![][]u8 {
-        const band_bg = if (entry.queued) queued_user_band_bg else user_band_bg;
-        if (entry.images.len == 0) return self.formatUserEntry(entry.text, width, band_bg);
+        const band_bg = if (entry.failed_reason != null)
+            failed_user_band_bg
+        else if (entry.queued)
+            queued_user_band_bg
+        else
+            user_band_bg;
+        if (entry.images.len == 0 and entry.failed_reason == null) {
+            return self.formatUserEntry(entry.text, width, band_bg);
+        }
         var rows: std.ArrayList([]u8) = .empty;
         errdefer {
             for (rows.items) |row| self.allocator.free(row);
@@ -2385,6 +2428,18 @@ pub const App = struct {
             errdefer codeshape.freeRows(self.allocator, prose);
             try rows.appendSlice(self.allocator, prose);
             self.allocator.free(prose);
+        }
+        if (entry.failed_reason) |reason| {
+            const status = try std.fmt.allocPrint(
+                self.allocator,
+                "✕ Not sent: {s} (/retry or /retry edit)",
+                .{reason},
+            );
+            defer self.allocator.free(status);
+            const status_rows = try self.formatUserEntry(status, width, band_bg);
+            errdefer codeshape.freeRows(self.allocator, status_rows);
+            try rows.appendSlice(self.allocator, status_rows);
+            self.allocator.free(status_rows);
         }
         return rows.toOwnedSlice(self.allocator);
     }
@@ -2781,9 +2836,11 @@ pub const App = struct {
         var line = FixedLine{ .buf = &self.separator };
         const border_style: ?[]const u8 = if (!self.color)
             null
+        else if (self.disconnected and !self.exit_armed)
+            failed_border_style
         else if (self.activity == .working or self.deepen.running or self.pendingAnnotationCount() > 0)
             working_border_style
-        else if (self.exit_armed)
+        else if (self.exit_armed or self.reconnecting)
             exit_armed_border_style
         else
             null;
@@ -2805,7 +2862,7 @@ pub const App = struct {
     }
 
     fn selectBottomDeepenLabel(self: *const App, cols: usize, right: ?RightBadge) ?[]const u8 {
-        if (self.activity != .idle or self.deepen.running or self.hasDeepenUndo() or self.exit_armed or self.pendingAnnotationCount() > 0) return null;
+        if (self.activity != .idle or self.deepen.running or self.hasDeepenUndo() or self.exit_armed or self.reconnecting or self.disconnected or self.pendingAnnotationCount() > 0) return null;
         if (!self.canDeepenDraft()) return null;
         const right_used = if (right) |badge| badge.cols + right_badge_chrome_cols else 0;
         const min_gap: usize = 6;
@@ -2825,6 +2882,12 @@ pub const App = struct {
 
     fn separatorLineWithScroll(self: *App, width: usize, below: usize) []const u8 {
         const cols = @min(width, max_line);
+        if (self.disconnected and !self.exit_armed) {
+            return self.disconnectedSeparatorLine(cols);
+        }
+        if (self.reconnecting and !self.exit_armed) {
+            return self.reconnectingSeparatorLine(cols);
+        }
         if (self.deepen.running) {
             return self.deepenRunningSeparatorLine(cols);
         }
@@ -3042,6 +3105,34 @@ pub const App = struct {
         if (muted) line.append(default_fg);
         line.append(" ");
         line.append(separator_char);
+    }
+
+    fn reconnectingSeparatorLine(self: *App, cols: usize) []const u8 {
+        const candidates = [_][]const u8{
+            "◌ Reconnecting to daemon…",
+            "◌ Reconnecting…",
+            "Reconnecting…",
+        };
+        for (candidates) |label| {
+            if (fitsLabeledSeparator(cols, label)) {
+                return self.renderStyledLabeledSeparator(cols, label, self.color, exit_armed_border_style, exit_armed_label_style);
+            }
+        }
+        return self.plainSeparatorLine(cols, if (self.color) exit_armed_border_style else null);
+    }
+
+    fn disconnectedSeparatorLine(self: *App, cols: usize) []const u8 {
+        const candidates = [_][]const u8{
+            "✕ Disconnected from daemon · /retry to reconnect",
+            "✕ Disconnected · /retry",
+            "✕ Disconnected",
+        };
+        for (candidates) |label| {
+            if (fitsLabeledSeparator(cols, label)) {
+                return self.renderStyledLabeledSeparator(cols, label, self.color, failed_border_style, failed_label_style);
+            }
+        }
+        return self.plainSeparatorLine(cols, if (self.color) failed_border_style else null);
     }
 
     fn exitArmedSeparatorLine(self: *App, cols: usize) []const u8 {
@@ -4066,6 +4157,84 @@ pub const App = struct {
         self.version += 1;
     }
 
+    pub fn appendPendingUserEntry(self: *App, text: []const u8) error{OutOfMemory}!usize {
+        const owned = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(owned);
+        const entry_index = self.entries.items.len;
+        try self.entries.append(self.allocator, .{
+            .kind = .user_prose,
+            .text = owned,
+            .queued = true,
+        });
+        self.auto_anchor_entry = entry_index;
+        self.auto_anchor_row = null;
+        self.auto_anchor_end = null;
+        self.scroll.pinAuto();
+        self.version += 1;
+        return entry_index;
+    }
+
+    pub fn setEntryQueued(self: *App, index: usize, queued: bool) void {
+        if (index >= self.entries.items.len) return;
+        if (self.entries.items[index].queued == queued) return;
+        self.entries.items[index].queued = queued;
+        self.version += 1;
+        self.invalidateEntryLayout(index);
+    }
+
+    pub fn markEntryFailed(self: *App, index: usize, reason: []const u8) error{OutOfMemory}!void {
+        if (index >= self.entries.items.len) return;
+        const owned_reason = try self.allocator.dupe(u8, reason);
+        var entry = &self.entries.items[index];
+        if (entry.failed_reason) |prev| self.allocator.free(prev);
+        entry.failed_reason = owned_reason;
+        entry.queued = false;
+        self.version += 1;
+        self.invalidateEntryLayout(index);
+    }
+
+    pub fn appendFailedUserEntry(self: *App, text: []const u8, reason: []const u8) error{OutOfMemory}!usize {
+        const owned_text = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(owned_text);
+        const owned_reason = try self.allocator.dupe(u8, reason);
+        errdefer self.allocator.free(owned_reason);
+        const entry_index = self.entries.items.len;
+        try self.entries.append(self.allocator, .{
+            .kind = .user_prose,
+            .text = owned_text,
+            .queued = false,
+            .failed_reason = owned_reason,
+        });
+        self.auto_anchor_entry = entry_index;
+        self.auto_anchor_row = null;
+        self.auto_anchor_end = null;
+        self.scroll.pinAuto();
+        self.version += 1;
+        return entry_index;
+    }
+
+    pub fn isEntryFailed(self: *const App, index: usize) bool {
+        if (index >= self.entries.items.len) return false;
+        return self.entries.items[index].failed_reason != null;
+    }
+
+    pub fn removeEntry(self: *App, index: usize) void {
+        if (index >= self.entries.items.len) return;
+        const removed = self.entries.orderedRemove(index);
+        removed.deinit(self.allocator);
+        if (self.auto_anchor_entry) |anchor_entry| {
+            if (anchor_entry == index) {
+                self.auto_anchor_entry = null;
+                self.auto_anchor_row = null;
+                self.auto_anchor_end = null;
+            } else if (anchor_entry > index) {
+                self.auto_anchor_entry = anchor_entry - 1;
+            }
+        }
+        self.needs_full_layout = true;
+        self.version += 1;
+    }
+
     pub fn upsertStreamingEntry(self: *App, existing_index: ?usize, kind: EntryKind, text: []const u8) error{OutOfMemory}!usize {
         if (existing_index) |index| {
             try self.setEntryText(index, text);
@@ -4607,6 +4776,17 @@ pub const App = struct {
         self.work_projection = null;
     }
 
+    pub fn applyWorkProjection(
+        self: *App,
+        projection: assistant_store_mod.WorkProjection,
+        roots: []const []const u8,
+    ) void {
+        self.clearWorkProjection();
+        if (self.work_wall_ms == 0) self.work_wall_ms = projection.captured_at_ms;
+        self.work_projection = projection;
+        self.work_roots = roots;
+    }
+
     pub fn refreshWorkProjection(self: *App) error{OutOfMemory}!void {
         const store = self.delegation_store orelse return;
         if (self.work_projection) |projection| {
@@ -4615,10 +4795,7 @@ pub const App = struct {
         var projection = try store.workProjection();
         errdefer projection.deinit();
         const roots = try delegation_ui.buildProjectRoots(self.allocator, projection);
-        self.clearWorkProjection();
-        if (self.work_wall_ms == 0) self.work_wall_ms = projection.captured_at_ms;
-        self.work_projection = projection;
-        self.work_roots = roots;
+        self.applyWorkProjection(projection, roots);
     }
 
     pub fn refreshDelegations(self: *App, now_ms: i64) bool {

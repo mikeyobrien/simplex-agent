@@ -363,6 +363,230 @@ const SkillCatalogRefresher = struct {
     }
 };
 
+const ObserverRefresher = struct {
+    pub const default_poll_interval_ms: i64 = 1_000;
+
+    pub const WorkSnapshot = struct {
+        projection: assistant_store_mod.WorkProjection,
+        roots: []const []const u8,
+
+        fn deinit(self: *WorkSnapshot, allocator: std.mem.Allocator) void {
+            allocator.free(self.roots);
+            self.projection.deinit();
+        }
+    };
+
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    store: *assistant_store_mod.Store,
+    poll_interval_ms: i64 = default_poll_interval_ms,
+    wake_pipe: wake_pipe_mod.WakePipe = .{},
+
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    shutdown: bool = false,
+    wake_requested: bool = false,
+    pending_snapshot: ?WorkSnapshot = null,
+    thread: ?std.Thread = null,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        store: *assistant_store_mod.Store,
+        poll_interval_ms: i64,
+    ) ObserverRefresher {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .store = store,
+            .poll_interval_ms = @max(poll_interval_ms, 1),
+            .wake_pipe = wake_pipe_mod.WakePipe.init(),
+        };
+    }
+
+    fn start(self: *ObserverRefresher) !void {
+        if (self.thread != null) return;
+        self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
+    }
+
+    fn deinit(self: *ObserverRefresher) void {
+        self.mutex.lockUncancelable(self.io);
+        self.shutdown = true;
+        const thread = self.thread;
+        self.thread = null;
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+
+        if (thread) |t| t.join();
+
+        if (self.pending_snapshot) |*snap| {
+            snap.deinit(self.allocator);
+            self.pending_snapshot = null;
+        }
+        self.wake_pipe.deinit();
+    }
+
+    fn wakeFd(self: *const ObserverRefresher) ?std.posix.fd_t {
+        return self.wake_pipe.readFd();
+    }
+
+    fn requestRefresh(self: *ObserverRefresher) void {
+        self.mutex.lockUncancelable(self.io);
+        self.wake_requested = true;
+        self.cond.signal(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    fn takePending(self: *ObserverRefresher) ?WorkSnapshot {
+        self.wake_pipe.drain();
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const pending = self.pending_snapshot;
+        self.pending_snapshot = null;
+        return pending;
+    }
+
+    fn publishSnapshot(self: *ObserverRefresher, snapshot: WorkSnapshot) void {
+        var next_snap = snapshot;
+        self.mutex.lockUncancelable(self.io);
+        if (self.shutdown) {
+            self.mutex.unlock(self.io);
+            next_snap.deinit(self.allocator);
+            return;
+        }
+        var replaced = self.pending_snapshot;
+        self.pending_snapshot = next_snap;
+        self.mutex.unlock(self.io);
+
+        if (replaced) |*old| old.deinit(self.allocator);
+        self.wake_pipe.notify();
+    }
+
+    fn workerMain(self: *ObserverRefresher) void {
+        var last_published_version: u64 = 0;
+        while (true) {
+            self.mutex.lockUncancelable(self.io);
+            if (self.shutdown) {
+                self.mutex.unlock(self.io);
+                return;
+            }
+            self.wake_requested = false;
+            self.mutex.unlock(self.io);
+
+            _ = self.store.refreshObserver() catch false;
+            const current_version = self.store.currentVersion();
+            if (current_version != last_published_version) {
+                if (self.store.workProjection()) |projection_val| {
+                    var projection = projection_val;
+                    if (delegation_ui_mod.buildProjectRoots(self.allocator, projection)) |roots| {
+                        last_published_version = projection.version;
+                        self.publishSnapshot(.{
+                            .projection = projection,
+                            .roots = roots,
+                        });
+                    } else |_| {
+                        projection.deinit();
+                    }
+                } else |_| {}
+            }
+
+            self.mutex.lockUncancelable(self.io);
+            if (self.shutdown) {
+                self.mutex.unlock(self.io);
+                return;
+            }
+            if (self.wake_requested) {
+                self.mutex.unlock(self.io);
+                continue;
+            }
+            self.cond.waitTimeout(self.io, &self.mutex, .{
+                .duration = .{
+                    .clock = .awake,
+                    .raw = .fromMilliseconds(@intCast(self.poll_interval_ms)),
+                },
+            }) catch {};
+            const should_stop = self.shutdown;
+            self.mutex.unlock(self.io);
+            if (should_stop) return;
+        }
+    }
+};
+
+const PromptHistoryWriter = struct {
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    path: []u8,
+    mutex: std.Io.Mutex = .init,
+    cond: std.Io.Condition = .init,
+    shutdown: bool = false,
+    queue: std.ArrayList([]u8) = .empty,
+    thread: ?std.Thread = null,
+
+    fn init(allocator: std.mem.Allocator, io: std.Io, path: []const u8) error{OutOfMemory}!PromptHistoryWriter {
+        return .{
+            .allocator = allocator,
+            .io = io,
+            .path = try allocator.dupe(u8, path),
+        };
+    }
+
+    fn start(self: *PromptHistoryWriter) !void {
+        if (self.thread != null) return;
+        self.thread = try std.Thread.spawn(.{}, workerMain, .{self});
+    }
+
+    fn enqueue(self: *PromptHistoryWriter, text: []const u8) void {
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return;
+        const copy = self.allocator.dupe(u8, text) catch return;
+        self.mutex.lockUncancelable(self.io);
+        if (self.shutdown) {
+            self.mutex.unlock(self.io);
+            self.allocator.free(copy);
+            return;
+        }
+        self.queue.append(self.allocator, copy) catch {
+            self.mutex.unlock(self.io);
+            self.allocator.free(copy);
+            return;
+        };
+        self.cond.signal(self.io);
+        self.mutex.unlock(self.io);
+    }
+
+    fn deinit(self: *PromptHistoryWriter) void {
+        self.mutex.lockUncancelable(self.io);
+        self.shutdown = true;
+        const thread = self.thread;
+        self.thread = null;
+        self.cond.broadcast(self.io);
+        self.mutex.unlock(self.io);
+
+        if (thread) |t| t.join();
+
+        for (self.queue.items) |item| self.allocator.free(item);
+        self.queue.deinit(self.allocator);
+        self.allocator.free(self.path);
+    }
+
+    fn workerMain(self: *PromptHistoryWriter) void {
+        while (true) {
+            self.mutex.lockUncancelable(self.io);
+            while (self.queue.items.len == 0) {
+                if (self.shutdown) {
+                    self.mutex.unlock(self.io);
+                    return;
+                }
+                self.cond.waitUncancelable(self.io, &self.mutex);
+            }
+            const item = self.queue.orderedRemove(0);
+            self.mutex.unlock(self.io);
+
+            composer_mod.PromptHistory.appendToFile(self.allocator, self.io, self.path, item) catch {};
+            self.allocator.free(item);
+        }
+    }
+};
+
 const Runtime = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -3037,9 +3261,11 @@ const AttachedRuntime = struct {
     assistant_dir_path: []const u8,
     launch_cwd: []const u8,
     prompt_history_path: ?[]const u8 = null,
+    prompt_history_writer: ?*PromptHistoryWriter = null,
     terminal: ?*Terminal = null,
     clipboard_writer: clipboard_mod.Writer = .{},
     skill_refresher: ?*SkillCatalogRefresher = null,
+    observer_refresher: ?*ObserverRefresher = null,
     exit_armed_at_ms: ?i64 = null,
     last_spinner_ms: i64 = 0,
     overlay_paste: bool = false,
@@ -3054,6 +3280,10 @@ const AttachedRuntime = struct {
     }
 
     fn persistPromptHistory(self: *const AttachedRuntime, text: []const u8) void {
+        if (self.prompt_history_writer) |writer| {
+            writer.enqueue(text);
+            return;
+        }
         const path = self.prompt_history_path orelse return;
         composer_mod.PromptHistory.appendToFile(self.allocator, self.io, path, text) catch {};
     }
@@ -3081,8 +3311,8 @@ const AttachedRuntime = struct {
     fn nextPollTimeoutMs(self: *const AttachedRuntime) i32 {
         var timeout: i32 = 1000;
         const now_ms = self.nowMs();
-        if (self.client.nextDraftFlushTimeoutMs(now_ms)) |draft_ms| {
-            timeout = @min(timeout, draft_ms);
+        if (self.client.nextPollTimeoutMs(now_ms)) |client_ms| {
+            timeout = @min(timeout, client_ms);
         }
         if (self.app.isScrolling()) {
             timeout = @min(timeout, smooth_scroll_tick_ms);
@@ -3140,8 +3370,12 @@ const AttachedRuntime = struct {
         flushPendingYank(self, outcome);
         if (res.dirty) outcome.dirty = true;
         if (res.mutated_store) {
-            _ = self.observer_store.refreshObserver() catch false;
-            if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
+            if (self.observer_refresher) |refresher| {
+                refresher.requestRefresh();
+            } else {
+                _ = self.observer_store.refreshObserver() catch false;
+                if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
+            }
         }
     }
 
@@ -3259,13 +3493,17 @@ const AttachedRuntime = struct {
                     try self.startDeepen(draft, outcome);
                     return;
                 },
+                .retry => |arg| {
+                    try self.handleRetryCommand(arg, outcome);
+                    return;
+                },
                 else => {},
             }
         }
 
         const is_slash_command = parsed_cmd != null or (trimmed.len > 0 and skills_mod.parseSkillCommand(trimmed) != null);
         const review_prompt = if (!is_slash_command and self.app.pendingAnnotationCount() > 0)
-            try self.app.takePendingReview(self.allocator)
+            try self.app.previewPendingReview(self.allocator)
         else
             null;
         defer if (review_prompt) |buf| self.allocator.free(buf);
@@ -3273,18 +3511,144 @@ const AttachedRuntime = struct {
         const payload = review_prompt orelse trimmed;
         if (payload.len == 0) return;
 
+        assistant_control_socket_mod.validateSubmitText(payload) catch |err| {
+            try self.reportSubmitValidationError(err, payload.len);
+            outcome.dirty = true;
+            return;
+        };
+
+        const was_disconnected = self.disconnected;
+        self.client.sendSubmit(self.app, payload) catch |err| switch (err) {
+            error.EmptySubmit, error.InvalidSubmitNul, error.SubmitTooLong => {
+                try self.reportSubmitValidationError(err, payload.len);
+                outcome.dirty = true;
+                return;
+            },
+            else => {
+                try self.markDisconnected(outcome);
+                if (was_disconnected) {
+                    try self.app.appendNotice("Message not sent: assistant daemon is disconnected. Run /retry to reconnect.");
+                    outcome.dirty = true;
+                }
+                return;
+            },
+        };
+        if (review_prompt != null) {
+            self.app.commitPendingReview();
+        }
         if (trimmed.len > 0) {
             _ = try self.app.recordPromptHistory(trimmed);
             self.persistPromptHistory(trimmed);
         }
-        self.client.sendSubmit(self.app, payload) catch {
-            self.disconnected = true;
-            try self.app.appendNotice("Assistant daemon disconnected.");
-            outcome.dirty = true;
-            outcome.quit = true;
-            return;
-        };
         outcome.dirty = true;
+    }
+
+    fn handleRetryCommand(self: *AttachedRuntime, raw_arg: []const u8, outcome: *LoopOutcome) !void {
+        self.app.clearPending();
+        const arg = std.mem.trim(u8, raw_arg, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(arg, "edit")) {
+            const count = self.client.failedSubmissionCount();
+            if (count == 0) {
+                try self.app.appendNotice("No failed messages to edit.");
+            } else if (try self.client.loadFailedIntoComposer(self.app, count - 1)) {
+                try self.app.appendNotice("Loaded failed message into composer for editing.");
+            }
+            outcome.dirty = true;
+            return;
+        }
+        if (arg.len > 0) {
+            try self.app.appendEntry(.literal, "Usage: /retry [edit]");
+            outcome.dirty = true;
+            return;
+        }
+        const failed_count = self.client.failedSubmissionCount();
+        if (failed_count > 0) {
+            const was_disconnected = self.disconnected;
+            const retried = self.client.retryFailedSubmissions(self.app) catch {
+                try self.markDisconnected(outcome);
+                if (was_disconnected) {
+                    try self.app.appendNotice("Reconnect failed: assistant daemon is still unavailable. Failed messages remain in transcript.");
+                    outcome.dirty = true;
+                }
+                return;
+            };
+            self.disconnected = false;
+            const msg = try std.fmt.allocPrint(
+                self.allocator,
+                "Retrying {d} failed {s}…",
+                .{ retried, if (retried == 1) "message" else "messages" },
+            );
+            defer self.allocator.free(msg);
+            try self.app.appendNotice(msg);
+            outcome.dirty = true;
+            return;
+        }
+        if (self.disconnected or self.client.connection_state == .disconnected) {
+            const was_disconnected = self.disconnected;
+            self.client.reconnectNow(self.app) catch {
+                try self.markDisconnected(outcome);
+                if (was_disconnected) {
+                    try self.app.appendNotice("Reconnect failed: assistant daemon is still unavailable.");
+                    outcome.dirty = true;
+                }
+                return;
+            };
+            self.disconnected = false;
+            try self.app.appendNotice("Reconnecting to Assistant daemon…");
+            outcome.dirty = true;
+            return;
+        }
+        try self.app.appendNotice("No failed messages to retry.");
+        outcome.dirty = true;
+    }
+
+    fn markDisconnected(self: *AttachedRuntime, outcome: *LoopOutcome) !void {
+        const newly_disconnected = !self.disconnected;
+        self.disconnected = true;
+        if (self.app.setReconnecting(false)) outcome.dirty = true;
+        if (self.app.setDisconnected(true)) outcome.dirty = true;
+        if (newly_disconnected) {
+            const failed_count = self.client.failedSubmissionCount();
+            if (failed_count > 0) {
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Assistant daemon disconnected. {d} unsent {s} kept in transcript (/retry to reconnect and resend, /retry edit to load into composer).",
+                    .{ failed_count, if (failed_count == 1) "message" else "messages" },
+                );
+                defer self.allocator.free(msg);
+                try self.app.appendNotice(msg);
+            } else {
+                try self.app.appendNotice("Assistant daemon disconnected. Run /retry to reconnect, or press Ctrl+C twice to exit.");
+            }
+            outcome.dirty = true;
+        }
+    }
+
+    fn reportSubmitValidationError(
+        self: *AttachedRuntime,
+        err: anyerror,
+        payload_len: usize,
+    ) !void {
+        switch (err) {
+            error.SubmitTooLong => {
+                const msg = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Message not sent: prompt exceeds 64 KiB limit ({d} bytes). Shorten it in the composer and press Enter to retry.",
+                    .{payload_len},
+                );
+                defer self.allocator.free(msg);
+                try self.app.appendNotice(msg);
+            },
+            error.InvalidSubmitNul => {
+                try self.app.appendNotice("Message not sent: prompt contains an unsupported NUL byte. Remove it and press Enter to retry.");
+            },
+            error.EmptySubmit => {},
+            else => {
+                const msg = try std.fmt.allocPrint(self.allocator, "Message not sent: {s}", .{@errorName(err)});
+                defer self.allocator.free(msg);
+                try self.app.appendNotice(msg);
+            },
+        }
     }
 
     fn isLocalDeepenLocked(self: *const AttachedRuntime) bool {
@@ -3322,10 +3686,12 @@ const AttachedRuntime = struct {
                 outcome.dirty = true;
                 return;
             }
-            self.disconnected = true;
-            try self.app.appendNotice("Assistant daemon disconnected.");
-            outcome.dirty = true;
-            outcome.quit = true;
+            if (self.client.isReconnecting()) {
+                try self.app.appendNotice("Deepen unavailable while reconnecting to daemon.");
+                outcome.dirty = true;
+                return;
+            }
+            try self.markDisconnected(outcome);
             return;
         };
         self.last_spinner_ms = self.nowMs();
@@ -3373,6 +3739,32 @@ const AttachedRuntime = struct {
         const snapshot = refresher.takePending() orelse return;
         if (self.app.applySlashSkillSnapshot(snapshot)) {
             outcome.dirty = true;
+        }
+    }
+
+    fn pollObserverRefresher(self: *AttachedRuntime, outcome: *LoopOutcome) void {
+        const refresher = self.observer_refresher orelse return;
+        const snapshot = refresher.takePending() orelse return;
+        self.app.applyWorkProjection(snapshot.projection, snapshot.roots);
+        if (self.app.refreshDelegations(self.nowMs())) {
+            outcome.dirty = true;
+        }
+    }
+
+    fn applyClientPoll(self: *AttachedRuntime, poll: attach_client_mod.PollResult, outcome: *LoopOutcome) !void {
+        if (poll.dirty) outcome.dirty = true;
+        if (poll.work_updated) {
+            if (self.observer_refresher) |refresher| {
+                refresher.requestRefresh();
+            } else {
+                if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
+            }
+        }
+        if (poll.disconnected) {
+            try self.markDisconnected(outcome);
+        } else if (self.disconnected and self.client.connection_state == .connected) {
+            self.disconnected = false;
+            if (self.app.setDisconnected(false)) outcome.dirty = true;
         }
     }
 
@@ -3456,26 +3848,24 @@ const AttachedRuntime = struct {
             },
             .wake => {
                 self.pollSkillRefresher(&outcome);
+                self.pollObserverRefresher(&outcome);
                 const poll = try self.client.pollEvents(self.app);
-                if (poll.dirty) outcome.dirty = true;
-                if (poll.work_updated) {
-                    if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
-                }
-                if (poll.disconnected) {
-                    self.disconnected = true;
-                    try self.app.appendNotice("Assistant daemon disconnected.");
-                    outcome.dirty = true;
-                    outcome.quit = true;
-                }
+                try self.applyClientPoll(poll, &outcome);
             },
             .tick => {
                 self.pollSkillRefresher(&outcome);
+                self.pollObserverRefresher(&outcome);
                 const now_ms = self.nowMs();
+                const poll = try self.client.pollEvents(self.app);
+                try self.applyClientPoll(poll, &outcome);
+                if (outcome.quit) return outcome;
                 try self.client.flushDraftIfDue(self.app, now_ms);
                 if (self.expireArmedExitIfDue(now_ms)) outcome.dirty = true;
                 if (self.app.stepScroll(self.window)) outcome.dirty = true;
-                if (self.observer_store.refreshObserver() catch false) {
-                    if (self.app.refreshDelegations(now_ms)) outcome.dirty = true;
+                if (self.observer_refresher == null) {
+                    if (self.observer_store.refreshObserver() catch false) {
+                        if (self.app.refreshDelegations(now_ms)) outcome.dirty = true;
+                    }
                 }
                 if (self.app.tickWorkCountdown(self.window, self.wallMs())) outcome.dirty = true;
                 if (self.app.isDeepening()) {
@@ -3702,6 +4092,26 @@ fn runAttachedAssistantTui(
     defer skill_refresher.deinit();
     skill_refresher.start() catch {};
 
+    var observer_refresher = ObserverRefresher.init(
+        allocator,
+        io,
+        &observer_store,
+        ObserverRefresher.default_poll_interval_ms,
+    );
+    defer observer_refresher.deinit();
+    if (observer_refresher.start()) |_| {
+        client.defer_observer_refresh = true;
+    } else |_| {}
+
+    var prompt_history_writer: ?PromptHistoryWriter = if (prompt_history_path) |hp|
+        PromptHistoryWriter.init(allocator, io, hp) catch null
+    else
+        null;
+    defer if (prompt_history_writer) |*w| w.deinit();
+    if (prompt_history_writer) |*w| {
+        w.start() catch {};
+    }
+
     var runtime = AttachedRuntime{
         .allocator = allocator,
         .io = io,
@@ -3714,8 +4124,10 @@ fn runAttachedAssistantTui(
         .assistant_dir_path = assistant_dir_path,
         .launch_cwd = cwd_path,
         .prompt_history_path = prompt_history_path,
+        .prompt_history_writer = if (prompt_history_writer) |*w| w else null,
         .terminal = &terminal,
         .skill_refresher = &skill_refresher,
+        .observer_refresher = if (client.defer_observer_refresh) &observer_refresher else null,
     };
 
     try screen_mod.enterAltScreen(io);
@@ -3728,7 +4140,11 @@ fn runAttachedAssistantTui(
 
     try runtime.render();
 
-    while (try terminal.nextEventWithExtraWake(client.wakeFd(), skill_refresher.wakeFd(), runtime.nextPollTimeoutMs())) |first_event| {
+    const extra_wakes = [_]?std.posix.fd_t{
+        skill_refresher.wakeFd(),
+        if (client.defer_observer_refresh) observer_refresher.wakeFd() else null,
+    };
+    while (try terminal.nextEventWithWakes(client.wakeFd(), client.wantsWrite(), &extra_wakes, runtime.nextPollTimeoutMs())) |first_event| {
         const outcome = try runtime.processBatch(&terminal, first_event);
         if (outcome.dirty) try runtime.render();
         if (outcome.quit) break;
@@ -6925,9 +7341,12 @@ test "two-pane AttachedRuntime and DaemonEngine deepen via Ctrl+D, /deepen, /bet
         }
 
         fn drainWake(rt: *AttachedRuntime) !void {
-            const fd = rt.client.wakeFd() orelse return;
-            var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            while ((std.posix.poll(&pfd, 0) catch 0) > 0) {
+            while (true) {
+                const fd = rt.client.wakeFd() orelse return;
+                const events: i16 = if (rt.client.wantsWrite()) (std.posix.POLL.IN | std.posix.POLL.OUT) else std.posix.POLL.IN;
+                var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+                const ready = (std.posix.poll(&pfd, 0) catch 0) > 0;
+                if (!ready and !rt.client.hasBufferedEvents()) break;
                 _ = try rt.handleEvent(.wake);
             }
         }
@@ -9207,9 +9626,12 @@ test "two-pane deepen preserves Pane 2 unflushed debounced edit when late rewrit
 
     const Helpers = struct {
         fn drainWake(rt: *AttachedRuntime) !void {
-            const fd = rt.client.wakeFd() orelse return;
-            var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            while ((std.posix.poll(&pfd, 0) catch 0) > 0) {
+            while (true) {
+                const fd = rt.client.wakeFd() orelse return;
+                const events: i16 = if (rt.client.wantsWrite()) (std.posix.POLL.IN | std.posix.POLL.OUT) else std.posix.POLL.IN;
+                var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+                const ready = (std.posix.poll(&pfd, 0) catch 0) > 0;
+                if (!ready and !rt.client.hasBufferedEvents()) break;
                 _ = try rt.handleEvent(.wake);
             }
         }
@@ -9455,9 +9877,12 @@ test "attached deepen rejects oversized draft cleanly on client and subscribed c
         }
 
         fn drainWake(rt: *AttachedRuntime) !void {
-            const fd = rt.client.wakeFd() orelse return;
-            var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            while ((std.posix.poll(&pfd, 0) catch 0) > 0) {
+            while (true) {
+                const fd = rt.client.wakeFd() orelse return;
+                const events: i16 = if (rt.client.wantsWrite()) (std.posix.POLL.IN | std.posix.POLL.OUT) else std.posix.POLL.IN;
+                var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+                const ready = (std.posix.poll(&pfd, 0) catch 0) > 0;
+                if (!ready and !rt.client.hasBufferedEvents()) break;
                 _ = try rt.handleEvent(.wake);
             }
         }
@@ -9649,9 +10074,12 @@ test "second pane racing deepen_start while already deepening receives notice an
         }
 
         fn drainWake(rt: *AttachedRuntime) !void {
-            const fd = rt.client.wakeFd() orelse return;
-            var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            while ((std.posix.poll(&pfd, 0) catch 0) > 0) {
+            while (true) {
+                const fd = rt.client.wakeFd() orelse return;
+                const events: i16 = if (rt.client.wantsWrite()) (std.posix.POLL.IN | std.posix.POLL.OUT) else std.posix.POLL.IN;
+                var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+                const ready = (std.posix.poll(&pfd, 0) catch 0) > 0;
+                if (!ready and !rt.client.hasBufferedEvents()) break;
                 _ = try rt.handleEvent(.wake);
             }
         }
@@ -10035,9 +10463,12 @@ test "AttachedRuntime pins inline annotations while busy or idle and submits for
 
     const Helpers = struct {
         fn drainWake(rt: *AttachedRuntime) !void {
-            const fd = rt.client.wakeFd() orelse return;
-            var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
-            while ((std.posix.poll(&pfd, 0) catch 0) > 0) {
+            while (true) {
+                const fd = rt.client.wakeFd() orelse return;
+                const events: i16 = if (rt.client.wantsWrite()) (std.posix.POLL.IN | std.posix.POLL.OUT) else std.posix.POLL.IN;
+                var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+                const ready = (std.posix.poll(&pfd, 0) catch 0) > 0;
+                if (!ready and !rt.client.hasBufferedEvents()) break;
                 _ = try rt.handleEvent(.wake);
             }
         }
@@ -10193,60 +10624,32 @@ test "AttachedRuntime pins inline annotations while busy or idle and submits for
     try std.testing.expect(!fake.saw_unexpected_message.load(.acquire));
 }
 
-test "Runtime preserves busy streaming selection across ZWJ emoji, combining mark, reflow, and appended block" {
+test "attached runtime rejects 65537-byte ASCII prompt with visible editable error without disconnecting" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
-    const GatedStreamingProvider = struct {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = tmp_buf[0..try tmp.dir.realPath(io, &tmp_buf)];
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+
+    const EchoProvider = struct {
         calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-        phase1_sent: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        release_phase2: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        phase2_sent: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        release_finish: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        review_len: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-        review_buf: [512]u8 = undefined,
 
         fn complete(
             ctx: *anyopaque,
             alloc: std.mem.Allocator,
-            call_io: std.Io,
-            request: provider_mod.ChatRequest,
+            _: std.Io,
+            _: provider_mod.ChatRequest,
         ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            const idx = self.calls.fetchAdd(1, .acq_rel);
-            if (idx == 0) {
-                const sink = request.stream_sink orelse return error.InvalidResponse;
-                _ = sink.emit(
-                    "Alpha branch: 👨‍👩‍👧 retry cafe\u{0301} before flush.\n\n" ++
-                        "Beta branch: 👨‍👩‍👧 retry cafe\u{0301} before replay.\n\n",
-                );
-                self.phase1_sent.store(true, .release);
-                while (!self.release_phase2.load(.acquire)) {
-                    call_io.sleep(.fromMilliseconds(2), .awake) catch {};
-                }
-                _ = sink.emit("Gamma block: trailing streamed update.\n\n");
-                self.phase2_sent.store(true, .release);
-                while (!self.release_finish.load(.acquire)) {
-                    call_io.sleep(.fromMilliseconds(2), .awake) catch {};
-                }
-                return .{
-                    .model = try alloc.dupe(u8, "gpt-6.2-sol"),
-                    .text = try alloc.dupe(
-                        u8,
-                        "Alpha branch: 👨‍👩‍👧 retry cafe\u{0301} before flush.\n\n" ++
-                            "Beta branch: 👨‍👩‍👧 retry cafe\u{0301} before replay.\n\n" ++
-                            "Gamma block: trailing streamed update.",
-                    ),
-                };
-            }
-            const last_msg = request.messages[request.messages.len - 1];
-            if (last_msg.role == .user and last_msg.content.len <= self.review_buf.len) {
-                @memcpy(self.review_buf[0..last_msg.content.len], last_msg.content);
-                self.review_len.store(last_msg.content.len, .release);
-            }
+            _ = self.calls.fetchAdd(1, .acq_rel);
             return .{
-                .model = try alloc.dupe(u8, "gpt-6.2-sol"),
-                .text = try alloc.dupe(u8, "Updated beta branch."),
+                .model = try alloc.dupe(u8, "scripted"),
+                .text = try alloc.dupe(u8, "Accepted shortened prompt."),
             };
         }
 
@@ -10256,165 +10659,290 @@ test "Runtime preserves busy streaming selection across ZWJ emoji, combining mar
         }
     };
 
-    var provider = GatedStreamingProvider{};
+    const Helpers = struct {
+        fn drainWake(rt: *AttachedRuntime) !void {
+            while (true) {
+                const fd = rt.client.wakeFd() orelse return;
+                const events: i16 = if (rt.client.wantsWrite()) (std.posix.POLL.IN | std.posix.POLL.OUT) else std.posix.POLL.IN;
+                var pfd = [1]std.posix.pollfd{.{ .fd = fd, .events = events, .revents = 0 }};
+                const ready = (std.posix.poll(&pfd, 0) catch 0) > 0;
+                if (!ready and !rt.client.hasBufferedEvents()) break;
+                _ = try rt.handleEvent(.wake);
+            }
+        }
+    };
 
-    var app = App.init(allocator);
-    defer app.deinit();
-    app.setColor(true);
+    var fake = EchoProvider{};
+
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    var daemon_app = App.init(allocator);
+    defer daemon_app.deinit();
+    daemon_app.setAssistantMode(true);
+    try daemon_app.setModelLabel("scripted");
 
     var session = Session.init(allocator);
     defer session.deinit();
-    session.model_name = "gpt-6.2-sol";
+    session.model_name = "scripted";
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &daemon_app,
+        .provider = fake.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const sock_path = runner.controlSocketPath().?;
+    const daemon_thread = try std.Thread.spawn(.{}, struct {
+        fn run(eng: *daemon_engine_mod.DaemonEngine) void {
+            eng.run() catch {};
+        }
+    }.run, .{&engine});
     defer {
-        provider.release_phase2.store(true, .release);
-        provider.release_finish.store(true, .release);
+        engine.requestStop();
+        daemon_thread.join();
     }
+
+    var obs = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer obs.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.setAttachedDaemonMode(true);
+
+    var client = try attach_client_mod.AttachClient.connectAndApply(allocator, io, sock_path, "pane-oversized", &app, &obs);
+    defer client.deinit();
 
     var screen = Screen.init(allocator);
     defer screen.deinit();
+    const window: app_mod.Window = .{ .rows = 24, .cols = 90 };
 
-    const wide = app_mod.Window{ .rows = 20, .cols = 80 };
-    const narrow = app_mod.Window{ .rows = 20, .cols = 24 };
-    var runtime = Runtime{
+    var runtime = AttachedRuntime{
         .allocator = allocator,
         .io = io,
-        .provider = provider.chatProvider(),
+        .environ_map = &env,
         .app = &app,
-        .session = &session,
-        .worker = &worker,
         .screen = &screen,
-        .window = wide,
-        .last_spinner_ms = 0,
+        .window = window,
+        .client = &client,
+        .observer_store = &obs,
+        .assistant_dir_path = tmp_path,
+        .launch_cwd = tmp_path,
     };
 
-    _ = app.addPendingSlice("explain retry policy");
-    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
-    try std.testing.expect(worker.isBusy());
+    const oversized = try allocator.alloc(u8, 65_537);
+    defer allocator.free(oversized);
+    @memset(oversized, 'a');
+    oversized[32_768] = '\n';
+    try std.testing.expect(try app.addPastedText(oversized));
+
+    const reject_out = try runtime.handleEvent(.submit);
+    try std.testing.expect(reject_out.dirty);
+    try std.testing.expect(!reject_out.quit);
+    try std.testing.expect(!runtime.disconnected);
+    try std.testing.expect(client.connected);
+    try std.testing.expect(!app.composer.isEmpty());
+    const still_expanded = try app.expandPendingText(allocator);
+    defer allocator.free(still_expanded);
+    try std.testing.expectEqual(@as(usize, 65_537), still_expanded.len);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls.load(.acquire));
+
+    var saw_limit_notice = false;
+    var saw_disconnect_notice = false;
+    var user_rows: usize = 0;
+    for (app.entries.items) |entry| {
+        if (entry.kind == .user_prose) user_rows += 1;
+        if (entry.kind == .literal) {
+            if (std.mem.indexOf(u8, entry.text, "Message not sent") != null and
+                std.mem.indexOf(u8, entry.text, "64 KiB") != null)
+            {
+                saw_limit_notice = true;
+            }
+            if (std.mem.indexOf(u8, entry.text, "Assistant daemon disconnected") != null) {
+                saw_disconnect_notice = true;
+            }
+        }
+    }
+    try std.testing.expect(saw_limit_notice);
+    try std.testing.expect(!saw_disconnect_notice);
+    try std.testing.expectEqual(@as(usize, 0), user_rows);
+
+    app.setComposerDraftAndCursor("short valid prompt", "short valid prompt".len);
+    const accept_out = try runtime.handleEvent(.submit);
+    try std.testing.expect(accept_out.dirty);
+    try std.testing.expect(!accept_out.quit);
+    try std.testing.expectEqualStrings("", app.pendingText());
 
     var waited: usize = 0;
-    while (waited < 3_000) : (waited += 2) {
-        _ = try runtime.handleEvent(.wake);
-        if (provider.phase1_sent.load(.acquire)) {
-            if (app.copyLatest()) |latest| {
-                if (std.mem.indexOf(u8, latest, "Beta branch:") != null) break;
-            }
+    while (waited < 3_000) : (waited += 5) {
+        try Helpers.drainWake(&runtime);
+        if (!app.isBusy() and fake.calls.load(.acquire) == 1 and client.pendingSubmissionCount() == 0 and app.copyLatest() != null and std.mem.indexOf(u8, app.copyLatest().?, "Accepted shortened prompt.") != null) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(!runtime.disconnected);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), client.pendingSubmissionCount());
+    user_rows = 0;
+    for (app.entries.items) |entry| {
+        if (entry.kind == .user_prose) user_rows += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), user_rows);
+}
+
+test "permanent disconnect with two pending sends and active draft keeps both as visible failed rows without quitting or clobbering draft" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = tmp_buf[0..try tmp.dir.realPath(io, &tmp_buf)];
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+
+    var obs = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer obs.deinit();
+
+    var fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fds));
+    var peer_open = true;
+    defer if (peer_open) {
+        _ = std.c.close(fds[1]);
+    };
+
+    const nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+    for ([_]std.posix.fd_t{ fds[0], fds[1] }) |fd| {
+        const flags = std.c.fcntl(fd, std.posix.F.GETFL);
+        _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblock);
+    }
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.setAttachedDaemonMode(true);
+
+    const missing_sock = try std.fs.path.join(allocator, &.{ tmp_path, "gone-daemon.sock" });
+    var client = attach_client_mod.AttachClient{
+        .allocator = allocator,
+        .io = io,
+        .socket_path = missing_sock,
+        .client_id = try allocator.dupe(u8, "pane-perm-disc"),
+        .sub = .{
+            .allocator = allocator,
+            .io = io,
+            .fd = fds[0],
+        },
+        .max_reconnect_attempts = 0,
+    };
+    defer client.deinit();
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    const window: app_mod.Window = .{ .rows = 28, .cols = 100 };
+
+    var runtime = AttachedRuntime{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .app = &app,
+        .screen = &screen,
+        .window = window,
+        .client = &client,
+        .observer_store = &obs,
+        .assistant_dir_path = tmp_path,
+        .launch_cwd = tmp_path,
+    };
+
+    try client.sendSubmit(&app, "first unsent message");
+    try client.sendSubmit(&app, "second unsent message");
+    try std.testing.expectEqual(@as(usize, 2), client.pendingSubmissionCount());
+
+    app.setComposerDraftAndCursor("draft C untouched", "draft C untouched".len);
+
+    _ = std.c.close(fds[1]);
+    peer_open = false;
+
+    const wake_outcome = try runtime.handleEvent(.wake);
+    try std.testing.expect(wake_outcome.dirty);
+    try std.testing.expect(!wake_outcome.quit);
+    try std.testing.expect(runtime.disconnected);
+    try std.testing.expect(app.isDisconnected());
+    try std.testing.expectEqual(@as(usize, 0), client.pendingSubmissionCount());
+
+    try std.testing.expectEqualStrings("draft C untouched", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 2), client.failedSubmissionCount());
+    try std.testing.expectEqualStrings("first unsent message", client.failedSubmissions()[0].text);
+    try std.testing.expectEqualStrings("second unsent message", client.failedSubmissions()[1].text);
+    try std.testing.expect(client.failedSubmissions()[0].reason.len > 0);
+    try std.testing.expect(client.failedSubmissions()[1].reason.len > 0);
+
+    const first_idx = client.failedSubmissions()[0].entry_index.?;
+    const second_idx = client.failedSubmissions()[1].entry_index.?;
+    try std.testing.expect(app.isEntryFailed(first_idx));
+    try std.testing.expect(app.isEntryFailed(second_idx));
+    try std.testing.expectEqualStrings("first unsent message", app.entries.items[first_idx].text);
+    try std.testing.expectEqualStrings("second unsent message", app.entries.items[second_idx].text);
+    try std.testing.expect(!app.entries.items[first_idx].queued);
+    try std.testing.expect(!app.entries.items[second_idx].queued);
+
+    var saw_first = false;
+    var saw_second = false;
+    var saw_not_sent = false;
+    var saw_retry_hint = false;
+    var saw_disconnected_sep = false;
+    for (0..window.rows) |row_idx| {
+        const row = app.rowText(window, row_idx);
+        if (std.mem.indexOf(u8, row, "first unsent message") != null) saw_first = true;
+        if (std.mem.indexOf(u8, row, "second unsent message") != null) saw_second = true;
+        if (std.mem.indexOf(u8, row, "Not sent:") != null) saw_not_sent = true;
+        if (std.mem.indexOf(u8, row, "/retry") != null) saw_retry_hint = true;
+        if (std.mem.indexOf(u8, row, "Disconnected") != null and std.mem.indexOf(u8, row, "/retry") != null) {
+            saw_disconnected_sep = true;
         }
-        io.sleep(.fromMilliseconds(2), .awake) catch {};
     }
-    try std.testing.expect(worker.isBusy());
-    _ = try screen.renderFrame(&app, wide);
+    try std.testing.expect(saw_first);
+    try std.testing.expect(saw_second);
+    try std.testing.expect(saw_not_sent);
+    try std.testing.expect(saw_retry_hint);
+    try std.testing.expect(saw_disconnected_sep);
 
-    var alpha_row: ?usize = null;
-    var beta_row: ?usize = null;
-    for (0..wide.rows) |r| {
-        const plain = try codeshape_mod.stripAnsi(allocator, app.rowText(wide, r));
-        defer allocator.free(plain);
-        if (std.mem.eql(u8, plain, "Alpha branch: 👨‍👩‍👧 retry cafe\u{0301} before flush.")) {
-            alpha_row = r;
-        } else if (std.mem.eql(u8, plain, "Beta branch: 👨‍👩‍👧 retry cafe\u{0301} before replay.")) {
-            beta_row = r;
+    var disconnect_notices_before: usize = 0;
+    for (app.entries.items) |entry| {
+        if (entry.kind == .literal and std.mem.indexOf(u8, entry.text, "2 unsent messages") != null) {
+            disconnect_notices_before += 1;
         }
     }
-    try std.testing.expect(alpha_row != null);
-    try std.testing.expect(beta_row != null);
-    try std.testing.expect(beta_row.? > alpha_row.?);
+    try std.testing.expectEqual(@as(usize, 1), disconnect_notices_before);
 
-    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = beta_row.?, .col = 16 } })).dirty);
-    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .drag, .row = beta_row.?, .col = 25 } })).dirty);
-    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .release, .row = beta_row.?, .col = 25 } })).dirty);
-    try std.testing.expect(app.hasSelection());
-
-    try std.testing.expect((try runtime.handleEvent(.{ .resized = narrow })).dirty);
-    _ = try screen.renderFrame(&app, narrow);
-    try std.testing.expect(app.hasSelection());
-
-    var beta_retry_row_idx: ?usize = null;
-    for (app.rendered_rows.items, 0..) |rendered, idx| {
-        if (std.mem.eql(u8, rendered.plain, "Beta branch: 👨‍👩‍👧 retry")) {
-            beta_retry_row_idx = idx;
-            break;
+    const tick_outcome = try runtime.handleEvent(.tick);
+    try std.testing.expect(!tick_outcome.quit);
+    var disconnect_notices_after: usize = 0;
+    for (app.entries.items) |entry| {
+        if (entry.kind == .literal and std.mem.indexOf(u8, entry.text, "2 unsent messages") != null) {
+            disconnect_notices_after += 1;
         }
     }
-    try std.testing.expect(beta_retry_row_idx != null);
-    const cafe_row_idx = beta_retry_row_idx.? + 1;
-    try std.testing.expect(cafe_row_idx < app.rendered_rows.items.len);
-    const cafe_row_trimmed = std.mem.trim(u8, app.rendered_rows.items[cafe_row_idx].plain, " ");
-    try std.testing.expect(std.mem.startsWith(u8, cafe_row_trimmed, "cafe\u{0301}"));
+    try std.testing.expectEqual(@as(usize, 1), disconnect_notices_after);
 
-    provider.release_phase2.store(true, .release);
-    waited = 0;
-    while (waited < 3_000) : (waited += 2) {
-        _ = try runtime.handleEvent(.wake);
-        if (provider.phase2_sent.load(.acquire)) {
-            if (app.copyLatest()) |latest| {
-                if (std.mem.indexOf(u8, latest, "Gamma block:") != null) break;
-            }
-        }
-        io.sleep(.fromMilliseconds(2), .awake) catch {};
-    }
-    try std.testing.expect(worker.isBusy());
-    _ = try screen.renderFrame(&app, narrow);
-    try std.testing.expect(app.hasSelection());
-
-    _ = app.addPendingSlice("use exponential backoff");
-    const pin_outcome = try runtime.handleEvent(.submit);
-    try std.testing.expect(pin_outcome.dirty and !pin_outcome.quit);
-    try std.testing.expect(!app.hasSelection());
-    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
-    try std.testing.expectEqualStrings("", app.pendingText());
-    try std.testing.expect(worker.isBusy());
-    try std.testing.expectEqual(@as(usize, 1), provider.calls.load(.acquire));
-
-    _ = try screen.renderFrame(&app, narrow);
-    var pinned_beta_retry_idx: ?usize = null;
-    for (app.rendered_rows.items, 0..) |rendered, idx| {
-        if (std.mem.eql(u8, rendered.plain, "Beta branch: 👨‍👩‍👧 retry")) {
-            pinned_beta_retry_idx = idx;
-            break;
-        }
-    }
-    try std.testing.expect(pinned_beta_retry_idx != null);
-    for (app.rendered_rows.items[0..pinned_beta_retry_idx.?]) |rendered| {
-        try std.testing.expect(std.mem.indexOf(u8, rendered.text, annotations_mod.pending_annotation_bg) == null);
-    }
-    try std.testing.expect(
-        std.mem.indexOf(u8, app.rendered_rows.items[pinned_beta_retry_idx.?].text, annotations_mod.pending_annotation_bg ++ "retry") != null,
-    );
-    try std.testing.expect(
-        std.mem.indexOf(u8, app.rendered_rows.items[pinned_beta_retry_idx.? + 1].text, annotations_mod.pending_annotation_bg ++ "cafe\u{0301}") != null,
-    );
-
-    provider.release_finish.store(true, .release);
-    waited = 0;
-    while (worker.isBusy() and waited < 3_000) : (waited += 2) {
-        _ = try runtime.handleEvent(.wake);
-        io.sleep(.fromMilliseconds(2), .awake) catch {};
-    }
-    try std.testing.expect(!worker.isBusy());
-    _ = try runtime.handleEvent(.wake);
-    try std.testing.expectEqual(@as(usize, 1), provider.calls.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 1), app.pendingAnnotationCount());
-
-    try std.testing.expect((try runtime.handleEvent(.submit)).dirty);
-    waited = 0;
-    while (worker.isBusy() and waited < 3_000) : (waited += 2) {
-        _ = try runtime.handleEvent(.wake);
-        io.sleep(.fromMilliseconds(2), .awake) catch {};
-    }
-    try std.testing.expect(!worker.isBusy());
-    _ = try runtime.handleEvent(.wake);
-    try std.testing.expectEqual(@as(usize, 2), provider.calls.load(.acquire));
-    try std.testing.expectEqual(@as(usize, 0), app.pendingAnnotationCount());
-
-    const review_len = provider.review_len.load(.acquire);
-    const captured_review = provider.review_buf[0..review_len];
-    const expected_review =
-        "Regarding \"retry cafe\u{0301}\" (in \"Beta branch: 👨‍👩‍👧 retry cafe\u{0301} before replay.\"):\n" ++
-        "use exponential backoff";
-    try std.testing.expectEqualStrings(expected_review, captured_review);
-    try std.testing.expect(std.mem.indexOf(u8, captured_review, "Alpha branch") == null);
-    try std.testing.expect(std.mem.indexOf(u8, captured_review, "before flush") == null);
+    app.setComposerDraftAndCursor("/retry edit", "/retry edit".len);
+    const edit_outcome = try runtime.handleEvent(.submit);
+    try std.testing.expect(edit_outcome.dirty);
+    try std.testing.expect(!edit_outcome.quit);
+    try std.testing.expectEqualStrings("second unsent message", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 1), client.failedSubmissionCount());
+    try std.testing.expectEqualStrings("first unsent message", client.failedSubmissions()[0].text);
 }

@@ -95,16 +95,20 @@ pub const Event = union(enum) {
 };
 
 const PollSet = struct {
-    fds: [4]std.posix.pollfd = undefined,
+    fds: [8]std.posix.pollfd = undefined,
     len: usize = 0,
 
     fn add(self: *PollSet, fd: ?std.posix.fd_t) ?usize {
+        return self.addWithEvents(fd, std.posix.POLL.IN);
+    }
+
+    fn addWithEvents(self: *PollSet, fd: ?std.posix.fd_t, events: i16) ?usize {
         const valid_fd = fd orelse return null;
-        if (valid_fd < 0) return null;
+        if (valid_fd < 0 or self.len >= self.fds.len) return null;
         const index = self.len;
         self.fds[index] = .{
             .fd = valid_fd,
-            .events = std.posix.POLL.IN,
+            .events = events,
             .revents = 0,
         };
         self.len += 1;
@@ -121,7 +125,7 @@ const PollSet = struct {
     }
 
     fn hasActivity(self: *const PollSet, index: usize) bool {
-        const mask = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL;
+        const mask = std.posix.POLL.IN | std.posix.POLL.OUT | std.posix.POLL.HUP | std.posix.POLL.ERR | std.posix.POLL.NVAL;
         return (self.fds[index].revents & mask) != 0;
     }
 
@@ -268,6 +272,17 @@ pub const Terminal = struct {
         extra_wake_fd: ?std.posix.fd_t,
         timeout_ms: i32,
     ) !?Event {
+        const extra = [_]?std.posix.fd_t{extra_wake_fd};
+        return self.nextEventWithWakes(wake_fd, false, &extra, timeout_ms);
+    }
+
+    pub fn nextEventWithWakes(
+        self: *Terminal,
+        wake_fd: ?std.posix.fd_t,
+        wake_wants_write: bool,
+        extra_wake_fds: []const ?std.posix.fd_t,
+        timeout_ms: i32,
+    ) !?Event {
         if (!self.input.isEmpty()) {
             return self.decodeBufferedEvent();
         }
@@ -275,8 +290,12 @@ pub const Terminal = struct {
         var poll_set = PollSet{};
         const stdin_slot = poll_set.add(self.stdin_fd).?;
         const resize_slot = poll_set.add(self.resize_watcher.readFd());
-        const wake_slot = poll_set.add(wake_fd);
-        const extra_wake_slot = poll_set.add(extra_wake_fd);
+        const wake_events: i16 = if (wake_wants_write) (std.posix.POLL.IN | std.posix.POLL.OUT) else std.posix.POLL.IN;
+        const wake_slot = poll_set.addWithEvents(wake_fd, wake_events);
+        var extra_slots: [4]?usize = .{ null, null, null, null };
+        for (extra_wake_fds[0..@min(extra_wake_fds.len, extra_slots.len)], 0..) |fd, i| {
+            extra_slots[i] = poll_set.add(fd);
+        }
 
         if (try poll_set.wait(timeout_ms) == 0) return .tick;
 
@@ -292,7 +311,10 @@ pub const Terminal = struct {
             return self.decodeBufferedEvent();
         }
 
-        if (poll_set.hasOptionalActivity(wake_slot) or poll_set.hasOptionalActivity(extra_wake_slot)) return .wake;
+        if (poll_set.hasOptionalActivity(wake_slot)) return .wake;
+        for (extra_slots) |slot| {
+            if (poll_set.hasOptionalActivity(slot)) return .wake;
+        }
         return .ignored;
     }
 

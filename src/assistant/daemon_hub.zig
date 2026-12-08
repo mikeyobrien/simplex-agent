@@ -10,8 +10,9 @@ pub const max_streaming_text_bytes: usize = 256 * 1024;
 pub const max_streaming_reasoning_bytes: usize = 64 * 1024;
 pub const max_draft_bytes: usize = 64 * 1024;
 pub const max_client_id_bytes: usize = 128;
+pub const max_submission_id_bytes: usize = 128;
 pub const max_subscribers: usize = 64;
-pub const max_subscriber_queue_messages: usize = 256;
+pub const max_subscriber_queue_messages: usize = 2048;
 pub const max_subscriber_queue_bytes: usize = 2 * 1024 * 1024;
 pub const max_inbound_line_bytes: usize = 256 * 1024;
 
@@ -114,12 +115,14 @@ pub const TranscriptEntry = struct {
     text: []u8,
     ts_ms: i64,
     delegation_id: ?[]u8 = null,
+    submission_id: ?[]u8 = null,
     tool_card: ?ToolCardSnapshot = null,
 
     pub fn deinit(self: TranscriptEntry, allocator: Allocator) void {
         allocator.free(self.role);
         allocator.free(self.text);
         if (self.delegation_id) |id| allocator.free(id);
+        if (self.submission_id) |sid| allocator.free(sid);
         if (self.tool_card) |card| card.deinit(allocator);
     }
 };
@@ -193,10 +196,30 @@ const DeepenUndoState = struct {
     }
 };
 
+const CoalesceKind = enum {
+    none,
+    work_update,
+    draft_update,
+};
+
 const OutboundChunk = struct {
     bytes: []u8,
     offset: usize = 0,
+    coalesce: CoalesceKind = .none,
 };
+
+const RecentSubmission = struct {
+    client_id: []u8,
+    submission_id: []u8,
+    result: SubmitResult,
+
+    fn deinit(self: RecentSubmission, allocator: Allocator) void {
+        allocator.free(self.client_id);
+        allocator.free(self.submission_id);
+    }
+};
+
+const max_recent_submissions: usize = 64;
 
 const InboundCommand = struct {
     subscriber_id: u64,
@@ -228,7 +251,44 @@ const Subscriber = struct {
     }
 
     fn enqueue(self: *Subscriber, allocator: Allocator, line: []const u8) bool {
+        return self.enqueueWithKind(allocator, line, .none);
+    }
+
+    fn enqueueWithKind(self: *Subscriber, allocator: Allocator, line: []const u8, coalesce: CoalesceKind) bool {
         if (self.evicted) return false;
+        if (coalesce != .none) {
+            var idx = self.queue.items.len;
+            while (idx > self.queue_head) {
+                idx -= 1;
+                const existing = self.queue.items[idx];
+                if (existing.coalesce == coalesce and existing.offset == 0) {
+                    const next_bytes = self.queued_bytes - existing.bytes.len + line.len;
+                    if (next_bytes > max_subscriber_queue_bytes) {
+                        self.evicted = true;
+                        return false;
+                    }
+                    const copy = allocator.dupe(u8, line) catch {
+                        self.evicted = true;
+                        return false;
+                    };
+                    allocator.free(existing.bytes);
+                    self.queued_bytes = next_bytes;
+                    if (idx + 1 < self.queue.items.len) {
+                        std.mem.copyForwards(
+                            OutboundChunk,
+                            self.queue.items[idx .. self.queue.items.len - 1],
+                            self.queue.items[idx + 1 ..],
+                        );
+                    }
+                    self.queue.items[self.queue.items.len - 1] = .{
+                        .bytes = copy,
+                        .offset = 0,
+                        .coalesce = coalesce,
+                    };
+                    return true;
+                }
+            }
+        }
         if (self.queuedCount() >= max_subscriber_queue_messages or
             self.queued_bytes + line.len > max_subscriber_queue_bytes)
         {
@@ -239,7 +299,7 @@ const Subscriber = struct {
             self.evicted = true;
             return false;
         };
-        self.queue.append(allocator, .{ .bytes = copy, .offset = 0 }) catch {
+        self.queue.append(allocator, .{ .bytes = copy, .offset = 0, .coalesce = coalesce }) catch {
             allocator.free(copy);
             self.evicted = true;
             return false;
@@ -407,6 +467,7 @@ pub const SurfaceHub = struct {
     deepen_tool_count: usize = 0,
     deepen_undo: ?DeepenUndoState = null,
     subscribers: std.ArrayList(Subscriber) = .empty,
+    recent_submissions: std.ArrayList(RecentSubmission) = .empty,
     callbacks: Callbacks = .{},
     inline_handler: ?InlineHandler = null,
 
@@ -470,6 +531,8 @@ pub const SurfaceHub = struct {
         self.subscribers.deinit(allocator);
         for (self.entries.items) |entry| entry.deinit(allocator);
         self.entries.deinit(allocator);
+        for (self.recent_submissions.items) |rec| rec.deinit(allocator);
+        self.recent_submissions.deinit(allocator);
         self.streaming_text.deinit(allocator);
         self.streaming_reasoning.deinit(allocator);
         self.draft.deinit(allocator);
@@ -693,7 +756,7 @@ pub const SurfaceHub = struct {
                 self.deepen_undo = null;
             }
             self.seq = final_seq;
-            self.broadcastLocked(event_line);
+            self.broadcastCoalescedLocked(event_line, .draft_update);
             if (deepen_event) |line| self.broadcastLocked(line);
             should_wake = true;
 
@@ -711,21 +774,54 @@ pub const SurfaceHub = struct {
     }
 
     pub fn submit(self: *SurfaceHub, text: []const u8, client_id: []const u8) Allocator.Error!SubmitResult {
+        return self.submitWithId(text, client_id, null);
+    }
+
+    pub fn submitWithId(
+        self: *SurfaceHub,
+        text: []const u8,
+        client_id: []const u8,
+        submission_id: ?[]const u8,
+    ) Allocator.Error!SubmitResult {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
 
         self.mutex.lockUncancelable(self.io);
-        var cb: Callbacks = .{};
+        var should_wake = false;
         const result: SubmitResult = blk: {
             defer self.mutex.unlock(self.io);
 
+            if (submission_id) |sid| {
+                if (sid.len > 0) {
+                    for (self.recent_submissions.items) |rec| {
+                        if (std.mem.eql(u8, rec.client_id, client_id) and std.mem.eql(u8, rec.submission_id, sid)) {
+                            break :blk rec.result;
+                        }
+                    }
+                }
+            }
+
+            var committed = false;
             const empty_draft = try self.allocator.dupe(u8, "");
-            errdefer self.allocator.free(empty_draft);
+            defer if (!committed) self.allocator.free(empty_draft);
             const draft_origin = try self.allocator.dupe(u8, client_id);
-            errdefer self.allocator.free(draft_origin);
+            defer if (!committed) self.allocator.free(draft_origin);
             const entry_role = try self.allocator.dupe(u8, "user");
-            errdefer self.allocator.free(entry_role);
+            defer if (!committed) self.allocator.free(entry_role);
             const entry_text = try self.allocator.dupe(u8, text);
-            errdefer self.allocator.free(entry_text);
+            defer if (!committed) self.allocator.free(entry_text);
+            const entry_sid: ?[]u8 = if (submission_id) |sid| (if (sid.len > 0) try self.allocator.dupe(u8, sid) else null) else null;
+            defer if (!committed) {
+                if (entry_sid) |sid| self.allocator.free(sid);
+            };
+
+            const rec_client: ?[]u8 = if (entry_sid != null) try self.allocator.dupe(u8, client_id) else null;
+            defer if (!committed) {
+                if (rec_client) |c| self.allocator.free(c);
+            };
+            const rec_sid: ?[]u8 = if (entry_sid) |sid| try self.allocator.dupe(u8, sid) else null;
+            defer if (!committed) {
+                if (rec_sid) |s| self.allocator.free(s);
+            };
 
             const clears_undo = self.deepen_undo != null;
             const next_draft_rev = self.draft.rev + 1;
@@ -752,6 +848,7 @@ pub const SurfaceHub = struct {
                     .role = "user",
                     .text = text,
                     .ts_ms = now_ms,
+                    .submission_id = submission_id,
                 },
             });
             defer self.allocator.free(entry_event);
@@ -773,7 +870,24 @@ pub const SurfaceHub = struct {
             defer if (deepen_event) |line| self.allocator.free(line);
 
             try self.entries.ensureUnusedCapacity(self.allocator, 1);
+            if (rec_sid != null) {
+                try self.recent_submissions.ensureUnusedCapacity(self.allocator, 1);
+            }
 
+            if (self.callbacks.on_submit) |on_submit| {
+                if (self.callbacks.ctx) |ctx| {
+                    if (!on_submit(ctx, text, client_id)) {
+                        break :blk .{
+                            .accepted = false,
+                            .seq = self.seq,
+                            .draft_rev = self.draft.rev,
+                            .entry_id = 0,
+                        };
+                    }
+                }
+            }
+
+            committed = true;
             self.allocator.free(self.draft.text);
             self.allocator.free(self.draft.origin_client_id);
             self.draft.text = empty_draft;
@@ -791,30 +905,117 @@ pub const SurfaceHub = struct {
                 .role = entry_role,
                 .text = entry_text,
                 .ts_ms = now_ms,
+                .submission_id = entry_sid,
             });
             self.trimEntriesLocked();
 
-            self.seq = final_seq;
-            self.broadcastLocked(draft_event);
-            self.broadcastLocked(entry_event);
-            if (deepen_event) |line| self.broadcastLocked(line);
-            cb = self.callbacks;
-
-            break :blk .{
+            const out: SubmitResult = .{
                 .accepted = true,
                 .seq = final_seq,
                 .draft_rev = next_draft_rev,
                 .entry_id = entry_id,
             };
+
+            if (rec_client) |rc| {
+                if (rec_sid) |rs| {
+                    if (self.recent_submissions.items.len >= max_recent_submissions) {
+                        self.recent_submissions.items[0].deinit(self.allocator);
+                        std.mem.copyForwards(
+                            RecentSubmission,
+                            self.recent_submissions.items[0 .. self.recent_submissions.items.len - 1],
+                            self.recent_submissions.items[1..],
+                        );
+                        self.recent_submissions.items.len -= 1;
+                    }
+                    self.recent_submissions.appendAssumeCapacity(.{
+                        .client_id = rc,
+                        .submission_id = rs,
+                        .result = out,
+                    });
+                }
+            }
+
+            self.seq = final_seq;
+            self.broadcastCoalescedLocked(draft_event, .draft_update);
+            self.broadcastLocked(entry_event);
+            if (deepen_event) |line| self.broadcastLocked(line);
+            should_wake = true;
+
+            break :blk out;
         };
 
-        self.wake.notify();
-        if (cb.on_submit) |on_submit| {
-            if (cb.ctx) |ctx| {
-                _ = on_submit(ctx, text, client_id);
-            }
+        if (should_wake) {
+            self.wake.notify();
         }
         return result;
+    }
+
+    pub fn sendSubmitAck(
+        self: *SurfaceHub,
+        subscriber_id: u64,
+        submission_id: ?[]const u8,
+        result: SubmitResult,
+    ) Allocator.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        var sent = false;
+        {
+            defer self.mutex.unlock(self.io);
+            const sub = self.findSubscriberLocked(subscriber_id) orelse return;
+            if (sub.evicted) return;
+
+            const ack_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "submit_ack",
+                .seq = result.seq,
+                .submission_id = submission_id,
+                .accepted = result.accepted,
+                .entry_id = result.entry_id,
+                .draft_rev = result.draft_rev,
+            });
+            defer self.allocator.free(ack_line);
+
+            if (sub.hasPendingWrite()) sub.flushNonBlocking(self.allocator);
+            if (!sub.evicted and sub.enqueue(self.allocator, ack_line)) {
+                sent = true;
+            }
+            if (!sub.evicted and sub.hasPendingWrite()) {
+                sub.flushNonBlocking(self.allocator);
+            }
+        }
+        if (sent) self.wake.notify();
+    }
+
+    pub fn sendSubmitNack(
+        self: *SurfaceHub,
+        subscriber_id: u64,
+        submission_id: ?[]const u8,
+        code: []const u8,
+        message: []const u8,
+    ) Allocator.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        var sent = false;
+        {
+            defer self.mutex.unlock(self.io);
+            const sub = self.findSubscriberLocked(subscriber_id) orelse return;
+            if (sub.evicted) return;
+
+            const nack_line = try stdio_rpc.encodeJsonLine(self.allocator, .{
+                .type = "submit_nack",
+                .seq = self.seq,
+                .submission_id = submission_id,
+                .code = code,
+                .message = message,
+            });
+            defer self.allocator.free(nack_line);
+
+            if (sub.hasPendingWrite()) sub.flushNonBlocking(self.allocator);
+            if (!sub.evicted and sub.enqueue(self.allocator, nack_line)) {
+                sent = true;
+            }
+            if (!sub.evicted and sub.hasPendingWrite()) {
+                sub.flushNonBlocking(self.allocator);
+            }
+        }
+        if (sent) self.wake.notify();
     }
 
     pub fn appendEntry(self: *SurfaceHub, role: []const u8, text: []const u8) Allocator.Error!u64 {
@@ -1209,7 +1410,7 @@ pub const SurfaceHub = struct {
                         const state_line = try self.encodeDeepenStateLocked(state_seq);
                         defer self.allocator.free(state_line);
                         self.seq = state_seq;
-                        self.broadcastLocked(draft_line);
+                        self.broadcastCoalescedLocked(draft_line, .draft_update);
                         self.broadcastLocked(state_line);
                         should_wake = true;
                         break :blk .{
@@ -1283,7 +1484,7 @@ pub const SurfaceHub = struct {
             self.deepen_origin_rev = origin_rev;
             self.deepen_tool_count = 0;
             self.seq = state_seq;
-            if (draft_event) |line| self.broadcastLocked(line);
+            if (draft_event) |line| self.broadcastCoalescedLocked(line, .draft_update);
             self.broadcastLocked(state_event);
             should_wake = true;
             started_origin_rev = origin_rev;
@@ -1694,7 +1895,7 @@ pub const SurfaceHub = struct {
             self.draft.origin_client_id = new_origin;
             self.deepen_undo = null;
             self.seq = state_seq;
-            self.broadcastLocked(draft_line);
+            self.broadcastCoalescedLocked(draft_line, .draft_update);
             self.broadcastLocked(state_line);
             should_wake = true;
             break :blk .{
@@ -1781,7 +1982,7 @@ pub const SurfaceHub = struct {
             });
             defer self.allocator.free(event_line);
             self.seq = next_seq;
-            self.broadcastLocked(event_line);
+            self.broadcastCoalescedLocked(event_line, .work_update);
             sent = true;
         }
         if (sent) self.wake.notify();
@@ -1832,6 +2033,7 @@ pub const SurfaceHub = struct {
             text: []const u8,
             ts_ms: i64,
             delegation_id: ?[]const u8 = null,
+            submission_id: ?[]const u8 = null,
             tool_card: ?ToolCardView = null,
         };
         const entries = try self.allocator.alloc(EntryView, self.entries.items.len);
@@ -1843,6 +2045,7 @@ pub const SurfaceHub = struct {
                 .text = e.text,
                 .ts_ms = e.ts_ms,
                 .delegation_id = e.delegation_id,
+                .submission_id = e.submission_id,
                 .tool_card = if (e.tool_card) |card| ToolCardView.fromSnapshot(card) else null,
             };
         }
@@ -1885,10 +2088,14 @@ pub const SurfaceHub = struct {
     }
 
     fn broadcastLocked(self: *SurfaceHub, line: []const u8) void {
+        self.broadcastCoalescedLocked(line, .none);
+    }
+
+    fn broadcastCoalescedLocked(self: *SurfaceHub, line: []const u8, coalesce: CoalesceKind) void {
         for (self.subscribers.items) |*sub| {
             if (!sub.evicted) {
                 if (sub.hasPendingWrite()) sub.flushNonBlocking(self.allocator);
-                if (sub.enqueue(self.allocator, line)) {
+                if (sub.enqueueWithKind(self.allocator, line, coalesce)) {
                     sub.flushNonBlocking(self.allocator);
                 }
             }
@@ -2032,6 +2239,54 @@ pub const SurfaceHub = struct {
     }
 };
 
+fn setSocketNonBlockingForTest(fd: std.posix.fd_t) void {
+    const flags = std.c.fcntl(fd, std.posix.F.GETFL);
+    const nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
+    _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblock);
+}
+
+fn readUntilSubstringOrTimeout(
+    allocator: Allocator,
+    io: Io,
+    fd: std.posix.fd_t,
+    needle: []const u8,
+    timeout_ms: usize,
+) !bool {
+    var collected: std.ArrayList(u8) = .empty;
+    defer collected.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    var waited: usize = 0;
+    while (waited < timeout_ms) : (waited += 5) {
+        while (true) {
+            const n = std.posix.read(fd, &chunk) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => return false,
+            };
+            if (n == 0) return std.mem.indexOf(u8, collected.items, needle) != null;
+            try collected.appendSlice(allocator, chunk[0..n]);
+            if (std.mem.indexOf(u8, collected.items, needle) != null) return true;
+        }
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    return std.mem.indexOf(u8, collected.items, needle) != null;
+}
+
+fn drainUntilEofOrTimeout(io: Io, fd: std.posix.fd_t, timeout_ms: usize) bool {
+    var chunk: [16384]u8 = undefined;
+    var waited: usize = 0;
+    while (waited < timeout_ms) : (waited += 5) {
+        while (true) {
+            const n = std.posix.read(fd, &chunk) catch |err| switch (err) {
+                error.WouldBlock => break,
+                else => return true,
+            };
+            if (n == 0) return true;
+        }
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    return false;
+}
+
 test "surface hub evicts slow subscriber on queue overflow without blocking healthy subscribers" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -2047,10 +2302,8 @@ test "surface hub evicts slow subscriber on queue overflow without blocking heal
     try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &fast_fds));
     defer _ = std.c.close(fast_fds[1]);
 
-    for ([_]std.posix.fd_t{ slow_fds[0], fast_fds[0], fast_fds[1] }) |fd| {
-        const flags = std.c.fcntl(fd, std.posix.F.GETFL);
-        const nonblock: c_int = @intCast(@as(u32, @bitCast(std.posix.O{ .NONBLOCK = true })));
-        _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | nonblock);
+    for ([_]std.posix.fd_t{ slow_fds[0], slow_fds[1], fast_fds[0], fast_fds[1] }) |fd| {
+        setSocketNonBlockingForTest(fd);
     }
 
     _ = try hub.addSubscriber(slow_fds[0], "slow-client", "{\"counts\":{},\"jobs\":[]}", true, "");
@@ -2068,6 +2321,7 @@ test "surface hub evicts slow subscriber on queue overflow without blocking heal
             const n = std.posix.read(fast_fds[1], &drain) catch break;
             if (n == 0) break;
         }
+        if (hub.subscriberCount() == 1) break;
     }
 
     var waited_ms: usize = 0;
@@ -2082,6 +2336,15 @@ test "surface hub evicts slow subscriber on queue overflow without blocking heal
 
     try std.testing.expectEqual(@as(usize, 1), hub.subscriberCount());
 
+    var pre_drain: [16384]u8 = undefined;
+    while (true) {
+        const n = std.posix.read(fast_fds[1], &pre_drain) catch break;
+        if (n == 0) break;
+    }
+
+    const marker = "post-overflow-marker-183";
+    _ = try hub.appendEntry("assistant", marker);
+
     const draft_res = try hub.updateDraft("still alive", null, null, "fast-client");
     defer draft_res.deinit(allocator);
     try std.testing.expect(draft_res.accepted);
@@ -2092,4 +2355,128 @@ test "surface hub evicts slow subscriber on queue overflow without blocking heal
     try std.testing.expect(!stale_res.accepted);
     try std.testing.expectEqual(@as(u64, 1), stale_res.rev);
     try std.testing.expectEqualStrings("still alive", stale_res.text);
+
+    try std.testing.expect(try readUntilSubstringOrTimeout(allocator, io, fast_fds[1], marker, 2000));
+
+    try std.testing.expect(drainUntilEofOrTimeout(io, slow_fds[1], 2000));
+
+    var reattach_fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &reattach_fds));
+    defer _ = std.c.close(reattach_fds[1]);
+    setSocketNonBlockingForTest(reattach_fds[0]);
+    setSocketNonBlockingForTest(reattach_fds[1]);
+
+    _ = try hub.addSubscriber(reattach_fds[0], "slow-client", "{\"counts\":{},\"jobs\":[]}", true, "");
+    try std.testing.expectEqual(@as(usize, 2), hub.subscriberCount());
+
+    var snap_buf: std.ArrayList(u8) = .empty;
+    defer snap_buf.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    waited_ms = 0;
+    while (waited_ms < 2000) : (waited_ms += 5) {
+        while (true) {
+            const n = std.posix.read(reattach_fds[1], &chunk) catch break;
+            if (n == 0) break;
+            try snap_buf.appendSlice(allocator, chunk[0..n]);
+        }
+        if (std.mem.indexOfScalar(u8, snap_buf.items, '\n') != null) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    const nl = std.mem.indexOfScalar(u8, snap_buf.items, '\n') orelse return error.TimedOut;
+    const snap_parsed = try std.json.parseFromSlice(std.json.Value, allocator, snap_buf.items[0..nl], .{});
+    defer snap_parsed.deinit();
+    const snap_obj = snap_parsed.value.object;
+    try std.testing.expectEqualStrings("snapshot", snap_obj.get("type").?.string);
+    try std.testing.expectEqualStrings("still alive", snap_obj.get("draft").?.object.get("text").?.string);
+
+    var found_marker = false;
+    for (snap_obj.get("entries").?.array.items) |item| {
+        if (std.mem.eql(u8, item.object.get("text").?.string, marker)) {
+            found_marker = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_marker);
+}
+
+test "surface hub rejecting on_submit preserves draft, broadcasts no user entry, and reports rejection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const RejectSpy = struct {
+        calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const u8) bool {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            _ = self.calls.fetchAdd(1, .acq_rel);
+            return false;
+        }
+    };
+    var spy: RejectSpy = .{};
+
+    const hub = try SurfaceHub.start(allocator, io, "/tmp/test-assistant-reject");
+    defer hub.stop();
+    hub.setCallbacks(.{
+        .ctx = &spy,
+        .on_submit = RejectSpy.onSubmit,
+    });
+
+    var peer_a: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &peer_a));
+    defer _ = std.c.close(peer_a[1]);
+    var peer_b: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &peer_b));
+    defer _ = std.c.close(peer_b[1]);
+    for ([_]std.posix.fd_t{ peer_a[0], peer_a[1], peer_b[0], peer_b[1] }) |fd| {
+        setSocketNonBlockingForTest(fd);
+    }
+
+    _ = try hub.addSubscriber(peer_a[0], "pane-a", "{\"counts\":{},\"jobs\":[]}", true, "");
+    _ = try hub.addSubscriber(peer_b[0], "pane-b", "{\"counts\":{},\"jobs\":[]}", true, "");
+
+    const draft_res = try hub.updateDraft("keep my draft", 13, null, "pane-a");
+    defer draft_res.deinit(allocator);
+    try std.testing.expect(draft_res.accepted);
+
+    try std.testing.expect(try readUntilSubstringOrTimeout(allocator, io, peer_b[1], "keep my draft", 2000));
+    var drain: [4096]u8 = undefined;
+    while ((std.posix.read(peer_a[1], &drain) catch 0) > 0) {}
+    while ((std.posix.read(peer_b[1], &drain) catch 0) > 0) {}
+
+    const submit_res = try hub.submitWithId("keep my draft", "pane-a", "sub-reject-1");
+    try std.testing.expectEqual(@as(usize, 1), spy.calls.load(.acquire));
+    try std.testing.expect(!submit_res.accepted);
+    try std.testing.expectEqual(@as(u64, 0), submit_res.entry_id);
+    try std.testing.expectEqual(@as(u64, 1), submit_res.draft_rev);
+
+    io.sleep(.fromMilliseconds(30), .awake) catch {};
+    try std.testing.expectError(error.WouldBlock, std.posix.read(peer_a[1], &drain));
+    try std.testing.expectError(error.WouldBlock, std.posix.read(peer_b[1], &drain));
+
+    var peer_c: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &peer_c));
+    defer _ = std.c.close(peer_c[1]);
+    setSocketNonBlockingForTest(peer_c[0]);
+    setSocketNonBlockingForTest(peer_c[1]);
+    _ = try hub.addSubscriber(peer_c[0], "pane-c", "{\"counts\":{},\"jobs\":[]}", true, "");
+
+    var snap_buf: std.ArrayList(u8) = .empty;
+    defer snap_buf.deinit(allocator);
+    var chunk: [4096]u8 = undefined;
+    var waited: usize = 0;
+    while (waited < 2000) : (waited += 5) {
+        while (true) {
+            const n = std.posix.read(peer_c[1], &chunk) catch break;
+            if (n == 0) break;
+            try snap_buf.appendSlice(allocator, chunk[0..n]);
+        }
+        if (std.mem.indexOfScalar(u8, snap_buf.items, '\n') != null) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    const nl = std.mem.indexOfScalar(u8, snap_buf.items, '\n') orelse return error.TimedOut;
+    const snap_parsed = try std.json.parseFromSlice(std.json.Value, allocator, snap_buf.items[0..nl], .{});
+    defer snap_parsed.deinit();
+    const snap_obj = snap_parsed.value.object;
+    try std.testing.expectEqual(@as(usize, 0), snap_obj.get("entries").?.array.items.len);
+    try std.testing.expectEqualStrings("keep my draft", snap_obj.get("draft").?.object.get("text").?.string);
+    try std.testing.expectEqual(@as(i64, 1), snap_obj.get("draft").?.object.get("rev").?.integer);
 }

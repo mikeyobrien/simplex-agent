@@ -109,6 +109,7 @@ pub const Command = union(enum) {
     answer: []const u8,
     done: []const u8,
     cancel: []const u8,
+    retry: []const u8,
     unknown: []const u8,
 };
 
@@ -285,6 +286,7 @@ const CommandName = enum {
     answer,
     done,
     cancel,
+    retry,
     status,
     shutdown,
     quit,
@@ -337,6 +339,7 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .answer, .args = "<#N|id> <response>", .description = "Answer a pending decision/approval on a delegation", .assistant_only = true },
     .{ .name = .done, .args = "<#N|id>", .description = "Accept and mark a finished delegation handled", .assistant_only = true },
     .{ .name = .cancel, .args = "<#N|id>", .description = "Cancel a delegation or disarm a wake", .assistant_only = true },
+    .{ .name = .retry, .args = "[edit]", .description = "Retry or edit unsent/failed messages (reconnects if disconnected)", .assistant_only = true },
     .{ .name = .status, .description = "Show provider, model, layout, and session counts" },
     .{ .name = .shutdown, .description = "Stop the Assistant daemon and exit", .assistant_only = true },
     .{ .name = .quit, .description = "Exit simplex (detaches in Assistant mode)", .aliases = &.{"exit"} },
@@ -449,6 +452,7 @@ pub fn parse(input: []const u8) ?Command {
         .answer => .{ .answer = arg },
         .done => .{ .done = arg },
         .cancel => .{ .cancel = arg },
+        .retry => .{ .retry = arg },
     };
 }
 
@@ -485,6 +489,7 @@ pub fn isSafeWhileBusy(command: Command) bool {
         .answer,
         .done,
         .cancel,
+        .retry,
         => true,
 
         .space => |arg| isReadOnlySpaceArg(arg),
@@ -686,6 +691,7 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
         .answer => |arg| try executeAnswerCommand(ctx, arg),
         .done => |target| try executeDoneCommand(ctx, target),
         .cancel => |target| try executeCancelCommand(ctx, target),
+        .retry => try ctx.app.appendEntry(.literal, "No failed messages to retry."),
         .unknown => |name| {
             try appendFormatted(ctx, "Unknown command: /{s}. Type /help for available commands.", .{name});
         },

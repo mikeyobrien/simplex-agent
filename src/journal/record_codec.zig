@@ -134,11 +134,24 @@ pub fn scanFileLines(
     ctx: anytype,
     comptime onLine: fn (@TypeOf(ctx), u64, []const u8) anyerror!void,
 ) !void {
-    if (len == 0) return;
+    return scanFileLinesFrom(allocator, io, file, 0, len, read_buf, ctx, onLine);
+}
+
+pub fn scanFileLinesFrom(
+    allocator: Allocator,
+    io: Io,
+    file: File,
+    start_offset: u64,
+    len: u64,
+    read_buf: *std.ArrayList(u8),
+    ctx: anytype,
+    comptime onLine: fn (@TypeOf(ctx), u64, []const u8) anyerror!void,
+) !void {
+    if (len <= start_offset) return;
     read_buf.clearRetainingCapacity();
 
-    var file_pos: u64 = 0;
-    var record_offset: u64 = 0;
+    var file_pos: u64 = start_offset;
+    var record_offset: u64 = start_offset;
     while (file_pos < len) {
         const got = try readNextChunk(allocator, io, file, file_pos, len, read_buf);
         if (got == 0) break;
