@@ -866,6 +866,15 @@ pub const AttachClient = struct {
         } else if (std.mem.eql(u8, event_type, "submit_nack")) {
             try self.applySubmitNack(app, obj);
             result.dirty = true;
+        } else if (std.mem.eql(u8, event_type, "metadata_update")) {
+            if (getStr(obj, "model")) |model| {
+                try app.setModelLabel(model);
+                result.dirty = true;
+            }
+            if (getStr(obj, "effort")) |effort| {
+                app.setEffortLabel(effort);
+                result.dirty = true;
+            }
         } else if (std.mem.eql(u8, event_type, "notice")) {
             if (getStr(obj, "text")) |text| {
                 try app.appendNotice(text);

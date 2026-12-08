@@ -3001,6 +3001,197 @@ const DaemonRuntimeBridge = struct {
         }
     }
 
+    fn currentModelName(self: *const @This()) []const u8 {
+        if (self.session.use_acp) return self.acp_client.modelName();
+        return self.active_provider.displayModelLabel();
+    }
+
+    fn currentEffortName(self: *const @This()) []const u8 {
+        if (self.session.use_acp) {
+            if (self.acp_client.effortName()) |eff| return eff;
+        }
+        if (self.session.reasoning_effort) |eff| return eff.name();
+        return self.app.effort_label orelse "medium";
+    }
+
+    fn loadFreshConfigOrNull(self: *const @This()) error{OutOfMemory}!?config_mod.LoadedConfig {
+        return config_mod.load(self.allocator, self.io, .{ .global_dir = self.global_dir }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+    }
+
+    fn applyModelRef(
+        self: *@This(),
+        model: config_mod.ModelRef,
+        provider_out: ?*provider_mod.ChatProvider,
+    ) anyerror!void {
+        if (model.provider == .agy) {
+            try self.acp_client.connect();
+            try self.acp_client.setModel(model.model);
+            self.runner.useAcpSelection();
+            self.session.use_acp = true;
+            self.session.provider_name = "agy";
+            self.session.model_name = self.acp_client.modelName();
+            self.session.context_window_tokens = null;
+            if (self.acp_client.effortName()) |eff| self.app.setEffortLabel(eff);
+        } else {
+            if (std.mem.eql(u8, self.active_provider.providerName(), model.providerName())) {
+                try self.active_provider.setModel(model.model);
+            } else {
+                const fresh = try self.loadFreshConfigOrNull();
+                defer if (fresh) |cfg| cfg.deinit(self.allocator);
+                const cfg = if (fresh) |*loaded| loaded else self.loaded_config;
+                const replacement = try cli_mod.initNativeProvider(
+                    self.allocator,
+                    self.io,
+                    self.environ_map,
+                    cfg,
+                    self.auth_path,
+                    model,
+                    self.region_override,
+                );
+                self.active_provider.deinit();
+                self.active_provider.* = replacement;
+                if (provider_out) |out| out.* = self.active_provider.chatProvider();
+                if (self.active_provider.default_effort) |profile_effort| {
+                    self.session.reasoning_effort = profile_effort;
+                }
+            }
+            self.session.context_window_tokens = self.active_provider.max_context_tokens;
+            try self.runner.publishNativeSelection(model, self.session.reasoning_effort);
+            self.session.use_acp = false;
+            self.session.provider_name = self.active_provider.providerName();
+            self.session.model_name = self.currentModelName();
+            self.app.setEffortLabel(if (self.session.reasoning_effort) |eff| eff.name() else null);
+        }
+        try self.app.setModelLabel(self.currentModelName());
+    }
+
+    fn setModelCommandErased(ctx: *anyopaque, model: config_mod.ModelRef) anyerror!void {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        try self.applyModelRef(model, null);
+    }
+
+    fn listModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        var entries: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (entries.items) |entry| allocator.free(entry);
+            entries.deinit(allocator);
+        }
+        try Runtime.appendModelCatalog(allocator, &entries, "agy", try self.acp_client.listModels(allocator));
+        const fresh = try self.loadFreshConfigOrNull();
+        defer if (fresh) |cfg| cfg.deinit(self.allocator);
+        const cfg = if (fresh) |*loaded| loaded else self.loaded_config;
+        for ([_]config_mod.ModelRef.Provider{ .bedrock, .chatgpt, .openai }) |provider| {
+            const name = @tagName(provider);
+            if (std.mem.eql(u8, name, self.active_provider.providerName())) {
+                try Runtime.appendModelCatalog(allocator, &entries, name, try ActiveProvider.listModelsErased(self.active_provider, allocator));
+                continue;
+            }
+            var temporary = cli_mod.initNativeProvider(
+                self.allocator,
+                self.io,
+                self.environ_map,
+                cfg,
+                self.auth_path,
+                .{ .provider = provider, .model = "" },
+                self.region_override,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            defer temporary.deinit();
+            try Runtime.appendModelCatalog(allocator, &entries, name, try ActiveProvider.listModelsErased(&temporary, allocator));
+        }
+        for (cfg.provider_profiles) |profile| {
+            if (std.mem.eql(u8, profile.alias, self.active_provider.providerName())) {
+                try Runtime.appendModelCatalog(allocator, &entries, profile.alias, try ActiveProvider.listModelsErased(self.active_provider, allocator));
+                continue;
+            }
+            var temporary = cli_mod.initProfileProvider(self.allocator, self.io, self.environ_map, profile, "") catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            defer temporary.deinit();
+            try Runtime.appendModelCatalog(allocator, &entries, profile.alias, try ActiveProvider.listModelsErased(&temporary, allocator));
+        }
+        return try entries.toOwnedSlice(allocator);
+    }
+
+    fn setModelSelection(
+        ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        model_opt: ?[]const u8,
+        effort_opt: ?[]const u8,
+        provider_out: *provider_mod.ChatProvider,
+    ) error{OutOfMemory}!daemon_hub_mod.ModelSelectionResult {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+
+        if (model_opt) |raw_model| {
+            const fresh = try self.loadFreshConfigOrNull();
+            defer if (fresh) |cfg| cfg.deinit(self.allocator);
+            const cfg = if (fresh) |*loaded| loaded else self.loaded_config;
+
+            const current_provider = if (self.session.use_acp) "agy" else self.active_provider.providerName();
+            var qualified_buf: ?[]u8 = null;
+            defer if (qualified_buf) |b| allocator.free(b);
+            const ref_str: []const u8 = if (std.mem.indexOfScalar(u8, raw_model, '/') != null)
+                raw_model
+            else blk: {
+                qualified_buf = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ current_provider, raw_model });
+                break :blk qualified_buf.?;
+            };
+
+            const parsed_ref = config_mod.ModelRef.parseWithProfiles(ref_str, cfg.provider_profiles) orelse {
+                const m_copy = try allocator.dupe(u8, self.currentModelName());
+                errdefer allocator.free(m_copy);
+                const e_copy = try allocator.dupe(u8, self.currentEffortName());
+                errdefer allocator.free(e_copy);
+                const msg = try allocator.dupe(u8, "Invalid model reference. Expected provider/model.");
+                return .{ .ok = false, .code = "invalid_model", .message = msg, .model = m_copy, .effort = e_copy };
+            };
+
+            self.applyModelRef(parsed_ref, provider_out) catch |err| {
+                const m_copy = try allocator.dupe(u8, self.currentModelName());
+                errdefer allocator.free(m_copy);
+                const e_copy = try allocator.dupe(u8, self.currentEffortName());
+                errdefer allocator.free(e_copy);
+                const msg = try std.fmt.allocPrint(allocator, "Failed to switch model: {s}", .{@errorName(err)});
+                return .{ .ok = false, .code = "invalid_model", .message = msg, .model = m_copy, .effort = e_copy };
+            };
+            if (ConfigStore.setErased(self.config_store, allocator, .global, "model", ref_str) catch null) |p| allocator.free(p);
+        }
+
+        if (effort_opt) |eff_str| {
+            const parsed_eff = provider_mod.ReasoningEffort.parse(eff_str) orelse {
+                const m_copy = try allocator.dupe(u8, self.currentModelName());
+                errdefer allocator.free(m_copy);
+                const e_copy = try allocator.dupe(u8, self.currentEffortName());
+                errdefer allocator.free(e_copy);
+                const msg = try allocator.dupe(u8, "Invalid reasoning effort.");
+                return .{ .ok = false, .code = "invalid_effort", .message = msg, .model = m_copy, .effort = e_copy };
+            };
+            self.session.reasoning_effort = parsed_eff;
+            if (self.session.use_acp) {
+                self.acp_client.setEffort(parsed_eff.name()) catch {};
+            } else {
+                self.runner.publishNativeEffort(parsed_eff);
+            }
+            self.app.setEffortLabel(self.currentEffortName());
+            if (ConfigStore.setErased(self.config_store, allocator, .global, "effort", parsed_eff.name()) catch null) |p| allocator.free(p);
+        }
+
+        const m_copy = try allocator.dupe(u8, self.currentModelName());
+        errdefer allocator.free(m_copy);
+        const e_copy = try allocator.dupe(u8, self.currentEffortName());
+        return .{
+            .ok = true,
+            .model = m_copy,
+            .effort = e_copy,
+        };
+    }
+
     fn executeCommand(ctx: *anyopaque, input: []const u8) error{OutOfMemory}!commands_mod.Result {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         const cmd_ctx = commands_mod.Context{
@@ -3010,6 +3201,9 @@ const DaemonRuntimeBridge = struct {
             .session = self.session,
             .assistant_runner = self.runner,
             .mcp = self.mcp_manager,
+            .provider_profiles = self.loaded_config.provider_profiles,
+            .set_model = .{ .ctx = self, .set = DaemonRuntimeBridge.setModelCommandErased },
+            .list_models = .{ .ctx = self, .list = DaemonRuntimeBridge.listModelsErased },
             .set_config = .{ .ctx = self.config_store, .set = ConfigStore.setErased },
             .provider_name = if (self.session.use_acp) "agy" else self.active_provider.providerName(),
             .model_name = if (self.session.use_acp) self.acp_client.modelName() else self.active_provider.displayModelLabel(),
@@ -3344,6 +3538,11 @@ fn runAssistantDaemonCommand(
         .command_executor = .{ .ctx = &bridge, .execute = DaemonRuntimeBridge.executeCommand },
         .metadata_hook = .{ .ctx = &bridge, .refresh = DaemonRuntimeBridge.refreshMetadata },
         .setup_notice_hook = .{ .ctx = &bridge, .current = DaemonRuntimeBridge.currentSetupNotice },
+        .model_hook = .{
+            .ctx = &bridge,
+            .list_models = DaemonRuntimeBridge.listModelsErased,
+            .set_model = DaemonRuntimeBridge.setModelSelection,
+        },
         .setup_notice = setup_notice,
         .external_stop = &daemon_signal_received,
     });

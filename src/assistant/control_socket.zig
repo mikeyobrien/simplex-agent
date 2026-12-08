@@ -1,8 +1,11 @@
 const std = @import("std");
 const daemon_hub = @import("daemon_hub.zig");
+const places_mod = @import("places.zig");
 const runner_mod = @import("runner.zig");
 const store_mod = @import("store.zig");
+const provider_mod = @import("../providers/provider.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
+const delegation_ui_mod = @import("../tui/delegation_ui.zig");
 const WakePipe = @import("../tui/wake_pipe.zig").WakePipe;
 
 const Allocator = std.mem.Allocator;
@@ -319,13 +322,33 @@ fn waitWritable(io: Io, fd: std.posix.fd_t, deadline_ms: i64) bool {
     }
 }
 
+pub const SurfaceActor = struct {
+    client_id: []const u8 = "",
+    surface_kind: []const u8 = "cli",
+    surface_label: []const u8 = "CLI",
+};
+
+const OwnedSurfaceActor = struct {
+    client_id: []u8,
+    surface_kind: []u8,
+    surface_label: []u8,
+
+    fn deinit(self: OwnedSurfaceActor, allocator: Allocator) void {
+        allocator.free(self.client_id);
+        allocator.free(self.surface_kind);
+        allocator.free(self.surface_label);
+    }
+};
+
 const WorkJsonParts = struct {
     counts_json: []u8,
     jobs_json: []u8,
+    spaces_json: []u8,
 
     fn deinit(self: WorkJsonParts, allocator: Allocator) void {
         allocator.free(self.counts_json);
         allocator.free(self.jobs_json);
+        allocator.free(self.spaces_json);
     }
 };
 
@@ -462,13 +485,20 @@ pub const Server = struct {
         return stdio_rpc.encodeJson(allocator, .{
             .counts = stdio_rpc.RawJson{ .raw = work_parts.counts_json },
             .jobs = stdio_rpc.RawJson{ .raw = work_parts.jobs_json },
+            .spaces = stdio_rpc.RawJson{ .raw = work_parts.spaces_json },
         });
     }
 
     pub fn encodeSnapshotJson(self: *Server, allocator: Allocator) Allocator.Error![]u8 {
-        const work_raw = try self.encodeWorkJson(allocator);
+        const work_parts = try self.encodeWorkParts();
+        defer work_parts.deinit(self.allocator);
+        const work_raw = try stdio_rpc.encodeJson(allocator, .{
+            .counts = stdio_rpc.RawJson{ .raw = work_parts.counts_json },
+            .jobs = stdio_rpc.RawJson{ .raw = work_parts.jobs_json },
+            .spaces = stdio_rpc.RawJson{ .raw = work_parts.spaces_json },
+        });
         defer allocator.free(work_raw);
-        return self.hub.encodeSnapshotJson(allocator, work_raw, self.runner.isSchedulerOwner());
+        return self.hub.encodeSnapshotJsonWithSpaces(allocator, work_raw, work_parts.spaces_json, self.runner.isSchedulerOwner());
     }
 
     pub fn attachWebSubscriber(
@@ -476,13 +506,65 @@ pub const Server = struct {
         fd: std.posix.fd_t,
         client_id: ?[]const u8,
     ) (Allocator.Error || error{TooManySubscribers})!u64 {
-        const work_raw = try self.encodeWorkJson(self.allocator);
+        return self.attachWebSubscriberWithSurface(fd, client_id, .web_desktop, null);
+    }
+
+    pub fn attachWebSubscriberWithSurface(
+        self: *Server,
+        fd: std.posix.fd_t,
+        client_id: ?[]const u8,
+        surface_kind: daemon_hub.SurfaceKind,
+        surface_label: ?[]const u8,
+    ) (Allocator.Error || error{TooManySubscribers})!u64 {
+        const work_parts = try self.encodeWorkParts();
+        defer work_parts.deinit(self.allocator);
+        const work_raw = try stdio_rpc.encodeJson(self.allocator, .{
+            .counts = stdio_rpc.RawJson{ .raw = work_parts.counts_json },
+            .jobs = stdio_rpc.RawJson{ .raw = work_parts.jobs_json },
+            .spaces = stdio_rpc.RawJson{ .raw = work_parts.spaces_json },
+        });
         defer self.allocator.free(work_raw);
-        return self.hub.addSubscriber(fd, client_id, work_raw, self.runner.isSchedulerOwner(), "");
+        return self.hub.addSubscriberWithOptions(fd, .{
+            .client_id = client_id,
+            .surface_kind = surface_kind,
+            .surface_label = surface_label,
+            .spaces_raw_json = work_parts.spaces_json,
+        }, work_raw, self.runner.isSchedulerOwner(), "");
     }
 
     pub fn executeStatusJson(self: *Server) Allocator.Error![]u8 {
         return self.handleStatus();
+    }
+
+    pub fn executeListModelsJson(self: *Server, allocator: Allocator) Allocator.Error![]u8 {
+        const hub_status = try self.hub.statusSnapshot(allocator);
+        defer hub_status.deinit(allocator);
+        const models = try self.hub.listModels(allocator);
+        defer {
+            for (models) |m| allocator.free(m);
+            allocator.free(models);
+        }
+        const efforts = [_][]const u8{
+            provider_mod.ReasoningEffort.none.name(),
+            provider_mod.ReasoningEffort.minimal.name(),
+            provider_mod.ReasoningEffort.low.name(),
+            provider_mod.ReasoningEffort.medium.name(),
+            provider_mod.ReasoningEffort.high.name(),
+            provider_mod.ReasoningEffort.max.name(),
+        };
+        return stdio_rpc.encodeJson(allocator, .{
+            .ok = true,
+            .current = .{
+                .model = hub_status.model,
+                .effort = hub_status.effort,
+            },
+            .models = models,
+            .efforts = efforts,
+        });
+    }
+
+    pub fn executeSetModelJson(self: *Server, obj: std.json.ObjectMap, default_client_id: []const u8) Allocator.Error![]u8 {
+        return self.handleSetModel(obj, default_client_id);
     }
 
     pub fn executeSubmitJson(self: *Server, obj: std.json.ObjectMap, default_client_id: []const u8) Allocator.Error![]u8 {
@@ -494,22 +576,42 @@ pub const Server = struct {
     }
 
     pub fn executeApproveJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
-        return self.handleApprove(obj);
+        return self.handleApproveWithActor(obj, null, .{});
+    }
+
+    pub fn executeApproveJsonWithActor(self: *Server, obj: std.json.ObjectMap, actor: SurfaceActor) Allocator.Error![]u8 {
+        return self.handleApproveWithActor(obj, null, actor);
     }
 
     pub fn executeSteerJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
-        return self.handleSteer(obj);
+        return self.handleSteerWithActor(obj, null, .{});
+    }
+
+    pub fn executeSteerJsonWithActor(self: *Server, obj: std.json.ObjectMap, actor: SurfaceActor) Allocator.Error![]u8 {
+        return self.handleSteerWithActor(obj, null, actor);
     }
 
     pub fn executeDoneJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
-        return self.handleDone(obj);
+        return self.handleDoneWithActor(obj, null, .{});
+    }
+
+    pub fn executeDoneJsonWithActor(self: *Server, obj: std.json.ObjectMap, actor: SurfaceActor) Allocator.Error![]u8 {
+        return self.handleDoneWithActor(obj, null, actor);
     }
 
     pub fn executeCancelJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
-        return self.handleCancel(obj);
+        return self.handleCancelWithActor(obj, null, .{});
+    }
+
+    pub fn executeCancelJsonWithActor(self: *Server, obj: std.json.ObjectMap, actor: SurfaceActor) Allocator.Error![]u8 {
+        return self.handleCancelWithActor(obj, null, actor);
     }
 
     pub fn executeCancelByIdJson(self: *Server, id: []const u8) Allocator.Error![]u8 {
+        return self.executeCancelByIdJsonWithActor(id, .{});
+    }
+
+    pub fn executeCancelByIdJsonWithActor(self: *Server, id: []const u8, default_actor: SurfaceActor) Allocator.Error![]u8 {
         const update = self.runner.cancelJobUpdate(id) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
@@ -519,25 +621,72 @@ pub const Server = struct {
         };
         defer self.runner.allocator.free(update.id);
 
-        self.notifyWorkUpdate();
+        const actor = try self.resolveSurfaceActor(null, null, default_actor);
+        defer actor.deinit(self.allocator);
+        const numeric_id = parseNumericIdFromDelegationId(update.id);
+        var handle_buf: [32]u8 = undefined;
+        const handle: []const u8 = if (numeric_id > 0)
+            std.fmt.bufPrint(&handle_buf, "#{d}", .{numeric_id}) catch update.id
+        else
+            update.id;
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        self.notifyWorkUpdateWithResolution(.{
+            .delegation_id = update.id,
+            .numeric_id = numeric_id,
+            .handle = handle,
+            .action = "cancelled",
+            .client_id = actor.client_id,
+            .surface_kind = actor.surface_kind,
+            .surface_label = actor.surface_label,
+            .resolved_at_ms = now_ms,
+        });
 
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "cancel",
             .id = update.id,
             .state = @tagName(update.state),
+            .resolved_by = .{
+                .client_id = actor.client_id,
+                .surface_kind = actor.surface_kind,
+                .surface_label = actor.surface_label,
+            },
         });
     }
 
     pub fn executeWakeControlJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
-        return self.handleWakeControl(obj);
+        return self.handleWakeControlWithActor(obj, null, .{});
+    }
+
+    pub fn executeWakeControlJsonWithActor(self: *Server, obj: std.json.ObjectMap, actor: SurfaceActor) Allocator.Error![]u8 {
+        return self.handleWakeControlWithActor(obj, null, actor);
     }
 
     pub fn notifyWorkUpdate(self: *Server) void {
+        self.notifyWorkUpdateWithResolution(null);
+    }
+
+    pub fn notifyWorkUpdateWithResolution(self: *Server, resolution: ?daemon_hub.ResolutionMetadata) void {
         if (self.hub.subscriberCount() == 0) return;
         const parts = self.encodeWorkParts() catch return;
         defer parts.deinit(self.allocator);
-        self.hub.publishWorkUpdate(parts.counts_json, parts.jobs_json) catch {};
+        self.hub.publishWorkUpdateWithMeta(parts.counts_json, parts.jobs_json, parts.spaces_json, resolution) catch {};
+    }
+
+    pub fn resolveSpaceSlugForTarget(
+        self: *Server,
+        allocator: Allocator,
+        target_root: []const u8,
+        proj: store_mod.WorkProjection,
+    ) Allocator.Error![]u8 {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        defer arena.deinit();
+        const aa = arena.allocator();
+        const active_roots = try delegation_ui_mod.buildProjectRoots(aa, proj);
+        var catalog = try self.discoverPlacesCatalog(aa, active_roots);
+        defer catalog.deinit(aa);
+        const slug = self.resolveSpaceSlugWithCatalog(aa, target_root, active_roots, catalog);
+        return store_mod.sanitizePublicText(allocator, slug);
     }
 
     pub fn stop(self: *Server) void {
@@ -672,32 +821,50 @@ pub const Server = struct {
             self.allocator.free(resp);
             return;
         }
+        if (std.mem.eql(u8, op, "surface_hello")) {
+            const kind_str = parseOptionalString(obj, "surface_kind") catch return;
+            const label_str = parseOptionalString(obj, "surface_label") catch return;
+            const kind_opt: ?daemon_hub.SurfaceKind = if (kind_str) |ks| daemon_hub.SurfaceKind.parse(ks) else null;
+            _ = self.hub.updateSubscriberSurface(subscriber_id, kind_opt, label_str) catch return;
+            return;
+        }
+        if (std.mem.eql(u8, op, "set_model") or std.mem.eql(u8, op, "set_model_effort")) {
+            const resp = self.handleSetModel(obj, default_client_id) catch return;
+            defer self.allocator.free(resp);
+            if (isErrorJsonLine(resp)) self.hub.sendLineToSubscriber(subscriber_id, resp);
+            return;
+        }
+        const sub_actor = SurfaceActor{
+            .client_id = default_client_id,
+            .surface_kind = @tagName(daemon_hub.SurfaceKind.inferFromClientId(default_client_id)),
+            .surface_label = daemon_hub.SurfaceKind.inferFromClientId(default_client_id).defaultLabel(),
+        };
         if (std.mem.eql(u8, op, "approve")) {
-            const resp = self.handleApprove(obj) catch return;
+            const resp = self.handleApproveWithActor(obj, subscriber_id, sub_actor) catch return;
             defer self.allocator.free(resp);
             if (isErrorJsonLine(resp)) self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
         if (std.mem.eql(u8, op, "steer")) {
-            const resp = self.handleSteer(obj) catch return;
+            const resp = self.handleSteerWithActor(obj, subscriber_id, sub_actor) catch return;
             defer self.allocator.free(resp);
             if (isErrorJsonLine(resp)) self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
         if (std.mem.eql(u8, op, "done")) {
-            const resp = self.handleDone(obj) catch return;
+            const resp = self.handleDoneWithActor(obj, subscriber_id, sub_actor) catch return;
             defer self.allocator.free(resp);
             if (isErrorJsonLine(resp)) self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
         if (std.mem.eql(u8, op, "cancel")) {
-            const resp = self.handleCancel(obj) catch return;
+            const resp = self.handleCancelWithActor(obj, subscriber_id, sub_actor) catch return;
             defer self.allocator.free(resp);
             if (isErrorJsonLine(resp)) self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
         if (std.mem.eql(u8, op, "wake_control")) {
-            const resp = self.handleWakeControl(obj) catch return;
+            const resp = self.handleWakeControlWithActor(obj, subscriber_id, sub_actor) catch return;
             defer self.allocator.free(resp);
             if (isErrorJsonLine(resp)) self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
@@ -748,6 +915,7 @@ pub const Server = struct {
         if (std.mem.eql(u8, op, "deepen_start")) return .{ .reply = try self.handleDeepenStart(obj, "") };
         if (std.mem.eql(u8, op, "deepen_cancel")) return .{ .reply = try self.handleDeepenCancel(obj, "") };
         if (std.mem.eql(u8, op, "deepen_undo")) return .{ .reply = try self.handleDeepenUndo(obj, "") };
+        if (std.mem.eql(u8, op, "set_model") or std.mem.eql(u8, op, "set_model_effort")) return .{ .reply = try self.handleSetModel(obj, "") };
         if (std.mem.eql(u8, op, "shutdown")) return self.handleShutdown();
         if (std.mem.eql(u8, op, "upgrade") or std.mem.eql(u8, op, "restart") or std.mem.eql(u8, op, "reload")) {
             return .{ .reply = try self.handleUpgrade(obj) };
@@ -773,17 +941,31 @@ pub const Server = struct {
                 return .{ .reply = try encodeError(self.allocator, "invalid_request", "subscribe 'client_id' exceeds maximum length.") };
             }
         }
+        const surface_kind_str = parseOptionalString(obj, "surface_kind") catch {
+            return .{ .reply = try encodeError(self.allocator, "invalid_request", "subscribe 'surface_kind' must be a string without NUL bytes.") };
+        };
+        const surface_label = parseOptionalString(obj, "surface_label") catch {
+            return .{ .reply = try encodeError(self.allocator, "invalid_request", "subscribe 'surface_label' must be a string without NUL bytes.") };
+        };
+        const surface_kind_opt: ?daemon_hub.SurfaceKind = if (surface_kind_str) |sk| daemon_hub.SurfaceKind.parse(sk) else null;
+
         const work_parts = try self.encodeWorkParts();
         defer work_parts.deinit(self.allocator);
         const work_raw = try stdio_rpc.encodeJson(self.allocator, .{
             .counts = stdio_rpc.RawJson{ .raw = work_parts.counts_json },
             .jobs = stdio_rpc.RawJson{ .raw = work_parts.jobs_json },
+            .spaces = stdio_rpc.RawJson{ .raw = work_parts.spaces_json },
         });
         defer self.allocator.free(work_raw);
 
-        _ = self.hub.addSubscriber(
+        _ = self.hub.addSubscriberWithOptions(
             client_fd,
-            client_id,
+            .{
+                .client_id = client_id,
+                .surface_kind = surface_kind_opt,
+                .surface_label = surface_label,
+                .spaces_raw_json = work_parts.spaces_json,
+            },
             work_raw,
             self.runner.isSchedulerOwner(),
             remainder,
@@ -1439,6 +1621,129 @@ pub const Server = struct {
         }
     }
 
+    fn discoverPlacesCatalog(
+        self: *Server,
+        allocator: Allocator,
+        active_roots: []const []const u8,
+    ) Allocator.Error!places_mod.PlaceCatalog {
+        const assistant_dir = self.hub.assistantDirPath();
+        const home_dir = if (self.runner.opts.environ_map) |env| env.get("HOME") else null;
+        return places_mod.discover(allocator, self.io, .{
+            .assistant_dir = if (assistant_dir.len > 0) assistant_dir else null,
+            .extra_project_roots = active_roots,
+            .launch_cwd = self.runner.opts.default_cwd,
+            .home_dir = home_dir,
+        });
+    }
+
+    fn resolveSpaceSlugWithCatalog(
+        self: *Server,
+        allocator: Allocator,
+        target_root: []const u8,
+        active_roots: []const []const u8,
+        catalog: places_mod.PlaceCatalog,
+    ) []const u8 {
+        if (target_root.len == 0) return "";
+        const assistant_dir = self.hub.assistantDirPath();
+        const home_dir = if (self.runner.opts.environ_map) |env| env.get("HOME") else null;
+        const spaces_ctx = delegation_ui_mod.SpacesContext{
+            .catalog = catalog,
+            .assistant_mode = true,
+            .assistant_dir = if (assistant_dir.len > 0) assistant_dir else null,
+            .home_dir = home_dir,
+        };
+        if (delegation_ui_mod.isAssistantDirTarget(target_root, spaces_ctx)) return "assistant";
+        if (catalog.findByPath(target_root)) |place| return place.slug;
+        if (std.fs.path.isAbsolute(target_root)) {
+            if (std.Io.Dir.openDirAbsolute(self.io, target_root, .{})) |dir| {
+                defer dir.close(self.io);
+                var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+                if (dir.realPath(self.io, &real_buf)) |n| {
+                    const real_path = real_buf[0..n];
+                    if (delegation_ui_mod.isAssistantDirTarget(real_path, spaces_ctx)) return "assistant";
+                    if (catalog.findByPath(real_path)) |place| return place.slug;
+                } else |_| {}
+            } else |_| {}
+        }
+        if (store_mod.normalizeWorkspaceName(target_root)) |normalized| return normalized;
+        _ = allocator;
+        return delegation_ui_mod.repoLabel(target_root, active_roots);
+    }
+
+    fn resolveSurfaceActor(
+        self: *Server,
+        obj_opt: ?std.json.ObjectMap,
+        subscriber_id_opt: ?u64,
+        default_actor: SurfaceActor,
+    ) Allocator.Error!OwnedSurfaceActor {
+        var base_client_id: ?[]u8 = null;
+        errdefer if (base_client_id) |c| self.allocator.free(c);
+        var base_kind: ?[]u8 = null;
+        errdefer if (base_kind) |k| self.allocator.free(k);
+        var base_label: ?[]u8 = null;
+        errdefer if (base_label) |l| self.allocator.free(l);
+
+        if (subscriber_id_opt) |sid| {
+            if (try self.hub.surfaceInfoForSubscriber(self.allocator, sid)) |info| {
+                defer info.deinit(self.allocator);
+                base_client_id = try self.allocator.dupe(u8, info.client_id);
+                base_kind = try self.allocator.dupe(u8, @tagName(info.kind));
+                base_label = try self.allocator.dupe(u8, info.label);
+            }
+        }
+
+        if (obj_opt) |obj| {
+            if (parseOptionalString(obj, "client_id") catch null) |cid| {
+                if (cid.len > 0) {
+                    if (base_client_id == null) {
+                        if (try self.hub.surfaceInfoForClientId(self.allocator, cid)) |info| {
+                            defer info.deinit(self.allocator);
+                            base_client_id = try self.allocator.dupe(u8, info.client_id);
+                            base_kind = try self.allocator.dupe(u8, @tagName(info.kind));
+                            base_label = try self.allocator.dupe(u8, info.label);
+                        } else {
+                            const inferred = daemon_hub.SurfaceKind.inferFromClientId(cid);
+                            base_client_id = try self.allocator.dupe(u8, cid);
+                            base_kind = try self.allocator.dupe(u8, @tagName(inferred));
+                            base_label = try self.allocator.dupe(u8, inferred.defaultLabel());
+                        }
+                    }
+                }
+            }
+            if (parseOptionalString(obj, "surface_kind") catch null) |raw_kind| {
+                if (daemon_hub.SurfaceKind.parse(raw_kind)) |parsed_kind| {
+                    if (base_kind) |old| self.allocator.free(old);
+                    base_kind = try self.allocator.dupe(u8, @tagName(parsed_kind));
+                    if (base_label == null) {
+                        base_label = try self.allocator.dupe(u8, parsed_kind.defaultLabel());
+                    }
+                }
+            }
+            if (parseOptionalString(obj, "surface_label") catch null) |raw_label| {
+                const trimmed = std.mem.trim(u8, raw_label, " \t\r\n");
+                if (trimmed.len > 0) {
+                    if (base_label) |old| self.allocator.free(old);
+                    base_label = try self.allocator.dupe(u8, trimmed[0..@min(trimmed.len, daemon_hub.max_surface_label_bytes)]);
+                }
+            }
+        }
+
+        const final_client_id = base_client_id orelse try self.allocator.dupe(u8, default_actor.client_id);
+        base_client_id = null;
+        errdefer self.allocator.free(final_client_id);
+        const final_kind = base_kind orelse try self.allocator.dupe(u8, default_actor.surface_kind);
+        base_kind = null;
+        errdefer self.allocator.free(final_kind);
+        const final_label = base_label orelse try self.allocator.dupe(u8, default_actor.surface_label);
+        base_label = null;
+
+        return .{
+            .client_id = final_client_id,
+            .surface_kind = final_kind,
+            .surface_label = final_label,
+        };
+    }
+
     fn encodeWorkParts(self: *Server) Allocator.Error!WorkJsonParts {
         const snap = try self.runner.store.summarySnapshot();
         defer snap.deinit(self.runner.allocator);
@@ -1448,6 +1753,26 @@ pub const Server = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         const aa = arena.allocator();
+
+        const active_roots = try delegation_ui_mod.buildProjectRoots(aa, proj);
+        var catalog = try self.discoverPlacesCatalog(aa, active_roots);
+        defer catalog.deinit(aa);
+
+        const SpaceItem = struct {
+            slug: []const u8,
+            path: []const u8,
+            label: []const u8,
+        };
+        const space_items = try aa.alloc(SpaceItem, catalog.places.len);
+        for (catalog.places, 0..) |place, idx| {
+            const clean_slug = try store_mod.sanitizePublicText(aa, place.slug);
+            const clean_path = try store_mod.sanitizePublicText(aa, place.path);
+            space_items[idx] = .{
+                .slug = clean_slug,
+                .path = clean_path,
+                .label = clean_slug,
+            };
+        }
 
         const JobItem = struct {
             id: []const u8,
@@ -1459,6 +1784,10 @@ pub const Server = struct {
             rev: u64,
             decision_seq: usize,
             cwd: ?[]const u8,
+            space_slug: []const u8,
+            cancelled: bool,
+            is_cancelled: bool,
+            outcome_kind: ?[]const u8,
             isolation: []const u8,
             authority: []const u8,
             blocker: []const u8,
@@ -1475,6 +1804,21 @@ pub const Server = struct {
         for (snap.requests, 0..) |req, idx| {
             const entry = proj.find(req.id);
             const raw_progress = if (req.waiting_reason.len > 0) req.waiting_reason else req.last_progress;
+            const raw_target: []const u8 = if (entry) |e|
+                (if (e.target_root.len > 0) e.target_root else (req.cwd orelse ""))
+            else
+                (req.cwd orelse "");
+            const resolved_slug = self.resolveSpaceSlugWithCatalog(aa, raw_target, active_roots, catalog);
+            const is_cancelled = if (entry) |e|
+                e.canceled or (req.effective_state == .failed and std.mem.eql(u8, req.outcome, "Cancelled."))
+            else
+                (req.effective_state == .failed and std.mem.eql(u8, req.outcome, "Cancelled."));
+            const outcome_kind: ?[]const u8 = if (is_cancelled)
+                "cancelled"
+            else if (req.effective_state == .failed)
+                "failed"
+            else
+                null;
             jobs[idx] = .{
                 .id = req.id,
                 .numeric_id = req.numeric_id,
@@ -1485,6 +1829,10 @@ pub const Server = struct {
                 .rev = req.rev,
                 .decision_seq = if (entry) |e| e.guard.decision_seq else 0,
                 .cwd = if (req.cwd) |cwd| try store_mod.sanitizePublicText(aa, cwd) else null,
+                .space_slug = try store_mod.sanitizePublicText(aa, resolved_slug),
+                .cancelled = is_cancelled,
+                .is_cancelled = is_cancelled,
+                .outcome_kind = outcome_kind,
                 .isolation = if (entry) |e| @tagName(e.isolation) else "shared",
                 .authority = if (entry) |e| @tagName(e.workflow.authority) else "advisory",
                 .blocker = try store_mod.sanitizePublicText(aa, req.blocker_text),
@@ -1512,9 +1860,12 @@ pub const Server = struct {
         });
         errdefer self.allocator.free(counts_json);
         const jobs_json = try stdio_rpc.encodeJson(self.allocator, jobs);
+        errdefer self.allocator.free(jobs_json);
+        const spaces_json = try stdio_rpc.encodeJson(self.allocator, space_items);
         return .{
             .counts_json = counts_json,
             .jobs_json = jobs_json,
+            .spaces_json = spaces_json,
         };
     }
 
@@ -1535,6 +1886,7 @@ pub const Server = struct {
             .web_url = web_url,
             .counts = stdio_rpc.RawJson{ .raw = parts.counts_json },
             .jobs = stdio_rpc.RawJson{ .raw = parts.jobs_json },
+            .spaces = stdio_rpc.RawJson{ .raw = parts.spaces_json },
         });
     }
 
@@ -1650,7 +2002,46 @@ pub const Server = struct {
         });
     }
 
+    fn handleSetModel(self: *Server, obj: std.json.ObjectMap, default_client_id: []const u8) Allocator.Error![]u8 {
+        const model_opt = parseOptionalString(obj, "model") catch {
+            return encodeError(self.allocator, "invalid_request", "set_model 'model' must be a string without NUL bytes.");
+        };
+        const effort_opt = parseOptionalString(obj, "effort") catch {
+            return encodeError(self.allocator, "invalid_request", "set_model 'effort' must be a string without NUL bytes.");
+        };
+        const cid_opt = parseOptionalString(obj, "client_id") catch {
+            return encodeError(self.allocator, "invalid_request", "set_model 'client_id' must be a string without NUL bytes.");
+        };
+        const client_id = cid_opt orelse default_client_id;
+
+        const res = try self.hub.setModelSelection(self.allocator, model_opt, effort_opt, client_id);
+        defer res.deinit(self.allocator);
+        if (!res.ok) {
+            return encodeError(
+                self.allocator,
+                res.code orelse "set_model_failed",
+                res.message orelse "Failed to update model selection.",
+            );
+        }
+
+        return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "set_model",
+            .model = res.model,
+            .effort = res.effort,
+        });
+    }
+
     fn handleApprove(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleApproveWithActor(obj, null, .{});
+    }
+
+    fn handleApproveWithActor(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        subscriber_id_opt: ?u64,
+        default_actor: SurfaceActor,
+    ) Allocator.Error![]u8 {
         const id = getRequiredString(obj, "id") orelse {
             return encodeError(self.allocator, "invalid_request", "approve requires a non-empty string 'id'.");
         };
@@ -1715,10 +2106,23 @@ pub const Server = struct {
         };
         defer receipt.deinit(self.runner.allocator);
 
-        self.notifyWorkUpdate();
-
         const handle = try std.fmt.allocPrint(self.allocator, "#{d}", .{receipt.numeric_id});
         defer self.allocator.free(handle);
+        const actor = try self.resolveSurfaceActor(obj, subscriber_id_opt, default_actor);
+        defer actor.deinit(self.allocator);
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+
+        self.notifyWorkUpdateWithResolution(.{
+            .delegation_id = receipt.id,
+            .numeric_id = receipt.numeric_id,
+            .handle = handle,
+            .action = "approved",
+            .client_id = actor.client_id,
+            .surface_kind = actor.surface_kind,
+            .surface_label = actor.surface_label,
+            .resolved_at_ms = now_ms,
+        });
+
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "approve",
@@ -1728,10 +2132,24 @@ pub const Server = struct {
             .rev = receipt.rev,
             .ack_rev = receipt.ack_rev,
             .state = "queued",
+            .resolved_by = .{
+                .client_id = actor.client_id,
+                .surface_kind = actor.surface_kind,
+                .surface_label = actor.surface_label,
+            },
         });
     }
 
     fn handleCancel(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleCancelWithActor(obj, null, .{});
+    }
+
+    fn handleCancelWithActor(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        subscriber_id_opt: ?u64,
+        default_actor: SurfaceActor,
+    ) Allocator.Error![]u8 {
         const id = getRequiredString(obj, "id") orelse {
             return encodeError(self.allocator, "invalid_request", "cancel requires a non-empty string 'id'.");
         };
@@ -1744,17 +2162,49 @@ pub const Server = struct {
         };
         defer self.runner.allocator.free(update.id);
 
-        self.notifyWorkUpdate();
+        const actor = try self.resolveSurfaceActor(obj, subscriber_id_opt, default_actor);
+        defer actor.deinit(self.allocator);
+        const numeric_id = parseNumericIdFromDelegationId(update.id);
+        var handle_buf: [32]u8 = undefined;
+        const handle: []const u8 = if (numeric_id > 0)
+            std.fmt.bufPrint(&handle_buf, "#{d}", .{numeric_id}) catch update.id
+        else
+            update.id;
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        self.notifyWorkUpdateWithResolution(.{
+            .delegation_id = update.id,
+            .numeric_id = numeric_id,
+            .handle = handle,
+            .action = "cancelled",
+            .client_id = actor.client_id,
+            .surface_kind = actor.surface_kind,
+            .surface_label = actor.surface_label,
+            .resolved_at_ms = now_ms,
+        });
 
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "cancel",
             .id = update.id,
             .state = @tagName(update.state),
+            .resolved_by = .{
+                .client_id = actor.client_id,
+                .surface_kind = actor.surface_kind,
+                .surface_label = actor.surface_label,
+            },
         });
     }
 
     fn handleSteer(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleSteerWithActor(obj, null, .{});
+    }
+
+    fn handleSteerWithActor(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        subscriber_id_opt: ?u64,
+        default_actor: SurfaceActor,
+    ) Allocator.Error![]u8 {
         const id = getRequiredString(obj, "id") orelse {
             return encodeError(self.allocator, "invalid_request", "steer requires a non-empty string 'id'.");
         };
@@ -1786,10 +2236,22 @@ pub const Server = struct {
         };
         defer receipt.deinit(self.runner.allocator);
 
-        self.notifyWorkUpdate();
-
         const handle = try std.fmt.allocPrint(self.allocator, "#{d}", .{receipt.numeric_id});
         defer self.allocator.free(handle);
+        const actor = try self.resolveSurfaceActor(obj, subscriber_id_opt, default_actor);
+        defer actor.deinit(self.allocator);
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        self.notifyWorkUpdateWithResolution(.{
+            .delegation_id = receipt.id,
+            .numeric_id = receipt.numeric_id,
+            .handle = handle,
+            .action = "steered",
+            .client_id = actor.client_id,
+            .surface_kind = actor.surface_kind,
+            .surface_label = actor.surface_label,
+            .resolved_at_ms = now_ms,
+        });
+
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "steer",
@@ -1798,10 +2260,24 @@ pub const Server = struct {
             .handle = handle,
             .rev = receipt.rev,
             .ack_rev = receipt.ack_rev,
+            .resolved_by = .{
+                .client_id = actor.client_id,
+                .surface_kind = actor.surface_kind,
+                .surface_label = actor.surface_label,
+            },
         });
     }
 
     fn handleDone(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleDoneWithActor(obj, null, .{});
+    }
+
+    fn handleDoneWithActor(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        subscriber_id_opt: ?u64,
+        default_actor: SurfaceActor,
+    ) Allocator.Error![]u8 {
         const id = getRequiredString(obj, "id") orelse {
             return encodeError(self.allocator, "invalid_request", "done requires a non-empty string 'id'.");
         };
@@ -1826,10 +2302,22 @@ pub const Server = struct {
         };
         defer receipt.deinit(self.runner.allocator);
 
-        self.notifyWorkUpdate();
-
         const handle = try std.fmt.allocPrint(self.allocator, "#{d}", .{receipt.numeric_id});
         defer self.allocator.free(handle);
+        const actor = try self.resolveSurfaceActor(obj, subscriber_id_opt, default_actor);
+        defer actor.deinit(self.allocator);
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        self.notifyWorkUpdateWithResolution(.{
+            .delegation_id = receipt.id,
+            .numeric_id = receipt.numeric_id,
+            .handle = handle,
+            .action = "done",
+            .client_id = actor.client_id,
+            .surface_kind = actor.surface_kind,
+            .surface_label = actor.surface_label,
+            .resolved_at_ms = now_ms,
+        });
+
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "done",
@@ -1838,10 +2326,24 @@ pub const Server = struct {
             .handle = handle,
             .rev = receipt.rev,
             .state = "handled",
+            .resolved_by = .{
+                .client_id = actor.client_id,
+                .surface_kind = actor.surface_kind,
+                .surface_label = actor.surface_label,
+            },
         });
     }
 
     fn handleWakeControl(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleWakeControlWithActor(obj, null, .{});
+    }
+
+    fn handleWakeControlWithActor(
+        self: *Server,
+        obj: std.json.ObjectMap,
+        subscriber_id_opt: ?u64,
+        default_actor: SurfaceActor,
+    ) Allocator.Error![]u8 {
         const id = getRequiredString(obj, "id") orelse {
             return encodeError(self.allocator, "invalid_request", "wake_control requires a non-empty string 'id'.");
         };
@@ -1875,16 +2377,46 @@ pub const Server = struct {
         };
         defer self.runner.allocator.free(update.id);
 
-        self.notifyWorkUpdate();
+        const actor = try self.resolveSurfaceActor(obj, subscriber_id_opt, default_actor);
+        defer actor.deinit(self.allocator);
+        const numeric_id = parseNumericIdFromDelegationId(update.id);
+        var handle_buf: [32]u8 = undefined;
+        const handle: []const u8 = if (numeric_id > 0)
+            std.fmt.bufPrint(&handle_buf, "#{d}", .{numeric_id}) catch update.id
+        else
+            update.id;
+        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
+        self.notifyWorkUpdateWithResolution(.{
+            .delegation_id = update.id,
+            .numeric_id = numeric_id,
+            .handle = handle,
+            .action = action_str,
+            .client_id = actor.client_id,
+            .surface_kind = actor.surface_kind,
+            .surface_label = actor.surface_label,
+            .resolved_at_ms = now_ms,
+        });
 
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "wake_control",
             .id = update.id,
             .action = action_str,
+            .resolved_by = .{
+                .client_id = actor.client_id,
+                .surface_kind = actor.surface_kind,
+                .surface_label = actor.surface_label,
+            },
         });
     }
 };
+
+fn parseNumericIdFromDelegationId(id: []const u8) u64 {
+    if (std.mem.startsWith(u8, id, "dlg_")) {
+        return std.fmt.parseInt(u64, id["dlg_".len..], 10) catch 0;
+    }
+    return 0;
+}
 
 pub const Subscription = struct {
     pub const OutboundKind = enum {
@@ -2512,8 +3044,6 @@ test "control socket binds 0600, unlinks stale socket only for scheduler owner, 
 test "control socket trigger wakes target Space with advisory authority, delimited untrusted payload, and never auto-approves needs_you or widens isolation" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    const places_mod = @import("places.zig");
-    const provider_mod = @import("../providers/provider.zig");
     const worker_context = @import("worker_context.zig");
 
     var tmp = std.testing.tmpDir(.{});
@@ -2994,6 +3524,14 @@ test "multi-surface subscribe mirrors snapshots, live drafts, submit, cancel_tur
         const parsed_b = try std.json.parseFromSlice(std.json.Value, allocator, snap_b, .{});
         defer parsed_b.deinit();
         try std.testing.expectEqualStrings("snapshot", parsed_b.value.object.get("type").?.string);
+        try std.testing.expectEqual(@as(i64, 2), parsed_b.value.object.get("surface_count").?.integer);
+
+        const presence_a = try client_a.nextEvent(2000);
+        defer allocator.free(presence_a);
+        const parsed_pa = try std.json.parseFromSlice(std.json.Value, allocator, presence_a, .{});
+        defer parsed_pa.deinit();
+        try std.testing.expectEqualStrings("presence_update", parsed_pa.value.object.get("type").?.string);
+        try std.testing.expectEqual(@as(i64, 2), parsed_pa.value.object.get("surface_count").?.integer);
     }
 
     {
@@ -3070,6 +3608,14 @@ test "multi-surface subscribe mirrors snapshots, live drafts, submit, cancel_tur
         io.sleep(.fromMilliseconds(10), .awake) catch {};
     }
     try std.testing.expectEqual(@as(usize, 1), hub.subscriberCount());
+    {
+        const presence_drop = try client_b.nextEvent(2000);
+        defer allocator.free(presence_drop);
+        const parsed_drop = try std.json.parseFromSlice(std.json.Value, allocator, presence_drop, .{});
+        defer parsed_drop.deinit();
+        try std.testing.expectEqualStrings("presence_update", parsed_drop.value.object.get("type").?.string);
+        try std.testing.expectEqual(@as(i64, 1), parsed_drop.value.object.get("surface_count").?.integer);
+    }
 
     try hub.setTurnState(true, "streaming");
     {
@@ -3257,6 +3803,8 @@ test "control socket submit rejection reports accepted=false on RPC, sends submi
     defer sub_b.close();
     const snap_b = try sub_b.nextEvent(2000);
     defer allocator.free(snap_b);
+    const presence_a = try sub_a.nextEvent(2000);
+    defer allocator.free(presence_a);
 
     try sub_a.sendCommand(.{
         .op = "draft_update",
