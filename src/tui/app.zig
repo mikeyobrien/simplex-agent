@@ -1143,9 +1143,16 @@ pub const App = struct {
             }
             self.rail.last_divider_click = null;
             if (col < offset) {
-                const view = side_rail.View.init(dock.mode, window.rows, self.work_projection);
+                const view = side_rail.View.init(dock.mode, window.rows, self.work_projection, self.railHeaderContext());
                 return switch (view.rowAt(self.rail, row)) {
                     .job => |job| self.selectRailJob(window, dock.mode, job.entry) catch false,
+                    .footer => switch (side_rail.footerActionAt(dock.cols, col)) {
+                        .open_work => blk: {
+                            self.openWorkList(window) catch return false;
+                            break :blk true;
+                        },
+                        .hide_rail => self.toggleWorkRail(window),
+                    },
                     else => self.clearSelection(),
                 };
             }
@@ -3922,6 +3929,19 @@ pub const App = struct {
         return side_rail.dock(cols, self.assistant_mode, self.rail.visibility, self.work_projection, self.rail.preferred_width);
     }
 
+    pub fn railHeaderContext(self: *const App) side_rail.HeaderContext {
+        const space_label = if (self.cwd_label) |cwd| blk: {
+            const trimmed = std.mem.trimEnd(u8, cwd, "/");
+            const base = std.fs.path.basename(trimmed);
+            break :blk if (base.len != 0) base else "Work";
+        } else "Work";
+        return .{
+            .space_label = space_label,
+            .work_roots = self.work_roots,
+            .selected = self.rail.selected,
+        };
+    }
+
     fn setWorkRailPreferredWidth(self: *App, window: Window, preferred: ?usize) bool {
         const before_cols = self.workDock(window.cols).cols;
         if (self.rail.preferred_width == preferred) return false;
@@ -3970,7 +3990,7 @@ pub const App = struct {
         const dock = self.workDock(window.cols);
         if (col >= dock.chatOffset()) return null;
         if (col == dock.cols) return false;
-        const view = side_rail.View.init(dock.mode, window.rows, self.work_projection);
+        const view = side_rail.View.init(dock.mode, window.rows, self.work_projection, self.railHeaderContext());
         if (!view.scroll(&self.rail, row, delta)) return false;
         self.work_cue_revision += 1;
         return true;
@@ -4039,13 +4059,13 @@ pub const App = struct {
         const projection = self.work_projection orelse return null;
         const dock = self.workDock(window.cols);
         if (!self.hasOverlay() and dock.mode != .hidden) {
-            const view = side_rail.View.init(dock.mode, window.rows, projection);
+            const view = side_rail.View.init(dock.mode, window.rows, projection, self.railHeaderContext());
             var timeout: ?i32 = if (self.drawer_open)
                 if (self.selectedRailEntry()) |entry| countdownTimeout(entry, wall_ms) else null
             else
                 null;
             for (0..window.rows) |row| switch (view.rowAt(self.rail, row)) {
-                .job => |job| if (job.progress) {
+                .job => |job| {
                     timeout = earliestCountdownTimeout(timeout, job.entry, wall_ms);
                 },
                 else => {},
@@ -7293,16 +7313,25 @@ test "armed timers, watches, barriers and loops stay visible at all rail breakpo
                 try rendered.appendSlice(tmp, line);
             }
             _ = app.closeOverlay(window);
+            for ([_][]const u8{ "◷ #1", "◎ #2", "◷ #3", "In 30s", "1 probe · next 5s", "Barrier · 0/1 done" }) |label| {
+                try std.testing.expect(std.mem.indexOf(u8, rendered.items, label) != null);
+            }
         } else {
-            const view = side_rail.View.init(mode, window.rows, app.work_projection);
+            const view = side_rail.View.init(mode, window.rows, app.work_projection, app.railHeaderContext());
             for (0..window.rows) |row| {
                 const line = try side_rail.renderRow(tmp, view.rowAt(app.rail, row), dock.cols, null, false, 10_000);
-                try std.testing.expect(codeshape.displayWidth(line) <= dock.cols);
+                try std.testing.expect(codeshape.displayWidth(line) <= dock.cols - 1);
                 try rendered.appendSlice(tmp, line);
             }
-        }
-        for ([_][]const u8{ "◷ #1", "◎ #2", "⫘ #3", "In 30s", "1 probe · next 5s", "Barrier · 0/1 done" }) |label| {
-            try std.testing.expect(std.mem.indexOf(u8, rendered.items, label) != null);
+            for ([_][]const u8{ "◷ Timer", "◎ Watch", "◷ Barrier" }) |label| {
+                try std.testing.expect(std.mem.indexOf(u8, rendered.items, label) != null);
+            }
+            try std.testing.expect(std.mem.indexOf(u8, rendered.items, "⫘") == null);
+            if (mode == .wide) {
+                for ([_][]const u8{ "30s", "5s", "0/1" }) |badge| {
+                    try std.testing.expect(std.mem.indexOf(u8, rendered.items, badge) != null);
+                }
+            }
         }
     }
     const window: Window = .{ .rows = 26, .cols = 118 };
@@ -7310,7 +7339,7 @@ test "armed timers, watches, barriers and loops stay visible at all rail breakpo
     try std.testing.expect(app.tickWorkCountdown(window, 11_000));
     try std.testing.expect(std.mem.indexOf(u8, app.work_row_text.?, "In 29s") != null);
 
-    const view = side_rail.View.init(.wide, window.rows, app.work_projection);
+    const view = side_rail.View.init(.wide, window.rows, app.work_projection, app.railHeaderContext());
     for (0..window.rows) |row| {
         const item = view.rowAt(app.rail, row);
         if (item != .job or item.job.entry.numeric_id != timer.numeric_id) continue;
@@ -7369,6 +7398,40 @@ test "opening a wake shows its packet and follows the recorded parent and root" 
 
 test {
     std.testing.refAllDecls(side_rail);
+}
+
+test "railHeaderContext shortens assistant state dir and rail footer clicks open work list or hide rail" {
+    const allocator = std.testing.allocator;
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    const job = try store.createJob(.{ .goal = "Inspect rail", .title = "Inspect rail footer" });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setColor(false);
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+
+    try std.testing.expectEqualStrings("Work", app.railHeaderContext().space_label);
+    try app.setWorkingDirectory("/Users/tester/.simplex/assistant", "/Users/tester");
+    try std.testing.expectEqualStrings("assistant", app.railHeaderContext().space_label);
+    try app.setWorkingDirectory("/Users/tester/projects/simple-agent/", "/Users/tester");
+    try std.testing.expectEqualStrings("simple-agent", app.railHeaderContext().space_label);
+
+    const window: Window = .{ .rows = 24, .cols = 132 };
+    try app.prepareLayout(window.cols);
+    const footer_row = window.rows - 1;
+
+    try std.testing.expect(app.handleMouse(window, .press, footer_row, 4));
+    try std.testing.expect(app.overlay == .work_list);
+    _ = app.closeOverlay(window);
+
+    try std.testing.expect(app.handleMouse(window, .press, footer_row, 20));
+    try std.testing.expectEqual(side_rail.Override.collapsed, app.rail.visibility);
+    try std.testing.expectEqual(side_rail.Mode.hidden, app.workDock(window.cols).mode);
 }
 
 test "dragging the Work rail divider resizes rail and chat width, enforces bounds, preserves width across resize, and double-click resets to auto" {
