@@ -2124,11 +2124,19 @@ pub const AssistantRunner = struct {
         const action = loop_guard.recordInvalidCall(tc.name, tc.arguments, err_out);
         const stop_reached = action.abortMessage() != null;
         if (stop_reached and model_saw_earlier_rejections) {
-            const failure = try std.fmt.allocPrint(
-                self.allocator,
-                "Stopped after repeated invalid tool calls ({d} in a row). Last rejection: {s}; its arguments were {d} bytes.",
-                .{ loop_guard.consecutive_invalid_calls, reason, tc.arguments.len },
-            );
+            const every_error_was_a_rejected_call = loop_guard.consecutive_invalid_calls == loop_guard.consecutive_js_errors;
+            const failure = if (every_error_was_a_rejected_call)
+                try std.fmt.allocPrint(
+                    self.allocator,
+                    "Stopped after repeated invalid tool calls ({d} in a row). Last rejection: {s}; its arguments were {d} bytes.",
+                    .{ loop_guard.consecutive_invalid_calls, reason, tc.arguments.len },
+                )
+            else
+                try std.fmt.allocPrint(
+                    self.allocator,
+                    "{s} Last rejection: {s}; its arguments were {d} bytes.",
+                    .{ action.abortMessage().?, reason, tc.arguments.len },
+                );
             defer self.allocator.free(failure);
             _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = failure });
             return false;
@@ -3641,6 +3649,50 @@ test "worker that answers a rejected batch of eight calls with another rejected 
     defer tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
     try std.testing.expect(std.mem.indexOf(u8, tr.outcome, "Last rejection: the arguments are not valid JSON; its arguments were 48 bytes.") != null);
+}
+
+test "worker stopped by a rejected call after seven failing scripts reports the eight errors that triggered the stop" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const failing_scripts = [_][]const u8{
+        "{\"code\":\"throw new Error('attempt 1');\"}",
+        "{\"code\":\"throw new Error('attempt 2');\"}",
+        "{\"code\":\"throw new Error('attempt 3');\"}",
+        "{\"code\":\"throw new Error('attempt 4');\"}",
+        "{\"code\":\"throw new Error('attempt 5');\"}",
+        "{\"code\":\"throw new Error('attempt 6');\"}",
+        "{\"code\":\"throw new Error('attempt 7');\"}",
+    };
+    var calls: [failing_scripts.len + 1][1]provider_mod.ScriptedChatProvider.ScriptedToolCall = undefined;
+    var ids: [failing_scripts.len + 1][8]u8 = undefined;
+    var steps: [failing_scripts.len + 2]provider_mod.ScriptedChatProvider.Step = undefined;
+    for (failing_scripts, 0..) |args, index| {
+        const id = try std.fmt.bufPrint(&ids[index], "run_{d}", .{index + 1});
+        calls[index] = .{.{ .id = id, .name = "codemode", .arguments = args }};
+        steps[index] = .{ .tool_calls = .{ .tool_calls = &calls[index] } };
+    }
+    calls[failing_scripts.len] = .{.{ .id = "bad_8", .name = "codemode", .arguments = "{\"code\":\"await writeFile('report.md', 'cut off" }};
+    steps[failing_scripts.len] = .{ .tool_calls = .{ .tool_calls = &calls[failing_scripts.len] } };
+    steps[failing_scripts.len + 1] = .{ .reply = "A ninth request should never be sent." };
+
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .provider = scripted.chatProvider() });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Report", .goal = "Write the final report" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    try std.testing.expectEqual(@as(usize, 8), scripted.recordedCount());
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
+    try std.testing.expectEqualStrings(
+        "Stopped after 8 consecutive codemode JavaScript/validation errors without progress. Last rejection: the arguments are not valid JSON; its arguments were 46 bytes.",
+        tr.outcome,
+    );
 }
 
 test "runner compacts large earlier tool outputs after context-overflow error and completes cleanly" {
