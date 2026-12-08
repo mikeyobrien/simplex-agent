@@ -160,11 +160,11 @@ Keep the daemon bound to **loopback** (`127.0.0.1:8420`, the default for `simple
 
 - **Interactive launch (spawns daemon if none is running):**
   ```sh
-  simplex-agent assistant --web [--web-bind <addr>] [--web-port <port>]
+  simplex-agent assistant --web [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
   ```
 - **Headless daemon (recommended on remote servers):**
   ```sh
-  simplex-agent assistant daemon --web [--web-bind <addr>] [--web-port <port>]
+  simplex-agent assistant daemon --web [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
   ```
 - **Global config (`~/.simplex/config.json`):**
   ```json
@@ -178,7 +178,7 @@ Keep the daemon bound to **loopback** (`127.0.0.1:8420`, the default for `simple
     }
   }
   ```
-  `assistant.web` settings (`enabled`, `bind`, `port`, and optional `token`) are loaded **only from global config**—repository `.simplex/config.json` files cannot enable or override them. When no token is supplied via `SIMPLEX_WEB_TOKEN` or `assistant.web.token`, the daemon generates a random 32-byte hex token and stores it owner-only (`0600`) in `<assistant_dir>/web.token`.
+  `assistant.web` settings (`enabled`, `bind`, `port`, optional `token`, `allow_tailscale`, and `tailscale_allowed_users`) are loaded **only from global config**—repository `.simplex/config.json` files cannot enable or override them. When no token is supplied via `SIMPLEX_WEB_TOKEN` or `assistant.web.token`, the daemon generates a random 32-byte hex token and stores it owner-only (`0600`) in `<assistant_dir>/web.token`.
 
 *(If an Assistant daemon is already running without the Web bridge, stop it with `simplex-agent assistant stop` before restarting with `--web`.)*
 
@@ -231,6 +231,26 @@ Browsers require HTTPS to install a PWA on mobile or desktop outside `localhost`
    https://<host>.<tailnet>.ts.net:8420/#token=<token>
    ```
    Tailscale Serve sets `X-Forwarded-Proto: https`, which causes the daemon to automatically add the `Secure` attribute to the `simplex_session` cookie (`HttpOnly; SameSite=Strict; Path=/; Secure`). Once paired, use your browser's **Add to Home Screen** / **Install App** action to install the PWA.
+
+**Optional tokenless sign-in via Tailscale Serve identity (opt-in):** Instead of pasting a bearer token on every tailnet device, you can enable Tailscale identity auth with `--web-tailscale-auth` (on `assistant --web` or `assistant daemon --web`) or in global `~/.simplex/config.json`:
+
+```json
+{
+  "assistant": {
+    "web": {
+      "enabled": true,
+      "allow_tailscale": true,
+      "tailscale_allowed_users": ["user@example.com"]
+    }
+  }
+}
+```
+
+When enabled, loopback-proxied HTTPS requests carrying `Tailscale-User-Login` are verified against local `tailscale whois` for the forwarded client IP (requests with `Tailscale-Funnel-Request` are always rejected, and `tagged-devices` are rejected unless explicitly listed in `tailscale_allowed_users`), while bearer-token pairing still works as a fallback. To print the detected Tailscale Serve HTTPS URL for the running bridge without a `#token=...` fragment, run:
+
+```sh
+simplex-agent assistant web-url --tailscale
+```
 
 > **Never use `tailscale funnel` for an Assistant daemon.** `tailscale funnel` exposes the service to the public internet, whereas `tailscale serve` restricts access to authenticated devices on your private tailnet.
 
