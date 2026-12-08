@@ -299,6 +299,12 @@ pub const BedrockProvider = struct {
         return self.isKnownMantleModel(io, model);
     }
 
+    pub fn supportedEfforts(self: *BedrockProvider, io: std.Io, model: []const u8) []const provider_mod.ReasoningEffort {
+        if (self.routesToMantle(io, model)) return std.enums.values(provider_mod.ReasoningEffort);
+        if (isOpenAiGptModel(model)) return &converse_openai_gpt_efforts;
+        return &.{};
+    }
+
     pub fn complete(
         self: *BedrockProvider,
         allocator: std.mem.Allocator,
@@ -460,9 +466,7 @@ pub const BedrockProvider = struct {
         auth: ResolvedAuth,
         request: ChatRequest,
     ) ChatProvider.Error!ChatResponse {
-        const base = try mantleBaseUrl(allocator, self.config.region, self.mantleEndpointOverride());
-        defer allocator.free(base);
-        const url = try openai_compat_mod.chatCompletionsUrl(allocator, base);
+        const url = try mantleChatCompletionsUrl(allocator, self.config.region, self.mantleEndpointOverride(), self.config.model);
         defer allocator.free(url);
 
         const body = try openai_compat_mod.encodeChatRequest(allocator, self.config.model, request);
@@ -886,6 +890,35 @@ pub fn mantleBaseUrl(
     return std.fmt.allocPrint(allocator, "https://bedrock-mantle.{s}.api.aws/v1", .{region});
 }
 
+const converse_openai_gpt_efforts = [_]provider_mod.ReasoningEffort{ .low, .medium, .high, .max };
+
+pub fn isOpenAiGptModel(model: []const u8) bool {
+    if (std.mem.indexOf(u8, model, "openai.gpt-oss") != null) return false;
+    return std.mem.indexOf(u8, model, "openai.gpt-") != null;
+}
+
+pub fn mantleChatCompletionsUrl(
+    allocator: std.mem.Allocator,
+    region: []const u8,
+    endpoint_override: ?[]const u8,
+    model: []const u8,
+) error{OutOfMemory}![]u8 {
+    const base = try mantleBaseUrl(allocator, region, endpoint_override);
+    defer allocator.free(base);
+    const needs_openai_prefix = isOpenAiGptModel(model) and !std.mem.endsWith(u8, base, "/openai/v1");
+    if (!needs_openai_prefix) return openai_compat_mod.chatCompletionsUrl(allocator, base);
+    const base_without_version = base[0 .. base.len - "/v1".len];
+    return std.fmt.allocPrint(allocator, "{s}/openai/v1/chat/completions", .{base_without_version});
+}
+
+fn converseOpenAiGptEffort(effort: provider_mod.ReasoningEffort) ?[]const u8 {
+    return switch (effort) {
+        .none => null,
+        .minimal => "low",
+        .low, .medium, .high, .max => effort.wireName(),
+    };
+}
+
 pub fn controlPlaneUrl(
     allocator: std.mem.Allocator,
     region: []const u8,
@@ -1216,6 +1249,12 @@ pub fn encodeConverseRequest(
     if (std.mem.indexOf(u8, model, "anthropic.") != null) {
         jw.objectField("additionalModelRequestFields") catch return error.OutOfMemory;
         jw.write(.{ .anthropic_beta = .{"fine-grained-tool-streaming-2025-05-14"} }) catch return error.OutOfMemory;
+    } else if (isOpenAiGptModel(model)) {
+        const requested_effort = request.reasoning_effort orelse .none;
+        if (converseOpenAiGptEffort(requested_effort)) |effort| {
+            jw.objectField("additionalModelRequestFields") catch return error.OutOfMemory;
+            jw.write(.{ .reasoning = .{ .effort = effort } }) catch return error.OutOfMemory;
+        }
     }
     jw.endObject() catch return error.OutOfMemory;
     return try allocator.dupe(u8, out.written());
@@ -3010,4 +3049,156 @@ test "encodeConverseRequest skips tools/toolResult cachePoints for Nova and emit
     }, 1024);
     defer allocator.free(legacy_claude);
     try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, legacy_claude, "\"cachePoint\""));
+}
+
+test "BedrockProvider reaches bare OpenAI GPT models on Mantle under /openai/v1 and keeps other models on /v1" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const MantleServer = struct {
+        server: std.Io.net.Server,
+        io: std.Io,
+        expected_hits: usize,
+
+        fn serve(self: *@This()) void {
+            var count: usize = 0;
+            while (count < self.expected_hits) : (count += 1) {
+                var stream = self.server.accept(self.io) catch return;
+                defer stream.close(self.io);
+                var read_buf: [4096]u8 = undefined;
+                var write_buf: [4096]u8 = undefined;
+                var stream_reader = stream.reader(self.io, &read_buf);
+                var stream_writer = stream.writer(self.io, &write_buf);
+                var http_server = std.http.Server.init(&stream_reader.interface, &stream_writer.interface);
+                var req = http_server.receiveHead() catch return;
+
+                var target_buf: [256]u8 = undefined;
+                const target = target_buf[0..@min(req.head.target.len, target_buf.len)];
+                @memcpy(target, req.head.target[0..target.len]);
+
+                var body_reader_buf: [1024]u8 = undefined;
+                const body_reader = req.readerExpectNone(&body_reader_buf);
+                var body_buf: [4096]u8 = undefined;
+                var body_len: usize = 0;
+                while (body_len < body_buf.len) {
+                    const n = body_reader.readSliceShort(body_buf[body_len..]) catch break;
+                    if (n == 0) break;
+                    body_len += n;
+                }
+
+                const asks_for_openai_gpt = std.mem.indexOf(u8, body_buf[0..body_len], "\"model\":\"openai.gpt-6.2-astra\"") != null;
+                const served_path = if (asks_for_openai_gpt) "/openai/v1/chat/completions" else "/v1/chat/completions";
+                if (std.mem.eql(u8, target, served_path)) {
+                    req.respond("{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"ok\"}}]}", .{
+                        .status = .ok,
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch return;
+                } else {
+                    req.respond("{\"error\":{\"code\":\"validation_error\",\"message\":\"model isn't supported on this route\"}}", .{
+                        .status = .bad_request,
+                        .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                    }) catch return;
+                }
+            }
+        }
+    };
+
+    const address = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var mantle_server = MantleServer{
+        .server = try address.listen(io, .{ .reuse_address = true }),
+        .io = io,
+        .expected_hits = 2,
+    };
+    defer mantle_server.server.deinit(io);
+    const server_thread = try std.Thread.spawn(.{}, MantleServer.serve, .{&mantle_server});
+
+    const mantle_endpoint = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{mantle_server.server.socket.address.getPort()});
+    defer allocator.free(mantle_endpoint);
+    const messages = [_]Message{.{ .role = .user, .content = "hi" }};
+
+    var astra = BedrockProvider.init(allocator, .{
+        .region = "us-east-1",
+        .model = "openai.gpt-6.2-astra",
+        .api_mode = .mantle,
+        .mantle_endpoint = mantle_endpoint,
+        .auth = .{ .bearer_token = "tok", .allow_cli_credentials = false },
+    });
+    defer astra.deinit();
+    const astra_response = astra.complete(allocator, io, .{ .messages = &messages, .reasoning_effort = .high });
+
+    var gpt_oss = BedrockProvider.init(allocator, .{
+        .region = "us-east-1",
+        .model = "openai.gpt-oss-120b",
+        .api_mode = .mantle,
+        .mantle_endpoint = mantle_endpoint,
+        .auth = .{ .bearer_token = "tok", .allow_cli_credentials = false },
+    });
+    defer gpt_oss.deinit();
+    const gpt_oss_response = gpt_oss.complete(allocator, io, .{ .messages = &messages });
+
+    server_thread.join();
+
+    const astra_ok = try astra_response;
+    defer astra_ok.deinit(allocator);
+    try std.testing.expectEqualStrings("ok", astra_ok.text);
+
+    const gpt_oss_ok = try gpt_oss_response;
+    defer gpt_oss_ok.deinit(allocator);
+    try std.testing.expectEqualStrings("ok", gpt_oss_ok.text);
+}
+
+test "Converse sends the chosen effort as additionalModelRequestFields.reasoning.effort only for OpenAI GPT models" {
+    const allocator = std.testing.allocator;
+    const messages = [_]Message{.{ .role = .user, .content = "hi" }};
+
+    const Case = struct {
+        model: []const u8,
+        effort: ?provider_mod.ReasoningEffort,
+        expected: ?[]const u8,
+    };
+    const cases = [_]Case{
+        .{ .model = "global.openai.gpt-6.2-astra", .effort = .high, .expected = "high" },
+        .{ .model = "us.openai.gpt-6.2-astra", .effort = .max, .expected = "xhigh" },
+        .{ .model = "global.openai.gpt-6.2-astra", .effort = .minimal, .expected = "low" },
+        .{ .model = "global.openai.gpt-6.2-astra", .effort = .none, .expected = null },
+        .{ .model = "global.openai.gpt-6.2-astra", .effort = null, .expected = null },
+        .{ .model = "openai.gpt-oss-120b-1:0", .effort = .high, .expected = null },
+        .{ .model = "us.anthropic.claude-sonnet-4-6", .effort = .high, .expected = null },
+    };
+    for (cases) |case| {
+        const body = try encodeConverseRequest(allocator, case.model, .{ .messages = &messages, .reasoning_effort = case.effort }, 1024);
+        defer allocator.free(body);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+        defer parsed.deinit();
+        const extra_fields = parsed.value.object.get("additionalModelRequestFields");
+        if (case.expected) |expected| {
+            try std.testing.expectEqualStrings(expected, extra_fields.?.object.get("reasoning").?.object.get("effort").?.string);
+        } else if (extra_fields) |fields| {
+            try std.testing.expect(fields.object.get("reasoning") == null);
+        }
+    }
+}
+
+test "BedrockProvider offers effort levels for OpenAI GPT inference profiles served by Converse" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var provider = BedrockProvider.init(allocator, .{
+        .region = "us-east-1",
+        .model = "",
+        .auth = .{ .bearer_token = "tok", .allow_cli_credentials = false },
+    });
+    defer provider.deinit();
+
+    const converse_levels = [_]provider_mod.ReasoningEffort{ .low, .medium, .high, .max };
+    try std.testing.expectEqualSlices(provider_mod.ReasoningEffort, &converse_levels, provider.supportedEfforts(io, "global.openai.gpt-6.2-astra"));
+    try std.testing.expectEqualSlices(provider_mod.ReasoningEffort, &converse_levels, provider.supportedEfforts(io, "us.openai.gpt-6.2-astra"));
+    try std.testing.expectEqual(@as(usize, 0), provider.supportedEfforts(io, "us.anthropic.claude-sonnet-4-6").len);
+    try std.testing.expectEqual(@as(usize, 0), provider.supportedEfforts(io, "openai.gpt-oss-120b-1:0").len);
+
+    provider.rememberMantleModel(io, "openai.gpt-6.2-astra");
+    try std.testing.expectEqualSlices(
+        provider_mod.ReasoningEffort,
+        std.enums.values(provider_mod.ReasoningEffort),
+        provider.supportedEfforts(io, "openai.gpt-6.2-astra"),
+    );
 }
