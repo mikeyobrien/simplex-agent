@@ -42,6 +42,7 @@ Keep implementation details out of the map. Name only user paths, stable handles
 
 ## Features
 
+- [Agent Loop & Turn Policy](./agent-loop.md) covers programmable multi-step tool loops, fragmented/paced SSE with `reasoning_content` and mid-stream cancel, provider error/malformed/retry paths, `LoopGuard`/`--max-steps`/batched-call/`park` nudges, live hooks, and delegation lifecycles.
 - [Headless CLI & CodeMode](./headless-codemode.md) covers one-shot `-p` turns, QuickJS `codemode` tool execution with file writes and session journal logging, `config` persistence, and `hooks` inspection/testing.
 - [Interactive TUI & Slash Commands](./interactive-tui.md) covers standalone chat and Assistant TUI startup in a real PTY, slash commands (`/help`, `/status`, `/layout`), live turn submission, `Ctrl+T` Work overlay, and clean `/quit`.
 - [Assistant Daemon, Spaces & `control.sock`](./assistant-daemon.md) covers single-owner daemon status, Space CRUD, delegation `trigger`/`cancel`, multi-surface `control.sock` `subscribe`/`draft_update`/`submit`, and clean `stop`.

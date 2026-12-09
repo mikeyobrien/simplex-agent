@@ -30,7 +30,7 @@ What `launch` does before returning exit code `0`:
 
 1. Runs `zig build` (pass `--skip-build` only when reusing a binary you just built) and records `zig-out/bin/simplex-agent --version` and `git rev-parse --short HEAD`.
 2. Creates `/tmp/simplex-verify-<run_id>/` (`home/`, `simplex-home/`, `assistant/`, seeded git repo `workspace/` containing `AGENTS.md`, `README.md`, and `notes.txt`).
-3. Starts a local deterministic OpenAI-compatible provider stub on an ephemeral `127.0.0.1` port (pass `--live-provider` to use your real `OPENAI_API_KEY` / Bedrock / `SIMPLEX_BASE_URL` env vars instead).
+3. Starts a local programmable OpenAI-compatible fake provider on an ephemeral `127.0.0.1` port (defaulting to a simple fallback reply + `CODEMODE_WRITE:`, or scripted step-by-step via `control-simplex scenario load`, with full request bodies logged; pass `--live-provider` to use your real `OPENAI_API_KEY` / Bedrock / `SIMPLEX_BASE_URL` env vars instead).
 4. Starts `simplex-agent assistant daemon --assistant-dir <dir> --model openai/verify-fixture --web --web-bind 127.0.0.1 --web-port <free_port>`, letting the daemon generate an owner-only (`0600`) `<assistant_dir>/web.token`.
 5. Waits until **both** readiness gates pass (not just process spawn):
    - `simplex-agent assistant status --assistant-dir <dir> --json` returns `"ok": true` and `"scheduler_owner": true`.
@@ -70,6 +70,15 @@ node --test src/assistant/web_assets/app.test.mjs
 
 Then drive live user journeys with `control-simplex` (detailed per-feature recipes live under [`features/`](features/README.md)):
 
+- **Agent Loop, Turn Policy & Scripted Scenarios** ([`features/agent-loop.md`](features/agent-loop.md)):
+  ```bash
+  $CTRL scenario load --run-id demo --clear-requests --steps '[
+    {"tool_calls":[{"id":"c1","name":"codemode","arguments":{"code":"return await bash(\"printf step1\");","reasoning":"Run step 1"}}]},
+    {"content":"Verified multi-step loop"}
+  ]'
+  $CTRL cli --run-id demo --evidence agent-loop-demo -- --model openai/verify-fixture -p "Run loop"
+  $CTRL scenario requests --run-id demo --evidence agent-loop-reqs
+  ```
 - **CLI & Headless CodeMode** ([`features/headless-codemode.md`](features/headless-codemode.md)):
   ```bash
   $CTRL cli --run-id demo --evidence headless-codemode -- \
@@ -143,6 +152,7 @@ Subcommands:
 
 - `control-simplex launch [--run-id <id>] [--web-port <p>] [--provider-port <p>] [--model <m>] [--skip-build] [--live-provider]`
 - `control-simplex doctor [--run-id <id>]`
+- `control-simplex scenario (load|reset|status|requests) [--run-id <id>] [--steps <json> | --file <path>] [--append] [--clear-requests] [--evidence <name>]`
 - `control-simplex cli [--run-id <id>] [--cwd <dir>] [--evidence <name>] -- <simplex-agent args...>`
 - `control-simplex tui [--run-id <id>] [--cwd <dir>] [--rows 30] [--cols 100] [--wait-text <str>] [--send <tok>...] [--evidence <name>] [-- <simplex-agent args...>]`
 - `control-simplex sock [--run-id <id>] [--op <json> | --send <json>... --subscribe-seconds <sec>] [--evidence <name>]`
