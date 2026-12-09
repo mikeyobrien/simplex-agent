@@ -271,13 +271,17 @@ fn appendViewportFittedRows(
     const prefix = if (out.items.len == 0) first_prefix else rest_prefix;
     if (safe_viewport <= prefix_cols) {
         const clipped = prefix[0..nextColumnEnd(prefix, safe_viewport)];
-        try out.append(allocator, try allocator.dupe(u8, clipped));
+        const line = try allocator.dupe(u8, clipped);
+        errdefer allocator.free(line);
+        try out.append(allocator, line);
         return;
     }
 
     const inner_viewport = safe_viewport - prefix_cols;
     if (displayWidth(body) <= inner_viewport) {
-        try out.append(allocator, try std.mem.concat(allocator, u8, &.{ prefix, body }));
+        const line = try std.mem.concat(allocator, u8, &.{ prefix, body });
+        errdefer allocator.free(line);
+        try out.append(allocator, line);
         return;
     }
 
@@ -294,7 +298,9 @@ fn appendViewportFittedRows(
     try appendAnsiWrapped(allocator, &chunks, body, inner_viewport);
     for (chunks.items) |chunk| {
         const chunk_prefix = if (out.items.len == 0) first_prefix else rest_prefix;
-        try out.append(allocator, try std.mem.concat(allocator, u8, &.{ chunk_prefix, chunk }));
+        const line = try std.mem.concat(allocator, u8, &.{ chunk_prefix, chunk });
+        errdefer allocator.free(line);
+        try out.append(allocator, line);
     }
 }
 

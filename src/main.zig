@@ -59,6 +59,7 @@ const stdio_rpc_mod = @import("stdio_rpc.zig");
 const terminal_mod = @import("tui/terminal.zig");
 const tool_card_mod = @import("tui/tool_card.zig");
 const tools_mod = @import("agent/tools.zig");
+const turn_policy_mod = @import("agent/turn_policy.zig");
 const turn_worker_mod = @import("agent/turn_worker.zig");
 const wake_pipe_mod = @import("tui/wake_pipe.zig");
 const rex_mod = @import("rex.zig");
@@ -7399,6 +7400,7 @@ test {
     std.testing.refAllDecls(terminal_mod);
     std.testing.refAllDecls(tool_card_mod);
     std.testing.refAllDecls(tools_mod);
+    std.testing.refAllDecls(turn_policy_mod);
     std.testing.refAllDecls(turn_worker_mod);
     std.testing.refAllDecls(wake_pipe_mod);
     std.testing.refAllDecls(rex_mod);
@@ -8736,7 +8738,6 @@ test "standalone deepen aligns Ctrl+D, /deepen, and pill click on foreground-bus
 test "concurrent named provider profiles route foreground and delegated workers to distinct endpoints with headers, max_context, and no secret persistence" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    const turn_policy_mod = @import("agent/turn_policy.zig");
 
     const ProfileServer = struct {
         server: *std.Io.net.Server,
