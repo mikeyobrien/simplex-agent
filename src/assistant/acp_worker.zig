@@ -252,7 +252,8 @@ test "acp_worker with disable_recall propagates disable-recall env, omits recall
         \\            bridge.sendall((json.dumps(dict(method='codemode', args=["delegate.finish('reviewed without recall'); return 'done';", 'Finish'])) + chr(10)).encode())
         \\            ok = json.loads(bridge.makefile().readline())
         \\            assert ok['kind'] == 'json', ok
-        \\        result(mid, dict(stopReason='end_turn'))
+        \\    elif method == 'session/cancel':
+        \\        assert params['sessionId'] == 's-evidence-only'
         \\        break
         \\    else:
         \\        raise AssertionError(method)
@@ -314,8 +315,7 @@ test "acp_worker with disable_recall propagates disable-recall env, omits recall
             .has_outcome = State.hasOutcome,
         },
     };
-    const outcome = try attempt.run(allocator);
-    defer outcome.deinit(allocator);
+    try std.testing.expectError(error.Cancelled, attempt.run(allocator));
     try std.testing.expect(state.finished.load(.acquire));
 
     try std.testing.expectEqualStrings("SIMPLEX_ACP_WORKER_DISABLE_RECALL", event_bus.worker_disable_recall_env_var_name);
