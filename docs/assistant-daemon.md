@@ -252,7 +252,7 @@ Browsers require HTTPS to install a PWA on mobile or desktop outside `localhost`
 }
 ```
 
-When enabled, loopback-proxied HTTPS requests carrying `Tailscale-User-Login` are verified against local `tailscale whois` for the forwarded client IP (requests with `Tailscale-Funnel-Request` are always rejected, and `tagged-devices` are rejected unless explicitly listed in `tailscale_allowed_users`), while bearer-token pairing still works as a fallback. To print the detected Tailscale Serve HTTPS URL for the running bridge without a `#token=...` fragment, run:
+When enabled, loopback-proxied HTTPS requests carrying `Tailscale-User-Login` are verified against local `tailscale whois` for the forwarded client IP (requests with `Tailscale-Funnel-Request` cannot use identity auth, and `tagged-devices` are rejected unless explicitly listed in `tailscale_allowed_users`), while bearer-token pairing still works as a fallback. To print the detected Tailscale Serve HTTPS URL for the running bridge without a `#token=...` fragment, run:
 
 ```sh
 simplex-agent assistant web-url --tailscale

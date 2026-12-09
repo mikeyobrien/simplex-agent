@@ -1,0 +1,12 @@
+# Simplex Agent v0.4.0 — proposed release notes
+
+- The optional Assistant web bridge provides a desktop and mobile PWA for the same Assistant session, including uploads, Work review, scheduled wakes, and draft-conflict handling. The bridge is off by default. Prefer bearer pairing on shared hosts; opt-in Tailscale identity sign-in assumes a trusted local proxy.
+- Foreground /model switching uses the model picker's provider update and preserves the session. Busy selections are refused rather than sent as chat text.
+- Scheduled work has its own sidebar section. The transcript distinguishes Worked, Handoff, and Queued entries, and reconnect status describes the current tab.
+- Explicit worker handbacks reach the intended recipient. Reopening a reviewed job can safely restore its managed checkout after cleanup without discarding local edits.
+
+## Upgrading from and rolling back to v0.3.4
+
+Daemon binary changes across this boundary are **offline only**. Live replacement is refused without stopping the current owner. Quiesce submissions, turns, workers, and scheduled dispatch; save a consistent state and configuration snapshot; then stop the current owner before starting the replacement. Verify ownership and expected Work after starting it.
+
+Before stopping the owner for a rollback, use the [disposable snapshot validation procedure](assistant-daemon.md#upgrade-and-rollback-across-v034). Stable does not support --web, schema-4 records, or original-candidate recurring/evidence-only Work. Do not downgrade on incompatible or unverified state; keep the fixed daemon and the complete current state available. A pre-upgrade backup omits Work saved after the upgrade.
