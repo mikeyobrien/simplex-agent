@@ -312,3 +312,15 @@ test "runtime handles and artifact references do not accept bearer URLs" {
     try std.testing.expect(!(Boundary.Spec{ .kind = .remote, .profile = "../evil" }).valid());
     try std.testing.expect((Boundary.Spec{ .kind = .remote, .profile = "reef" }).valid());
 }
+
+pub fn isManagedWorktreeBranch(id: []const u8, branch: []const u8) bool {
+    const digits = std.mem.cutPrefix(u8, id, "dlg_") orelse return false;
+    if (digits.len == 0) return false;
+    for (digits) |c| if (!std.ascii.isDigit(c)) return false;
+    const name = std.mem.cutPrefix(u8, branch, "simplex/") orelse return false;
+    const suffix = std.mem.cutPrefix(u8, name, id) orelse return false;
+    if (suffix.len == 0) return true;
+    if (suffix.len < 2 or suffix[0] != '-') return false;
+    for (suffix[1..]) |c| if (!std.ascii.isDigit(c)) return false;
+    return true;
+}

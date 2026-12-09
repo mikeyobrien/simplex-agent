@@ -32,6 +32,8 @@ pub const ClientError = stdio_rpc.Error || error{
 
 pub const PromptObserver = struct {
     ctx: *anyopaque,
+    beforePromptWrite: ?*const fn (ctx: *anyopaque) error{ OutOfMemory, WriteFailed }!void = null,
+    onPromptWriteProgress: ?*const fn (ctx: *anyopaque, written: usize) void = null,
     onPromptSent: ?*const fn (ctx: *anyopaque) void = null,
     onReasoningDelta: ?*const fn (ctx: *anyopaque, chunk: []const u8) void = null,
     onMessageDelta: ?*const fn (ctx: *anyopaque, chunk: []const u8) void = null,

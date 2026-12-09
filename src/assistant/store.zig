@@ -1,3 +1,4 @@
+const ToolContext = @import("tool_context.zig");
 const std = @import("std");
 const instructions = @import("../instructions.zig");
 const record_codec = @import("../journal/record_codec.zig");
@@ -27,6 +28,7 @@ pub const max_children_per_split: usize = 200;
 pub const IsolationMode = isolation.Boundary.Kind;
 pub const min_supported_schema_version: u32 = 2;
 pub const schema_version: u32 = 3;
+const extended_work_schema: u32 = 4;
 
 const WakePipe = @import("../tui/wake_pipe.zig").WakePipe;
 const wake_types = @import("wake_types.zig");
@@ -772,6 +774,7 @@ const JobRecord = struct {
     handled_at_ms: ?i64 = null,
     disposition_seq: usize = 0,
     announced: bool = false,
+    acp_prompt_fence_rev: ?u64 = null,
     authorized: bool = true,
     waiting_reason: []u8,
     blocker_text: []u8,
@@ -1093,7 +1096,10 @@ pub const Store = struct {
     next_numeric_id: u64 = 1,
     version: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
     journal_write_failed: bool = false,
+    ordinary_report_recovery_blocked: bool = false,
     had_clean_shutdown: bool = false,
+    has_extended_work_schema: bool = false,
+    needs_extended_work_schema: bool = false,
     reconciled_on_open: bool = false,
     now_ms_override: ?i64 = null,
     settlement_order: u64 = 0,
@@ -1121,6 +1127,28 @@ pub const Store = struct {
         return openWithMode(allocator, io, dir, null, .observer_only);
     }
 
+    pub fn checkStableRollback(allocator: Allocator, io: Io, dir: Dir) !void {
+        var store = initInMemory(allocator, io);
+        defer store.deinit();
+        store.is_scheduler_owner = false;
+        store.file = dir.openFile(io, store_file_name, .{ .mode = .read_only, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        try store.replayAndTruncatePartialTail();
+        if (store.replayed_length != store.observed_file_size) return error.IncompleteWorkJournal;
+        if (store.has_extended_work_schema or store.needs_extended_work_schema) return error.IncompatibleWorkJournal;
+        for (store.jobs.items) |*job| {
+            if (job.state.isTerminalOrClosed() or job.boundary.kind != .worktree or job.boundary.status != .prepared) continue;
+            const path = job.boundary.worktreePath();
+            if (path.len == 0) return error.PreparedCheckoutUnavailable;
+            var checkout = Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false }) catch return error.PreparedCheckoutUnavailable;
+            defer checkout.close(io);
+            const marker = checkout.statFile(io, ".git", .{ .follow_symlinks = false }) catch return error.PreparedCheckoutUnavailable;
+            if (marker.kind != .file) return error.PreparedCheckoutUnavailable;
+        }
+    }
+
     pub fn openWithClock(allocator: Allocator, io: Io, dir: Dir, now_ms: ?i64) !Store {
         return openWithMode(allocator, io, dir, now_ms, .allow_observer);
     }
@@ -1146,9 +1174,7 @@ pub const Store = struct {
             if (!self.is_scheduler_owner and mode == .scheduler_only) return error.SchedulerBusy;
         }
 
-        if (!self.is_scheduler_owner) {
-            self.store_dir = dir.openDir(io, ".", .{}) catch null;
-        }
+        self.store_dir = try dir.openDir(io, ".", .{});
         const file = try dir.createFile(io, store_file_name, .{
             .read = true,
             .truncate = false,
@@ -1158,6 +1184,9 @@ pub const Store = struct {
 
         try self.replayAndTruncatePartialTail();
         if (self.is_scheduler_owner) {
+            if (self.needs_extended_work_schema and !self.has_extended_work_schema) {
+                try self.appendRecordLocked(.{ .schema = extended_work_schema, .record = "extended_work" });
+            }
             try self.reconcileOnStartup();
         }
         return self;
@@ -2215,7 +2244,7 @@ pub const Store = struct {
             if (!parent.authorized or parent.state != .running or parent.rev != expected.rev) return error.StaleDelegation;
             if (!std.mem.eql(u8, job.parent_id orelse "", parent.id)) return error.WakeOwnerMismatch;
         }
-        const actions = workActions(job);
+        const actions = self.workActions(job);
         const now_ms = self.nowMs();
         if (action == .run_now and job.workflow.wake != null and job.workflow.wake.?.trigger.isRecurring()) {
             if (!actions.run_now) return error.StaleWorkTarget;
@@ -2455,7 +2484,7 @@ pub const Store = struct {
         try job.events.ensureUnusedCapacity(self.allocator, 1);
         const offset = if (persist) switch (event) {
             inline else => |payload, tag| try self.appendOffsetRecordLocked(.{
-                .schema = schema_version,
+                .schema = jobSchema(job),
                 .record = @tagName(tag),
                 .id = job.id,
                 .timestamp_ms = now_ms,
@@ -3240,7 +3269,7 @@ pub const Store = struct {
         const j = &self.jobs.items[idx];
         if (!j.authorized) return error.DelegationUnavailable;
         if (guard) |expected| {
-            if (!std.meta.eql(expected, workGuard(j)) or !workActions(j).steer) return error.StaleWorkTarget;
+            if (!std.meta.eql(expected, workGuard(j)) or !self.workActions(j).steer) return error.StaleWorkTarget;
         }
         if (j.state.isTerminalOrClosed()) return error.JobClosed;
 
@@ -3253,7 +3282,36 @@ pub const Store = struct {
             return error.AlreadyDeliveredToParent;
         }
 
+        if ((j.state == .ready or j.state == .failed) and j.boundary.kind == .worktree and j.boundary.status == .prepared) {
+            try self.ensureJobWorktreeLocked(j, null, true);
+        }
         return self.applyWorkInstructionLocked(j, .steer_sent, actor, trimmed);
+    }
+
+    pub const worktree_rework_refusal = "Cannot safely reopen the saved worktree. Saved work was not changed. Check the original repository, branch, and recorded commit before retrying.";
+
+    pub fn ensurePreparedWorktree(self: *Store, id: []const u8, rev: u64, env: ?*const std.process.Environ.Map) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const idx = self.findJobIndexLocked(id) orelse return error.DelegationUnavailable;
+        const job = &self.jobs.items[idx];
+        if (!self.is_scheduler_owner or job.rev != rev or !canPrepareBoundary(job) or job.boundary.status != .prepared) return error.StaleWorkTarget;
+        try self.ensureJobWorktreeLocked(job, env, false);
+    }
+
+    fn ensureJobWorktreeLocked(self: *Store, job: *const JobRecord, env: ?*const std.process.Environ.Map, rework: bool) !void {
+        const backend: ToolContext.Backend = .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .state_dir = self.store_dir,
+            .workspace = null,
+            .environ_map = env,
+            .mcp = null,
+        };
+        backend.ensurePreparedWorktree(job.id, job.target, job.boundary, job.result, rework) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.WorktreeReworkUnsafe,
+        };
     }
 
     pub fn answer(self: *Store, id_or_handle: []const u8, raw_answer: []const u8) !SteerReceipt {
@@ -3281,7 +3339,7 @@ pub const Store = struct {
         const j = &self.jobs.items[idx];
         if (!j.authorized) return error.DelegationUnavailable;
         if (guard) |expected| {
-            if (!std.meta.eql(expected, workGuard(j)) or !workActions(j).answer) return error.StaleWorkTarget;
+            if (!std.meta.eql(expected, workGuard(j)) or !self.workActions(j).answer) return error.StaleWorkTarget;
         }
         if (j.state != .needs_you or j.cap_blocker != null or j.overdue_ms != null) return error.NoPendingDecision;
         if (expected_rev) |rev| if (j.rev != rev) return error.NoPendingDecision;
@@ -3533,12 +3591,24 @@ pub const Store = struct {
         };
     }
 
-    fn pendingReadyJob(j: *const JobRecord) bool {
+    fn routesReadyToMainThread(j: *const JobRecord) bool {
+        if (j.recipient_kind != .main_thread) return false;
+        if (j.workflow.wake) |wake| return wake.target == .worker and j.workflow.report_to_main;
+        if (j.workflow.handoff_packet == null) return true;
+        const recurring_worker_child = j.parent_id != null and std.mem.eql(u8, j.rootId(), j.id);
+        return !recurring_worker_child and j.workflow.attention == .interrupting;
+    }
+
+    fn pendingReadyJob(self: *const Store, j: *const JobRecord) bool {
         if (!j.authorized or j.announced) return false;
         if (j.workflow.wake) |wake| {
             if (wake.target == .main) return j.state == .ready and wakeFired(j) != null;
         }
-        return j.recipient_kind == .main_thread and (j.state == .failed or (j.state == .ready and !j.isWorkflow()));
+        return switch (j.state) {
+            .failed => j.recipient_kind == .main_thread,
+            .ready => !self.ordinary_report_recovery_blocked and j.acp_prompt_fence_rev != j.rev and routesReadyToMainThread(j),
+            else => false,
+        };
     }
 
     pub fn pendingReadyHandoffs(self: *Store) Allocator.Error![]ReadyHandoff {
@@ -3551,7 +3621,7 @@ pub const Store = struct {
             out.deinit(self.allocator);
         }
         for (self.jobs.items) |*j| {
-            if (!pendingReadyJob(j)) continue;
+            if (!self.pendingReadyJob(j)) continue;
             try out.ensureUnusedCapacity(self.allocator, 1);
             const scheduled = j.workflow.wake != null and j.workflow.wake.?.target == .main;
             out.appendAssumeCapacity(.{
@@ -3569,7 +3639,7 @@ pub const Store = struct {
         defer self.mutex.unlock(self.io);
         const idx = self.findJobIndexLocked(event.id) orelse return false;
         const j = &self.jobs.items[idx];
-        return j.rev == event.rev and pendingReadyJob(j);
+        return j.rev == event.rev and self.pendingReadyJob(j);
     }
 
     pub fn claimReadyHandoff(self: *Store, allocator: Allocator, event: ReadyHandoff) !?HandoffMessage {
@@ -3579,7 +3649,7 @@ pub const Store = struct {
 
         const idx = self.findJobIndexLocked(event.id) orelse return null;
         const j = &self.jobs.items[idx];
-        if (j.rev != event.rev or !pendingReadyJob(j)) return null;
+        if (j.rev != event.rev or !self.pendingReadyJob(j)) return null;
         const reference = try std.fmt.allocPrint(allocator, "[[delegation:{s}]]", .{j.id});
         defer allocator.free(reference);
         const kind_label: []const u8 = if (j.state == .failed) "delegation_failed" else "delegation_ready";
@@ -3658,7 +3728,74 @@ pub const Store = struct {
         return .{ .evidence = evidence, .title = title, .packet = packet };
     }
 
-    pub fn finishReadyReport(self: *Store, event: ReadyHandoff) !bool {
+    pub fn canRetryReadyReport(self: *Store, event: ReadyHandoff) bool {
+        if (event.scheduled_wake or !self.is_scheduler_owner) return false;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const j = &self.jobs.items[self.findJobIndexLocked(event.id) orelse return false];
+        return j.authorized and j.rev == event.rev and j.announced and j.state == .ready and
+            (j.workflow.attention == .interrupting or j.workflow.report_to_main) and routesReadyToMainThread(j);
+    }
+
+    pub fn setAcpPromptFence(self: *Store, event: ReadyHandoff, fenced: bool) !void {
+        if (!self.is_scheduler_owner or event.scheduled_wake) return;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const j = &self.jobs.items[self.findJobIndexLocked(event.id) orelse return];
+        if (!j.authorized or j.rev != event.rev or j.state != .ready or !j.announced or !routesReadyToMainThread(j)) return;
+        if (fenced == (j.acp_prompt_fence_rev == event.rev)) return;
+        try self.appendRecordLocked(.{
+            .schema = extended_work_schema,
+            .record = "acp_handback_prompt_fence",
+            .id = j.id,
+            .rev = j.rev,
+            .fenced = fenced,
+        });
+        j.acp_prompt_fence_rev = if (fenced) j.rev else null;
+    }
+
+    pub fn blockOrdinaryReportRecovery(self: *Store) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.ordinary_report_recovery_blocked) return;
+        self.ordinary_report_recovery_blocked = true;
+        self.bumpVersion();
+    }
+
+    pub fn shouldRestoreReportReceipt(self: *Store, id: []const u8, rev: u64) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const j = &self.jobs.items[self.findJobIndexLocked(id) orelse return false];
+        if (j.authorized and j.rev == rev and j.state == .ready and routesReadyToMainThread(j)) return true;
+        for (j.events.items) |event| {
+            if (event.kind == .reported and event.rev == rev) return true;
+        }
+        return false;
+    }
+
+    pub fn hasReportReceiptsToRestore(self: *Store) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        for (self.jobs.items) |*j| {
+            if (j.authorized and j.state == .ready and routesReadyToMainThread(j)) return true;
+            for (j.events.items) |event| {
+                if (event.kind == .reported) return true;
+            }
+        }
+        return false;
+    }
+
+    pub fn recoverReadyReport(self: *Store, id: []const u8, rev: u64) !void {
+        if (!self.is_scheduler_owner) return;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const j = &self.jobs.items[self.findJobIndexLocked(id) orelse return];
+        if (!j.authorized or j.rev != rev or j.state != .ready or !routesReadyToMainThread(j)) return;
+        try self.transitionHandleLocked(j, .handled, .reported);
+    }
+
+    pub fn finishReadyReport(self: *Store, event: ReadyHandoff, transcript_committed: bool) !bool {
+        if (!event.scheduled_wake and self.file != null and !transcript_committed) return error.ReportTranscriptUnavailable;
         if (!self.is_scheduler_owner) return false;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -3714,7 +3851,7 @@ pub const Store = struct {
         for (self.jobs.items) |*j| {
             if (!j.authorized or j.announced) continue;
             if (j.workflow.wake) |wake| if (wake.target == .main and j.state == .ready) continue;
-            const notify_main = pendingReadyJob(j) or j.state == .needs_you;
+            const notify_main = self.pendingReadyJob(j) or j.state == .needs_you;
             if (!notify_main) continue;
 
             const body = if (j.state == .needs_you) j.blocker_text else j.outcome;
@@ -3737,14 +3874,15 @@ pub const Store = struct {
     fn workObligation(j: *const JobRecord) ?WorkObligation {
         return switch (j.state) {
             .needs_you => if (j.overdue_ms != null) .overdue_wake else if (j.cap_blocker != null or j.settled_failed) .failure else if (j.blocker_text.len != 0) .answer else null,
-            .ready => if ((if (j.isWorkflow()) j.workflow.attention == .interrupting else j.recipient_kind == .user) and
+            .ready => if (!routesReadyToMainThread(j) and
+                (j.recipient_kind == .user or (j.isWorkflow() and j.workflow.attention == .interrupting)) and
                 (j.workflow.wake == null or j.workflow.wake.?.target != .main)) .review else null,
             .failed => if (j.recipient_kind != .delegation and !std.mem.eql(u8, j.outcome, "Cancelled.")) .failure else null,
             else => null,
         };
     }
 
-    fn workActions(j: *const JobRecord) WorkActions {
+    fn workActions(self: *const Store, j: *const JobRecord) WorkActions {
         const obligation = workObligation(j);
         const armed = j.state == .scheduled and j.workflow.wake != null;
         const overdue = obligation == .overdue_wake;
@@ -3755,8 +3893,8 @@ pub const Store = struct {
             .drop = overdue,
             .answer = obligation == .answer,
             .steer = j.state.isActive() or
-                obligation == .review or (obligation == .failure and !pendingReadyJob(j)),
-            .handle = obligation == .review or (obligation == .failure and !pendingReadyJob(j)),
+                obligation == .review or (obligation == .failure and !self.pendingReadyJob(j)),
+            .handle = obligation == .review or (obligation == .failure and !self.pendingReadyJob(j)),
         };
     }
 
@@ -3832,7 +3970,9 @@ pub const Store = struct {
                         if (self.jobs.items[idx].settled_order != null) barrier_done += 1;
                     }
                 };
-                const attention_seq = if (j.state == .needs_you or obligation == .failure or (obligation == .review and j.isWorkflow()))
+                const attention_seq = if (j.state == .ready and routesReadyToMainThread(j))
+                    0
+                else if (j.state == .needs_you or obligation == .failure or (obligation == .review and j.isWorkflow()))
                     @max(guard.decision_seq, 1)
                 else if (j.workflow.attention == .interrupting and j.state != .scheduled and j.state != .handled) fired_seq else 0;
                 var evidence: []const u8 = "";
@@ -3871,7 +4011,7 @@ pub const Store = struct {
                     .next_probe_ms = next_probe_ms,
                     .barrier_done = barrier_done,
                     .attention_seq = attention_seq,
-                    .report_pending = pendingReadyJob(j),
+                    .report_pending = self.pendingReadyJob(j),
                     .id = try allocator.dupe(u8, j.id),
                     .numeric_id = j.numeric_id,
                     .lineage_root_id = if (j.lineage_root_id) |id| try allocator.dupe(u8, id) else null,
@@ -3887,7 +4027,7 @@ pub const Store = struct {
                     .execution_host = null,
                     .canceled = canceled,
                     .guard = guard,
-                    .actions = if (self.is_scheduler_owner or self.allow_remote_actions) workActions(j) else .{},
+                    .actions = if (self.is_scheduler_owner or self.allow_remote_actions) self.workActions(j) else .{},
                     .obligation = obligation,
                     .opened_ms = if (guard.decision_seq > 0) j.events.items[guard.decision_seq - 1].timestamp_ms else j.created_at_ms,
                     .recent = recent,
@@ -3927,7 +4067,7 @@ pub const Store = struct {
         const idx = self.findJobIndexLocked(id) orelse return error.DelegationUnavailable;
         const j = &self.jobs.items[idx];
         if (!j.authorized or !self.is_scheduler_owner) return error.DelegationUnavailable;
-        if (!std.meta.eql(guard, workGuard(j)) or !workActions(j).handle) return error.StaleWorkTarget;
+        if (!std.meta.eql(guard, workGuard(j)) or !self.workActions(j).handle) return error.StaleWorkTarget;
         const receipt: HandleReceipt = .{
             .id = try self.allocator.dupe(u8, j.id),
             .rev = j.rev,
@@ -4217,8 +4357,7 @@ pub const Store = struct {
                     }
                 }
             }
-            if (j.state == .ready and j.recipient_kind == .main_thread and
-                !j.isWorkflow()) j.announced = false;
+            if (j.state == .ready and routesReadyToMainThread(j)) j.announced = false;
             if (j.state == .running) {
                 if (self.had_clean_shutdown) {
                     self.setJobStateLocked(j, .paused, j.last_contact_ms);
@@ -4324,9 +4463,24 @@ pub const Store = struct {
         created_at_ms: i64,
     };
 
+    fn jobSchema(j: *const JobRecord) u32 {
+        const workflow = j.workflow;
+        if (j.recipient_kind == .user and j.isWorkflow() and workflow.attention == .ambient and
+            (workflow.wake == null or workflow.wake.?.target == .worker)) return extended_work_schema;
+        const wake = workflow.wake orelse return if (workflow.handoff_packet != null and routesReadyToMainThread(j))
+            extended_work_schema
+        else
+            schema_version;
+        if (workflow.report_to_main or wake.trigger.isRecurring()) return extended_work_schema;
+        if (wake.trigger.barrier) |barrier| {
+            if (barrier.evidence_only) return extended_work_schema;
+        }
+        return schema_version;
+    }
+
     fn createdRecord(j: *const JobRecord) CreatedRecord {
         return .{
-            .schema = schema_version,
+            .schema = jobSchema(j),
             .record = if (j.state == .scheduled) "wake_scheduled" else "job_created",
             .id = j.id,
             .numeric_id = j.numeric_id,
@@ -4553,9 +4707,13 @@ pub const Store = struct {
 
     fn applyPersistedRecord(self: *Store, obj: std.json.ObjectMap, offset: u64) anyerror!void {
         const version = getInt(obj, "schema") orelse return error.UnsupportedDelegationSchema;
-        if (version < min_supported_schema_version or version > schema_version) return error.UnsupportedDelegationSchema;
+        if (version < min_supported_schema_version or version > extended_work_schema) return error.UnsupportedDelegationSchema;
         const rec_kind = getString(obj, "record") orelse return error.CorruptDelegationStore;
 
+        if (version == extended_work_schema) {
+            self.has_extended_work_schema = true;
+            if (std.mem.eql(u8, rec_kind, "extended_work")) return;
+        }
         if (std.mem.eql(u8, rec_kind, "shutdown_clean")) {
             self.had_clean_shutdown = true;
             return;
@@ -4617,6 +4775,15 @@ pub const Store = struct {
             errdefer self.allocator.free(event_text);
             const steering = if (kind == .steer_sent) try self.allocator.dupe(u8, text) else null;
             self.publishWorkInstruction(j, kind, actor, getInt(obj, "timestamp_ms") orelse 0, event_text, steering);
+            return;
+        }
+
+        if (std.mem.eql(u8, rec_kind, "acp_handback_prompt_fence")) {
+            const j = try self.findPersistedJobLocked(obj);
+            if (getInt(obj, "rev") != @as(i64, @intCast(j.rev))) return error.CorruptDelegationStore;
+            const fenced = getBool(obj, "fenced") orelse return error.CorruptDelegationStore;
+            j.acp_prompt_fence_rev = if (fenced) j.rev else null;
+            self.needs_extended_work_schema = true;
             return;
         }
 
@@ -4802,6 +4969,7 @@ pub const Store = struct {
         rec.workflow = try workflow.clone(self.allocator);
         rec.reschedules = reschedules;
         rec.iterations = iterations;
+        if (jobSchema(&rec) == extended_work_schema) self.needs_extended_work_schema = true;
         rec.target = if (target.value) |value| try value.clone(self.allocator) else null;
         rec.boundary = try isolation.Boundary.init(boundary.value, self.allocator);
         try rec.events.ensureUnusedCapacity(self.allocator, if (scheduled) 2 else 1);
@@ -5460,6 +5628,66 @@ test "stale-contact watchdog marks hung running jobs contact_lost and failed mai
     const evidence = handoff.evidence;
     try std.testing.expect(std.mem.indexOf(u8, evidence, "\"kind\":\"delegation_failed\"") != null);
     try std.testing.expect(std.mem.indexOf(u8, evidence, "delegate.steer") != null);
+}
+
+test "reopen recovers the unreported main-thread workflow claim but not a reported result or a scheduled main claim" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    {
+        var store = try Store.openWithClock(allocator, io, tmp.dir, 1000);
+        defer store.deinit();
+        const cases = [_]WorkflowSpec{
+            .{ .attention = .interrupting, .handoff_packet = .{ .goal = "Packet" } },
+            .{ .wake = .{ .trigger = .{ .run_after_ms = 1000 } }, .report_to_main = true },
+            .{ .wake = .{ .target = .main, .trigger = .{ .run_after_ms = 1000 } } },
+        };
+        for (cases) |workflow| {
+            const job = try store.createJob(.{ .goal = "Check", .workflow = workflow });
+            job.deinit(allocator);
+        }
+        try std.testing.expect((try store.evaluateWakes()).changed);
+        for (0..2) |_| {
+            const work = (try store.claimNextQueued()).?;
+            defer work.deinit(allocator);
+            try std.testing.expectEqual(.applied, try store.applyStepOutcome(work.id, work.rev, .{ .finish = "Done" }));
+        }
+        const pending = try store.pendingReadyHandoffs();
+        defer {
+            for (pending) |event| event.deinit(allocator);
+            allocator.free(pending);
+        }
+        try std.testing.expectEqual(@as(usize, 3), pending.len);
+        for (pending, 0..) |event, index| {
+            try std.testing.expectEqual(index == 2, event.scheduled_wake);
+            const claimed = (try store.claimReadyHandoff(allocator, event)).?;
+            defer allocator.free(claimed.title);
+            defer allocator.free(claimed.evidence);
+            defer if (claimed.packet) |packet| packet.deinit(allocator);
+            try std.testing.expect((try store.claimReadyHandoff(allocator, event)) == null);
+            if (index == 0) {
+                try std.testing.expect(try store.finishReadyReport(event, true));
+                try std.testing.expect(!try store.finishReadyReport(event, true));
+            }
+        }
+        store.closeCleanly();
+    }
+    var store = try Store.openWithClock(allocator, io, tmp.dir, 1000);
+    defer store.deinit();
+    const pending = try store.pendingReadyHandoffs();
+    defer {
+        for (pending) |event| event.deinit(allocator);
+        allocator.free(pending);
+    }
+    try std.testing.expectEqual(@as(usize, 1), pending.len);
+    try std.testing.expectEqualStrings("dlg_2", pending[0].id);
+    try std.testing.expect(!pending[0].scheduled_wake);
+    try std.testing.expect((try store.claimNextQueued()) == null);
+    var work = try store.workProjection();
+    defer work.deinit();
+    try std.testing.expect(work.find("dlg_1").?.reported);
+    try std.testing.expectEqual(@as(usize, 0), work.need_you);
 }
 
 test "Work answers the blocked child and rejects a replacement question at the same revision" {
@@ -6732,6 +6960,42 @@ test "dependency wake firing and legacy wake replay avoid barrier jargon" {
         }
     }
     try std.testing.expect(saw_normalized);
+}
+
+test "new recurring and evidence-only wakes are fenced in their first durable records" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.openWithClock(allocator, io, tmp.dir, 1000);
+    defer store.deinit();
+
+    const ordinary = try store.createJob(.{ .title = "Ordinary", .goal = "Stay compatible" });
+    defer ordinary.deinit(allocator);
+    const standing = try store.createJob(.{
+        .title = "Recurring",
+        .goal = "Run periodically",
+        .workflow = .{ .wake = .{ .trigger = .{ .every_ms = 60_000 } } },
+    });
+    defer standing.deinit(allocator);
+    const constrained = try store.createJob(.{
+        .title = "Evidence only",
+        .goal = "Do not read upstream prose",
+        .workflow = .{ .wake = .{ .trigger = .{ .barrier = .{ .after = &.{ordinary.id}, .evidence_only = true } } } },
+    });
+    defer constrained.deinit(allocator);
+
+    const bytes = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(16_384));
+    defer allocator.free(bytes);
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    for ([_][]const u8{ ordinary.id, standing.id, constrained.id }, [_]i64{ 3, 4, 4 }) |id, schema| {
+        const line = lines.next() orelse return error.MissingCreationRecord;
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, try record_codec.unwrapVerifiedJson(line), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(schema, getInt(parsed.value.object, "schema").?);
+        try std.testing.expectEqualStrings(id, getString(parsed.value.object, "id").?);
+    }
+    try std.testing.expect(lines.next() == null);
 }
 
 test "standing recurring wake spawns one child per tick, skips overlapping ticks while child is active or needs_you, and cancels cleanly on drop" {

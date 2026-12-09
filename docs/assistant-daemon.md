@@ -121,6 +121,12 @@ Submits a user prompt or slash command from any attached surface into the single
 - Invokes the daemon's foreground submit callback outside the hub lock (handling `/shutdown` as a clean daemon stop).
 - Returns `{"ok":true,"op":"submit","accepted":true,"seq":N,"draft_rev":R,"entry_id":I}`.
 
+#### Model listing and selection
+
+Model RPCs run on the engine thread. The five-second deadline is a **queue wait**, not an execution timeout: an expired or cancelled request that is still queued is removed without running. Once dequeued, the server waits for the operation's actual result, even past that deadline or during shutdown. A transport disconnect after dequeue does not undo the operation; reconnect and read the current model before retrying.
+
+While the foreground is busy, attachment-free `/model` reports the current model and `/model <id>` is rejected just like a picker switch. Neither becomes provider input. Ordinary chat still follows the normal queue rules.
+
 #### `cancel_turn`
 
 Cancels the active foreground turn from any attached surface:
@@ -246,7 +252,7 @@ Browsers require HTTPS to install a PWA on mobile or desktop outside `localhost`
 }
 ```
 
-When enabled, loopback-proxied HTTPS requests carrying `Tailscale-User-Login` are verified against local `tailscale whois` for the forwarded client IP (requests with `Tailscale-Funnel-Request` are always rejected, and `tagged-devices` are rejected unless explicitly listed in `tailscale_allowed_users`), while bearer-token pairing still works as a fallback. To print the detected Tailscale Serve HTTPS URL for the running bridge without a `#token=...` fragment, run:
+When enabled, loopback-proxied HTTPS requests carrying `Tailscale-User-Login` are verified against local `tailscale whois` for the forwarded client IP (requests with `Tailscale-Funnel-Request` cannot use identity auth, and `tagged-devices` are rejected unless explicitly listed in `tailscale_allowed_users`), while bearer-token pairing still works as a fallback. To print the detected Tailscale Serve HTTPS URL for the running bridge without a `#token=...` fragment, run:
 
 ```sh
 simplex-agent assistant web-url --tailscale
@@ -263,11 +269,32 @@ simplex-agent assistant web-url --tailscale
 
 ---
 
+## Upgrade and rollback across v0.3.4
+
+Published v0.3.4 (`8ef9b9149c6c94c8fd71074cb321810cc3ea6976`) and the original candidate (`3ff3b5f357bb53bd61ace638c150a99d438aebaa`) both print `0.3.4`. Select binaries by release provenance, not `--version`. The fixed CLI refuses `assistant upgrade` without sending any request; the fixed owner also refuses live replacement requests from older clients, even with `--force`. Do not use the original candidate CLI to request an upgrade from the original candidate daemon: that pair implements the old unsafe handoff and cannot be fixed retroactively.
+
+1. **Decide compatibility before stopping the owner.** For a return to v0.3.4, quiesce foreground turns and workers, pause new submissions and scheduled dispatch (including external wake timers), and take a consistent isolated snapshot while the current owner remains available. If you cannot keep the state quiescent or take a consistent snapshot, decline the rollback. Run the candidate’s read-only `simplex-agent assistant rollback-check --assistant-dir <dir>` against the quiescent estate (or a consistent snapshot with the recorded checkout paths still verifiable). Any error is a refusal condition. Success is only a preliminary check, not approval to stop. The command does not start a scheduler or restore a checkout. Do not use Stable to validate a snapshot last written by a pre-fix candidate until the fixed version has adopted it. Keep that state on the fixed version and do not stop it for the downgrade.
+2. **Validate the rollback snapshot without running real Work.** Check the published Stable binary and intended stable-compatible config separately, and verify replay on a disposable copy in an environment with no credentials, hooks, MCP servers, model/network access, or access to original worktrees or command targets. Do not start the snapshot's live scheduler unless those execution boundaries are enforced; use read-only replay or decline the rollback. Compare actual replayed Work and the expected foreground transcript, in order, against the same snapshot. Verify Stable’s **selected fork ID** against `rollback-check`’s `expected_fork` (`--json`). In a safely isolated daemon replay, capture the initial `subscribe` snapshot and inspect `session_start.forked_from` after a synthetic turn in the disposable copy. Never submit that turn to saved state. A PID, matching Work counts, or an older or unexpectedly empty transcript is not enough. If the expected fork, history (including attachments), or retained checkout identity cannot be established, decline. If Work, sessions, checkouts or config change after validation, revalidate before issuing stop. Preserve the full current state separately; a pre-upgrade backup lacks Work saved since the upgrade.
+3. **Stop and start explicitly only after validation.** Pause service supervisors and auto-attach clients. Run the active version's `assistant stop --assistant-dir <dir>` and confirm the intended owner exited and released both its socket and scheduler lock. Do not remove the socket, lock or journal to force startup. Start the chosen binary with `assistant daemon --assistant-dir <dir>` and restate worker, model, effort and region overrides. On the fixed binary, include the desired web flags and settings. v0.3.4 accepts no `--web` flags and has no web listener. Check scheduler ownership, expected Work, and the web endpoint (if enabled). If the candidate is replacing Stable rather than rolling back, quiesce and preserve Stable state before the same explicit stop/start sequence.
+
+Stable rollback is supported only for snapshots whose saved Work, session state and intended configuration Stable can preserve. Ordinary compatible Work (for example, a schema-3 snooze on a Stable wake) does not require schema 4. The following journal records deliberately block rollback to v0.3.4:
+
+- Recurring wakes and evidence-only barriers. Stable can mistake recurrence for a one-shot wake or drop the evidence-only constraint.
+- One-shot worker wakes explicitly addressed to `main_thread`. Stable can show the scheduled item but silently drop automatic reporting when the worker succeeds.
+- Ambient worker wakes/handoffs sent directly to the user and non-wake interrupting packets routed to main. Stable can omit the review actions or the automatic report while accepting the job.
+- ACP handback prompt fences, including records clearing them. Stable does not recognize these records or preserve the protection against replaying a prompt that may already have reached ACP.
+
+The fixed reader still accepts valid pre-fix records, including the original candidate's schema-3 missed/overlap records and the integrated candidates’ schema-3 forms of these handback routes and ACP fences. On taking scheduler ownership it appends a schema-4 marker if such a journal has no schema-4 record yet. This does not rewrite committed records or shift their offsets. Adopt older candidate journals with the fixed binary before considering rollback: a successful Stable parse alone can hide missing scheduling or reporting semantics. The fence applies to the whole retained journal, including completed or cancelled Work and cleared ACP fences. Keep incompatible state on the fixed version; never delete or truncate records to bypass the fence.
+
+The preliminary check also refuses missing retained prepared worktree checkouts (including GC-reclaimed checkouts), incomplete journals, and foreground journal records known to change or break Stable replay, including the new turn-hook events and handback receipts. No automatic GC behavior is changed. Do not repair the saved estate during validation.
+
+The process regression uses disposable sockets, isolated home directories, and synthetic/copied state: `python3 tools/daemon_compat_probe.py <published-v0.3.4-bin> <fixed-bin> --original-candidate <3ff3b5f-bin> --unfenced-integration <d96787e-bin> --older-routes <25d3171-bin>`.
+
 ## 4. Phased Implementation Roadmap (D1–D4)
 
 | Phase | Scope | Status |
 | --- | --- | --- |
 | **D1** | Architecture spec (`docs/assistant-daemon.md`); `SurfaceHub` (`src/assistant/daemon_hub.zig`) with canonical snapshot state, bounded non-blocking subscriber queues, and `subscribe` / `snapshot` / `draft_update` / `submit` / `cancel_turn` / `shutdown` over `control.sock`; headless `simplex-agent assistant daemon` (enforcing exclusive `scheduler.lock`) and `simplex-agent assistant stop`. | **Implemented** |
 | **D2** | Thin TUI attach mode: `simplex-agent assistant` auto-attaches to an existing daemon over `control.sock` or auto-spawns the daemon if none is running. Multiple terminals/Rex panes mirror transcript, live streaming tokens, Work rail updates, and shared composer drafts in near real time. | **Implemented** |
-| **D3** | Graceful binary upgrade / daemon handoff: detect a newer `simplex-agent` binary, drain active turns/workers at an idle boundary, transfer or restart the daemon cleanly, and let attached surfaces auto-reconnect via `snapshot` without losing context. | **Implemented** |
+| **D3** | Graceful binary upgrade with exclusive ownership transfer. | **Live handoff disabled; offline transition supported** |
 | **D4** | Optional authenticated WebSocket/HTTP bridge over Tailscale so mobile and web surfaces attach to the same local `SurfaceHub` over `control.sock` with zero duplicate Assistant logic. | **Implemented** |

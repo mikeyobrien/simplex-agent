@@ -3,7 +3,7 @@
  * Strictly NEVER caches /api/*, /ws, or non-GET requests.
  */
 const CACHE_PREFIX = "simplex-shell-";
-const CACHE_NAME = CACHE_PREFIX + "v6";
+const CACHE_NAME = CACHE_PREFIX + "v7";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -19,7 +19,9 @@ const SHELL_ASSETS = [
 self.addEventListener("install", (event) => {
   event.waitUntil(
     caches.open(CACHE_NAME)
-      .then((cache) => cache.addAll(SHELL_ASSETS))
+      .then((cache) => cache.addAll(SHELL_ASSETS.map((path) =>
+        new Request(self.location.origin + path, { redirect: "error", credentials: "omit" })
+      )))
       .then(() => self.skipWaiting())
   );
 });
@@ -59,24 +61,27 @@ self.addEventListener("fetch", (event) => {
   const isShell = SHELL_ASSETS.includes(url.pathname);
   if (!isNav && !isShell) return;
 
+  // Query-bearing requests may load the public shell, but neither their request
+  // nor their response (which retains its URL) belongs in persistent storage.
+  const canonical = isShell ? url.origin + url.pathname : null;
   event.respondWith(
     fetch(req)
       .then((response) => {
-        if (response && response.ok && response.type === "basic") {
+        if (canonical && !url.search && response.ok && response.type === "basic" &&
+            !response.redirected && response.url === canonical) {
           const copy = response.clone();
           const cacheWrite = caches.open(CACHE_NAME)
-            .then((cache) => cache.put(req, copy))
+            .then((cache) => cache.put(canonical, copy))
             .catch(() => {});
           event.waitUntil(cacheWrite);
         }
         return response;
       })
-      .catch(() =>
-        caches.match(req).then((cached) => {
-          if (cached) return cached;
-          if (isNav) return caches.match("/index.html");
-          return new Response("Offline", { status: 503, statusText: "Offline" });
-        })
-      )
+      .catch(async () => {
+        const cache = await caches.open(CACHE_NAME);
+        const cached = (canonical && await cache.match(canonical)) ||
+          (isNav && await cache.match("/index.html"));
+        return cached || new Response("Offline", { status: 503, statusText: "Offline" });
+      })
   );
 });

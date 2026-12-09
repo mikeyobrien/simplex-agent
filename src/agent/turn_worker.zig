@@ -50,6 +50,10 @@ const ClaimedHandoff = struct {
     input: ReadyInput,
     pending_title: ?[]u8,
     reported: bool = false,
+    report_queued: bool = false,
+    transcript_committed: bool = false,
+    submitted: bool = false,
+    retry_used: bool = false,
 };
 const UserInput = struct {
     text: []u8,
@@ -113,6 +117,8 @@ const ActiveTurn = struct {
     scheduled_wake: bool = false,
     owned_system_prompt: ?[]u8 = null,
     model_parked_count: usize = 0,
+    native_reply_started: bool = false,
+    acp_report_segment_committed: bool = false,
     notify_write_fd: std.posix.fd_t,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -202,6 +208,7 @@ const ActiveTurn = struct {
         const self: *ActiveTurn = @ptrCast(@alignCast(ctx));
         if (self.cancelled.load(.acquire)) return false;
 
+        self.native_reply_started = self.native_reply_started or chunk.len != 0;
         self.publishTextDelta(chunk, self.journal == null) catch return false;
         return !self.cancelled.load(.acquire);
     }
@@ -378,22 +385,80 @@ const ActiveTurn = struct {
         }
     }
 
+    fn matchesReadyReport(claimed: ClaimedHandoff, text: []const u8, prose: delegation_ui.PreprocessedProse) bool {
+        if (!claimed.submitted or claimed.reported) return false;
+        const id = claimed.input.event.id;
+        if (text.len <= "[[delegation:]]".len + id.len) return false;
+        for (prose.occurrences) |occurrence| {
+            if (std.mem.eql(u8, occurrence.delegation_id, id)) return true;
+        }
+        return false;
+    }
+
+    fn readyReportKeys(self: *ActiveTurn, text: []const u8) error{OutOfMemory}![]event_log.HandbackKey {
+        if (self.scheduled_wake or self.claimed_handoffs.items.len == 0) return &.{};
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        const prose = try delegation_ui.preprocessAssistantProse(self.allocator, trimmed, self.claimed_handoffs.items[0].input.store, 80);
+        defer prose.deinit(self.allocator);
+        var keys: std.ArrayList(event_log.HandbackKey) = .empty;
+        defer keys.deinit(self.allocator);
+        for (self.claimed_handoffs.items) |claimed| {
+            if (!matchesReadyReport(claimed, trimmed, prose)) continue;
+            const event = claimed.input.event;
+            try keys.append(self.allocator, .{ .id = event.id, .rev = event.rev });
+        }
+        return keys.toOwnedSlice(self.allocator);
+    }
+
     pub fn noteReadyReports(self: *ActiveTurn, text: []const u8) error{OutOfMemory}!void {
         if (self.claimed_handoffs.items.len == 0) return;
-        const store = self.claimed_handoffs.items[0].input.store;
-        const prose = try delegation_ui.preprocessAssistantProse(self.allocator, text, store, 80);
-        defer prose.deinit(self.allocator);
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        const prose = try delegation_ui.preprocessAssistantProse(self.allocator, trimmed, self.claimed_handoffs.items[0].input.store, 80);
+        defer prose.deinit(self.allocator);
         for (self.claimed_handoffs.items) |*claimed| {
-            if (claimed.reported) continue;
-            const id = claimed.input.event.id;
-            if (trimmed.len <= "[[delegation:]]".len + id.len) continue;
-            for (prose.occurrences) |occurrence| {
-                if (!std.mem.eql(u8, occurrence.delegation_id, id)) continue;
+            if (matchesReadyReport(claimed.*, trimmed, prose)) claimed.reported = true;
+        }
+    }
+
+    pub fn flushCompletedInterimProse(self: *ActiveTurn, text: []const u8, journal_acp_segment: bool) TurnError!void {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (trimmed.len == 0) return;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (self.cancelled.load(.acquire)) return;
+
+        const before = self.ui_updates.items.len;
+        errdefer {
+            for (self.ui_updates.items[before..]) |update| update.deinit(self.allocator);
+            self.ui_updates.items.len = before;
+        }
+        try self.appendUiUpdateLocked(.{ .finish_stream = try self.allocator.dupe(u8, text) });
+        if (!self.scheduled_wake and self.claimed_handoffs.items.len != 0) {
+            const prose = try delegation_ui.preprocessAssistantProse(self.allocator, trimmed, self.claimed_handoffs.items[0].input.store, 80);
+            defer prose.deinit(self.allocator);
+            for (self.claimed_handoffs.items) |claimed| {
+                if (!matchesReadyReport(claimed, trimmed, prose)) continue;
+                const ready = claimed.input;
+                var event = ready.event;
+                event.id = try self.allocator.dupe(u8, event.id);
+                try self.appendUiUpdateLocked(.{ .handoff_reported = .{ .store = ready.store, .event = event, .transcript_committed = claimed.transcript_committed } });
+            }
+            if (journal_acp_segment and self.ui_updates.items.len > before + 1) {
+                if (self.journal) |journal| {
+                    const keys = try self.readyReportKeys(text);
+                    defer self.allocator.free(keys);
+                    _ = try journal.append(.{ .handback_report = .{ .text = text, .keys = keys } });
+                    for (self.ui_updates.items[before + 1 ..]) |*update| update.handoff_reported.transcript_committed = true;
+                    self.acp_report_segment_committed = true;
+                }
+            }
+            for (self.claimed_handoffs.items) |*claimed| {
+                if (!matchesReadyReport(claimed.*, trimmed, prose)) continue;
                 claimed.reported = true;
-                break;
+                claimed.report_queued = true;
             }
         }
+        WakePipe.notifyFd(self.notify_write_fd);
     }
 
     fn appendHandoffEvidence(self: *ActiveTurn, working: *std.ArrayList(OwnedMessage), event: delegation_store.ReadyHandoff, evidence: []const u8) TurnError!void {
@@ -634,12 +699,6 @@ const ActiveTurn = struct {
         if (!self.pushUiUpdate(.{ .finish_reasoning = copy })) return error.OutOfMemory;
     }
 
-    pub fn flushInterimProse(self: *ActiveTurn, text: []const u8) error{OutOfMemory}!void {
-        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return;
-        const prose = try self.allocator.dupe(u8, text);
-        if (!self.pushUiUpdate(.{ .finish_stream = prose })) return error.OutOfMemory;
-    }
-
     fn startToolExecution(self: *ActiveTurn, call: ToolCall, reply: ?event_log.Offset) TurnError!?tools_mod.ToolJournal {
         const journal: ?tools_mod.ToolJournal = if (self.journal) |writer| .{
             .writer = writer,
@@ -782,8 +841,14 @@ const ActiveTurn = struct {
     }
 
     pub fn recordReply(self: *ActiveTurn, response: ChatResponse, elapsed_ms: u64, ttft_ms: ?u64, is_final: bool) TurnError!?event_log.Offset {
+        return self.recordReplyWithDisplay(response, response.text, null, elapsed_ms, ttft_ms, is_final);
+    }
+
+    pub fn recordReplyWithDisplay(self: *ActiveTurn, response: ChatResponse, display_text: []const u8, fork_text: ?[]const u8, elapsed_ms: u64, ttft_ms: ?u64, is_final: bool) TurnError!?event_log.Offset {
         self.accumulateUsage(response.usage);
         const journal = self.journal orelse return null;
+        const keys = try self.readyReportKeys(display_text);
+        defer self.allocator.free(keys);
         const calls = try self.allocator.alloc(event_log.ToolCall, response.tool_calls.len);
         defer self.allocator.free(calls);
         for (calls, response.tool_calls) |*dst, src| {
@@ -801,7 +866,7 @@ const ActiveTurn = struct {
             }
         else
             null;
-        return try journal.append(.{ .model_reply = .{
+        const offset = try journal.append(.{ .model_reply = .{
             .model = response.model,
             .provider = self.provider_name,
             .kind = if (calls.len == 0)
@@ -819,7 +884,16 @@ const ActiveTurn = struct {
             .elapsed_ms = elapsed_ms,
             .ttft_ms = ttft_ms,
             .final = is_final,
+            .fork_text = fork_text,
+            .handback_keys = keys,
         } });
+        for (self.claimed_handoffs.items) |*claimed| {
+            for (keys) |key| {
+                const event = claimed.input.event;
+                if (event.rev == key.rev and std.mem.eql(u8, event.id, key.id)) claimed.transcript_committed = true;
+            }
+        }
+        return offset;
     }
 
     pub fn beginModelCall(self: *ActiveTurn, model_calls: *usize) std.Io.Timestamp {
@@ -967,9 +1041,41 @@ const ActiveTurn = struct {
         return self.makeNoticeResponse(model_name, parking_limit_message);
     }
 
+    pub fn hasFreshOrdinaryHandoffSubmission(self: *ActiveTurn) bool {
+        if (self.scheduled_wake) return false;
+        for (self.claimed_handoffs.items) |claimed| {
+            if (!claimed.submitted and claimed.input.store.canRetryReadyReport(claimed.input.event)) return true;
+        }
+        return false;
+    }
+
+    pub fn markHandoffsSubmitted(self: *ActiveTurn) void {
+        for (self.claimed_handoffs.items) |*claimed| claimed.submitted = true;
+    }
+
+    pub fn setAcpPromptFence(self: *ActiveTurn, fenced: bool) !void {
+        for (self.claimed_handoffs.items) |claimed| {
+            if (claimed.submitted) continue;
+            try claimed.input.store.setAcpPromptFence(claimed.input.event, fenced);
+        }
+    }
+
+    fn takeNativeHandoffRetry(self: *ActiveTurn) bool {
+        if (self.scheduled_wake) return false;
+        var retry = false;
+        for (self.claimed_handoffs.items) |*claimed| {
+            if (!claimed.submitted or claimed.reported or claimed.retry_used) continue;
+            if (!claimed.input.store.canRetryReadyReport(claimed.input.event)) continue;
+            claimed.retry_used = true;
+            retry = true;
+        }
+        return retry;
+    }
+
     fn requestNativeReply(self: *ActiveTurn, wire: []const Message) ChatProvider.Error!ChatResponse {
         if (self.cancelled.load(.acquire)) return error.Cancelled;
         self.last_error_detail.clear();
+        self.native_reply_started = false;
         self.publishHandoffNotices();
         return self.provider.complete(self.allocator, self.io, .{
             .messages = wire,
@@ -1100,6 +1206,7 @@ const ActiveTurn = struct {
             defer self.allocator.free(wire);
             const call_started = self.beginModelCall(model_calls);
 
+            self.markHandoffsSubmitted();
             const response = self.requestNativeReply(wire) catch |err| {
                 if (try turn_policy.tryRecoverContextOverflow(
                     self.allocator,
@@ -1108,6 +1215,11 @@ const ActiveTurn = struct {
                     self.last_error_detail.slice(),
                     &overflow_compactions,
                 )) continue;
+                if (!self.native_reply_started and (err == error.Unavailable or err == error.RateLimited) and
+                    self.takeNativeHandoffRetry())
+                {
+                    continue;
+                }
                 return err;
             };
             const reply_elapsed_ms = provider_mod.elapsedMsSince(self.io, call_started);
@@ -1155,7 +1267,7 @@ const ActiveTurn = struct {
                             _ = try self.recordReply(response, reply_elapsed_ms, reply_ttft_ms, false);
                             try self.flushInterimReasoning(response.reasoning);
                             if (kind == .prose) {
-                                try self.flushInterimProse(response.text);
+                                try self.flushCompletedInterimProse(response.text, false);
                                 try self.appendAssistantReply(&working, response);
                             }
                             const prompt_to_append = pending_prompt.?;
@@ -1176,7 +1288,8 @@ const ActiveTurn = struct {
                 .tool_calls, .retry_empty, .retry_leaked_tool_call => false,
             };
             const inbox_waiting = !is_final and self.hasPendingInbox();
-            const reply = try self.recordReply(response, reply_elapsed_ms, reply_ttft_ms, is_final and kind != .fail_leaked_tool_call);
+            const shown_as_prose = kind == .prose or kind == .tool_calls;
+            const reply = try self.recordReplyWithDisplay(response, if (shown_as_prose) response.text else "", null, reply_elapsed_ms, reply_ttft_ms, is_final and kind != .fail_leaked_tool_call);
             if (is_final) {
                 if (kind == .fail_leaked_tool_call) {
                     return self.makeNoticeResponse(response.model, turn_policy.leaked_tool_call_abort_message);
@@ -1192,7 +1305,7 @@ const ActiveTurn = struct {
             }
             try self.flushInterimReasoning(response.reasoning);
             if (kind == .tool_calls or kind == .prose) {
-                try self.flushInterimProse(response.text);
+                try self.flushCompletedInterimProse(response.text, false);
                 try self.appendAssistantReply(&working, response);
             }
             if (kind == .tool_calls and response.hasTruncatedToolCalls()) {
@@ -1354,6 +1467,16 @@ pub const TurnWorker = struct {
 
     pub fn wakeFd(self: *const TurnWorker) ?std.posix.fd_t {
         return self.wake_pipe.readFd();
+    }
+
+    pub fn waitForCompletionWithoutApplyingForTest(self: *const TurnWorker, io: std.Io) !void {
+        if (!builtin.is_test) @compileError("test only");
+        const turn = self.active orelse return error.NoActiveTurn;
+        for (0..500) |_| {
+            if (turn.completed.load(.acquire)) return;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        return error.TimedOut;
     }
 
     pub fn isAdvisoryTurn(self: *const TurnWorker) bool {
@@ -1539,17 +1662,26 @@ pub const TurnWorker = struct {
         turn.cancelled.store(true, .release);
         try self.retired.append(self.allocator, turn);
         self.active = null;
+        _ = try self.applyPendingUiUpdates(turn, session, app, true);
         try session.cancelPendingTurn(app, turn.has_initial_user);
         return true;
     }
 
-    fn applyPendingUiUpdates(self: *TurnWorker, turn: *ActiveTurn, session: *Session, app: *App) error{OutOfMemory}!bool {
+    fn applyPendingUiUpdates(self: *TurnWorker, turn: *ActiveTurn, session: *Session, app: *App, cancelling: bool) error{OutOfMemory}!bool {
         const updates = try turn.takeUiUpdates(self.allocator);
         defer {
             for (updates) |update| update.deinit(self.allocator);
             if (updates.len > 0) self.allocator.free(updates);
         }
-        for (updates) |update| {
+        var limit = updates.len;
+        if (cancelling) {
+            limit = 0;
+            for (updates, 0..) |update, i| {
+                if (update == .handoff_reported) limit = i + 1;
+            }
+        }
+        for (updates[0..limit]) |update| {
+            if (cancelling and update == .stream_prefix) continue;
             try session.applyUiUpdate(app, update);
         }
         return updates.len > 0;
@@ -1557,11 +1689,9 @@ pub const TurnWorker = struct {
 
     fn finishClaimedHandoffs(turn: *ActiveTurn, app: *App) error{OutOfMemory}!void {
         for (turn.claimed_handoffs.items) |claimed| {
-            if (!claimed.reported and !turn.scheduled_wake) continue;
+            if (claimed.report_queued or (!claimed.reported and !turn.scheduled_wake)) continue;
             const ready = claimed.input;
-            _ = ready.store.finishReadyReport(ready.event) catch {
-                try app.appendNotice("The worker report is visible, but its Work status could not be updated.");
-            };
+            try Session.applyHandoffReport(app, ready.store, ready.event, claimed.transcript_committed);
         }
     }
 
@@ -1570,14 +1700,14 @@ pub const TurnWorker = struct {
         self.reapRetired();
 
         const turn = self.active orelse return false;
-        const changed = try self.applyPendingUiUpdates(turn, session, app);
+        const changed = try self.applyPendingUiUpdates(turn, session, app, false);
         if (!turn.completed.load(.acquire)) return changed;
 
         turn.thread.join();
         self.active = null;
         defer turn.deinit();
 
-        _ = try self.applyPendingUiUpdates(turn, session, app);
+        _ = try self.applyPendingUiUpdates(turn, session, app, false);
 
         const result = turn.result orelse error.InvalidResponse;
         const succeeded = if (result) |_| blk: {
@@ -1593,8 +1723,8 @@ pub const TurnWorker = struct {
         try session.applyResultWithDetail(app, result, if (detail_slice.len > 0) detail_slice else null, turn.has_initial_user);
         if (succeeded and turn.scheduled_wake) session.discardLastHistoryMessage();
         if (succeeded) {
-            try app.appendTurnSummary(turn.turn_elapsed_ms);
             try finishClaimedHandoffs(turn, app);
+            try app.appendTurnSummary(turn.turn_elapsed_ms);
         }
         return true;
     }
@@ -1613,6 +1743,49 @@ pub const TurnWorker = struct {
         }
     }
 };
+
+test "interim handback allocation failure leaves no queued report or acknowledgment" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, testInterimHandbackAllocation, .{});
+}
+
+fn testInterimHandbackAllocation(allocator: std.mem.Allocator) !void {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var store = delegation_store.Store.initInMemory(gpa, io);
+    defer store.deinit();
+    const ref = try store.createJob(.{ .goal = "Test atomic prose", .workflow = .{ .attention = .interrupting } });
+    defer ref.deinit(gpa);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(gpa);
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = "Done" }));
+    const event: delegation_store.ReadyHandoff = .{ .id = ref.id, .rev = claimed.rev };
+    const message = (try store.claimReadyHandoff(gpa, event)).?;
+    defer gpa.free(message.title);
+    defer gpa.free(message.evidence);
+    var turn: ActiveTurn = .{
+        .allocator = allocator,
+        .io = io,
+        .provider = undefined,
+        .system_prompt = null,
+        .tools = &.{},
+        .messages = &.{},
+        .journal = null,
+        .notify_write_fd = -1,
+    };
+    defer {
+        for (turn.ui_updates.items) |update| update.deinit(allocator);
+        turn.ui_updates.deinit(allocator);
+        turn.claimed_handoffs.deinit(allocator);
+    }
+    try turn.claimed_handoffs.append(allocator, .{ .input = .{ .store = &store, .event = event }, .pending_title = null, .submitted = true });
+    turn.flushCompletedInterimProse("Done [[delegation:dlg_1]].", false) catch |err| {
+        try std.testing.expectEqual(@as(usize, 0), turn.ui_updates.items.len);
+        try std.testing.expect(!turn.claimed_handoffs.items[0].reported);
+        try std.testing.expect(!turn.claimed_handoffs.items[0].report_queued);
+        return err;
+    };
+    try std.testing.expectEqual(@as(usize, 2), turn.ui_updates.items.len);
+}
 
 fn typeText(app: *App, text: []const u8) void {
     for (text) |byte| app.addPendingByte(byte);

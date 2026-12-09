@@ -261,27 +261,6 @@ pub fn resolveUploadById(
     return null;
 }
 
-pub const UpgradeRequest = struct {
-    binary_path: []const u8,
-    wait_idle_ms: u64 = 30_000,
-    force: bool = false,
-};
-
-pub const UpgradeStatus = enum {
-    upgrading,
-    draining,
-    already_upgrading,
-    unsupported,
-    failed,
-};
-
-pub const UpgradeDecision = struct {
-    status: UpgradeStatus,
-    idle: bool = false,
-    foreground_busy: bool = false,
-    active_jobs: usize = 0,
-};
-
 pub const SurfaceKind = enum {
     tui,
     web_desktop,
@@ -410,8 +389,6 @@ pub const Callbacks = struct {
     on_deepen_start: ?*const fn (ctx: *anyopaque, draft: []const u8, draft_rev: u64, client_id: []const u8) bool = null,
     on_deepen_cancel: ?*const fn (ctx: *anyopaque, client_id: []const u8) bool = null,
     on_shutdown: ?*const fn (ctx: *anyopaque) void = null,
-    on_upgrade: ?*const fn (ctx: *anyopaque, req: UpgradeRequest) UpgradeDecision = null,
-    is_upgrading: ?*const fn (ctx: *anyopaque) bool = null,
     on_list_models: ?*const fn (ctx: *anyopaque, allocator: Allocator) Allocator.Error!?[][]u8 = null,
     on_set_model: ?*const fn (ctx: *anyopaque, allocator: Allocator, model: ?[]const u8, effort: ?[]const u8, client_id: []const u8) Allocator.Error!ModelSelectionResult = null,
 };
@@ -3057,32 +3034,6 @@ pub const SurfaceHub = struct {
         }
     }
 
-    pub fn requestUpgrade(self: *SurfaceHub, req: UpgradeRequest) UpgradeDecision {
-        self.mutex.lockUncancelable(self.io);
-        const cb = self.callbacks;
-        self.mutex.unlock(self.io);
-
-        if (cb.on_upgrade) |on_upgrade| {
-            if (cb.ctx) |ctx| {
-                return on_upgrade(ctx, req);
-            }
-        }
-        return .{ .status = .unsupported };
-    }
-
-    pub fn isUpgrading(self: *SurfaceHub) bool {
-        self.mutex.lockUncancelable(self.io);
-        const cb = self.callbacks;
-        self.mutex.unlock(self.io);
-
-        if (cb.is_upgrading) |is_upgrading_fn| {
-            if (cb.ctx) |ctx| {
-                return is_upgrading_fn(ctx);
-            }
-        }
-        return false;
-    }
-
     fn trimEntriesLocked(self: *SurfaceHub) void {
         if (self.entries.items.len <= max_transcript_entries) return;
         const overflow = self.entries.items.len - max_transcript_entries;
@@ -3822,6 +3773,29 @@ const JournalScan = struct {
     advisory_turns: std.AutoHashMapUnmanaged(event_log.Offset, void) = .empty,
     items: std.ArrayList(JournalTranscriptItem) = .empty,
 
+    handback_keys: std.ArrayList(event_log.HandbackKey) = .empty,
+
+    fn appendAssistant(self: *JournalScan, offset: event_log.Offset, timestamp_ms: i64, text: []const u8, keys: []const event_log.HandbackKey) !void {
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return;
+        var new_receipt = keys.len == 0;
+        for (keys) |key| {
+            for (self.handback_keys.items) |prior| {
+                if (prior.rev == key.rev and std.mem.eql(u8, prior.id, key.id)) break;
+            } else {
+                try self.handback_keys.append(self.allocator, .{ .id = try self.allocator.dupe(u8, key.id), .rev = key.rev });
+                new_receipt = true;
+            }
+        }
+        if (!new_receipt) return;
+        try self.items.append(self.allocator, .{
+            .session_id = self.session_id,
+            .record_offset = offset,
+            .role = "assistant",
+            .text = try self.allocator.dupe(u8, text),
+            .ts_ms = timestamp_ms,
+        });
+    }
+
     fn onRecord(self: *JournalScan, offset: event_log.Offset, rec: event_log.Record) anyerror!void {
         switch (rec.event) {
             .session_start => |meta| {
@@ -3853,19 +3827,11 @@ const JournalScan = struct {
                 if (rec.turn_id orelse reply.request) |turn| {
                     if (self.advisory_turns.contains(turn)) return;
                 }
-                if (reply.kind == .answer) {
-                    const trimmed = std.mem.trim(u8, reply.text, " \t\r\n");
-                    if (trimmed.len > 0) {
-                        try self.items.append(self.allocator, .{
-                            .session_id = self.session_id,
-                            .record_offset = offset,
-                            .role = "assistant",
-                            .text = try self.allocator.dupe(u8, reply.text),
-                            .ts_ms = rec.timestamp_ms,
-                        });
-                    }
+                if (reply.kind == .answer or reply.handback_keys.len != 0) {
+                    try self.appendAssistant(offset, rec.timestamp_ms, reply.fork_text orelse reply.text, reply.handback_keys);
                 }
             },
+            .handback_report => |report| try self.appendAssistant(offset, rec.timestamp_ms, report.text, report.keys),
             .delegation_queued => |ev| {
                 const text = try std.fmt.allocPrint(self.allocator, "Delegation #{d} queued: {s}", .{ ev.queued.numeric_id, ev.queued.title });
                 try self.items.append(self.allocator, .{

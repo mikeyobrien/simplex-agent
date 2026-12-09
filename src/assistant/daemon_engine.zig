@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const event_log = @import("../journal/event_log.zig");
 const acp_client_mod = @import("../acp/client.zig");
 const app_mod = @import("../tui/app.zig");
 const better_prompt_mod = @import("../agent/better_prompt.zig");
@@ -54,20 +56,33 @@ pub const ModelHook = struct {
     ) Allocator.Error!daemon_hub_mod.ModelSelectionResult = null,
 };
 
-const PendingModelRequest = struct {
+const ModelRequest = struct {
+    const Operation = union(enum) {
+        list,
+        select: struct {
+            model: ?[]const u8,
+            effort: ?[]const u8,
+        },
+    };
+
+    const Result = union(enum) {
+        list: Allocator.Error!?[][]u8,
+        select: Allocator.Error!daemon_hub_mod.ModelSelectionResult,
+    };
+
+    const State = enum { queued, in_flight, completed, cancelled };
+
     allocator: Allocator,
-    model_opt: ?[]const u8,
-    effort_opt: ?[]const u8,
-    done: std.atomic.Value(bool) = .init(false),
-    result: ?daemon_hub_mod.ModelSelectionResult = null,
+    operation: Operation,
+    deadline: Io.Clock.Timestamp,
+    changed: Io.Condition = .init,
+    state: State = .queued,
+    result: Result = undefined,
 };
 
-const PendingListModelsRequest = struct {
-    allocator: Allocator,
-    done: std.atomic.Value(bool) = .init(false),
-    result: ?[][]u8 = null,
-    failed_oom: bool = false,
-};
+const model_queue_timeout = Io.Duration.fromSeconds(5);
+const model_busy_message = "Cannot switch model or effort while a foreground turn is running.";
+const model_provider_busy_message = "Cannot switch model until the previous foreground work has stopped.";
 
 const PendingSubmit = struct {
     prompt: []u8,
@@ -445,8 +460,6 @@ pub const HubMirror = struct {
     }
 };
 
-const UpgradeState = enum { none, draining, ready };
-
 pub const DaemonEngine = struct {
     allocator: Allocator,
     io: Io,
@@ -466,22 +479,16 @@ pub const DaemonEngine = struct {
     command_pipe: WakePipe,
     cmd_mutex: Io.Mutex = .init,
     pending_cmds: std.ArrayList(DaemonCommand) = .empty,
-    pending_model_reqs: std.ArrayList(*PendingModelRequest) = .empty,
-    pending_list_reqs: std.ArrayList(*PendingListModelsRequest) = .empty,
+    model_requests: std.ArrayList(*ModelRequest) = .empty,
+    model_queue_closed: bool = false,
     pending_submits: std.ArrayList(PendingSubmit) = .empty,
     pending_submit_count: std.atomic.Value(usize) = .init(0),
     foreground_busy: std.atomic.Value(bool) = .init(false),
-    in_run_loop: std.atomic.Value(bool) = .init(false),
     shutdown_requested: std.atomic.Value(bool) = .init(false),
-    upgrade_mutex: Io.Mutex = .init,
-    upgrade_state: UpgradeState = .none,
-    upgrade_binary: ?[]u8 = null,
-    upgrade_deadline_ms: i64 = 0,
-    upgrade_force: bool = false,
-    upgrade_active_flag: std.atomic.Value(bool) = .init(false),
     deepen: better_prompt_mod.DeepenWorker = .{},
     deepen_origin_rev: ?u64 = null,
     mirror: HubMirror,
+    test_stop_before_mirror: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     last_work_version: u64 = 0,
     attention_snapshot_version: ?u64 = null,
     shown_attention: std.AutoHashMapUnmanaged(u64, AttentionKey) = .empty,
@@ -526,24 +533,16 @@ pub const DaemonEngine = struct {
     }
 
     pub fn deinit(self: *DaemonEngine) void {
+        self.closeModelQueue();
         self.runner.setDaemonCallbacks(.{});
         self.deepen.deinit(self.allocator);
         self.cmd_mutex.lockUncancelable(self.io);
         for (self.pending_cmds.items) |cmd| cmd.deinit(self.allocator);
         self.pending_cmds.deinit(self.allocator);
-        self.pending_model_reqs.deinit(self.allocator);
-        self.pending_list_reqs.deinit(self.allocator);
+        self.model_requests.deinit(self.allocator);
         self.cmd_mutex.unlock(self.io);
         self.clearPendingSubmits();
         self.pending_submits.deinit(self.allocator);
-        self.upgrade_mutex.lockUncancelable(self.io);
-        if (self.upgrade_binary) |bin| {
-            self.allocator.free(bin);
-            self.upgrade_binary = null;
-        }
-        self.upgrade_state = .none;
-        self.upgrade_active_flag.store(false, .release);
-        self.upgrade_mutex.unlock(self.io);
         self.shown_attention.deinit(self.allocator);
         self.mirror.deinit();
         self.command_pipe.deinit();
@@ -561,8 +560,6 @@ pub const DaemonEngine = struct {
             .on_deepen_start = onDeepenStartCallback,
             .on_deepen_cancel = onDeepenCancelCallback,
             .on_shutdown = onShutdownCallback,
-            .on_upgrade = onUpgradeCallback,
-            .is_upgrading = isUpgradingCallback,
             .on_list_models = onListModelsCallback,
             .on_set_model = onSetModelCallback,
         });
@@ -578,6 +575,7 @@ pub const DaemonEngine = struct {
 
     pub fn requestStop(self: *DaemonEngine) void {
         self.shutdown_requested.store(true, .release);
+        self.closeModelQueue();
         self.command_pipe.notify();
     }
 
@@ -585,29 +583,11 @@ pub const DaemonEngine = struct {
         return self.command_pipe.write_fd;
     }
 
-    pub fn isIdleForUpgrade(self: *DaemonEngine) bool {
-        return !self.worker.isBusy() and
-            !self.deepen.isBusy() and
-            self.pending_submits.items.len == 0 and
-            self.runner.activeJobCount() == 0;
-    }
-
-    pub fn takeUpgradeBinary(self: *DaemonEngine) ?[]u8 {
-        self.upgrade_mutex.lockUncancelable(self.io);
-        defer self.upgrade_mutex.unlock(self.io);
-        if (self.upgrade_state != .ready) return null;
-        const bin = self.upgrade_binary;
-        self.upgrade_binary = null;
-        return bin;
-    }
-
     pub fn run(self: *DaemonEngine) !void {
-        self.in_run_loop.store(true, .release);
-        defer self.in_run_loop.store(false, .release);
+        defer self.closeModelQueue();
         try self.step();
         while (!self.shouldStop()) {
-            const timeout_ms: i32 = if (self.upgrade_active_flag.load(.acquire)) 50 else 100;
-            self.waitForActivity(timeout_ms);
+            self.waitForActivity(100);
             try self.step();
         }
         if (self.deepen.isBusy()) {
@@ -638,11 +618,8 @@ pub const DaemonEngine = struct {
             self.runner.notifyControlSocketWorkUpdate();
         }
 
-        const draining_for_upgrade = self.upgrade_active_flag.load(.acquire);
         try self.showWorkAttention();
-        if (!draining_for_upgrade) {
-            try self.dispatchReadyHandoffs();
-        }
+        try self.dispatchReadyHandoffs();
 
         const post_work_version = self.runner.store.currentVersion();
         if (post_work_version != self.last_work_version) {
@@ -652,40 +629,9 @@ pub const DaemonEngine = struct {
 
         self.foreground_busy.store(self.worker.isBusy() or self.deepen.isBusy(), .release);
 
+        if (builtin.is_test and self.test_stop_before_mirror) return error.TestInterruptedBeforeMirror;
         if (self.runner.surfaceHub()) |hub| {
             try self.mirror.sync(self.app, self.session, hub);
-        }
-
-        if (draining_for_upgrade) {
-            try self.pollUpgradeDrain();
-        }
-    }
-
-    fn pollUpgradeDrain(self: *DaemonEngine) Allocator.Error!void {
-        var cancelled_timeout = false;
-        self.upgrade_mutex.lockUncancelable(self.io);
-        if (self.upgrade_state == .draining) {
-            const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-            if (self.isIdleForUpgrade() or (self.upgrade_force and now_ms >= self.upgrade_deadline_ms)) {
-                self.upgrade_state = .ready;
-                self.shutdown_requested.store(true, .release);
-            } else if (now_ms >= self.upgrade_deadline_ms) {
-                if (self.upgrade_binary) |bin| {
-                    self.allocator.free(bin);
-                    self.upgrade_binary = null;
-                }
-                self.upgrade_state = .none;
-                self.upgrade_active_flag.store(false, .release);
-                self.runner.setDraining(false);
-                cancelled_timeout = true;
-            }
-        }
-        self.upgrade_mutex.unlock(self.io);
-
-        if (cancelled_timeout) {
-            if (self.runner.surfaceHub()) |hub| {
-                try hub.publishNotice("Daemon upgrade cancelled: timed out waiting for active work to finish.");
-            }
         }
     }
 
@@ -724,7 +670,7 @@ pub const DaemonEngine = struct {
         client_id: []const u8,
     ) bool {
         const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
-        if (self.shouldStop() or self.upgrade_active_flag.load(.acquire)) return false;
+        if (self.shouldStop()) return false;
         const prompt_copy = self.allocator.dupe(u8, prompt) catch return false;
         const client_copy = self.allocator.dupe(u8, client_id) catch {
             self.allocator.free(prompt_copy);
@@ -820,47 +766,10 @@ pub const DaemonEngine = struct {
         self.requestStop();
     }
 
-    fn isUpgradingCallback(ctx: *anyopaque) bool {
-        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
-        return self.upgrade_active_flag.load(.acquire);
-    }
-
     fn onListModelsCallback(ctx: *anyopaque, allocator: Allocator) Allocator.Error!?[][]u8 {
         const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
-        if (!self.in_run_loop.load(.acquire)) {
-            return self.executeListModels(allocator);
-        }
-
-        var req = PendingListModelsRequest{ .allocator = allocator };
-        self.cmd_mutex.lockUncancelable(self.io);
-        self.pending_list_reqs.append(self.allocator, &req) catch {
-            self.cmd_mutex.unlock(self.io);
-            return error.OutOfMemory;
-        };
-        self.cmd_mutex.unlock(self.io);
-        self.command_pipe.notify();
-
-        const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + 5_000;
-        while (!req.done.load(.acquire)) {
-            if (self.shouldStop() or std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline) {
-                self.cmd_mutex.lockUncancelable(self.io);
-                if (!req.done.load(.acquire)) {
-                    for (self.pending_list_reqs.items, 0..) |item, i| {
-                        if (item == &req) {
-                            _ = self.pending_list_reqs.orderedRemove(i);
-                            break;
-                        }
-                    }
-                    self.cmd_mutex.unlock(self.io);
-                    return null;
-                }
-                self.cmd_mutex.unlock(self.io);
-                break;
-            }
-            self.io.sleep(.fromMilliseconds(2), .awake) catch {};
-        }
-        if (req.failed_oom) return error.OutOfMemory;
-        return req.result;
+        const result = try self.requestModelOperation(allocator, .list, model_queue_timeout) orelse return null;
+        return result.list;
     }
 
     fn onSetModelCallback(
@@ -872,45 +781,87 @@ pub const DaemonEngine = struct {
     ) Allocator.Error!daemon_hub_mod.ModelSelectionResult {
         const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
         if (self.foreground_busy.load(.acquire) or self.pending_submit_count.load(.acquire) > 0) {
-            return self.makeModelError(allocator, "turn_busy", "Cannot switch model or effort while a foreground turn is running.");
-        }
-        if (!self.in_run_loop.load(.acquire)) {
-            return self.applyModelSelection(allocator, model_opt, effort_opt);
+            return makeModelError(allocator, "turn_busy", model_busy_message, "", "");
         }
 
-        var req = PendingModelRequest{
+        const result = try self.requestModelOperation(allocator, .{ .select = .{
+            .model = model_opt,
+            .effort = effort_opt,
+        } }, model_queue_timeout) orelse {
+            return makeModelError(allocator, "timeout", "Model switch was not started before the daemon stopped or the queue wait expired.", "", "");
+        };
+        return result.select;
+    }
+
+    fn requestModelOperation(
+        self: *DaemonEngine,
+        allocator: Allocator,
+        operation: ModelRequest.Operation,
+        queue_timeout: Io.Duration,
+    ) Allocator.Error!?ModelRequest.Result {
+        var request = ModelRequest{
             .allocator = allocator,
-            .model_opt = model_opt,
-            .effort_opt = effort_opt,
+            .operation = operation,
+            .deadline = Io.Clock.Timestamp.now(self.io, .awake).addDuration(.{ .raw = queue_timeout, .clock = .awake }),
         };
         self.cmd_mutex.lockUncancelable(self.io);
-        self.pending_model_reqs.append(self.allocator, &req) catch {
-            self.cmd_mutex.unlock(self.io);
-            return error.OutOfMemory;
-        };
-        self.cmd_mutex.unlock(self.io);
+        defer self.cmd_mutex.unlock(self.io);
+        if (self.model_queue_closed or self.shouldStop()) return null;
+        try self.model_requests.append(self.allocator, &request);
         self.command_pipe.notify();
 
-        const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + 5_000;
-        while (!req.done.load(.acquire)) {
-            if (self.shouldStop() or std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline) {
-                self.cmd_mutex.lockUncancelable(self.io);
-                if (!req.done.load(.acquire)) {
-                    for (self.pending_model_reqs.items, 0..) |item, i| {
-                        if (item == &req) {
-                            _ = self.pending_model_reqs.orderedRemove(i);
-                            break;
-                        }
-                    }
-                    self.cmd_mutex.unlock(self.io);
-                    return self.makeModelError(allocator, "timeout", "Timed out waiting for daemon engine to apply model switch.");
+        while (request.state == .queued) {
+            request.changed.waitTimeout(self.io, &self.cmd_mutex, .{ .deadline = request.deadline }) catch {
+                if (request.state == .queued) {
+                    const index = std.mem.indexOfScalar(*ModelRequest, self.model_requests.items, &request).?;
+                    _ = self.model_requests.orderedRemove(index);
+                    return null;
                 }
-                self.cmd_mutex.unlock(self.io);
-                break;
-            }
-            self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+            };
         }
-        return req.result orelse self.makeModelError(allocator, "set_model_failed", "Model switch produced no result.");
+        while (request.state == .in_flight) request.changed.waitUncancelable(self.io, &self.cmd_mutex);
+        return if (request.state == .completed) request.result else null;
+    }
+
+    fn closeModelQueue(self: *DaemonEngine) void {
+        self.cmd_mutex.lockUncancelable(self.io);
+        defer self.cmd_mutex.unlock(self.io);
+        self.model_queue_closed = true;
+        for (self.model_requests.items) |request| {
+            request.state = .cancelled;
+            request.changed.signal(self.io);
+        }
+        self.model_requests.clearRetainingCapacity();
+    }
+
+    fn processModelRequests(self: *DaemonEngine, count: usize) void {
+        for (0..count) |_| {
+            self.cmd_mutex.lockUncancelable(self.io);
+            if (self.model_requests.items.len == 0 or self.shouldStop()) {
+                self.cmd_mutex.unlock(self.io);
+                return;
+            }
+            const request = self.model_requests.orderedRemove(0);
+            if (request.deadline.untilNow(self.io).raw.nanoseconds >= 0) {
+                request.state = .cancelled;
+                request.changed.signal(self.io);
+                self.cmd_mutex.unlock(self.io);
+                continue;
+            }
+            request.state = .in_flight;
+            request.changed.signal(self.io);
+            self.cmd_mutex.unlock(self.io);
+
+            const result: ModelRequest.Result = switch (request.operation) {
+                .list => .{ .list = self.executeListModels(request.allocator) },
+                .select => |selection| .{ .select = self.applyModelSelection(request.allocator, selection.model, selection.effort) },
+            };
+            self.cmd_mutex.lockUncancelable(self.io);
+            request.result = result;
+            request.state = .completed;
+            request.changed.signal(self.io);
+            self.cmd_mutex.unlock(self.io);
+        }
     }
 
     fn executeListModels(self: *DaemonEngine, allocator: Allocator) Allocator.Error!?[][]u8 {
@@ -933,11 +884,8 @@ pub const DaemonEngine = struct {
         model_opt: ?[]const u8,
         effort_opt: ?[]const u8,
     ) Allocator.Error!daemon_hub_mod.ModelSelectionResult {
-        if (self.worker.isBusy() or self.pending_submits.items.len > 0) {
-            return self.makeModelError(allocator, "turn_busy", "Cannot switch model or effort while a foreground turn is running.");
-        }
-        if (model_opt != null and self.providerInUse()) {
-            return self.makeModelError(allocator, "turn_busy", "Cannot switch model until the previous foreground work has stopped.");
+        if (self.modelBusyReason(model_opt != null)) |reason| {
+            return self.makeCurrentModelError(allocator, "turn_busy", reason);
         }
         if (self.model_hook) |hook| {
             if (hook.set_model) |set_fn| {
@@ -951,11 +899,11 @@ pub const DaemonEngine = struct {
             }
         }
         if (model_opt != null) {
-            return self.makeModelError(allocator, "unsupported", "Model switching requires a configured provider bridge.");
+            return self.makeCurrentModelError(allocator, "unsupported", "Model switching requires a configured provider bridge.");
         }
         if (effort_opt) |eff_str| {
             const parsed = provider_mod.ReasoningEffort.parse(eff_str) orelse {
-                return self.makeModelError(allocator, "invalid_effort", "Invalid reasoning effort.");
+                return self.makeCurrentModelError(allocator, "invalid_effort", "Invalid reasoning effort.");
             };
             self.session.reasoning_effort = parsed;
             if (self.acp_client) |acp| {
@@ -974,18 +922,34 @@ pub const DaemonEngine = struct {
                 .effort = e_copy,
             };
         }
-        return self.makeModelError(allocator, "invalid_request", "At least one of 'model' or 'effort' must be provided.");
+        return self.makeCurrentModelError(allocator, "invalid_request", "At least one of 'model' or 'effort' must be provided.");
     }
 
-    fn makeModelError(
+    fn modelBusyReason(self: *DaemonEngine, changes_model: bool) ?[]const u8 {
+        if (self.worker.isBusy() or self.deepen.isBusy() or self.pending_submits.items.len > 0) return model_busy_message;
+        if (changes_model and self.providerInUse()) return model_provider_busy_message;
+        return null;
+    }
+
+    fn makeCurrentModelError(
         self: *const DaemonEngine,
         allocator: Allocator,
         code: []const u8,
         msg: []const u8,
     ) Allocator.Error!daemon_hub_mod.ModelSelectionResult {
-        const m_copy = try allocator.dupe(u8, self.app.model_label orelse "default");
+        return makeModelError(allocator, code, msg, self.app.model_label orelse "default", self.app.effort_label orelse "medium");
+    }
+
+    fn makeModelError(
+        allocator: Allocator,
+        code: []const u8,
+        msg: []const u8,
+        model: []const u8,
+        effort: []const u8,
+    ) Allocator.Error!daemon_hub_mod.ModelSelectionResult {
+        const m_copy = try allocator.dupe(u8, model);
         errdefer allocator.free(m_copy);
-        const e_copy = try allocator.dupe(u8, self.app.effort_label orelse "medium");
+        const e_copy = try allocator.dupe(u8, effort);
         errdefer allocator.free(e_copy);
         const msg_copy = try allocator.dupe(u8, msg);
         return .{
@@ -994,51 +958,6 @@ pub const DaemonEngine = struct {
             .message = msg_copy,
             .model = m_copy,
             .effort = e_copy,
-        };
-    }
-
-    fn onUpgradeCallback(ctx: *anyopaque, req: daemon_hub_mod.UpgradeRequest) daemon_hub_mod.UpgradeDecision {
-        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
-        self.upgrade_mutex.lockUncancelable(self.io);
-        defer self.upgrade_mutex.unlock(self.io);
-
-        const fg_busy = self.foreground_busy.load(.acquire) or self.pending_submit_count.load(.acquire) > 0;
-        const active_jobs = self.runner.activeJobCount();
-        const idle = !fg_busy and active_jobs == 0;
-
-        if (self.upgrade_state != .none) {
-            return .{
-                .status = .already_upgrading,
-                .idle = idle,
-                .foreground_busy = fg_busy,
-                .active_jobs = active_jobs,
-            };
-        }
-
-        const bin_copy = self.allocator.dupe(u8, req.binary_path) catch {
-            return .{
-                .status = .failed,
-                .idle = idle,
-                .foreground_busy = fg_busy,
-                .active_jobs = active_jobs,
-            };
-        };
-
-        self.upgrade_binary = bin_copy;
-        self.upgrade_force = req.force;
-        const clamped_wait_ms: u64 = @min(req.wait_idle_ms, 600_000);
-        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        self.upgrade_deadline_ms = now_ms + @as(i64, @intCast(clamped_wait_ms));
-        self.upgrade_state = .draining;
-        self.upgrade_active_flag.store(true, .release);
-        self.runner.setDraining(true);
-        self.command_pipe.notify();
-
-        return .{
-            .status = if (idle or (req.force and clamped_wait_ms == 0)) .upgrading else .draining,
-            .idle = idle,
-            .foreground_busy = fg_busy,
-            .active_jobs = active_jobs,
         };
     }
 
@@ -1058,30 +977,12 @@ pub const DaemonEngine = struct {
             batch.deinit(self.allocator);
         }
 
-        var model_reqs: std.ArrayList(*PendingModelRequest) = .empty;
-        defer model_reqs.deinit(self.allocator);
-        var list_reqs: std.ArrayList(*PendingListModelsRequest) = .empty;
-        defer list_reqs.deinit(self.allocator);
-
         self.cmd_mutex.lockUncancelable(self.io);
         std.mem.swap(std.ArrayList(DaemonCommand), &self.pending_cmds, &batch);
-        std.mem.swap(std.ArrayList(*PendingModelRequest), &self.pending_model_reqs, &model_reqs);
-        std.mem.swap(std.ArrayList(*PendingListModelsRequest), &self.pending_list_reqs, &list_reqs);
+        const model_count = self.model_requests.items.len;
         self.cmd_mutex.unlock(self.io);
 
-        for (list_reqs.items) |lreq| {
-            if (self.executeListModels(lreq.allocator)) |models_opt| {
-                lreq.result = models_opt;
-            } else |_| {
-                lreq.failed_oom = true;
-            }
-            lreq.done.store(true, .release);
-        }
-
-        for (model_reqs.items) |mreq| {
-            mreq.result = self.applyModelSelection(mreq.allocator, mreq.model_opt, mreq.effort_opt) catch null;
-            mreq.done.store(true, .release);
-        }
+        self.processModelRequests(model_count);
 
         for (batch.items) |cmd| {
             switch (cmd) {
@@ -1328,6 +1229,12 @@ pub const DaemonEngine = struct {
             return;
         }
 
+        if (attachments.len == 0) {
+            if (commands_mod.parse(trimmed)) |command| {
+                if (command == .model) return self.handleModelCommand(trimmed, command.model != null);
+            }
+        }
+
         if (self.pending_submits.items.len > 0) {
             try self.enqueuePendingSubmit(trimmed, attachments);
             try self.drainPendingSubmits();
@@ -1337,6 +1244,36 @@ pub const DaemonEngine = struct {
         if (!try self.tryDispatchSubmit(trimmed, attachments)) {
             try self.enqueuePendingSubmit(trimmed, attachments);
         }
+    }
+
+    fn handleModelCommand(self: *DaemonEngine, input: []const u8, changes_model: bool) Allocator.Error!void {
+        if (changes_model) {
+            if (self.modelBusyReason(true)) |reason| return self.app.appendNotice(reason);
+        }
+        if (self.command_executor != null and (changes_model or !self.providerInUse())) {
+            const exec = self.command_executor.?;
+            const result = try exec.execute(exec.ctx, input, if (changes_model) &self.provider else null);
+            switch (result) {
+                .handled => {
+                    if (changes_model) {
+                        if (self.metadata_hook) |hook| hook.refresh(hook.ctx) catch {};
+                    }
+                    return;
+                },
+                .deepen => |draft| self.allocator.free(draft),
+                .prompt => |prompt| prompt.deinit(self.allocator),
+                else => {},
+            }
+        }
+        if (changes_model) return self.app.appendNotice("Model switching is unavailable.");
+        const model = self.app.model_label orelse "default";
+        const provider = self.session.provider_name;
+        const notice = if (provider != null and !std.mem.eql(u8, model, "no model"))
+            try std.fmt.allocPrint(self.allocator, "Model: {s}/{s}", .{ provider.?, model })
+        else
+            try std.fmt.allocPrint(self.allocator, "Model: {s}", .{model});
+        defer self.allocator.free(notice);
+        try self.app.appendNotice(notice);
     }
 
     fn tryDispatchSubmit(
@@ -1857,4 +1794,553 @@ test "DaemonEngine loads PNG upload as native image.Attachment and injects path 
     try std.testing.expect(std.mem.indexOf(u8, user_msg.content, png_path) != null);
     try std.testing.expect(std.mem.indexOf(u8, user_msg.content, log_path) != null);
     try std.testing.expect(std.mem.indexOf(u8, user_msg.content, "[Attached file: error.log") != null);
+}
+
+test "DaemonEngine reports an idle packet handback once without a user prompt or Work review" {
+    try testProactiveHandback(.idle);
+}
+
+test "DaemonEngine queues a busy packet handback once and reports it at the next provider boundary" {
+    try testProactiveHandback(.busy);
+}
+
+test "DaemonEngine reports an explicitly addressed default worker handoff and delivers user review without another assistant turn" {
+    try testProactiveHandback(.addressed);
+}
+
+test "DaemonEngine retries a transient pre-prose provider failure without duplicating the handoff or report" {
+    try testProactiveHandback(.retry);
+}
+
+test "DaemonEngine stops after one retry on a persistent handback provider failure" {
+    try testProactiveHandback(.retry_exhausted);
+}
+
+test "DaemonEngine retries a second fresh busy handback after the first submission used its retry" {
+    try testProactiveHandback(.two_submissions);
+}
+
+test "DaemonEngine retries the report after a tool-only response without executing the tool again" {
+    try testProactiveHandback(.tool_then_retry);
+}
+
+fn testProactiveHandback(scenario: enum { idle, busy, addressed, retry, retry_exhausted, two_submissions, tool_then_retry }) !void {
+    const busy = scenario == .busy;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const outcome = "The packet-bearing worker finished its checks.";
+    const report = "Checks passed [[delegation:dlg_1]].";
+    const second_outcome = "The next worker finished.";
+    const second_report = "Checks passed [[delegation:dlg_2]].";
+    const two_submissions = scenario == .two_submissions;
+    const exhausted = scenario == .retry_exhausted;
+    const BlockingProvider = struct {
+        scripted: *provider_mod.ScriptedChatProvider,
+        hold_call: ?usize,
+        calls: usize = 0,
+        entered: std.atomic.Value(bool) = .init(false),
+        release_reply: std.atomic.Value(bool) = .init(false),
+
+        fn complete(ptr: *anyopaque, alloc: Allocator, test_io: Io, request: provider_mod.ChatRequest) ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.hold_call == self.calls) {
+                self.entered.store(true, .release);
+                while (!self.release_reply.load(.acquire)) {
+                    test_io.sleep(.fromMilliseconds(1), .awake) catch return error.Cancelled;
+                }
+            }
+            return self.scripted.chatProvider().complete(alloc, test_io, request);
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const hub = runner.surfaceHub().?;
+
+    const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{ .id = "tool-once", .name = "codemode", .arguments = "{\"reasoning\":\"Check marker\",\"code\":\"return 'marker';\"}" }};
+    const steps: []const provider_mod.ScriptedChatProvider.Step = switch (scenario) {
+        .idle, .addressed => &.{.{ .reply = report }},
+        .busy => &.{ .{ .reply = "Initial reply, before the worker evidence." }, .{ .reply = report } },
+        .retry => &.{ .{ .err = error.Unavailable }, .{ .reply = report } },
+        .retry_exhausted => &.{ .{ .err = error.Unavailable }, .{ .err = error.Unavailable } },
+        .tool_then_retry => &.{ .{ .tool_calls = .{ .tool_calls = &calls } }, .{ .err = error.Unavailable }, .{ .reply = report } },
+        .two_submissions => &.{ .{ .err = error.Unavailable }, .{ .reply = report }, .{ .err = error.Unavailable }, .{ .reply = second_report } },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "fake/foreground", steps);
+    defer scripted.deinit();
+    var provider: BlockingProvider = .{ .scripted = &scripted, .hold_call = if (busy) 1 else if (two_submissions) 2 else null };
+    var app = App.init(allocator);
+    defer app.deinit();
+    var journal = try event_log.SessionWriter.openLazyAt(allocator, io, tmp.dir, tmp.dir, .{});
+    defer journal.close();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    defer provider.release_reply.store(true, .release);
+    var engine = DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = .{ .ptr = &provider, .vtable = &.{ .complete = BlockingProvider.complete } },
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    if (busy) {
+        const submitted = try hub.submitWithAttachments("Initial user request", "test", "busy-handback", &.{});
+        try std.testing.expect(submitted.accepted);
+        for (0..200) |_| {
+            try engine.step();
+            if (provider.entered.load(.acquire)) break;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try std.testing.expect(provider.entered.load(.acquire));
+    }
+
+    if (scenario == .addressed) {
+        const codemode = @import("../agent/codemode.zig");
+        const cancelled = std.atomic.Value(bool).init(false);
+        const res = try codemode.execute(allocator, io,
+            \\delegate.handoff({ goal: 'Run checks', recipient: 'main_thread' });
+            \\delegate.handoff({ goal: 'User review', recipient: 'user' });
+            \\delegate.handoff({ goal: 'Implicit ambient' });
+            \\delegate.wake({ goal: 'Routine timer', inMs: 0 });
+        , .{ .workspace = tmp.dir, .cancelled = &cancelled, .delegation = runner.foregroundBridge() });
+        defer res.deinit(allocator);
+        try std.testing.expect(!res.failed);
+        try std.testing.expect((try runner.store.evaluateWakes()).changed);
+    } else {
+        const created = try runner.store.createJob(.{
+            .title = "Packet-bearing worker",
+            .goal = "Run checks",
+            .recipient_kind = .main_thread,
+            .workflow = .{ .attention = .interrupting, .handoff_packet = if (scenario == .retry) null else .{ .goal = "Run checks" } },
+        });
+        created.deinit(allocator);
+    }
+    const job_id = "dlg_1";
+    const work = (try runner.store.claimNextQueued()).?;
+    defer work.deinit(allocator);
+    try std.testing.expectEqualStrings(job_id, work.id);
+    try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(work.id, work.rev, .{ .finish = outcome }));
+
+    if (scenario == .addressed) {
+        for ([_][]const u8{ "dlg_2", "dlg_3", "dlg_4" }) |expected_id| {
+            const other = (try runner.store.claimNextQueued()).?;
+            defer other.deinit(allocator);
+            try std.testing.expectEqualStrings(expected_id, other.id);
+            try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(other.id, other.rev, .{ .finish = "Other result" }));
+        }
+    }
+
+    var ready = try runner.store.workProjection();
+    defer ready.deinit();
+    try std.testing.expectEqual(@as(usize, if (scenario == .addressed) 1 else 0), ready.need_you);
+    try std.testing.expect(ready.find(job_id).?.obligation == null);
+    try std.testing.expect(ready.find(job_id).?.report_pending);
+
+    if (busy) {
+        for (0..5) |_| try engine.step();
+        try std.testing.expect(worker.isBusy());
+        try std.testing.expectEqual(@as(usize, 1), app.pending_inputs.handoffs);
+        try std.testing.expect(runner.store.isPendingReadyHandoff(.{ .id = work.id, .rev = work.rev }));
+        provider.release_reply.store(true, .release);
+    }
+    if (two_submissions) {
+        for (0..200) |_| {
+            try engine.step();
+            if (provider.entered.load(.acquire)) break;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try std.testing.expect(provider.entered.load(.acquire));
+        const second = try runner.store.createJob(.{ .goal = "Run next checks", .workflow = .{ .attention = .interrupting } });
+        defer second.deinit(allocator);
+        const next = (try runner.store.claimNextQueued()).?;
+        defer next.deinit(allocator);
+        try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(next.id, next.rev, .{ .finish = second_outcome }));
+        for (0..5) |_| try engine.step();
+        try std.testing.expectEqual(@as(usize, 1), app.pending_inputs.handoffs);
+        provider.release_reply.store(true, .release);
+    }
+    for (0..200) |_| {
+        try engine.step();
+        if (!worker.isBusy()) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(!worker.isBusy());
+    for (0..5) |_| try engine.step();
+    try std.testing.expect(!worker.isBusy());
+
+    try std.testing.expectEqual(@as(usize, steps.len), scripted.recordedCount());
+    var evidence_count: usize = 0;
+    var tool_results: usize = 0;
+    for (scripted.recordedMessages(steps.len - 1)) |msg| {
+        if (msg.role == .tool and std.mem.containsAtLeast(u8, msg.content, 1, "marker")) tool_results += 1;
+        if (msg.role != .tool or !std.mem.containsAtLeast(u8, msg.content, 1, outcome)) continue;
+        try std.testing.expect(std.mem.containsAtLeast(u8, msg.content, 1, "delegation_ready"));
+        evidence_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), evidence_count);
+    if (scenario == .tool_then_retry) try std.testing.expectEqual(@as(usize, 1), tool_results);
+
+    const transcript = (try runner.store.snapshotTranscript(job_id)).?;
+    defer transcript.deinit(allocator);
+    const expected_state: store_mod.JobState = if (exhausted) .ready else .handled;
+    try std.testing.expectEqual(expected_state, transcript.state);
+    try std.testing.expect((try runner.store.claimNextQueued()) == null);
+    if (two_submissions) {
+        const second = (try runner.store.snapshotTranscript("dlg_2")).?;
+        defer second.deinit(allocator);
+        try std.testing.expectEqual(.handled, second.state);
+        var second_reported: usize = 0;
+        for (second.events) |event| {
+            if (event.kind == .reported) second_reported += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), second_reported);
+    }
+    var reported_count: usize = 0;
+    for (transcript.events) |event| {
+        if (event.kind == .reported) reported_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, if (exhausted) 0 else 1), reported_count);
+
+    const json = try hub.encodeSnapshotJson(allocator, "[]", true);
+    defer allocator.free(json);
+    const snapshot = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer snapshot.deinit();
+    var user_count: usize = 0;
+    var handoff_count: usize = 0;
+    var report_count: usize = 0;
+    var review_count: usize = 0;
+    for (snapshot.value.object.get("entries").?.array.items) |entry| {
+        const role = entry.object.get("role").?.string;
+        const text = entry.object.get("text").?.string;
+        if (std.mem.eql(u8, role, "user")) user_count += 1;
+        if (std.mem.eql(u8, role, "handoff_sent")) handoff_count += 1;
+        if (std.mem.eql(u8, role, "assistant") and std.mem.containsAtLeast(u8, text, 1, "Checks passed")) report_count += 1;
+        if (std.mem.containsAtLeast(u8, text, 1, "ready for review")) {
+            try std.testing.expect(std.mem.containsAtLeast(u8, text, 1, "User review"));
+            review_count += 1;
+        }
+        try std.testing.expect(!std.mem.containsAtLeast(u8, text, 1, "wake fired"));
+    }
+    try std.testing.expectEqual(@as(usize, if (busy) 1 else 0), user_count);
+    try std.testing.expectEqual(@as(usize, if (two_submissions) 2 else 1), handoff_count);
+    try std.testing.expectEqual(@as(usize, if (two_submissions) 2 else if (exhausted) 0 else 1), report_count);
+    try std.testing.expectEqual(@as(usize, if (scenario == .addressed) 1 else 0), review_count);
+}
+
+test "daemon restart replays one idle handback after acknowledgment but before broadcast" {
+    try testHandbackCrashReplay(.after_ack);
+}
+
+test "daemon restart reconciles a durable handback before acknowledgment without regenerating it" {
+    try testHandbackCrashReplay(.before_ack);
+}
+
+test "daemon does not acknowledge an unjournaled report against persistent Work" {
+    try testHandbackCrashReplay(.no_journal);
+}
+
+test "daemon refuses to regenerate a committed report while receipt recovery is unavailable" {
+    try testHandbackCrashReplay(.unreadable);
+}
+
+test "daemon restart replays native report prose from a tool-call response once" {
+    try testHandbackCrashReplay(.with_tool);
+}
+
+test "daemon reconnect restores an acknowledged report outside the selected fork after a second stop" {
+    try testHandbackCrashReplay(.other_fork);
+}
+
+fn testHandbackCrashReplay(scenario: enum { after_ack, before_ack, no_journal, unreadable, with_tool, other_fork }) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const report = "Checks passed after the worker ran [[delegation:dlg_1]].";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const steps: []const provider_mod.ScriptedChatProvider.Step = if (scenario == .with_tool) &.{
+        .{ .tool_calls = .{ .text = report, .tool_calls = &.{.{ .id = "crash-check", .name = "codemode", .arguments = "{\"reasoning\":\"Checkpoint\",\"code\":\"return 1;\"}" }} } },
+        .{ .reply = "Post-tool reply." },
+    } else &.{.{ .reply = report }};
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "fake/foreground", steps);
+    defer provider.deinit();
+
+    {
+        var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+        defer runner.deinit();
+        try runner.startControlSocket();
+        const hub = runner.surfaceHub().?;
+        var journal = try event_log.SessionWriter.openLazyAt(allocator, io, tmp.dir, tmp.dir, .{});
+        defer journal.close();
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        if (scenario != .no_journal) try session.attachJournal(&app, &journal);
+        if (scenario == .with_tool) session.tools = @import("../agent/tools.zig").assistant_tools[0..];
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+        var engine = DaemonEngine.init(allocator, io, .{
+            .runner = &runner,
+            .session = &session,
+            .worker = &worker,
+            .app = &app,
+            .provider = provider.chatProvider(),
+        });
+        defer engine.deinit();
+        try engine.attachToRunner();
+        const ref = try runner.store.createJob(.{ .goal = "Check the handback", .workflow = .{ .attention = .interrupting, .handoff_packet = .{ .goal = "Check" } } });
+        defer ref.deinit(allocator);
+        const work = (try runner.store.claimNextQueued()).?;
+        defer work.deinit(allocator);
+        try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(work.id, work.rev, .{ .finish = "Checks passed." }));
+        try engine.step();
+        try worker.waitForCompletionWithoutApplyingForTest(io);
+        if (scenario == .after_ack or scenario == .no_journal) {
+            engine.test_stop_before_mirror = true;
+            try std.testing.expectError(error.TestInterruptedBeforeMirror, engine.step());
+        }
+        const checked = (try runner.store.snapshotTranscript(ref.id)).?;
+        defer checked.deinit(allocator);
+        try std.testing.expectEqual(if (scenario == .after_ack) store_mod.JobState.handled else .ready, checked.state);
+        const before = try hub.encodeSnapshotJson(allocator, "[]", true);
+        defer allocator.free(before);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, before, report));
+    }
+
+    if (scenario == .no_journal) {
+        try std.testing.expect((try event_log.loadLatestSessionFork(allocator, io, tmp.dir)) == null);
+        return;
+    }
+    if (scenario == .unreadable) {
+        const ids = try event_log.listSessionIds(allocator, io, tmp.dir);
+        defer event_log.freeSessionIds(allocator, ids);
+        try std.testing.expectEqual(@as(usize, 1), ids.len);
+        var sessions = try tmp.dir.openDir(io, ".simplex/sessions", .{});
+        defer sessions.close(io);
+        const file_name = try std.fmt.allocPrint(allocator, "{s}.jsonl", .{ids[0]});
+        defer allocator.free(file_name);
+        const file = try sessions.openFile(io, file_name, .{ .mode = .read_write });
+        defer file.close(io);
+        const saved_len = try file.length(io);
+        try file.writePositionalAll(io, "invalid-record\n", saved_len);
+        {
+            var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+            defer runner.deinit();
+            var app = App.init(allocator);
+            defer app.deinit();
+            var session = Session.init(allocator);
+            defer session.deinit();
+            try session.recoverAssistantReports(&app, io, tmp.dir, &runner.store, null);
+            var worker = TurnWorker.init(allocator);
+            defer worker.deinit();
+            var engine = DaemonEngine.init(allocator, io, .{
+                .runner = &runner,
+                .session = &session,
+                .worker = &worker,
+                .app = &app,
+                .provider = provider.chatProvider(),
+            });
+            defer engine.deinit();
+            try engine.attachToRunner();
+            for (0..5) |_| try engine.step();
+            try std.testing.expect(!worker.isBusy());
+            try std.testing.expectEqual(@as(usize, 1), provider.recordedCount());
+        }
+        try file.setLength(io, saved_len);
+    }
+    if (scenario == .other_fork) {
+        var unrelated = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .session_id = "ffffffff-ffff-7fff-bfff-ffffffffffff" });
+        defer unrelated.close();
+        _ = try unrelated.append(.{ .user_request = .{ .text = "An unrelated conversation." } });
+    }
+    for (0..if (scenario == .other_fork) @as(usize, 3) else 2) |reopen_index| {
+        var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+        defer runner.deinit();
+        try runner.startControlSocket();
+        const hub = runner.surfaceHub().?;
+        const fork = (try event_log.loadLatestSessionFork(allocator, io, tmp.dir)) orelse return error.MissingReportTranscript;
+        defer fork.deinit(allocator);
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        try session.attachFork(&app, fork);
+        if (scenario == .other_fork) {
+            try std.testing.expectEqual(@as(usize, 1), app.entryCount());
+            try std.testing.expectEqualStrings("An unrelated conversation.", app.entryText(0));
+        }
+        try session.recoverAssistantReports(&app, io, tmp.dir, &runner.store, fork);
+        if (scenario == .other_fork and reopen_index == 0) {
+            const checked = (try runner.store.snapshotTranscript("dlg_1")).?;
+            defer checked.deinit(allocator);
+            try std.testing.expectEqual(.handled, checked.state);
+            try std.testing.expectEqualStrings(report, app.entryText(1));
+            const before = try hub.encodeSnapshotJson(allocator, "[]", true);
+            defer allocator.free(before);
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, before, report));
+            continue;
+        }
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+        var engine = DaemonEngine.init(allocator, io, .{
+            .runner = &runner,
+            .session = &session,
+            .worker = &worker,
+            .app = &app,
+            .provider = provider.chatProvider(),
+        });
+        defer engine.deinit();
+        try engine.attachToRunner();
+        for (0..5) |_| try engine.step();
+        try std.testing.expect(!worker.isBusy());
+        try std.testing.expect((try runner.store.claimNextQueued()) == null);
+        try std.testing.expectEqual(steps.len, provider.recordedCount());
+        const checked = (try runner.store.snapshotTranscript("dlg_1")).?;
+        defer checked.deinit(allocator);
+        try std.testing.expectEqual(.handled, checked.state);
+        var dispositions: usize = 0;
+        for (checked.events) |evt| {
+            if (evt.kind == .reported) dispositions += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), dispositions);
+        const snapshot = try hub.encodeSnapshotJson(allocator, "[]", true);
+        defer allocator.free(snapshot);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, snapshot, report));
+        const page = try hub.encodeTranscriptPageJson(allocator, null, 40);
+        defer allocator.free(page);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page, report));
+    }
+}
+
+const TestModelGate = struct {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const queue_timeout = Io.Duration.fromSeconds(2);
+
+    started: Io.Event = .unset,
+    release: Io.Event = .unset,
+    selections: usize = 0,
+
+    fn list(ctx: *anyopaque, alloc: Allocator) Allocator.Error!?[][]u8 {
+        const self: *TestModelGate = @ptrCast(@alignCast(ctx));
+        self.started.set(io);
+        self.release.waitUncancelable(io);
+        const models = try alloc.alloc([]u8, 1);
+        errdefer alloc.free(models);
+        models[0] = try alloc.dupe(u8, "fake/current");
+        return models;
+    }
+
+    fn select(ctx: *anyopaque, alloc: Allocator, model: ?[]const u8, effort: ?[]const u8, _: *ChatProvider) Allocator.Error!daemon_hub_mod.ModelSelectionResult {
+        const self: *TestModelGate = @ptrCast(@alignCast(ctx));
+        self.started.set(io);
+        self.release.waitUncancelable(io);
+        self.selections += 1;
+        const model_copy = try alloc.dupe(u8, model.?);
+        errdefer alloc.free(model_copy);
+        return .{ .ok = true, .model = model_copy, .effort = try alloc.dupe(u8, effort.?) };
+    }
+
+    fn waitForQueue(engine: *DaemonEngine) !void {
+        var fds = [_]std.posix.pollfd{.{ .fd = engine.command_pipe.readFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+        try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&fds, 2000));
+    }
+
+    fn call(engine: *DaemonEngine, operation: ModelRequest.Operation) !?ModelRequest.Result {
+        return engine.requestModelOperation(allocator, operation, queue_timeout);
+    }
+
+    fn exercise(comptime kind: std.meta.Tag(ModelRequest.Operation)) !void {
+        var gate: TestModelGate = .{};
+        var runner = AssistantRunner.initInMemory(allocator, io, .{});
+        defer runner.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+        var app = App.init(allocator);
+        defer app.deinit();
+        var engine = DaemonEngine.init(allocator, io, .{
+            .runner = &runner,
+            .session = &session,
+            .worker = &worker,
+            .app = &app,
+            .provider = undefined,
+            .model_hook = .{ .ctx = &gate, .list_models = list, .set_model = select },
+        });
+        defer engine.deinit();
+
+        const operation: ModelRequest.Operation = switch (kind) {
+            .list => .list,
+            .select => .{ .select = .{ .model = "fake/after", .effort = "high" } },
+        };
+        var first = try io.concurrent(call, .{ &engine, operation });
+        var first_joined = false;
+        defer if (!first_joined) {
+            gate.release.set(io);
+            if (first.cancel(io) catch null) |result| switch (result) {
+                .list => |out| if (out catch null) |models| {
+                    for (models) |model| allocator.free(model);
+                    allocator.free(models);
+                },
+                .select => |out| if (out catch null) |selection| selection.deinit(allocator),
+            };
+        };
+        try waitForQueue(&engine);
+        var step = try io.concurrent(DaemonEngine.step, .{&engine});
+        defer {
+            gate.release.set(io);
+            step.cancel(io) catch {};
+        }
+        try gate.started.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+
+        const queued = try call(&engine, .{ .select = .{ .model = "fake/must-not-apply", .effort = "low" } });
+        try std.testing.expect(queued == null);
+        if (kind == .select) engine.requestStop();
+        gate.release.set(io);
+        try step.await(io);
+
+        first_joined = true;
+        const result = (try first.await(io)) orelse return error.InFlightRequestLost;
+        switch (kind) {
+            .list => {
+                const models = (try result.list) orelse return error.ModelCatalogLost;
+                defer {
+                    for (models) |model| allocator.free(model);
+                    allocator.free(models);
+                }
+                try std.testing.expectEqual(@as(usize, 1), models.len);
+                try std.testing.expectEqualStrings("fake/current", models[0]);
+                try engine.step();
+                try std.testing.expectEqual(@as(usize, 0), gate.selections);
+            },
+            .select => {
+                const selection = try result.select;
+                defer selection.deinit(allocator);
+                try std.testing.expect(selection.ok);
+                try std.testing.expectEqualStrings("fake/after", selection.model);
+                try std.testing.expectEqualStrings("high", selection.effort);
+                try std.testing.expectEqual(@as(usize, 1), gate.selections);
+                try std.testing.expect((try call(&engine, operation)) == null);
+            },
+        }
+    }
+};
+
+test "daemon model RPC: slow listing completes but a queued selection times out without switching" {
+    try TestModelGate.exercise(.list);
+}
+
+test "daemon model RPC: a dequeued selection returns its actual result after the queue deadline and shutdown" {
+    try TestModelGate.exercise(.select);
 }

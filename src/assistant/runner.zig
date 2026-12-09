@@ -486,7 +486,11 @@ const WorkerActionState = struct {
 };
 
 pub fn delegationErrorName(err: anyerror) []const u8 {
-    return if (err == error.AssistantReadOnly) "Orches" ++ "tratorReadOnly" else @errorName(err);
+    return switch (err) {
+        error.AssistantReadOnly => "Orches" ++ "tratorReadOnly",
+        error.WorktreeReworkUnsafe => Store.worktree_rework_refusal,
+        else => @errorName(err),
+    };
 }
 
 pub const AssistantRunner = struct {
@@ -1033,7 +1037,36 @@ pub const AssistantRunner = struct {
             .fetch = true,
             .environ_map = self.opts.environ_map,
             .extra_active_paths = active_refs,
+            .guard = self.worktreeGcGuard(),
         }) catch {};
+    }
+
+    fn worktreeGcGuard(self: *AssistantRunner) worktree_gc.RemovalGuard {
+        return .{ .context = self, .lock = lockWorktreeGc, .unlock = unlockWorktreeGc, .is_active_locked = isWorktreeActiveLocked };
+    }
+
+    fn lockWorktreeGc(ctx: *anyopaque) void {
+        const self: *AssistantRunner = @ptrCast(@alignCast(ctx));
+        self.active_jobs_mutex.lockUncancelable(self.io);
+        self.store.mutex.lockUncancelable(self.io);
+    }
+
+    fn unlockWorktreeGc(ctx: *anyopaque) void {
+        const self: *AssistantRunner = @ptrCast(@alignCast(ctx));
+        self.store.mutex.unlock(self.io);
+        self.active_jobs_mutex.unlock(self.io);
+    }
+
+    fn isWorktreeActiveLocked(ctx: *anyopaque, path: []const u8) bool {
+        const self: *AssistantRunner = @ptrCast(@alignCast(ctx));
+        for (self.store.jobs.items) |*job| {
+            if (!worktree_gc.pathsMatch(self.io, job.boundary.worktreePath(), path)) continue;
+            if (job.state.isActive()) return true;
+            for (self.active_jobs.items) |slot| {
+                if (std.mem.eql(u8, slot.job_id, job.id)) return true;
+            }
+        }
+        return false;
     }
 
     fn snapshotRunningWorktreePaths(self: *AssistantRunner) Allocator.Error![][]u8 {
@@ -1064,7 +1097,8 @@ pub const AssistantRunner = struct {
 
         const tr = (self.store.snapshotTranscript(job_id) catch return) orelse return;
         defer tr.deinit(self.allocator);
-        if (tr.worktree_path.len == 0) return;
+        if (tr.target == null or !store_mod.isolation.isManagedWorktreeBranch(tr.id, tr.branch_name) or
+            !std.mem.eql(u8, std.fs.path.basename(tr.worktree_path), tr.id)) return;
 
         const active_owned = self.snapshotRunningWorktreePaths() catch return;
         defer worktree_gc.freeOwnedStringSlice(self.allocator, active_owned);
@@ -1087,6 +1121,8 @@ pub const AssistantRunner = struct {
             active_refs,
             .{
                 .allow_cancelled_base_commit = base_commit,
+                .keep_branch = true,
+                .guard = self.worktreeGcGuard(),
                 .environ_map = self.opts.environ_map,
             },
         );
@@ -2161,7 +2197,10 @@ pub const AssistantRunner = struct {
 
     fn prepareBoundary(self: *AssistantRunner, backend: ToolContext.Backend, id: []const u8, rev: u64, boundary: store_mod.isolation.Boundary, target: ?store_mod.isolation.Target) !store_mod.isolation.Boundary {
         try backend.checkAvailable(boundary.spec());
-        if (boundary.status == .prepared) return boundary.clone(self.allocator);
+        if (boundary.status == .prepared) {
+            if (boundary.kind == .worktree) try self.store.ensurePreparedWorktree(id, rev, self.opts.environ_map);
+            return boundary.clone(self.allocator);
+        }
         const key: ?ToolContext.GenerationKey = switch (boundary.kind) {
             .shared, .readonly => null,
             else => .{ .id = id, .generation = try self.store.beginBoundaryPrepare(id, rev) },
@@ -2183,6 +2222,7 @@ pub const AssistantRunner = struct {
             error.RemotePrepareFailed, error.RemoteAttachFailed => try self.allocator.dupe(u8, "Remote execution failed while preparing or attaching the remote working directory (no local host fallback)."),
             error.ContainerBaseUnavailable => try self.allocator.dupe(u8, "Container isolation requires a Git target with an initial commit and a subdirectory present at that commit."),
             error.WorktreeBaseUnavailable => try self.allocator.dupe(u8, "Worktree isolation requires a Git target with an initial commit. Commit the base or choose a different boundary explicitly."),
+            error.WorktreeReworkUnsafe => try self.allocator.dupe(u8, Store.worktree_rework_refusal),
             error.UnrecordedWorktree => try self.allocator.dupe(u8, "An unrecorded managed worktree already exists. Inspect and preserve any changes before moving or removing it, then steer the delegation to retry."),
             error.TargetSubdirectoryUnavailable => try self.allocator.dupe(u8, "The delegation's target subdirectory is missing from the attached checkout."),
             else => try std.fmt.allocPrint(self.allocator, "Could not attach {s} isolation ({s}). Check the target directory and the managed runtime before retrying.", .{ @tagName(snap.boundary.kind), @errorName(err) }),
@@ -3163,6 +3203,8 @@ fn parseWakeOptions(self: *AssistantRunner, arena: Allocator, obj: std.json.Obje
         return error.MissingWakeTrigger;
     }
     opts.workflow.wake = wake;
+    opts.workflow.report_to_main = wake.target == .worker and !recurring and
+        opts.recipient_kind == .main_thread and obj.contains("recipient");
     if (wake.target == .main and opts.workflow.gates.len != 0) return error.InvalidMainWakeGates;
     if (source) |parent| {
         if (opts.cwd) |cwd| if (!std.mem.eql(u8, cwd, parent.cwd orelse "")) return error.WorkerWakeInheritsTarget;
@@ -7316,7 +7358,7 @@ test "AssistantRunner review.cdp defaults to false with zero browser spawn and a
     try std.testing.expectEqualSlices(u8, &cdp_mod.test_png_1x1, resumed_user_msg.images[0].bytes);
 }
 
-test "doneJob and cancelJob hooks safely clean up worktrees and periodic sweeper runs in background" {
+test "automatic cleanup protects local work and a reopened saved worktree resumes after commit and answer" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const Dir = std.Io.Dir;
@@ -7393,9 +7435,15 @@ test "doneJob and cancelJob hooks safely clean up worktrees and periodic sweeper
         try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(j_done.id, work.rev, .{ .finish = "Done" }));
     }
 
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/info/exclude", .data = "local-only.txt\n" });
+    const ignored_path = "assistant/worktrees/dlg_1/local-only.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = ignored_path, .data = "keep local notes\n" });
     const done_receipt = try runner.doneJob(j_done.id, null);
     defer done_receipt.deinit(allocator);
-    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wt_done, .{ .follow_symlinks = false }));
+    const ignored = try tmp.dir.readFileAlloc(io, ignored_path, allocator, .limited(128));
+    defer allocator.free(ignored);
+    try std.testing.expectEqualStrings("keep local notes\n", ignored);
+    try tmp.dir.deleteFile(io, ignored_path);
 
     const wt_dirty = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_2" });
     defer allocator.free(wt_dirty);
@@ -7428,19 +7476,153 @@ test "doneJob and cancelJob hooks safely clean up worktrees and periodic sweeper
     }
     try std.testing.expect(saw_retained);
 
-    const wt_bg = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_stale_bg" });
+    const wt_bg = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_3" });
     defer allocator.free(wt_bg);
-    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_stale_bg", wt_bg }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_3-2", wt_bg }));
+    var checkout = try Dir.openDirAbsolute(io, wt_bg, .{});
+    try checkout.createDirPath(io, "src/project");
+    try checkout.writeFile(io, .{ .sub_path = "src/project/saved.txt", .data = "from the pushed job\n" });
+    checkout.close(io);
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", wt_bg, "add", "src" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", wt_bg, "commit", "-q", "-m", "saved work" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", wt_bg, "push", "-q", "origin", "HEAD:main" }));
+    const saved_raw = try runGit(allocator, io, &.{ "git", "-C", wt_bg, "rev-parse", "HEAD" });
+    defer allocator.free(saved_raw);
+    const saved = std.mem.trimEnd(u8, saved_raw, "\r\n");
+    const j_rework = try runner.store.createJob(.{
+        .goal = "Continue the saved project",
+        .isolation = .worktree,
+        .target = .{ .repo = repo_dir, .baseCommit = base_sha, .subdir = "src/project" },
+    });
+    defer j_rework.deinit(allocator);
+    {
+        const work = (try runner.store.claimNextQueued()).?;
+        defer work.deinit(allocator);
+        const gen = try runner.store.beginBoundaryPrepare(j_rework.id, work.rev);
+        try runner.store.setJobWorktree(j_rework.id, gen, wt_bg, "simplex/dlg_3-2");
+        try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(j_rework.id, work.rev, .{ .finish_with_evidence = .{
+            .summary = "Original result",
+            .generation = gen,
+            .evidence = &.{.{ .git_commit = saved }},
+        } }));
+    }
 
+    const user_wt = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_999" });
+    defer allocator.free(user_wt);
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_999", user_wt }));
     try runner.startWorkers();
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
     while (true) {
         if (Dir.cwd().statFile(io, wt_bg, .{ .follow_symlinks = false })) |_| {} else |err| {
             if (err == error.FileNotFound) break;
+            return err;
         }
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
         try io.sleep(.fromMilliseconds(20), .awake);
     }
     runner.stopWorkers();
     _ = try Dir.cwd().statFile(io, wt_dirty, .{ .follow_symlinks = false });
+    _ = try Dir.cwd().statFile(io, user_wt, .{ .follow_symlinks = false });
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wt_done, .{ .follow_symlinks = false }));
+
+    const Scripted = provider_mod.ScriptedChatProvider;
+    const args = try std.json.Stringify.valueAlloc(allocator, .{ .code =
+        \\const r = await bash('test "$(git symbolic-ref --short HEAD)" = simplex/dlg_3-2 && test "$(basename "$PWD")" = project && cat saved.txt');
+        \\if (r.exitCode !== 0 || r.stdout.trim() !== 'from the pushed job') throw new Error('wrong workspace');
+        \\const edit = await bash('printf "reworked\\n" > saved.txt && git add -- saved.txt && git commit -qm "authorized rework"');
+        \\if (edit.exitCode !== 0) throw new Error('rework commit failed');
+        \\delegate.question('Keep the new rework commit?');
+    }, .{});
+    defer allocator.free(args);
+    const resume_args = try std.json.Stringify.valueAlloc(allocator, .{ .code =
+        \\const r = await bash('test "$(git symbolic-ref --short HEAD)" = simplex/dlg_3-2 && test "$(basename "$PWD")" = project && git log -1 --format=%s && cat saved.txt');
+        \\if (r.exitCode !== 0 || r.stdout.trim() !== 'authorized rework\nreworked') throw new Error('rework was not preserved');
+        \\delegate.finish('Reworked the saved project');
+    }, .{});
+    defer allocator.free(resume_args);
+    const calls = [_]Scripted.ScriptedToolCall{.{ .id = "rework", .name = "codemode", .arguments = args }};
+    const resume_calls = [_]Scripted.ScriptedToolCall{.{ .id = "resume", .name = "codemode", .arguments = resume_args }};
+    var scripted = Scripted.init(allocator, "worker-model", &.{
+        .{ .tool_calls = .{ .tool_calls = &calls } },
+        .{ .tool_calls = .{ .tool_calls = &resume_calls } },
+    });
+    defer scripted.deinit();
+
+    {
+        runner.store.deinit();
+        runner.store = Store.initInMemory(allocator, io);
+        var restarted = try AssistantRunner.init(allocator, io, assistant_dir, .{ .provider = scripted.chatProvider() });
+        defer restarted.deinit();
+        const before = (try restarted.store.snapshotTranscript(j_rework.id)).?;
+        defer before.deinit(allocator);
+        try std.testing.expectEqual(.prepared, before.boundary.status);
+        try std.testing.expectEqual(.ready, before.state);
+
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "branch", "-f", "simplex/dlg_3-2", base_sha }));
+        try std.testing.expectError(error.WorktreeReworkUnsafe, restarted.steerJob(j_rework.id, "Continue"));
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wt_bg, .{ .follow_symlinks = false }));
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", wt_bg, "simplex/dlg_3-2" }));
+        try tmp.dir.createDirPath(io, "assistant/worktrees/dlg_3/src/project");
+        try std.testing.expectError(error.WorktreeReworkUnsafe, restarted.steerJob(j_rework.id, "Continue"));
+        _ = try tmp.dir.statFile(io, "assistant/worktrees/dlg_3/src/project", .{ .follow_symlinks = false });
+        const refused = (try restarted.store.snapshotTranscript(j_rework.id)).?;
+        defer refused.deinit(allocator);
+        try std.testing.expectEqual(.ready, refused.state);
+        try std.testing.expectEqual(before.rev, refused.rev);
+        try std.testing.expectEqualStrings("Original result", refused.outcome);
+        try std.testing.expectEqualStrings(saved, refused.result.?.evidence[0].git_commit);
+        const branch_head = try runGit(allocator, io, &.{ "git", "-C", repo_dir, "rev-parse", "refs/heads/simplex/dlg_3-2" });
+        defer allocator.free(branch_head);
+        try std.testing.expectEqualStrings(base_sha, std.mem.trimEnd(u8, branch_head, "\r\n"));
+
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "remove", wt_bg }));
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "branch", "-f", "simplex/dlg_3-2", saved }));
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "--detach", wt_bg, saved }));
+        try std.testing.expectError(error.WorktreeReworkUnsafe, restarted.steerJob(j_rework.id, "Continue"));
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "remove", wt_bg }));
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", wt_bg, "simplex/dlg_3-2" }));
+        try tmp.dir.createDirPath(io, "repo/project");
+        try tmp.dir.rename("assistant/worktrees/dlg_3/src", tmp.dir, "saved-src", io);
+        try tmp.dir.symLink(io, repo_dir, "assistant/worktrees/dlg_3/src", .{ .is_directory = true });
+        try std.testing.expectError(error.WorktreeReworkUnsafe, restarted.steerJob(j_rework.id, "Continue"));
+        const blocked = (try restarted.store.snapshotTranscript(j_rework.id)).?;
+        defer blocked.deinit(allocator);
+        try std.testing.expectEqual(.ready, blocked.state);
+        try std.testing.expectEqual(before.rev, blocked.rev);
+        try std.testing.expectEqualStrings("Original result", blocked.outcome);
+        try std.testing.expectEqualStrings(saved, blocked.result.?.evidence[0].git_commit);
+        try std.testing.expectError(error.TargetSubdirectoryUnavailable, restarted.toolBackend().attach(blocked.target, blocked.boundary));
+        try tmp.dir.deleteFile(io, "assistant/worktrees/dlg_3/src");
+        try tmp.dir.rename("saved-src", tmp.dir, "assistant/worktrees/dlg_3/src", io);
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "remove", wt_bg }));
+        const receipt = try restarted.steerJob(j_rework.id, "Check the saved file in the original subdirectory");
+        defer receipt.deinit(allocator);
+    }
+    const new_head_raw = blk: {
+        var asking = try AssistantRunner.init(allocator, io, assistant_dir, .{ .provider = scripted.chatProvider() });
+        defer asking.deinit();
+        try std.testing.expect(try asking.stepOnce());
+        const pending = (try asking.store.snapshotTranscript(j_rework.id)).?;
+        defer pending.deinit(allocator);
+        try std.testing.expectEqual(.needs_you, pending.state);
+        try std.testing.expectEqualStrings("Keep the new rework commit?", pending.blocker_text);
+        try std.testing.expectEqualStrings(saved, pending.result.?.evidence[0].git_commit);
+        const answer = try asking.store.answer(j_rework.id, "Keep the new commit");
+        defer answer.deinit(allocator);
+        break :blk try runGit(allocator, io, &.{ "git", "-C", wt_bg, "rev-parse", "HEAD" });
+    };
+    defer allocator.free(new_head_raw);
+    const new_head = std.mem.trimEnd(u8, new_head_raw, "\r\n");
+    try std.testing.expect(!std.mem.eql(u8, saved, new_head));
+
+    var resumed = try AssistantRunner.init(allocator, io, assistant_dir, .{ .provider = scripted.chatProvider() });
+    defer resumed.deinit();
+    try std.testing.expect(try resumed.stepOnce());
+    const reworked = (try resumed.store.snapshotTranscript(j_rework.id)).?;
+    defer reworked.deinit(allocator);
+    try std.testing.expectEqual(.ready, reworked.state);
+    try std.testing.expectEqualStrings("Reworked the saved project", reworked.outcome);
+    try std.testing.expectEqualStrings(new_head, reworked.result.?.evidence[0].git_commit);
+    try std.testing.expect(std.mem.indexOf(u8, scripted.recordedMessages(0)[1].content, "Check the saved file in the original subdirectory") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scripted.recordedMessages(1)[1].content, "Keep the new commit") != null);
 }

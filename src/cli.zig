@@ -34,6 +34,7 @@ const cli_help_text =
     \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--tailscale] [--json]
     \\  simplex-agent assistant upgrade [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant reload [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant rollback-check --assistant-dir <dir> [--json]
     \\  simplex-agent assistant gc [--dry-run] [--no-fetch] [--include-local-merged] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
     \\  simplex-agent wake --due [--assistant-dir <dir>]
@@ -384,6 +385,7 @@ fn isAssistantControlSubcommand(sub: []const u8) bool {
         std.mem.eql(u8, sub, "reload") or
         std.mem.eql(u8, sub, "restart") or
         std.mem.eql(u8, sub, "gc") or
+        std.mem.eql(u8, sub, "rollback-check") or
         std.mem.eql(u8, sub, "web-url");
 }
 
@@ -465,7 +467,7 @@ pub const assistant_control_usage =
 ;
 
 pub const AssistantControlFlags = struct {
-    action: enum { status, trigger, approve, cancel, stop, upgrade, gc, web_url, help },
+    action: enum { status, trigger, approve, cancel, stop, upgrade, gc, web_url, rollback_check, help },
     assistant_dir: ?[]const u8 = null,
     json: bool = false,
     goal: ?[]const u8 = null,
@@ -502,6 +504,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         .{ "reload", .upgrade },
         .{ "restart", .upgrade },
         .{ "gc", .gc },
+        .{ "rollback-check", .rollback_check },
         .{ "web-url", .web_url },
     }).get(args[0]) orelse return null;
 
@@ -587,6 +590,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
 
     switch (flags.action) {
         .status, .stop, .upgrade, .gc, .web_url, .help => {},
+        .rollback_check => if (flags.assistant_dir == null) return null,
         .trigger => if (flags.goal == null) return null,
         .approve => if (flags.id == null or flags.answer == null) return null,
         .cancel => if (flags.id == null) return null,

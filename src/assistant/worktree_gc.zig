@@ -1,5 +1,6 @@
 const std = @import("std");
 const store_mod = @import("store.zig");
+const isolation = @import("isolation.zig");
 
 const Allocator = std.mem.Allocator;
 const Dir = std.Io.Dir;
@@ -33,6 +34,8 @@ pub const CleanupOptions = struct {
     allow_cancelled_base_commit: ?[]const u8 = null,
     environ_map: ?*const std.process.Environ.Map = null,
     prune_after_remove: bool = true,
+    keep_branch: bool = false,
+    guard: ?RemovalGuard = null,
 };
 
 pub const SweepOptions = struct {
@@ -41,6 +44,14 @@ pub const SweepOptions = struct {
     include_local_merged: bool = false,
     environ_map: ?*const std.process.Environ.Map = null,
     extra_active_paths: []const []const u8 = &.{},
+    guard: ?RemovalGuard = null,
+};
+
+pub const RemovalGuard = struct {
+    context: *anyopaque,
+    lock: *const fn (*anyopaque) void,
+    unlock: *const fn (*anyopaque) void,
+    is_active_locked: *const fn (*anyopaque, []const u8) bool,
 };
 
 pub const SweepSummary = struct {
@@ -104,13 +115,16 @@ pub fn tryCleanupJobWorktreeWithOptions(
     };
     defer allocator.free(worktrees_root_raw);
 
+    const root_info = Dir.cwd().statFile(io, worktrees_root_raw, .{ .follow_symlinks = false }) catch return .{ .status = .skipped_invalid_path };
+    if (root_info.kind != .directory) return .{ .status = .skipped_invalid_path };
     var root_buf: [std.fs.max_path_bytes]u8 = undefined;
     const canonical_root = resolveCanonicalPath(io, worktrees_root_raw, &root_buf) orelse {
         return .{ .status = .skipped_invalid_path };
     };
 
     const trimmed_wt = trimTrailingSep(worktree_path);
-    if (trimmed_wt.len == 0) {
+    const recorded_parent = std.fs.path.dirname(trimmed_wt) orelse return .{ .status = .skipped_invalid_path };
+    if (!std.mem.eql(u8, recorded_parent, canonical_root) and !std.mem.eql(u8, recorded_parent, worktrees_root_raw)) {
         return .{ .status = .skipped_invalid_path };
     }
 
@@ -125,7 +139,9 @@ pub fn tryCleanupJobWorktreeWithOptions(
     const canonical_wt = resolveCanonicalPath(io, trimmed_wt, &wt_buf) orelse {
         return .{ .status = .skipped_invalid_path };
     };
-    if (!isStrictlyInside(canonical_wt, canonical_root)) {
+    if (!std.mem.eql(u8, std.fs.path.dirname(canonical_wt) orelse "", canonical_root) or
+        !std.mem.eql(u8, std.fs.path.basename(trimmed_wt), std.fs.path.basename(canonical_wt)))
+    {
         return .{ .status = .skipped_invalid_path };
     }
 
@@ -149,6 +165,10 @@ pub fn tryCleanupJobWorktreeWithOptions(
     if (isPathInList(io, trimmed_wt, canonical_wt, active_paths)) {
         return .{ .status = .skipped_active };
     }
+
+    if (opts.guard) |guard| guard.lock(guard.context);
+    defer if (opts.guard) |guard| guard.unlock(guard.context);
+    if (opts.guard) |guard| if (guard.is_active_locked(guard.context, canonical_wt)) return .{ .status = .skipped_active };
 
     const git_dir = runGitStdoutTrimmed(
         allocator,
@@ -175,11 +195,17 @@ pub fn tryCleanupJobWorktreeWithOptions(
         return .{ .status = .skipped_invalid_path };
     }
 
+    if (repo_root) |root| {
+        const expected_common = runGitStdoutTrimmed(allocator, io, opts.environ_map, &.{ "git", "-C", root, "rev-parse", "--path-format=absolute", "--git-common-dir" }, default_git_timeout_secs) orelse return .{ .status = .skipped_invalid_path };
+        defer allocator.free(expected_common);
+        if (!pathsMatch(io, expected_common, git_common_dir)) return .{ .status = .skipped_invalid_path };
+    }
+
     const status_out = runGitCapture(
         allocator,
         io,
         opts.environ_map,
-        &.{ "git", "-C", canonical_wt, "status", "--porcelain" },
+        &.{ "git", "-C", canonical_wt, "status", "--porcelain", "--untracked-files=all", "--ignored=matching", "--ignore-submodules=none" },
         default_git_timeout_secs,
     ) orelse return .{ .status = .failed };
     defer allocator.free(status_out.stdout);
@@ -188,6 +214,23 @@ pub fn tryCleanupJobWorktreeWithOptions(
     }
     if (status_out.stdout.len != 0) {
         return .{ .status = .skipped_dirty };
+    }
+
+    const index_out = runGitCapture(
+        allocator,
+        io,
+        opts.environ_map,
+        &.{ "git", "-C", canonical_wt, "ls-files", "-v", "-z" },
+        default_git_timeout_secs,
+    ) orelse return .{ .status = .failed };
+    defer allocator.free(index_out.stdout);
+    if (!index_out.succeeded()) return .{ .status = .failed };
+    if (index_out.stdout.len != 0) {
+        if (index_out.stdout[index_out.stdout.len - 1] != 0) return .{ .status = .failed };
+        var entries = std.mem.splitScalar(u8, index_out.stdout[0 .. index_out.stdout.len - 1], 0);
+        while (entries.next()) |entry| {
+            if (!std.mem.startsWith(u8, entry, "H ")) return .{ .status = .skipped_dirty };
+        }
     }
 
     const head_sha = runGitStdoutTrimmed(
@@ -237,7 +280,10 @@ pub fn tryCleanupJobWorktreeWithOptions(
     else
         branch_name;
 
-    const can_delete_branch = if (target_branch) |branch|
+    if (branch_name) |expected| {
+        if (detected_branch == null or !std.mem.eql(u8, detected_branch.?, expected)) return .{ .status = .skipped_invalid_path };
+    }
+    const can_delete_branch = if (opts.keep_branch) false else if (target_branch) |branch|
         canSafelyDeleteWorktreeBranch(allocator, io, opts.environ_map, git_common_dir, branch, head_sha)
     else
         false;
@@ -302,11 +348,13 @@ pub fn tryCleanupJobWorktreeWithOptions(
 
 const JobMeta = struct {
     worktree_path: []u8,
+    repo_root: ?[]u8 = null,
     branch_name: ?[]u8 = null,
     cancelled_base_commit: ?[]u8 = null,
 
     fn deinit(self: JobMeta, allocator: Allocator) void {
         allocator.free(self.worktree_path);
+        if (self.repo_root) |root| allocator.free(root);
         if (self.branch_name) |b| allocator.free(b);
         if (self.cancelled_base_commit) |c| allocator.free(c);
     }
@@ -376,7 +424,7 @@ pub fn sweepWorktrees(
     const worktrees_root_raw = try std.fs.path.join(allocator, &.{ assistant_dir, "worktrees" });
     defer allocator.free(worktrees_root_raw);
 
-    var worktrees_dir = Dir.openDirAbsolute(io, worktrees_root_raw, .{ .iterate = true }) catch |err| switch (err) {
+    var worktrees_dir = Dir.openDirAbsolute(io, worktrees_root_raw, .{ .iterate = true, .follow_symlinks = false }) catch |err| switch (err) {
         error.FileNotFound, error.NotDir => return summary,
         else => return err,
     };
@@ -413,7 +461,9 @@ pub fn sweepWorktrees(
                 (if (j.target) |t| t.baseCommit else null)
             else
                 null;
-            if (branch.len > 0 or base_commit != null) {
+            if (isolation.isManagedWorktreeBranch(j.id, branch) and j.target != null and std.mem.eql(u8, std.fs.path.basename(wt), j.id)) {
+                const repo_copy = if (j.target) |target| try allocator.dupe(u8, target.repo) else null;
+                errdefer if (repo_copy) |repo| allocator.free(repo);
                 const wt_copy = try allocator.dupe(u8, wt);
                 errdefer allocator.free(wt_copy);
                 const branch_copy = if (branch.len > 0) try allocator.dupe(u8, branch) else null;
@@ -422,6 +472,7 @@ pub fn sweepWorktrees(
                 errdefer if (base_copy) |c| allocator.free(c);
                 try job_metas.append(allocator, .{
                     .worktree_path = wt_copy,
+                    .repo_root = repo_copy,
                     .branch_name = branch_copy,
                     .cancelled_base_commit = base_copy,
                 });
@@ -461,7 +512,7 @@ pub fn sweepWorktrees(
             summary.skipped_invalid_path += 1;
             continue;
         };
-        if (!isStrictlyInside(canonical_cand, canonical_root)) {
+        if (!std.mem.eql(u8, candidate, canonical_cand)) {
             summary.skipped_invalid_path += 1;
             continue;
         }
@@ -471,7 +522,9 @@ pub fn sweepWorktrees(
             continue;
         }
 
-        if (!hasLinkedWorktreeGitFile(allocator, io, canonical_cand)) {
+        if ((store != null and findJobMeta(job_metas.items, canonical_cand) == null) or
+            !hasLinkedWorktreeGitFile(allocator, io, canonical_cand))
+        {
             summary.skipped_invalid_path += 1;
             continue;
         }
@@ -546,12 +599,12 @@ pub fn sweepWorktrees(
 
         var removed_in_repo: usize = 0;
         for (group.candidates.items) |wt_path| {
-            const meta = findJobMeta(io, job_metas.items, wt_path);
+            const meta = findJobMeta(job_metas.items, wt_path);
             const result = tryCleanupJobWorktreeWithOptions(
                 allocator,
                 io,
                 assistant_dir,
-                null,
+                if (meta) |m| m.repo_root else null,
                 wt_path,
                 if (meta) |m| m.branch_name else null,
                 active_refs.items,
@@ -561,6 +614,8 @@ pub fn sweepWorktrees(
                     .allow_cancelled_base_commit = if (meta) |m| m.cancelled_base_commit else null,
                     .environ_map = opts.environ_map,
                     .prune_after_remove = false,
+                    .keep_branch = meta != null,
+                    .guard = opts.guard,
                 },
             );
             switch (result.status) {
@@ -671,9 +726,9 @@ pub fn formatSummaryJson(allocator: Allocator, summary: SweepSummary) Allocator.
     return line.toOwnedSlice(allocator);
 }
 
-fn findJobMeta(io: Io, metas: []const JobMeta, canonical_wt: []const u8) ?JobMeta {
+fn findJobMeta(metas: []const JobMeta, canonical_wt: []const u8) ?JobMeta {
     for (metas) |m| {
-        if (pathsMatch(io, m.worktree_path, canonical_wt)) return m;
+        if (std.mem.eql(u8, m.worktree_path, canonical_wt)) return m;
     }
     return null;
 }
@@ -699,14 +754,8 @@ fn resolveCanonicalPath(io: Io, path: []const u8, buf: *[std.fs.max_path_bytes]u
     return trimTrailingSep(buf[0..n]);
 }
 
-fn isStrictlyInside(candidate: []const u8, root: []const u8) bool {
-    if (root.len == 0 or candidate.len <= root.len) return false;
-    if (!std.mem.startsWith(u8, candidate, root)) return false;
-    if (root.len == 1 and root[0] == std.fs.path.sep) return true;
-    return candidate[root.len] == std.fs.path.sep;
-}
-
-fn pathsMatch(io: Io, a: []const u8, b: []const u8) bool {
+pub fn pathsMatch(io: Io, a: []const u8, b: []const u8) bool {
+    if (a.len == 0 or b.len == 0) return false;
     const ta = trimTrailingSep(a);
     const tb = trimTrailingSep(b);
     if (std.mem.eql(u8, ta, tb)) return true;
@@ -1076,7 +1125,7 @@ const TestGitEnv = struct {
     }
 };
 
-test "tryCleanupJobWorktree removes clean pushed worktree with ignored caches, deletes merged branch, and prunes" {
+test "tryCleanupJobWorktree retains ignored local-only files, then removes the clean pushed worktree" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
 
@@ -1094,17 +1143,24 @@ test "tryCleanupJobWorktree removes clean pushed worktree with ignored caches, d
     try testGit(allocator, io, &.{ "git", "-C", wt, "push", "-q", "origin", "simplex/dlg_1:main" });
     try testGit(allocator, io, &.{ "git", "-C", env.repo_dir, "fetch", "-q", "--prune" });
 
-    const cache_dir = try std.fs.path.join(allocator, &.{ wt, ".zig-cache" });
-    defer allocator.free(cache_dir);
-    try Dir.cwd().createDirPath(io, cache_dir);
-    const cache_file = try std.fs.path.join(allocator, &.{ cache_dir, "blob.bin" });
-    defer allocator.free(cache_file);
-    const cache_bytes: [4096]u8 = @splat('x');
-    try Dir.cwd().writeFile(io, .{ .sub_path = cache_file, .data = &cache_bytes });
+    const exclude_file = try std.fs.path.join(allocator, &.{ env.repo_dir, ".git", "info", "exclude" });
+    defer allocator.free(exclude_file);
+    try Dir.cwd().writeFile(io, .{ .sub_path = exclude_file, .data = "private/\n" });
+    var checkout = try Dir.openDirAbsolute(io, wt, .{});
+    defer checkout.close(io);
+    try checkout.createDirPath(io, "private");
+    try checkout.writeFile(io, .{ .sub_path = "private/notes.txt", .data = "local-only notes\n" });
+
+    const retained = tryCleanupJobWorktree(allocator, io, env.assistant_dir, env.repo_dir, wt, "simplex/dlg_1", &.{});
+    try std.testing.expectEqual(CleanupStatus.skipped_dirty, retained.status);
+    try std.testing.expect(try testBranchExists(allocator, io, env.repo_dir, "simplex/dlg_1"));
+    const notes = try checkout.readFileAlloc(io, "private/notes.txt", allocator, .limited(64));
+    defer allocator.free(notes);
+    try std.testing.expectEqualStrings("local-only notes\n", notes);
+    try checkout.deleteTree(io, "private");
 
     const result = tryCleanupJobWorktree(allocator, io, env.assistant_dir, env.repo_dir, wt, "simplex/dlg_1", &.{});
     try std.testing.expectEqual(CleanupStatus.removed, result.status);
-    try std.testing.expect(result.reclaimed_bytes >= 4096);
     try std.testing.expect(result.branch_deleted);
     try std.testing.expect(!testPathExists(io, wt));
     try std.testing.expect(!try testBranchExists(allocator, io, env.repo_dir, "simplex/dlg_1"));
@@ -1320,13 +1376,13 @@ test "sweepWorktrees handles dry-run, fetch, active store jobs, dirty, unpushed,
     var env = try TestGitEnv.init(allocator, io);
     defer env.deinit(allocator);
 
-    const wt_pushed = try env.addWorktree(allocator, io, "dlg_10", "simplex/dlg_10");
+    const wt_pushed = try env.addWorktree(allocator, io, "dlg_1", "simplex/dlg_1");
     defer allocator.free(wt_pushed);
-    const wt_dirty = try env.addWorktree(allocator, io, "dlg_11", "simplex/dlg_11");
+    const wt_dirty = try env.addWorktree(allocator, io, "dlg_2", "simplex/dlg_2");
     defer allocator.free(wt_dirty);
-    const wt_unpushed = try env.addWorktree(allocator, io, "dlg_12", "simplex/dlg_12");
+    const wt_unpushed = try env.addWorktree(allocator, io, "dlg_3", "simplex/dlg_3");
     defer allocator.free(wt_unpushed);
-    const wt_active = try env.addWorktree(allocator, io, "dlg_13", "simplex/dlg_13");
+    const wt_active = try env.addWorktree(allocator, io, "dlg_4", "simplex/dlg_4");
     defer allocator.free(wt_active);
 
     const dirty_file = try std.fs.path.join(allocator, &.{ wt_dirty, "wip.txt" });
@@ -1341,12 +1397,15 @@ test "sweepWorktrees handles dry-run, fetch, active store jobs, dirty, unpushed,
 
     var store = Store.initInMemory(allocator, io);
     defer store.deinit();
-    const active_job = try store.createJob(.{ .goal = "Keep active", .isolation = .worktree });
-    defer active_job.deinit(allocator);
-    const claimed = (try store.claimNextQueued()).?;
-    defer claimed.deinit(allocator);
-    const gen = try store.beginBoundaryPrepare(active_job.id, claimed.rev);
-    try store.setJobWorktree(active_job.id, gen, wt_active, "simplex/dlg_13");
+    for ([_][]const u8{ wt_pushed, wt_dirty, wt_unpushed, wt_active }, [_][]const u8{ "simplex/dlg_1", "simplex/dlg_2", "simplex/dlg_3", "simplex/dlg_4" }, 0..) |path, branch, index| {
+        const job = try store.createJob(.{ .goal = "Worktree GC candidate", .isolation = .worktree, .target = .{ .repo = env.repo_dir, .baseCommit = env.base_commit } });
+        defer job.deinit(allocator);
+        const claimed = (try store.claimNextQueued()).?;
+        defer claimed.deinit(allocator);
+        const generation = try store.beginBoundaryPrepare(job.id, claimed.rev);
+        try store.setJobWorktree(job.id, generation, path, branch);
+        if (index < 3) try std.testing.expectEqual(.applied, try store.applyStepOutcome(job.id, claimed.rev, .{ .finish = "Done" }));
+    }
 
     const dry = try sweepWorktrees(allocator, io, env.assistant_dir, &store, .{
         .dry_run = true,
@@ -1367,12 +1426,13 @@ test "sweepWorktrees handles dry-run, fetch, active store jobs, dirty, unpushed,
     });
     try std.testing.expect(!live.dry_run);
     try std.testing.expectEqual(@as(usize, 1), live.removed);
-    try std.testing.expectEqual(@as(usize, 1), live.branches_deleted);
+    try std.testing.expectEqual(@as(usize, 0), live.branches_deleted);
     try std.testing.expectEqual(@as(usize, 1), live.skipped_active);
     try std.testing.expectEqual(@as(usize, 1), live.skipped_dirty);
     try std.testing.expectEqual(@as(usize, 1), live.skipped_unpushed);
     try std.testing.expectEqual(@as(usize, 1), live.repos_pruned);
     try std.testing.expect(!testPathExists(io, wt_pushed));
+    try std.testing.expect(try testBranchExists(allocator, io, env.repo_dir, "simplex/dlg_1"));
     try std.testing.expect(testPathExists(io, wt_dirty));
     try std.testing.expect(testPathExists(io, wt_unpushed));
     try std.testing.expect(testPathExists(io, wt_active));
@@ -1386,6 +1446,90 @@ test "sweepWorktrees handles dry-run, fetch, active store jobs, dirty, unpushed,
     defer allocator.free(json);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"removed\":1") != null);
     try std.testing.expect(std.mem.indexOf(u8, json, "\"skipped_unpushed\":1") != null);
+}
+
+test "automatic sweep does not follow a recorded symlink to an unrecorded worktree" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env = try TestGitEnv.init(allocator, io);
+    defer env.deinit(allocator);
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const branch = "simplex/dlg_1";
+    const recorded = try env.addWorktree(allocator, io, "dlg_1", branch);
+    defer allocator.free(recorded);
+    const moved = try std.fs.path.join(allocator, &.{ env.worktrees_dir, "dlg_999" });
+    defer allocator.free(moved);
+    const job = try store.createJob(.{ .goal = "Finished job with a moved worktree", .isolation = .worktree, .target = .{ .repo = env.repo_dir, .baseCommit = env.base_commit } });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    const generation = try store.beginBoundaryPrepare(job.id, claimed.rev);
+    try store.setJobWorktree(job.id, generation, recorded, branch);
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(job.id, claimed.rev, .{ .finish = "Done" }));
+
+    try testGit(allocator, io, &.{ "git", "-C", env.repo_dir, "worktree", "move", recorded, moved });
+    try env.tmp.dir.symLink(io, moved, "assistant/worktrees/dlg_1", .{ .is_directory = true });
+
+    const sweep = try sweepWorktrees(allocator, io, env.assistant_dir, &store, .{});
+    try std.testing.expect(testPathExists(io, moved));
+    try std.testing.expectEqual(@as(usize, 0), sweep.removed);
+    try std.testing.expectEqual(@as(usize, 2), sweep.skipped_invalid_path);
+    const recorded_stat = try Dir.cwd().statFile(io, recorded, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(.sym_link, recorded_stat.kind);
+    var checkout = try Dir.openDirAbsolute(io, moved, .{});
+    defer checkout.close(io);
+    const content = try checkout.readFileAlloc(io, "README.md", allocator, .limited(128));
+    defer allocator.free(content);
+    try std.testing.expectEqualStrings("hello\n", content);
+    try std.testing.expect(try testBranchExists(allocator, io, env.repo_dir, branch));
+}
+
+test "automatic sweep preserves tracked edits hidden by skip-worktree or assume-unchanged" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var env = try TestGitEnv.init(allocator, io);
+    defer env.deinit(allocator);
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+
+    const cases = [_]struct { id: []const u8, branch: []const u8, flag: []const u8, edit: []const u8 }{
+        .{ .id = "dlg_1", .branch = "simplex/dlg_1", .flag = "--skip-worktree", .edit = "skip-worktree edit\n" },
+        .{ .id = "dlg_2", .branch = "simplex/dlg_2", .flag = "--assume-unchanged", .edit = "assume-unchanged edit\n" },
+    };
+    for (cases) |case| {
+        const path = try env.addWorktree(allocator, io, case.id, case.branch);
+        defer allocator.free(path);
+        try testGit(allocator, io, &.{ "git", "-C", path, "update-index", case.flag, "--", "README.md" });
+        var checkout = try Dir.openDirAbsolute(io, path, .{});
+        defer checkout.close(io);
+        try checkout.writeFile(io, .{ .sub_path = "README.md", .data = case.edit });
+
+        const job = try store.createJob(.{ .goal = "Finished job with local edit", .isolation = .worktree, .target = .{ .repo = env.repo_dir, .baseCommit = env.base_commit } });
+        defer job.deinit(allocator);
+        try std.testing.expectEqualStrings(case.id, job.id);
+        const claimed = (try store.claimNextQueued()).?;
+        defer claimed.deinit(allocator);
+        const generation = try store.beginBoundaryPrepare(job.id, claimed.rev);
+        try store.setJobWorktree(job.id, generation, path, case.branch);
+        try std.testing.expectEqual(.applied, try store.applyStepOutcome(job.id, claimed.rev, .{ .finish = "Done" }));
+    }
+
+    const sweep = try sweepWorktrees(allocator, io, env.assistant_dir, &store, .{});
+    for (cases) |case| {
+        const path = try std.fs.path.join(allocator, &.{ env.worktrees_dir, case.id });
+        defer allocator.free(path);
+        var checkout = try Dir.openDirAbsolute(io, path, .{});
+        defer checkout.close(io);
+        const contents = try checkout.readFileAlloc(io, "README.md", allocator, .limited(128));
+        defer allocator.free(contents);
+        try std.testing.expectEqualStrings(case.edit, contents);
+    }
+    try std.testing.expectEqual(@as(usize, 0), sweep.removed);
+    try std.testing.expectEqual(cases.len, sweep.skipped_dirty);
 }
 
 test "sweepWorktrees handles offline/broken remote gracefully without deleting unverified worktrees" {

@@ -99,7 +99,11 @@ pub const Backend = struct {
         const repo = if (target) |t| try Dir.cwd().openDir(self.io, t.repo, .{}) else self.workspace orelse return error.WorkspaceRequiredForWorktree;
         defer if (target != null) repo.close(self.io);
         const base = if (target) |t| t.baseCommit orelse return error.WorktreeBaseUnavailable else "HEAD";
-        const worktrees = try state.createDirPathOpen(self.io, "worktrees", .{ .permissions = .fromMode(0o700) });
+        state.createDir(self.io, "worktrees", .fromMode(0o700)) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        const worktrees = try state.openDir(self.io, "worktrees", .{ .follow_symlinks = false });
         defer worktrees.close(self.io);
         var parent_buf: [std.fs.max_path_bytes]u8 = undefined;
         const parent_len = try worktrees.realPath(self.io, &parent_buf);
@@ -124,6 +128,88 @@ pub const Backend = struct {
             .capabilities = .{ .exec = true, .read_files = true, .write_files = true, .reattach = true },
             .enforcement = .checkout_only,
         };
+    }
+
+    fn openWorktreeParent(self: Backend, id: []const u8, boundary: Boundary) !Dir {
+        const state = self.state_dir orelse return error.WorktreeReworkUnsafe;
+        if (!isolation.isManagedWorktreeBranch(id, boundary.branchName())) return error.WorktreeReworkUnsafe;
+        const parent = try state.openDir(self.io, "worktrees", .{ .follow_symlinks = false });
+        errdefer parent.close(self.io);
+        var parent_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const parent_path = parent_buf[0..try parent.realPath(self.io, &parent_buf)];
+        const path = boundary.worktreePath();
+        if (!std.mem.eql(u8, std.fs.path.basename(path), id) or
+            !std.mem.eql(u8, std.fs.path.dirname(path) orelse "", parent_path)) return error.WorktreeReworkUnsafe;
+        return parent;
+    }
+
+    pub fn ensurePreparedWorktree(self: Backend, id: []const u8, target: ?Target, boundary: Boundary, result: ?isolation.Result, rework: bool) !void {
+        const path = boundary.worktreePath();
+        const branch = boundary.branchName();
+        const parent = try self.openWorktreeParent(id, boundary);
+        defer parent.close(self.io);
+
+        const pinned = target orelse return error.WorktreeReworkUnsafe;
+        if (!pinned.valid()) return error.WorktreeReworkUnsafe;
+        const repo = try Dir.cwd().openDir(self.io, pinned.repo, .{});
+        defer repo.close(self.io);
+        const ref = try std.fmt.allocPrint(self.allocator, "refs/heads/{s}", .{branch});
+        defer self.allocator.free(ref);
+        var saved_commit: ?[]const u8 = null;
+        var has_patch = false;
+        if (rework) {
+            if (result) |saved| {
+                if (saved.generation != boundary.generation) return error.WorktreeReworkUnsafe;
+                for (saved.evidence) |item| switch (item) {
+                    .git_commit => |sha| {
+                        if (saved_commit != null or !item.valid()) return error.WorktreeReworkUnsafe;
+                        saved_commit = sha;
+                    },
+                    .patch => has_patch = true,
+                    .artifact => {},
+                };
+            }
+            saved_commit = saved_commit orelse pinned.baseCommit orelse return error.WorktreeReworkUnsafe;
+        }
+
+        if (parent.statFile(self.io, id, .{ .follow_symlinks = false })) |entry| {
+            if (entry.kind != .directory) return error.WorktreeReworkUnsafe;
+        } else |err| {
+            if (err != error.FileNotFound) return err;
+            const sha = saved_commit orelse return error.WorktreeReworkUnsafe;
+            if (result == null or has_patch) return error.WorktreeReworkUnsafe;
+            const tip = try self.git(repo, self.environ_map, &.{ "git", "rev-parse", "--verify", ref });
+            defer self.allocator.free(tip);
+            if (!std.mem.eql(u8, std.mem.trimEnd(u8, tip, "\r\n"), sha)) return error.WorktreeReworkUnsafe;
+            if (pinned.subdir.len != 0) {
+                const subtree = try std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ sha, pinned.subdir });
+                defer self.allocator.free(subtree);
+                const subtree_type = try self.git(repo, self.environ_map, &.{ "git", "cat-file", "-t", subtree });
+                defer self.allocator.free(subtree_type);
+                if (!std.mem.eql(u8, std.mem.trimEnd(u8, subtree_type, "\r\n"), "tree")) return error.WorktreeReworkUnsafe;
+            }
+            self.allocator.free(try self.git(repo, self.environ_map, &.{ "git", "-c", "core.hooksPath=/dev/null", "worktree", "add", "--no-guess-remote", "--", path, branch }));
+        }
+
+        const checkout = try openWorktreeAt(self.io, parent, id);
+        defer checkout.close(self.io);
+        const actual_ref = try self.git(checkout, self.environ_map, &.{ "git", "symbolic-ref", "HEAD" });
+        defer self.allocator.free(actual_ref);
+        if (!std.mem.eql(u8, std.mem.trimEnd(u8, actual_ref, "\r\n"), ref)) return error.WorktreeReworkUnsafe;
+        if (saved_commit) |sha| {
+            const head = try self.git(checkout, self.environ_map, &.{ "git", "rev-parse", "--verify", "HEAD^{commit}" });
+            defer self.allocator.free(head);
+            if (!std.mem.eql(u8, std.mem.trimEnd(u8, head, "\r\n"), sha)) return error.WorktreeReworkUnsafe;
+        }
+        const repo_common = try self.git(repo, self.environ_map, &.{ "git", "rev-parse", "--path-format=absolute", "--git-common-dir" });
+        defer self.allocator.free(repo_common);
+        const checkout_common = try self.git(checkout, self.environ_map, &.{ "git", "rev-parse", "--path-format=absolute", "--git-common-dir" });
+        defer self.allocator.free(checkout_common);
+        if (!std.mem.eql(u8, repo_common, checkout_common)) return error.WorktreeReworkUnsafe;
+        if (pinned.subdir.len != 0) {
+            const subdir = try openWorktreeSubdir(self.io, checkout, pinned);
+            subdir.close(self.io);
+        }
     }
 
     fn chooseWorktreeBranch(self: Backend, repo: Dir, id: []const u8) ![]u8 {
@@ -154,7 +240,10 @@ pub const Backend = struct {
         errdefer _ = ctx.teardown();
         switch (prepared.kind) {
             .worktree => {
-                ctx.checkout = try openWorktree(self.io, prepared);
+                const id = std.fs.path.basename(prepared.worktreePath());
+                const parent = try self.openWorktreeParent(id, prepared);
+                defer parent.close(self.io);
+                ctx.checkout = try openWorktreeAt(self.io, parent, id);
                 ctx.recall_root = if (target) |t| try Dir.cwd().openDir(self.io, t.repo, .{}) else null;
             },
             .shared, .readonly => {
@@ -183,7 +272,12 @@ pub const Backend = struct {
             },
         }
         if (target) |t| {
-            if (t.subdir.len != 0) ctx.subdir = ctx.checkout.?.openDir(self.io, t.subdir, .{}) catch return error.TargetSubdirectoryUnavailable;
+            if (t.subdir.len != 0) {
+                ctx.subdir = if (prepared.kind == .worktree)
+                    try openWorktreeSubdir(self.io, ctx.checkout.?, t)
+                else
+                    ctx.checkout.?.openDir(self.io, t.subdir, .{}) catch return error.TargetSubdirectoryUnavailable;
+            }
         }
         return ctx;
     }
@@ -281,11 +375,28 @@ pub fn disconnect(self: *const ToolContext) bool {
 
 fn openWorktree(io: Io, prepared: Boundary) !Dir {
     if (prepared.status != .prepared or prepared.worktreePath().len == 0) return error.BoundaryNotPrepared;
-    const checkout = try Dir.cwd().openDir(io, prepared.worktreePath(), .{ .follow_symlinks = false });
+    return openWorktreeAt(io, Dir.cwd(), prepared.worktreePath());
+}
+
+fn openWorktreeAt(io: Io, parent: Dir, path: []const u8) !Dir {
+    const checkout = try parent.openDir(io, path, .{ .follow_symlinks = false });
     errdefer checkout.close(io);
     const gitfile = try checkout.openFile(io, ".git", .{ .follow_symlinks = false, .allow_directory = false });
     gitfile.close(io);
     return checkout;
+}
+
+fn openWorktreeSubdir(io: Io, checkout: Dir, target: Target) !Dir {
+    if (!target.valid() or target.subdir.len == 0) return error.TargetSubdirectoryUnavailable;
+    var components = std.mem.splitScalar(u8, target.subdir, std.fs.path.sep);
+    var opened: ?Dir = null;
+    errdefer if (opened) |dir| dir.close(io);
+    while (components.next()) |component| {
+        const next = (opened orelse checkout).openDir(io, component, .{ .follow_symlinks = false }) catch return error.TargetSubdirectoryUnavailable;
+        if (opened) |dir| dir.close(io);
+        opened = next;
+    }
+    return opened.?;
 }
 
 fn childCwd(dir: Dir) std.process.Child.Cwd {

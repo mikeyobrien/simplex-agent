@@ -9,7 +9,10 @@
 - **One durable store, zero invisible ghosts.** Armed work lives in `delegations.jsonl` and the Work rail.
 - **Advisory wakes, not silent approval.** Scheduled wakes do not widen authority.
 - **Gates/probes stay inside the job `ToolContext`.** No silent host fallback.
-- **Schema v2+v3 replay.** Additive evolution; no silent data loss.
+- **Schema v2–v4 replay.** Stable v0.3.4 cannot read schema 4; check the [offline rollback procedure](assistant-daemon.md#upgrade-and-rollback-across-v034) before stopping the current owner.
+
+- **Explicit one-shot worker handbacks.** `recipient: "main_thread"` requests a report even at the ambient tier; `recipient: "user"` requests Work review without a foreground turn. Implicit or recurring worker schedules keep their normal behavior. An ordinary interrupting handback to main reports even when it carries a packet.
+- **Report durability.** The report and its receipt are saved before Work is marked reported. ACP retries only when the prompt was definitely not sent; it does not automatically resend an ambiguous delivery.
 
 ## Where behavior is defined
 
