@@ -271,13 +271,15 @@ fn appendViewportFittedRows(
     const prefix = if (out.items.len == 0) first_prefix else rest_prefix;
     if (safe_viewport <= prefix_cols) {
         const clipped = prefix[0..nextColumnEnd(prefix, safe_viewport)];
-        try out.append(allocator, try allocator.dupe(u8, clipped));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try allocator.dupe(u8, clipped));
         return;
     }
 
     const inner_viewport = safe_viewport - prefix_cols;
     if (displayWidth(body) <= inner_viewport) {
-        try out.append(allocator, try std.mem.concat(allocator, u8, &.{ prefix, body }));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try std.mem.concat(allocator, u8, &.{ prefix, body }));
         return;
     }
 
@@ -294,8 +296,25 @@ fn appendViewportFittedRows(
     try appendAnsiWrapped(allocator, &chunks, body, inner_viewport);
     for (chunks.items) |chunk| {
         const chunk_prefix = if (out.items.len == 0) first_prefix else rest_prefix;
-        try out.append(allocator, try std.mem.concat(allocator, u8, &.{ chunk_prefix, chunk }));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try std.mem.concat(allocator, u8, &.{ chunk_prefix, chunk }));
     }
+}
+
+test "viewport row formatting releases every allocation when rendering runs out of memory" {
+    const Case = struct {
+        fn run(allocator: std.mem.Allocator) !void {
+            var rows: std.ArrayList([]u8) = .empty;
+            defer {
+                for (rows.items) |row| allocator.free(row);
+                rows.deinit(allocator);
+            }
+            try appendViewportFittedRows(allocator, &rows, "clipped", "> ", "  ", 2, 1);
+            try appendViewportFittedRows(allocator, &rows, "fits", "> ", "  ", 2, 12);
+            try appendViewportFittedRows(allocator, &rows, "wraps repeatedly", "> ", "  ", 2, 5);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, Case.run, .{});
 }
 
 pub fn hasUnclosedHyperlink(line: []const u8) bool {
@@ -326,10 +345,11 @@ fn appendAnsiWrapped(
 ) error{OutOfMemory}!void {
     const limit = @max(max_cols, 1);
     if (line.len == 0 or displayWidth(line) <= limit) {
+        try out.ensureUnusedCapacity(allocator, 1);
         if (hasUnclosedHyperlink(line)) {
-            try out.append(allocator, try std.mem.concat(allocator, u8, &.{ line, "\x1b]8;;\x1b\\" }));
+            out.appendAssumeCapacity(try std.mem.concat(allocator, u8, &.{ line, "\x1b]8;;\x1b\\" }));
         } else {
-            try out.append(allocator, try allocator.dupe(u8, line));
+            out.appendAssumeCapacity(try allocator.dupe(u8, line));
         }
         return;
     }
@@ -375,7 +395,8 @@ fn appendAnsiWrapped(
             if (active_ansi.items.len > 0) {
                 try current.appendSlice(allocator, "\x1b[0m");
             }
-            try out.append(allocator, try current.toOwnedSlice(allocator));
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(try current.toOwnedSlice(allocator));
             if (active_hyperlink) |hyperlink| {
                 try current.appendSlice(allocator, hyperlink);
             }
@@ -394,7 +415,8 @@ fn appendAnsiWrapped(
         if (active_hyperlink != null) {
             try current.appendSlice(allocator, "\x1b]8;;\x1b\\");
         }
-        try out.append(allocator, try current.toOwnedSlice(allocator));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try current.toOwnedSlice(allocator));
     }
 }
 
