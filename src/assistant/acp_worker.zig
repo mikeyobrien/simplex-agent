@@ -22,7 +22,12 @@ pub fn checkBoundary(kind: Boundary.Kind) error{AcpWorkerBoundaryUnavailable}!vo
     }
 }
 
-pub fn preflight(backend: Backend, allocator: Allocator, io: Io, cwd: []const u8, env: ?*const std.process.Environ.Map, model: []const u8, effort: ?[]const u8) !void {
+pub const PreflightOptions = struct {
+    require_advertised_model: bool = false,
+    timeout_ms: i64 = 30_000,
+};
+
+pub fn preflight(backend: Backend, allocator: Allocator, io: Io, cwd: []const u8, env: ?*const std.process.Environ.Map, model: []const u8, effort: ?[]const u8, options: PreflightOptions) !void {
     var token: u8 = 0;
     var client = try acp.AcpClient.init(allocator, io, .{
         .binary = backend.binary,
@@ -33,17 +38,24 @@ pub fn preflight(backend: Backend, allocator: Allocator, io: Io, cwd: []const u8
         .ensure_agent_profile = backend.ensure_profile,
         .worker = .{
             .bridge = .{ .ctx = &token, .onCall = rejectPreflightCall },
-            .deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + 30_000,
+            .deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + options.timeout_ms,
             .advisory_only = true,
         },
     });
     defer client.deinit();
     try client.pinWorkerSelection(model, effort);
     try client.connect();
+    if (options.require_advertised_model) {
+        if (client.available_models.len == 0) return error.WorkerCatalogUnavailable;
+        for (client.available_models) |id| {
+            if (std.mem.eql(u8, model, id)) return;
+        }
+        return error.WorkerModelNotAdvertised;
+    }
 }
 
 fn rejectPreflightCall(_: *anyopaque, allocator: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
-    return .{ .err = .{ .message = try allocator.dupe(u8, "Tools are unavailable during loop preflight") } };
+    return .{ .err = .{ .message = try allocator.dupe(u8, "Tools are unavailable during worker selection") } };
 }
 
 pub const Attempt = struct {

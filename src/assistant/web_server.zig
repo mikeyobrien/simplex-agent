@@ -5250,3 +5250,47 @@ test "web server GET /api/models, POST /api/model, and WS set_model validate inp
         try std.testing.expectEqualStrings("max", parsed.value.object.get("effort").?.string);
     }
 }
+
+test "web POST /api/submit stays foreground-only and ignores extra job fields" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "submit-test-token-0123456789abcdef";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    for ([_]struct { body: []const u8, status: u16 }{
+        .{ .body = "{\"goal\":\"Not a foreground message\"}", .status = 400 },
+        .{ .body = "{\"text\":\"Regular chat\",\"model\":\"ignored/model\",\"thinking\":\"ignored\"}", .status = 200 },
+        .{ .body = "{\"text\":\"Still chat\",\"goal\":\"Ignored\"}", .status = 200 },
+    }) |case| {
+        const req = try std.fmt.allocPrint(allocator, "POST /api/submit HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ port, token, case.body.len, case.body });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(case.status, resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        if (case.status == 200) {
+            try std.testing.expectEqualStrings("submit", parsed.value.object.get("op").?.string);
+            try std.testing.expect(parsed.value.object.get("accepted").?.bool);
+        } else {
+            try std.testing.expectEqualStrings("invalid_request", parsed.value.object.get("error").?.string);
+        }
+    }
+
+    const snap = try runner.store.summarySnapshot();
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 0), snap.requests.len);
+}
