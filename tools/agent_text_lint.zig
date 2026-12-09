@@ -13,6 +13,7 @@ pub fn main(init: std.process.Init) !void {
     var failures: usize = 0;
     failures += try checkAgentsMd(gpa, io, cwd);
     failures += try checkTasksMd(gpa, io, cwd);
+    failures += try checkMcpDocs(gpa, io, cwd);
 
     if (failures > 0) {
         std.process.exit(1);
@@ -65,6 +66,23 @@ fn checkAgentsMd(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir) !usize {
     }
 
     return failures;
+}
+
+fn checkMcpDocs(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir) !usize {
+    const data = readOptionalFile(gpa, io, cwd, "docs/mcp.md") catch |err| {
+        std.debug.print("agent-text-lint: failed reading docs/mcp.md: {s}\n", .{@errorName(err)});
+        return 1;
+    };
+    defer if (data) |bytes| gpa.free(bytes);
+    const body = data orelse return 0;
+    if (std.mem.indexOf(u8, body, "/hotspots") != null) {
+        std.debug.print(
+            "agent-text-lint: docs/mcp.md must not document removed `/hotspots` command\n",
+            .{},
+        );
+        return 1;
+    }
+    return 0;
 }
 
 fn checkTasksMd(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir) !usize {
