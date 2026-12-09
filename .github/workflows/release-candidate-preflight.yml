@@ -17,7 +17,7 @@ jobs:
         os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
     env:
-      CANDIDATE_SHA: b7f577b90b0801c29740cc408f6528c97bb3a809
+      CANDIDATE_SHA: ee960bd3fb0f5148ba87391162dde02d4b21ef06
     steps:
       - uses: actions/checkout@v4
         with:
