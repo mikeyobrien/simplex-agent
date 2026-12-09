@@ -364,13 +364,15 @@ pub fn inspectChanges(self: Container, arena: Allocator, evidence: *std.ArrayLis
         defer allocator.free(kind);
         if (!std.mem.eql(u8, kind, "commit\n")) return error.InvalidContainerCommit;
         const digest = try self.exportBlob(arena, state, pack);
-        try evidence.append(arena, .{ .git_commit = try arena.dupe(u8, head) });
-        try evidence.append(arena, .{ .artifact = digest });
+        try evidence.ensureUnusedCapacity(arena, 2);
+        evidence.appendAssumeCapacity(.{ .git_commit = try arena.dupe(u8, head) });
+        evidence.appendAssumeCapacity(.{ .artifact = digest });
     }
     if (patch.len != 0) {
         allocator.free(try self.host.git(path, &.{ "read-tree", base }, null));
         allocator.free(try self.host.git(path, &.{ "apply", "--check", "--cached", "--binary", "-" }, patch));
-        try evidence.append(arena, .{ .patch = .{ .baseCommit = try arena.dupe(u8, base), .digest = try self.exportBlob(arena, state, patch) } });
+        try evidence.ensureUnusedCapacity(arena, 1);
+        evidence.appendAssumeCapacity(.{ .patch = .{ .baseCommit = try arena.dupe(u8, base), .digest = try self.exportBlob(arena, state, patch) } });
     }
 }
 

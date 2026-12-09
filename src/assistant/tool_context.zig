@@ -543,7 +543,8 @@ pub fn inspectEvidence(self: *const ToolContext, arena: Allocator, artifacts: []
         std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
         const hex = std.fmt.bytesToHex(hash, .lower);
         if (!std.mem.eql(u8, digest, &hex)) return error.ArtifactDigestMismatch;
-        try evidence.append(arena, .{ .artifact = try arena.dupe(u8, digest) });
+        try evidence.ensureUnusedCapacity(arena, 1);
+        evidence.appendAssumeCapacity(.{ .artifact = try arena.dupe(u8, digest) });
     }
     return evidence.items;
 }
@@ -555,7 +556,10 @@ fn inspectWorktree(self: *const ToolContext, arena: Allocator, evidence: *std.Ar
     const head_raw = try backend.git(dir, backend.environ_map, &.{ "git", "rev-parse", "--verify", "HEAD^{commit}" });
     defer allocator.free(head_raw);
     const head = std.mem.trimEnd(u8, head_raw, "\r\n");
-    if (!std.mem.eql(u8, head, base)) try evidence.append(arena, .{ .git_commit = try arena.dupe(u8, head) });
+    if (!std.mem.eql(u8, head, base)) {
+        try evidence.ensureUnusedCapacity(arena, 1);
+        evidence.appendAssumeCapacity(.{ .git_commit = try arena.dupe(u8, head) });
+    }
 
     const status = try backend.git(dir, backend.environ_map, &.{ "git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal" });
     defer allocator.free(status);
@@ -583,7 +587,8 @@ fn inspectWorktree(self: *const ToolContext, arena: Allocator, evidence: *std.Ar
     if (patch.len == 0) return;
     const path = try journal.writeBlob(allocator, backend.io, state, patch);
     defer allocator.free(path);
-    try evidence.append(arena, .{ .patch = .{
+    try evidence.ensureUnusedCapacity(arena, 1);
+    evidence.appendAssumeCapacity(.{ .patch = .{
         .baseCommit = try arena.dupe(u8, base),
         .digest = try arena.dupe(u8, path[journal.blob_path_prefix.len..]),
     } });

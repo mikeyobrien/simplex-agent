@@ -3444,7 +3444,8 @@ pub const ClaudeImportReport = struct {
             };
             const argv_copy = try aa.alloc([]const u8, item.spec.argv.len);
             for (item.spec.argv, 0..) |arg, i| argv_copy[i] = try aa.dupe(u8, arg);
-            try list.append(aa, .{
+            try list.ensureUnusedCapacity(aa, 1);
+            list.appendAssumeCapacity(.{
                 .name = if (item.spec.name) |n| try aa.dupe(u8, n) else null,
                 .argv = argv_copy,
                 .match = try item.spec.match.cloneIntoArena(aa),
@@ -3557,7 +3558,8 @@ fn splitSimpleShellWords(arena: Allocator, input: []const u8) error{OutOfMemory}
                 i += 1;
             }
         }
-        try words.append(arena, try buf.toOwnedSlice(arena));
+        try words.ensureUnusedCapacity(arena, 1);
+        words.appendAssumeCapacity(try buf.toOwnedSlice(arena));
     }
     return try words.toOwnedSlice(arena);
 }
@@ -3613,7 +3615,10 @@ fn parseBashMatcherArg(arena: Allocator, inner_raw: []const u8) error{OutOfMemor
         if (prefix_part.len > 0 and std.mem.indexOfAny(u8, prefix_part, "*?") == null) {
             var words: std.ArrayList([]const u8) = .empty;
             var it = std.mem.tokenizeAny(u8, prefix_part, " \t");
-            while (it.next()) |w| try words.append(arena, try arena.dupe(u8, w));
+            while (it.next()) |w| {
+                try words.ensureUnusedCapacity(arena, 1);
+                words.appendAssumeCapacity(try arena.dupe(u8, w));
+            }
             if (words.items.len > 0 and words.items.len <= config_mod.max_hook_match_items) {
                 return .{ .command_prefix = try words.toOwnedSlice(arena) };
             }
@@ -3627,7 +3632,10 @@ fn parseBashMatcherArg(arena: Allocator, inner_raw: []const u8) error{OutOfMemor
 
     var words: std.ArrayList([]const u8) = .empty;
     var it = std.mem.tokenizeAny(u8, inner, " \t");
-    while (it.next()) |w| try words.append(arena, try arena.dupe(u8, w));
+    while (it.next()) |w| {
+        try words.ensureUnusedCapacity(arena, 1);
+        words.appendAssumeCapacity(try arena.dupe(u8, w));
+    }
     if (words.items.len > 0 and words.items.len <= config_mod.max_hook_match_items) {
         return .{ .command_prefix = try words.toOwnedSlice(arena) };
     }
@@ -3784,7 +3792,8 @@ fn translatePreToolUseMatcher(
             }
         }
 
-        try unsupported_tokens.append(arena, try arena.dupe(u8, tok));
+        try unsupported_tokens.ensureUnusedCapacity(arena, 1);
+        unsupported_tokens.appendAssumeCapacity(try arena.dupe(u8, tok));
     }
 }
 
@@ -4022,7 +4031,8 @@ pub fn parseClaudeHooksJson(
                 if (hobj.get("type")) |tv| {
                     if (tv != .string or !std.mem.eql(u8, tv.string, "command")) {
                         const type_name = if (tv == .string) tv.string else "(non-string)";
-                        try skipped.append(aa, .{
+                        try skipped.ensureUnusedCapacity(aa, 1);
+                        skipped.appendAssumeCapacity(.{
                             .source_event = event_name,
                             .source_matcher = matcher_opt,
                             .command = cmd_raw,

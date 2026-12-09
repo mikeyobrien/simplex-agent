@@ -3782,12 +3782,14 @@ const JournalScan = struct {
             for (self.handback_keys.items) |prior| {
                 if (prior.rev == key.rev and std.mem.eql(u8, prior.id, key.id)) break;
             } else {
-                try self.handback_keys.append(self.allocator, .{ .id = try self.allocator.dupe(u8, key.id), .rev = key.rev });
+                try self.handback_keys.ensureUnusedCapacity(self.allocator, 1);
+                self.handback_keys.appendAssumeCapacity(.{ .id = try self.allocator.dupe(u8, key.id), .rev = key.rev });
                 new_receipt = true;
             }
         }
         if (!new_receipt) return;
-        try self.items.append(self.allocator, .{
+        try self.items.ensureUnusedCapacity(self.allocator, 1);
+        self.items.appendAssumeCapacity(.{
             .session_id = self.session_id,
             .record_offset = offset,
             .role = "assistant",
@@ -3814,7 +3816,8 @@ const JournalScan = struct {
                 }
                 const trimmed = std.mem.trim(u8, req.text, " \t\r\n");
                 if (trimmed.len > 0) {
-                    try self.items.append(self.allocator, .{
+                    try self.items.ensureUnusedCapacity(self.allocator, 1);
+                    self.items.appendAssumeCapacity(.{
                         .session_id = self.session_id,
                         .record_offset = offset,
                         .role = "user",
@@ -3833,14 +3836,17 @@ const JournalScan = struct {
             },
             .handback_report => |report| try self.appendAssistant(offset, rec.timestamp_ms, report.text, report.keys),
             .delegation_queued => |ev| {
+                try self.items.ensureUnusedCapacity(self.allocator, 1);
                 const text = try std.fmt.allocPrint(self.allocator, "Delegation #{d} queued: {s}", .{ ev.queued.numeric_id, ev.queued.title });
-                try self.items.append(self.allocator, .{
+                errdefer self.allocator.free(text);
+                const delegation_id = try self.allocator.dupe(u8, ev.queued.id);
+                self.items.appendAssumeCapacity(.{
                     .session_id = self.session_id,
                     .record_offset = offset,
                     .role = "notice",
                     .text = text,
                     .ts_ms = rec.timestamp_ms,
-                    .delegation_id = try self.allocator.dupe(u8, ev.queued.id),
+                    .delegation_id = delegation_id,
                 });
             },
             else => {},
@@ -4771,7 +4777,8 @@ test "surface hub paginates transcript across 256-entry ring buffer and JSONL se
     while (p_idx > 0) {
         p_idx -= 1;
         for (pages.items[p_idx]) |t| {
-            try seen_texts.append(allocator, try allocator.dupe(u8, t));
+            try seen_texts.ensureUnusedCapacity(allocator, 1);
+            seen_texts.appendAssumeCapacity(try allocator.dupe(u8, t));
         }
     }
     try std.testing.expectEqual(total_msgs, seen_texts.items.len);

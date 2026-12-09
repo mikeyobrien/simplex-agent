@@ -131,10 +131,29 @@ pub fn build(b: *std.Build) void {
     const agent_text_lint_step = b.step("agent-text-lint", "Lint AGENTS.md budget and TASKS.md structure");
     agent_text_lint_step.dependOn(&agent_text_lint_run.step);
 
-    const lint_check_step = b.step("lint-check", "Verify zero code comments, formatting, and agent-text contracts");
+    const oom_append_lint_module = b.createModule(.{
+        .root_source_file = b.path("tools/oom_append_lint.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const oom_append_lint_exe = b.addExecutable(.{
+        .name = "oom-append-lint",
+        .root_module = oom_append_lint_module,
+    });
+    const oom_append_lint_run = b.addRunArtifact(oom_append_lint_exe);
+    oom_append_lint_run.addArgs(&lint_path_args);
+    oom_append_lint_run.has_side_effects = true;
+    const oom_append_lint_tests = b.addTest(.{
+        .name = "oom-append-lint-tests",
+        .root_module = oom_append_lint_module,
+    });
+    test_step.dependOn(&b.addRunArtifact(oom_append_lint_tests).step);
+
+    const lint_check_step = b.step("lint-check", "Verify zero code comments, formatting, and source contracts");
     lint_check_step.dependOn(&check_comments_run.step);
     lint_check_step.dependOn(&fmt_check.step);
     lint_check_step.dependOn(&agent_text_lint_run.step);
+    lint_check_step.dependOn(&oom_append_lint_run.step);
 }
 
 fn addQuickJs(b: *std.Build, module: *std.Build.Module, quickjs: *std.Build.Dependency) void {

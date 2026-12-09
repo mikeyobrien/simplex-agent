@@ -398,7 +398,8 @@ pub fn collectActiveWorktreePaths(
             }
         }
         if (active) {
-            try paths.append(allocator, try allocator.dupe(u8, wt));
+            try paths.ensureUnusedCapacity(allocator, 1);
+            paths.appendAssumeCapacity(try allocator.dupe(u8, wt));
         }
     }
     return paths.toOwnedSlice(allocator);
@@ -453,7 +454,8 @@ pub fn sweepWorktrees(
             const wt = j.boundary.worktreePath();
             if (wt.len == 0) continue;
             if (j.state.isActive()) {
-                try active_owned.append(allocator, try allocator.dupe(u8, wt));
+                try active_owned.ensureUnusedCapacity(allocator, 1);
+                active_owned.appendAssumeCapacity(try allocator.dupe(u8, wt));
             }
             const branch = j.boundary.branchName();
             const is_cancelled = j.state == .failed and std.mem.eql(u8, j.outcome, "Cancelled.");
@@ -570,10 +572,12 @@ pub fn sweepWorktrees(
             }
         }
         if (group_idx == null) {
-            try groups.append(allocator, .{ .git_common_dir = try allocator.dupe(u8, git_common_dir) });
+            try groups.ensureUnusedCapacity(allocator, 1);
+            groups.appendAssumeCapacity(.{ .git_common_dir = try allocator.dupe(u8, git_common_dir) });
             group_idx = groups.items.len - 1;
         }
-        try groups.items[group_idx.?].candidates.append(allocator, try allocator.dupe(u8, canonical_cand));
+        try groups.items[group_idx.?].candidates.ensureUnusedCapacity(allocator, 1);
+        groups.items[group_idx.?].candidates.appendAssumeCapacity(try allocator.dupe(u8, canonical_cand));
     }
 
     for (groups.items) |*group| {

@@ -446,7 +446,8 @@ pub const WebServer = struct {
         for (opts.tailscale_allowed_users) |raw_user| {
             const trimmed = std.mem.trim(u8, raw_user, " \t\r\n");
             if (trimmed.len == 0) continue;
-            try allowed_users_list.append(allocator, try allocator.dupe(u8, trimmed));
+            try allowed_users_list.ensureUnusedCapacity(allocator, 1);
+            allowed_users_list.appendAssumeCapacity(try allocator.dupe(u8, trimmed));
         }
         const owned_allowed_users = try allowed_users_list.toOwnedSlice(allocator);
         errdefer {

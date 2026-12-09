@@ -227,12 +227,14 @@ pub fn load(
 
     if (global_dir) |gdir| {
         if (gdir.len > 0) {
-            try candidates.append(allocator, try std.fs.path.join(allocator, &.{ gdir, "mcp.json" }));
+            try candidates.ensureUnusedCapacity(allocator, 1);
+            candidates.appendAssumeCapacity(try std.fs.path.join(allocator, &.{ gdir, "mcp.json" }));
         }
     }
     if (workspace_dir.len > 0) {
-        try candidates.append(allocator, try std.fs.path.join(allocator, &.{ workspace_dir, ".mcp.json" }));
-        try candidates.append(allocator, try std.fs.path.join(allocator, &.{ workspace_dir, ".simplex", "mcp.json" }));
+        try candidates.ensureUnusedCapacity(allocator, 2);
+        candidates.appendAssumeCapacity(try std.fs.path.join(allocator, &.{ workspace_dir, ".mcp.json" }));
+        candidates.appendAssumeCapacity(try std.fs.path.join(allocator, &.{ workspace_dir, ".simplex", "mcp.json" }));
     }
 
     var servers: std.ArrayList(ServerConfig) = .empty;
@@ -250,7 +252,8 @@ pub fn load(
         const content = (try readFileOptional(allocator, io, path)) orelse continue;
         defer allocator.free(content);
         if (try mergeConfigJson(allocator, &servers, content)) {
-            try loaded_paths.append(allocator, try allocator.dupe(u8, path));
+            try loaded_paths.ensureUnusedCapacity(allocator, 1);
+            loaded_paths.appendAssumeCapacity(try allocator.dupe(u8, path));
         }
     }
 
@@ -394,7 +397,8 @@ fn parseStringArray(allocator: Allocator, val: std.json.Value) error{OutOfMemory
     }
     for (val.array.items) |item| {
         if (item == .string) {
-            try list.append(allocator, try allocator.dupe(u8, item.string));
+            try list.ensureUnusedCapacity(allocator, 1);
+            list.appendAssumeCapacity(try allocator.dupe(u8, item.string));
         }
     }
     return list.toOwnedSlice(allocator);

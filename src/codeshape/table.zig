@@ -351,7 +351,8 @@ fn appendWrappedWordGlyphs(
         }
         if (chunk_cols <= limit) {
             if (current_cols.* > 0) {
-                try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+                try lines.ensureUnusedCapacity(allocator, 1);
+                lines.appendAssumeCapacity(try serializeStyledLine(allocator, current.items));
                 current.clearRetainingCapacity();
                 current_cols.* = 0;
             }
@@ -360,13 +361,15 @@ fn appendWrappedWordGlyphs(
             continue;
         }
         if (current_cols.* > 0) {
-            try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+            try lines.ensureUnusedCapacity(allocator, 1);
+            lines.appendAssumeCapacity(try serializeStyledLine(allocator, current.items));
             current.clearRetainingCapacity();
             current_cols.* = 0;
         }
         for (chunk) |g| {
             if (current_cols.* > 0 and current_cols.* + g.width > limit) {
-                try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+                try lines.ensureUnusedCapacity(allocator, 1);
+                lines.appendAssumeCapacity(try serializeStyledLine(allocator, current.items));
                 current.clearRetainingCapacity();
                 current_cols.* = 0;
             }
@@ -438,7 +441,8 @@ fn wrapTableCell(
         }
 
         if (word_cols <= limit) {
-            try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+            try lines.ensureUnusedCapacity(allocator, 1);
+            lines.appendAssumeCapacity(try serializeStyledLine(allocator, current.items));
             current.clearRetainingCapacity();
             try current.appendSlice(allocator, word);
             current_cols = word_cols;
@@ -446,7 +450,8 @@ fn wrapTableCell(
         }
 
         if (current_cols > 0) {
-            try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+            try lines.ensureUnusedCapacity(allocator, 1);
+            lines.appendAssumeCapacity(try serializeStyledLine(allocator, current.items));
             current.clearRetainingCapacity();
             current_cols = 0;
         }
@@ -455,7 +460,8 @@ fn wrapTableCell(
     }
 
     if (current.items.len > 0 or lines.items.len == 0) {
-        try lines.append(allocator, try serializeStyledLine(allocator, current.items));
+        try lines.ensureUnusedCapacity(allocator, 1);
+        lines.appendAssumeCapacity(try serializeStyledLine(allocator, current.items));
     }
     return lines.toOwnedSlice(allocator);
 }
@@ -477,8 +483,9 @@ fn appendStackedTable(
             if (header_text.len == 0) continue;
             const wrapped = try wrapTableCell(allocator, header_text, width);
             defer freeRows(allocator, wrapped);
+            try out.ensureUnusedCapacity(allocator, wrapped.len);
             for (wrapped) |line| {
-                try out.append(allocator, .{
+                out.appendAssumeCapacity(.{
                     .text = try allocator.dupe(u8, line),
                     .kind = .table_header,
                     .quote_depth = quote_depth,
@@ -494,7 +501,8 @@ fn appendStackedTable(
             errdefer rule.deinit(allocator);
             const rule_cols = @min(width, 16);
             for (0..rule_cols) |_| try rule.appendSlice(allocator, "─");
-            try out.append(allocator, .{
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(.{
                 .text = try rule.toOwnedSlice(allocator),
                 .kind = .rule,
                 .quote_depth = quote_depth,
@@ -516,8 +524,9 @@ fn appendStackedTable(
 
             const wrapped = try wrapTableCell(allocator, combined, width);
             defer freeRows(allocator, wrapped);
+            try out.ensureUnusedCapacity(allocator, wrapped.len);
             for (wrapped) |line| {
-                try out.append(allocator, .{
+                out.appendAssumeCapacity(.{
                     .text = try allocator.dupe(u8, line),
                     .kind = .prose,
                     .quote_depth = quote_depth,
@@ -674,7 +683,8 @@ fn appendTableRow(
             try appendAlignedCell(allocator, &buf, cell_line, col_widths[col], alignments[col]);
         }
 
-        try out.append(allocator, .{
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(.{
             .text = try buf.toOwnedSlice(allocator),
             .kind = kind,
             .quote_depth = quote_depth,
@@ -722,7 +732,8 @@ fn appendTableHeaderDivider(
         if (col > 0) try divider.appendSlice(allocator, "─┼─");
         for (0..w) |_| try divider.appendSlice(allocator, "─");
     }
-    try out.append(allocator, .{
+    try out.ensureUnusedCapacity(allocator, 1);
+    out.appendAssumeCapacity(.{
         .text = try divider.toOwnedSlice(allocator),
         .kind = .rule,
         .quote_depth = quote_depth,

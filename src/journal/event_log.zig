@@ -544,7 +544,8 @@ pub fn listSessionIds(allocator: Allocator, io: Io, workspace: Dir) ![][]u8 {
         if (!std.mem.endsWith(u8, entry.name, session_file_ext)) continue;
         const stem = entry.name[0 .. entry.name.len - session_file_ext.len];
         if (!isValidSessionId(stem)) continue;
-        try ids.append(allocator, try allocator.dupe(u8, stem));
+        try ids.ensureUnusedCapacity(allocator, 1);
+        ids.appendAssumeCapacity(try allocator.dupe(u8, stem));
     }
 
     std.mem.sort([]u8, ids.items, {}, struct {

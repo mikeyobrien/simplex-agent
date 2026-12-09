@@ -230,13 +230,15 @@ pub fn renderCardMut(
     if (card.depth == 0 and reasoning_mode == .codeshape and std.mem.trim(u8, shaped_reasoning, " \t\r\n").len > 0) {
         try appendCodeShapeHeaderLines(allocator, &rows, card.*, shaped_reasoning, width, color, line_cap);
     } else {
-        try rows.append(allocator, try renderHeaderLine(allocator, card.*, reason, width, color, literal_command_header));
+        try rows.ensureUnusedCapacity(allocator, 1);
+        rows.appendAssumeCapacity(try renderHeaderLine(allocator, card.*, reason, width, color, literal_command_header));
     }
 
     if (expanded and card.state != .running) {
         try appendExpandedLines(allocator, &rows, card, width, color);
     } else if (card.state == .failed and target.len > 0 and !literal_command_header) {
-        try rows.append(allocator, try renderFailedCommandLine(allocator, target, width, color));
+        try rows.ensureUnusedCapacity(allocator, 1);
+        rows.appendAssumeCapacity(try renderFailedCommandLine(allocator, target, width, color));
     }
 
     if (nest_cols > 0) {
@@ -273,7 +275,8 @@ fn appendCodeShapeHeaderLines(
     if (width <= prefix_cols) {
         const fallback = try collapseOneLine(allocator, reasoning_text);
         defer allocator.free(fallback);
-        try out.append(allocator, try renderHeaderLine(allocator, card, fallback, width, color, false));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try renderHeaderLine(allocator, card, fallback, width, color, false));
         return;
     }
     const body_width = width - prefix_cols;
@@ -287,7 +290,8 @@ fn appendCodeShapeHeaderLines(
     if (shaped.len == 0) {
         const fallback = try collapseOneLine(allocator, reasoning_text);
         defer allocator.free(fallback);
-        try out.append(allocator, try renderHeaderLine(allocator, card, fallback, width, color, false));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try renderHeaderLine(allocator, card, fallback, width, color, false));
         return;
     }
 
@@ -305,25 +309,28 @@ fn appendCodeShapeHeaderLines(
 
         const combined = try std.mem.concat(allocator, u8, &.{ prefix, toned });
         if (idx + 1 < visible_count) {
+            errdefer allocator.free(combined);
             try out.append(allocator, combined);
             continue;
         }
 
         if (tail_width == 0) {
             if (!truncated) {
+                errdefer allocator.free(combined);
                 try out.append(allocator, combined);
                 continue;
             }
             defer allocator.free(combined);
             const head_width = codeshape.displayWidth(combined);
+            try out.ensureUnusedCapacity(allocator, 1);
             if (head_width + 1 <= width) {
                 const with_ellipsis = if (color)
                     try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ combined, ansi_dim, ellipsis, ansi_reset })
                 else
                     try std.fmt.allocPrint(allocator, "{s}{s}", .{ combined, ellipsis });
-                try out.append(allocator, with_ellipsis);
+                out.appendAssumeCapacity(with_ellipsis);
             } else {
-                try out.append(allocator, try truncateAnsi(allocator, combined, width, color));
+                out.appendAssumeCapacity(try truncateAnsi(allocator, combined, width, color));
             }
             continue;
         }
@@ -331,7 +338,8 @@ fn appendCodeShapeHeaderLines(
         if (truncated) {
             defer allocator.free(combined);
             if (tail_width + 3 >= width) {
-                try out.append(allocator, try truncateAnsi(allocator, tail, width, color));
+                try out.ensureUnusedCapacity(allocator, 1);
+                out.appendAssumeCapacity(try truncateAnsi(allocator, tail, width, color));
                 continue;
             }
             const head_budget = width - tail_width - 2;
@@ -344,18 +352,24 @@ fn appendCodeShapeHeaderLines(
             else
                 try truncateAnsi(allocator, combined, head_budget, color);
             defer allocator.free(fitted);
-            try out.append(allocator, try std.fmt.allocPrint(allocator, "{s}  {s}", .{ fitted, tail }));
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s}  {s}", .{ fitted, tail }));
             continue;
         }
 
         if (codeshape.displayWidth(combined) + 2 + tail_width <= width) {
             defer allocator.free(combined);
-            try out.append(allocator, try std.fmt.allocPrint(allocator, "{s}  {s}", .{ combined, tail }));
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s}  {s}", .{ combined, tail }));
         } else {
-            try out.append(allocator, combined);
+            {
+                errdefer allocator.free(combined);
+                try out.append(allocator, combined);
+            }
             const tail_line = try std.fmt.allocPrint(allocator, "{s}{s}", .{ indent, tail });
             defer allocator.free(tail_line);
-            try out.append(allocator, try truncateAnsi(allocator, tail_line, width, color));
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(try truncateAnsi(allocator, tail_line, width, color));
         }
     }
 }
@@ -678,7 +692,8 @@ fn appendExpandedLines(
             else
                 try std.fmt.allocPrint(allocator, "{s}{s}{s}", .{ indent, prefix, expanded });
             defer allocator.free(raw);
-            try out.append(allocator, try truncateAnsi(allocator, raw, width, color));
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(try truncateAnsi(allocator, raw, width, color));
         }
     }
 
@@ -701,7 +716,8 @@ fn appendExpandedLines(
                 else
                     try std.fmt.allocPrint(allocator, "{s}{s}", .{ indent, expanded });
                 defer allocator.free(raw);
-                try out.append(allocator, try truncateAnsi(allocator, raw, width, color));
+                try out.ensureUnusedCapacity(allocator, 1);
+                out.appendAssumeCapacity(try truncateAnsi(allocator, raw, width, color));
                 emitted += 1;
                 if (cache_hit and emitted == max_expanded_output_lines) {
                     omitted = card.cached_omitted_lines.?;
@@ -725,7 +741,8 @@ fn appendExpandedLines(
             else
                 try std.fmt.allocPrint(allocator, "{s}{s}", .{ indent, note });
             defer allocator.free(raw);
-            try out.append(allocator, try truncateAnsi(allocator, raw, width, color));
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(try truncateAnsi(allocator, raw, width, color));
         }
     }
 }

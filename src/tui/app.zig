@@ -2138,9 +2138,13 @@ pub const App = struct {
                         break :blk self.entries.items[last_entry_idx].isTool();
                     };
                     if (self.rendered_rows.items.len > 0 and !prev_is_tool) {
-                        try self.rendered_rows.append(self.allocator, .{
-                            .text = try self.allocator.dupe(u8, ""),
-                            .plain = try self.allocator.dupe(u8, ""),
+                        try self.rendered_rows.ensureUnusedCapacity(self.allocator, 1);
+                        const empty_text = try self.allocator.dupe(u8, "");
+                        errdefer self.allocator.free(empty_text);
+                        const empty_plain = try self.allocator.dupe(u8, "");
+                        self.rendered_rows.appendAssumeCapacity(.{
+                            .text = empty_text,
+                            .plain = empty_plain,
                             .entry_index = null,
                         });
                     }
@@ -2208,9 +2212,13 @@ pub const App = struct {
                 const tight_tools = prev_is_tool and entry.isTool();
                 const needs_gap = self.rendered_rows.items.len > 0 and !tight_tools;
                 if (needs_gap) {
-                    try self.rendered_rows.append(self.allocator, .{
-                        .text = try self.allocator.dupe(u8, ""),
-                        .plain = try self.allocator.dupe(u8, ""),
+                    try self.rendered_rows.ensureUnusedCapacity(self.allocator, 1);
+                    const empty_text = try self.allocator.dupe(u8, "");
+                    errdefer self.allocator.free(empty_text);
+                    const empty_plain = try self.allocator.dupe(u8, "");
+                    self.rendered_rows.appendAssumeCapacity(.{
+                        .text = empty_text,
+                        .plain = empty_plain,
                         .entry_index = null,
                     });
                 }
@@ -2538,7 +2546,8 @@ pub const App = struct {
                     .close => {
                         if (active) |span| {
                             if (col > span.start_col) {
-                                try out_links.append(self.allocator, .{
+                                try out_links.ensureUnusedCapacity(self.allocator, 1);
+                                out_links.appendAssumeCapacity(.{
                                     .rendered_row = rendered_row,
                                     .start_col = span.start_col,
                                     .end_col = col,
@@ -2594,7 +2603,8 @@ pub const App = struct {
 
         if (active) |span| {
             if (col > span.start_col) {
-                try out_links.append(self.allocator, .{
+                try out_links.ensureUnusedCapacity(self.allocator, 1);
+                out_links.appendAssumeCapacity(.{
                     .rendered_row = rendered_row,
                     .start_col = span.start_col,
                     .end_col = col,
@@ -6012,9 +6022,15 @@ pub const App = struct {
 
         const resolved_id = try tmp.dupe(u8, old[resolved_index].id);
         var after_ids: std.ArrayList([]const u8) = .empty;
-        for (old[resolved_index + 1 ..]) |entry| try after_ids.append(tmp, try tmp.dupe(u8, entry.id));
+        for (old[resolved_index + 1 ..]) |entry| {
+            try after_ids.ensureUnusedCapacity(tmp, 1);
+            after_ids.appendAssumeCapacity(try tmp.dupe(u8, entry.id));
+        }
         var before_ids: std.ArrayList([]const u8) = .empty;
-        for (old[0..resolved_index]) |entry| try before_ids.append(tmp, try tmp.dupe(u8, entry.id));
+        for (old[0..resolved_index]) |entry| {
+            try before_ids.ensureUnusedCapacity(tmp, 1);
+            before_ids.appendAssumeCapacity(try tmp.dupe(u8, entry.id));
+        }
 
         try self.refreshWorkProjection();
         const projection = self.work_projection orelse return .{};
@@ -7001,7 +7017,8 @@ pub const App = struct {
             thread.work_read_only = true;
             thread.actions = .{};
             thread.obligation = null;
-            try thread.entries.append(allocator, .{
+            try thread.entries.ensureUnusedCapacity(allocator, 1);
+            thread.entries.appendAssumeCapacity(.{
                 .kind = .literal,
                 .text = try allocator.dupe(u8, "Delegation unavailable."),
             });
@@ -7082,7 +7099,8 @@ pub const App = struct {
                 }
             }
             if (buf.items.len > 0) {
-                try thread.entries.append(allocator, .{ .kind = .assistant_prose, .text = try buf.toOwnedSlice(allocator) });
+                try thread.entries.ensureUnusedCapacity(allocator, 1);
+                thread.entries.appendAssumeCapacity(.{ .kind = .assistant_prose, .text = try buf.toOwnedSlice(allocator) });
             } else {
                 buf.deinit(allocator);
             }
@@ -7115,7 +7133,8 @@ pub const App = struct {
                 defer allocator.free(safe_sf);
                 try buf.print(allocator, "\n- State file: `{s}`", .{safe_sf});
             }
-            try thread.entries.append(allocator, .{ .kind = .assistant_prose, .text = try buf.toOwnedSlice(allocator) });
+            try thread.entries.ensureUnusedCapacity(allocator, 1);
+            thread.entries.appendAssumeCapacity(.{ .kind = .assistant_prose, .text = try buf.toOwnedSlice(allocator) });
         }
 
         {
@@ -7149,7 +7168,8 @@ pub const App = struct {
                 }
             }
             if (lineage.items.len > 0) {
-                try thread.entries.append(allocator, .{ .kind = .assistant_prose, .text = try lineage.toOwnedSlice(allocator) });
+                try thread.entries.ensureUnusedCapacity(allocator, 1);
+                thread.entries.appendAssumeCapacity(.{ .kind = .assistant_prose, .text = try lineage.toOwnedSlice(allocator) });
             } else {
                 lineage.deinit(allocator);
             }
@@ -7278,12 +7298,14 @@ pub const App = struct {
                         .artifact => |id| try buf.print(allocator, "\n- Artifact: `{s}`", .{id}),
                     }
                 }
-                try thread.entries.append(allocator, .{ .kind = .assistant_prose, .text = try buf.toOwnedSlice(allocator) });
+                try thread.entries.ensureUnusedCapacity(allocator, 1);
+                thread.entries.appendAssumeCapacity(.{ .kind = .assistant_prose, .text = try buf.toOwnedSlice(allocator) });
             }
         }
 
         if (thread.entries.items.len == 0) {
-            try thread.entries.append(allocator, .{
+            try thread.entries.ensureUnusedCapacity(allocator, 1);
+            thread.entries.appendAssumeCapacity(.{
                 .kind = .literal,
                 .text = try allocator.dupe(u8, "No transcript events yet."),
             });
@@ -7368,9 +7390,13 @@ pub const App = struct {
                         break :blk thread.entries.items[last_entry_idx].isTool();
                     };
                     if (thread.rendered_rows.items.len > 0 and !prev_is_tool) {
-                        try thread.rendered_rows.append(self.allocator, .{
-                            .text = try self.allocator.dupe(u8, ""),
-                            .plain = try self.allocator.dupe(u8, ""),
+                        try thread.rendered_rows.ensureUnusedCapacity(self.allocator, 1);
+                        const empty_text = try self.allocator.dupe(u8, "");
+                        errdefer self.allocator.free(empty_text);
+                        const empty_plain = try self.allocator.dupe(u8, "");
+                        thread.rendered_rows.appendAssumeCapacity(.{
+                            .text = empty_text,
+                            .plain = empty_plain,
                             .entry_index = null,
                         });
                     }
@@ -7405,9 +7431,13 @@ pub const App = struct {
                 false;
             const tight = (prev_is_tool and entry.isTool()) or (prev_is_choice and is_choice_row);
             if (thread.rendered_rows.items.len > 0 and !tight) {
-                try thread.rendered_rows.append(self.allocator, .{
-                    .text = try self.allocator.dupe(u8, ""),
-                    .plain = try self.allocator.dupe(u8, ""),
+                try thread.rendered_rows.ensureUnusedCapacity(self.allocator, 1);
+                const empty_text = try self.allocator.dupe(u8, "");
+                errdefer self.allocator.free(empty_text);
+                const empty_plain = try self.allocator.dupe(u8, "");
+                thread.rendered_rows.appendAssumeCapacity(.{
+                    .text = empty_text,
+                    .plain = empty_plain,
                     .entry_index = null,
                 });
             }
@@ -8988,11 +9018,15 @@ test "viewport invariant holds so no rendered row ever exceeds window width acro
         \\```
     );
     try app.appendEntry(.literal, "Instructions (1):\n  /workspace/projects/simple-agent/some/deeply/nested/workspace/AGENTS.md");
-    try app.annotations.append(allocator, .{
+    try app.annotations.ensureUnusedCapacity(allocator, 1);
+    const quote = try allocator.dupe(u8, "The template is");
+    errdefer allocator.free(quote);
+    const note = try allocator.dupe(u8, "Check https://example.com/very/long/margin/annotation/url/that/exceeds/margin/width");
+    app.annotations.appendAssumeCapacity(.{
         .id = 1,
         .entry_index = 3,
-        .quote = try allocator.dupe(u8, "The template is"),
-        .note = try allocator.dupe(u8, "Check https://example.com/very/long/margin/annotation/url/that/exceeds/margin/width"),
+        .quote = quote,
+        .note = note,
     });
     for ("typing a very long prompt line with https://example.com/prompt/overflow/check/path/file.zig") |b| {
         app.addPendingByte(b);

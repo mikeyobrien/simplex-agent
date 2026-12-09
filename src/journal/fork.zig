@@ -238,7 +238,8 @@ fn collectForkChainSegments(
         visited.deinit(allocator);
     }
 
-    try visited.append(allocator, try allocator.dupe(u8, latest.session_id));
+    try visited.ensureUnusedCapacity(allocator, 1);
+    visited.appendAssumeCapacity(try allocator.dupe(u8, latest.session_id));
     var next_parent: ?[]u8 = latest.scan.forked_from;
     latest.scan.forked_from = null;
     defer if (next_parent) |p| allocator.free(p);
@@ -250,7 +251,8 @@ fn collectForkChainSegments(
     while (next_parent) |ancestor_id| : (depth += 1) {
         if (depth >= max_fork_chain_depth) break;
         if (containsSessionId(visited.items, ancestor_id)) break;
-        try visited.append(allocator, try allocator.dupe(u8, ancestor_id));
+        try visited.ensureUnusedCapacity(allocator, 1);
+        visited.appendAssumeCapacity(try allocator.dupe(u8, ancestor_id));
 
         var ancestor_scan = scanSessionTranscript(allocator, io, sessions_dir, ancestor_id, read_buf, line_arena) catch |err| switch (err) {
             error.OutOfMemory => return err,

@@ -99,7 +99,8 @@ pub const AcpClient = struct {
             for (args.items) |a| allocator.free(a);
             args.deinit(allocator);
         }
-        for (cfg.extra_args) |a| try args.append(allocator, try allocator.dupe(u8, a));
+        try args.ensureUnusedCapacity(allocator, cfg.extra_args.len);
+        for (cfg.extra_args) |a| args.appendAssumeCapacity(try allocator.dupe(u8, a));
 
         return .{
             .allocator = allocator,
@@ -248,8 +249,9 @@ pub const AcpClient = struct {
             for (out.items) |m| allocator.free(m);
             out.deinit(allocator);
         }
+        try out.ensureUnusedCapacity(allocator, self.available_models.len);
         for (self.available_models) |m| {
-            try out.append(allocator, try allocator.dupe(u8, m));
+            out.appendAssumeCapacity(try allocator.dupe(u8, m));
         }
         return try out.toOwnedSlice(allocator);
     }
@@ -1063,8 +1065,9 @@ fn replaceStringList(allocator: Allocator, slot: *[][]u8, source: []const []cons
         for (list.items) |item| allocator.free(item);
         list.deinit(allocator);
     }
+    try list.ensureUnusedCapacity(allocator, source.len);
     for (source) |item| {
-        try list.append(allocator, try allocator.dupe(u8, item));
+        list.appendAssumeCapacity(try allocator.dupe(u8, item));
     }
     const owned = try list.toOwnedSlice(allocator);
     for (slot.*) |old| allocator.free(old);

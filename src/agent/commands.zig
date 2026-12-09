@@ -3430,7 +3430,8 @@ test "/area new, /areas, /new, and /recap manage Spaces statelessly without extr
 
     var session = Session.init(allocator);
     defer session.deinit();
-    try session.history.append(allocator, try @import("chat.zig").OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "old context"), &.{}, null, null));
+    try session.history.ensureUnusedCapacity(allocator, 1);
+    session.history.appendAssumeCapacity(try @import("chat.zig").OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "old context"), &.{}, null, null));
 
     const ctx: Context = .{
         .allocator = allocator,

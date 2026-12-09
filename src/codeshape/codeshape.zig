@@ -537,15 +537,16 @@ fn appendIndentedListContinuation(
     defer allocator.free(indent_spaces);
     @memset(indent_spaces, ' ');
 
+    try out.ensureUnusedCapacity(allocator, inner_rows.items.len);
     for (inner_rows.items) |*inner| {
         if (inner.text.len == 0) {
-            try out.append(allocator, .{
+            out.appendAssumeCapacity(.{
                 .text = try allocator.dupe(u8, ""),
                 .kind = .blank,
                 .quote_depth = quote_depth,
             });
         } else {
-            try out.append(allocator, .{
+            out.appendAssumeCapacity(.{
                 .text = try std.mem.concat(allocator, u8, &.{ indent_spaces, inner.text }),
                 .kind = inner.kind,
                 .sentence_start = inner.sentence_start,
@@ -796,11 +797,12 @@ fn appendHorizontalRule(
 ) error{OutOfMemory}!void {
     const cols = @max(@min(target_width, 24), 1);
     const dash = "─";
+    try out.ensureUnusedCapacity(allocator, 1);
     const buf = try allocator.alloc(u8, cols * dash.len);
     for (0..cols) |i| {
         @memcpy(buf[i * dash.len .. (i + 1) * dash.len], dash);
     }
-    try out.append(allocator, .{
+    out.appendAssumeCapacity(.{
         .text = buf,
         .kind = .rule,
         .quote_depth = quote_depth,
@@ -862,7 +864,8 @@ fn appendCodeFenceHeader(
         }
     }
 
-    try out.append(allocator, .{
+    try out.ensureUnusedCapacity(allocator, 1);
+    out.appendAssumeCapacity(.{
         .text = try buf.toOwnedSlice(allocator),
         .kind = .fence,
         .quote_depth = quote_depth,
@@ -877,11 +880,12 @@ fn appendCodeFenceFooter(
 ) error{OutOfMemory}!void {
     const cols = @max(width, 1);
     const dash = "─";
+    try out.ensureUnusedCapacity(allocator, 1);
     const buf = try allocator.alloc(u8, cols * dash.len);
     for (0..cols) |i| {
         @memcpy(buf[i * dash.len .. (i + 1) * dash.len], dash);
     }
-    try out.append(allocator, .{
+    out.appendAssumeCapacity(.{
         .text = buf,
         .kind = .fence,
         .quote_depth = quote_depth,
@@ -903,7 +907,8 @@ fn appendBlankSeparator(
 ) error{OutOfMemory}!void {
     if (out.items.len <= start_len) return;
     if (out.items[out.items.len - 1].text.len == 0) return;
-    try out.append(allocator, .{
+    try out.ensureUnusedCapacity(allocator, 1);
+    out.appendAssumeCapacity(.{
         .text = try allocator.dupe(u8, ""),
         .kind = .blank,
         .quote_depth = quote_depth,
@@ -1156,9 +1161,10 @@ fn shapeListItem(
     }
     try shapeProseParagraph(allocator, &inner_rows, current_para.items, body_viewport, body_width, layout, 0);
 
+    try out.ensureUnusedCapacity(allocator, inner_rows.items.len);
     for (inner_rows.items, 0..) |*inner, line_index| {
         const prefix = if (line_index == 0) marker_prefix else continuation_indent;
-        try out.append(allocator, .{
+        out.appendAssumeCapacity(.{
             .text = try std.mem.concat(allocator, u8, &.{ prefix, inner.text }),
             .kind = if (line_index == 0) .list else inner.kind,
             .sentence_start = if (line_index == 0) true else inner.sentence_start,
@@ -1186,7 +1192,8 @@ fn shapeProseParagraph(
 
     for (sentences) |sentence| {
         if (displayWidth(sentence) <= target_width) {
-            try out.append(allocator, .{
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(.{
                 .text = try allocator.dupe(u8, sentence),
                 .kind = .prose,
                 .sentence_start = true,
@@ -1313,12 +1320,14 @@ fn splitSentences(allocator: std.mem.Allocator, paragraph: []const u8) error{Out
 
         const next_token = tokens[index + 1];
         if (isSentenceBoundary(token.text, next_token.text)) {
-            try result.append(allocator, try current.toOwnedSlice(allocator));
+            try result.ensureUnusedCapacity(allocator, 1);
+            result.appendAssumeCapacity(try current.toOwnedSlice(allocator));
         }
     }
 
     if (current.items.len > 0) {
-        try result.append(allocator, try current.toOwnedSlice(allocator));
+        try result.ensureUnusedCapacity(allocator, 1);
+        result.appendAssumeCapacity(try current.toOwnedSlice(allocator));
     }
 
     return result.toOwnedSlice(allocator);
@@ -1465,11 +1474,13 @@ fn splitParentheticalChunks(allocator: std.mem.Allocator, sentence: []const u8) 
 
         const before = std.mem.trim(u8, sentence[last..pair.start], " \t");
         if (before.len > 0) {
-            try result.append(allocator, .{ .text = try allocator.dupe(u8, before), .is_parenthetical = false });
+            try result.ensureUnusedCapacity(allocator, 1);
+            result.appendAssumeCapacity(.{ .text = try allocator.dupe(u8, before), .is_parenthetical = false });
         }
         var chunk_end = pair.end;
         while (chunk_end < sentence.len and isTrailingPunctuationByte(sentence[chunk_end])) : (chunk_end += 1) {}
-        try result.append(allocator, .{ .text = try allocator.dupe(u8, sentence[pair.start..chunk_end]), .is_parenthetical = true });
+        try result.ensureUnusedCapacity(allocator, 1);
+        result.appendAssumeCapacity(.{ .text = try allocator.dupe(u8, sentence[pair.start..chunk_end]), .is_parenthetical = true });
         last = chunk_end;
     }
 
@@ -1481,7 +1492,8 @@ fn splitParentheticalChunks(allocator: std.mem.Allocator, sentence: []const u8) 
             allocator.free(prev.text);
             prev.text = merged;
         } else {
-            try result.append(allocator, .{ .text = try allocator.dupe(u8, tail), .is_parenthetical = false });
+            try result.ensureUnusedCapacity(allocator, 1);
+            result.appendAssumeCapacity(.{ .text = try allocator.dupe(u8, tail), .is_parenthetical = false });
         }
     }
 
@@ -1587,7 +1599,8 @@ fn finishClause(
     current: *std.ArrayList(u8),
     depth: usize,
 ) error{OutOfMemory}!void {
-    try segments.append(allocator, .{
+    try segments.ensureUnusedCapacity(allocator, 1);
+    segments.appendAssumeCapacity(.{
         .text = try current.toOwnedSlice(allocator),
         .depth = depth,
     });
@@ -1722,7 +1735,8 @@ fn appendIndentedRows(
     const body_width = @max(target_width - indent_cols, 1);
     const seg_width = renderedProseWidth(segment);
     if (seg_width <= body_width) {
-        try out.append(allocator, .{
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(.{
             .text = try prependSpaces(allocator, indent_cols, segment),
             .kind = kind,
             .sentence_start = is_sentence_start,
@@ -1733,7 +1747,8 @@ fn appendIndentedRows(
 
     if (containsUnbreakableToken(segment)) {
         if (indent_cols + seg_width <= safe_viewport) {
-            try out.append(allocator, .{
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(.{
                 .text = try prependSpaces(allocator, indent_cols, segment),
                 .kind = kind,
                 .sentence_start = is_sentence_start,
@@ -1743,7 +1758,8 @@ fn appendIndentedRows(
         }
         if (seg_width <= safe_viewport) {
             const fitted_indent = @min(indent_cols, safe_viewport - seg_width);
-            try out.append(allocator, .{
+            try out.ensureUnusedCapacity(allocator, 1);
+            out.appendAssumeCapacity(.{
                 .text = try prependSpaces(allocator, fitted_indent, segment),
                 .kind = kind,
                 .sentence_start = is_sentence_start,
@@ -1794,7 +1810,8 @@ fn appendViewportClampedSegment(
     const seg_width = renderedProseWidth(segment);
     if (seg_width <= viewport_width or hasMarkdownLinkOrImage(segment)) {
         const fitted_indent = @min(indent_cols, viewport_width -| seg_width);
-        try out.append(allocator, .{
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(.{
             .text = try prependSpaces(allocator, fitted_indent, segment),
             .kind = kind,
             .sentence_start = is_sentence_start,
@@ -1831,7 +1848,8 @@ fn appendHardChunkedRow(
                 }
             }
         }
-        try out.append(allocator, .{
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(.{
             .text = try prependSpaces(allocator, indent_cols, remaining[0..chunk_len]),
             .kind = kind,
             .sentence_start = is_sentence_start and first,
@@ -1942,13 +1960,15 @@ fn wrapTextWithWidths(
         const limit = if (lines.items.len == 0) first_width else rest_width;
         if (pending.len > 0 and joinedWidth(pending) + 1 + renderedProseWidth(token.text) > limit) {
             const cut = findSoftCutIndex(pending);
-            try lines.append(allocator, try joinTokens(allocator, pending[0..cut]));
+            try lines.ensureUnusedCapacity(allocator, 1);
+            lines.appendAssumeCapacity(try joinTokens(allocator, pending[0..cut]));
             line_start += cut;
         }
     }
 
     if (line_start < tokens.len) {
-        try lines.append(allocator, try joinTokens(allocator, tokens[line_start..]));
+        try lines.ensureUnusedCapacity(allocator, 1);
+        lines.appendAssumeCapacity(try joinTokens(allocator, tokens[line_start..]));
     }
 
     return lines.toOwnedSlice(allocator);
@@ -2004,7 +2024,8 @@ fn appendShapedLiteral(
     quote_depth: usize,
 ) error{OutOfMemory}!void {
     if (line.len == 0) {
-        try out.append(allocator, .{
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(.{
             .text = try allocator.dupe(u8, ""),
             .kind = kind,
             .quote_depth = quote_depth,
@@ -2015,7 +2036,8 @@ fn appendShapedLiteral(
     var remaining = line;
     while (remaining.len > 0) {
         const chunk_len = nextColumnEnd(remaining, width);
-        try out.append(allocator, .{
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(.{
             .text = try allocator.dupe(u8, remaining[0..chunk_len]),
             .kind = kind,
             .quote_depth = quote_depth,
@@ -2031,11 +2053,13 @@ fn appendHardWrapped(
     width: usize,
 ) error{OutOfMemory}!void {
     if (line.len == 0) {
-        try out.append(allocator, try allocator.dupe(u8, ""));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try allocator.dupe(u8, ""));
         return;
     }
     if (displayWidth(line) <= width) {
-        try out.append(allocator, try allocator.dupe(u8, line));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try allocator.dupe(u8, line));
         return;
     }
 
@@ -2092,13 +2116,15 @@ fn appendIndentedRow(
     text: []const u8,
 ) error{OutOfMemory}!void {
     if (indent == 0) {
-        try out.append(allocator, try allocator.dupe(u8, text));
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(try allocator.dupe(u8, text));
         return;
     }
+    try out.ensureUnusedCapacity(allocator, 1);
     const row = try allocator.alloc(u8, indent + text.len);
     @memset(row[0..indent], ' ');
     @memcpy(row[indent..], text);
-    try out.append(allocator, row);
+    out.appendAssumeCapacity(row);
 }
 
 test "formats documented subordinate clause example at default width" {
