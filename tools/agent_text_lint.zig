@@ -1,6 +1,6 @@
 const std = @import("std");
 
-pub const max_agents_bytes: usize = 2800;
+pub const max_agents_bytes: usize = 400;
 pub const required_build_steps = [_][]const u8{ "zig build", "zig build test", "zig build lint-check" };
 
 const max_file_bytes: usize = 2 * 1024 * 1024;
@@ -137,6 +137,10 @@ pub fn marginBeats(larger_median: f64, smaller_median: f64, margin: f64) bool {
     return (larger_median - smaller_median) >= margin;
 }
 
+pub fn preferSmallerInstructionSet(larger_median: f64, smaller_median: f64) bool {
+    return !marginBeats(larger_median, smaller_median, 2.0);
+}
+
 pub fn medianScore(scores: []const f64) ?f64 {
     if (scores.len == 0) return null;
     var buf: [32]f64 = undefined;
@@ -174,4 +178,16 @@ test "marginBeats uses inclusive two-point prune margin" {
     try std.testing.expect(marginBeats(8.0, 6.0, 2.0));
     try std.testing.expect(!marginBeats(7.9, 6.0, 2.0));
     try std.testing.expect(marginBeats(9.0, 7.0, 2.0));
+}
+
+test "preferSmallerInstructionSet keeps larger at inclusive 2.0 boundary" {
+    try std.testing.expect(!preferSmallerInstructionSet(8.0, 6.0));
+}
+
+test "preferSmallerInstructionSet prefers smaller when margin not met" {
+    try std.testing.expect(preferSmallerInstructionSet(7.9, 6.0));
+}
+
+test "preferSmallerInstructionSet false when larger clearly wins" {
+    try std.testing.expect(!preferSmallerInstructionSet(9.0, 6.0));
 }

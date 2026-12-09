@@ -96,7 +96,7 @@ See [docs/wakes-and-loops.md](docs/wakes-and-loops.md) for the unified architect
 **Done when:** Auto-loaded agent instructions stay within `agent-text-lint` budget, TASKS structure is mechanically checked, and ablation evidence decides which residual prose earns context.
 
 - [x] **AT1: Convert AGENTS/TASKS contracts to `tools/agent_text_lint.zig` and shrink auto-loaded prose.** **Done:** added `zig build agent-text-lint` into `lint-check`, capped `AGENTS.md` at 2800 bytes, forbade embedding Rex/Omarchy procedures and architecture doc pulls in AGENTS, and replaced restated rituals with pointers. **Check:** `zig build lint-check && zig build test` pass with AGENTS under budget.
-- [ ] **AT2: Finish blinded A/B/C ablation and delete text that fails the ≥2-point median prune rule.** Run 3 replicates per condition on the pre-registered test-quality task; grade blinded; delete or shrink instruction text that does not earn keep. **Check:** scorecard at Project store `docs/agent-text-ablation-scorecard.md` records medians, leak audits, and files deleted.
+- [x] **AT2: Finish blinded A/B/C ablation and delete text that fails the ≥2-point median prune rule.** **Done:** Task1×3×{A,B,C} all valid; combined medians A=B=C=10 so prune keeps C; AGENTS.md reduced to minimal verify line; scorecard written. **Check:** scorecard at Project store `docs/agent-text-ablation-scorecard.md` records medians, leak audits, and files deleted.
 
 ## Extension Points (v0.3+, Bitter-Lesson Triage)
 
