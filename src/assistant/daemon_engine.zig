@@ -5,6 +5,7 @@ const better_prompt_mod = @import("../agent/better_prompt.zig");
 const chat_mod = @import("../agent/chat.zig");
 const commands_mod = @import("../agent/commands.zig");
 const daemon_hub_mod = @import("daemon_hub.zig");
+const image_mod = @import("../image.zig");
 const provider_mod = @import("../providers/provider.zig");
 const runner_mod = @import("runner.zig");
 const store_mod = @import("store.zig");
@@ -28,7 +29,7 @@ pub const UserProfileSync = struct {
 
 pub const CommandExecutor = struct {
     ctx: *anyopaque,
-    execute: *const fn (ctx: *anyopaque, input: []const u8) error{OutOfMemory}!commands_mod.Result,
+    execute: *const fn (ctx: *anyopaque, input: []const u8, provider_out: ?*ChatProvider) error{OutOfMemory}!commands_mod.Result,
 };
 
 pub const MetadataHook = struct {
@@ -41,9 +42,59 @@ pub const SetupNoticeHook = struct {
     current: *const fn (ctx: *anyopaque) ?[]const u8,
 };
 
+pub const ModelHook = struct {
+    ctx: *anyopaque,
+    list_models: ?*const fn (ctx: *anyopaque, allocator: Allocator) Allocator.Error!?[][]u8 = null,
+    set_model: ?*const fn (
+        ctx: *anyopaque,
+        allocator: Allocator,
+        model_opt: ?[]const u8,
+        effort_opt: ?[]const u8,
+        provider_out: *ChatProvider,
+    ) Allocator.Error!daemon_hub_mod.ModelSelectionResult = null,
+};
+
+const PendingModelRequest = struct {
+    allocator: Allocator,
+    model_opt: ?[]const u8,
+    effort_opt: ?[]const u8,
+    done: std.atomic.Value(bool) = .init(false),
+    result: ?daemon_hub_mod.ModelSelectionResult = null,
+};
+
+const PendingListModelsRequest = struct {
+    allocator: Allocator,
+    done: std.atomic.Value(bool) = .init(false),
+    result: ?[][]u8 = null,
+    failed_oom: bool = false,
+};
+
+const PendingSubmit = struct {
+    prompt: []u8,
+    attachments: []daemon_hub_mod.UploadedAttachment = &.{},
+
+    fn deinit(self: PendingSubmit, allocator: Allocator) void {
+        allocator.free(self.prompt);
+        daemon_hub_mod.freeAttachments(allocator, self.attachments);
+    }
+};
+
+const PreparedSubmit = struct {
+    display_text: []u8,
+    model_text: []u8,
+    images: []image_mod.Attachment,
+
+    fn deinit(self: PreparedSubmit, allocator: Allocator) void {
+        allocator.free(self.display_text);
+        allocator.free(self.model_text);
+        image_mod.free(allocator, self.images);
+    }
+};
+
 const DaemonCommand = union(enum) {
     submit: struct {
         prompt: []u8,
+        attachments: []daemon_hub_mod.UploadedAttachment = &.{},
         client_id: []u8,
     },
     cancel_turn: struct {
@@ -62,6 +113,7 @@ const DaemonCommand = union(enum) {
         switch (self) {
             .submit => |s| {
                 allocator.free(s.prompt);
+                daemon_hub_mod.freeAttachments(allocator, s.attachments);
                 allocator.free(s.client_id);
             },
             .cancel_turn => |c| allocator.free(c.client_id),
@@ -79,12 +131,48 @@ const AttentionKey = struct {
     rev: u64,
 };
 
+fn sliceHash(bytes: []const u8) u64 {
+    return std.hash.Wyhash.hash(0, bytes);
+}
+
 const TrackedToolCard = struct {
     hub_entry_id: u64,
     state: app_mod.ToolState,
+    reasoning_len: usize,
+    reasoning_hash: u64,
     output_len: usize,
+    output_hash: u64,
     command_len: usize,
+    command_hash: u64,
+    exit_code: ?i32,
     elapsed_ms: u64,
+
+    fn fromCard(hub_entry_id: u64, card: app_mod.ToolCard) TrackedToolCard {
+        return .{
+            .hub_entry_id = hub_entry_id,
+            .state = card.state,
+            .reasoning_len = card.reasoning.len,
+            .reasoning_hash = sliceHash(card.reasoning),
+            .output_len = card.output.len,
+            .output_hash = sliceHash(card.output),
+            .command_len = card.command.len,
+            .command_hash = sliceHash(card.command),
+            .exit_code = card.exit_code,
+            .elapsed_ms = card.elapsed_ms,
+        };
+    }
+
+    fn differsFrom(self: TrackedToolCard, card: app_mod.ToolCard) bool {
+        return self.state != card.state or
+            self.reasoning_len != card.reasoning.len or
+            self.reasoning_hash != sliceHash(card.reasoning) or
+            self.output_len != card.output.len or
+            self.output_hash != sliceHash(card.output) or
+            self.command_len != card.command.len or
+            self.command_hash != sliceHash(card.command) or
+            self.exit_code != card.exit_code or
+            (card.state != .running and self.elapsed_ms != card.elapsed_ms);
+    }
 };
 
 const TurnPhase = enum {
@@ -107,6 +195,10 @@ pub const HubMirror = struct {
     last_phase: TurnPhase = .idle,
     last_model: ?[]u8 = null,
     last_effort: ?[]u8 = null,
+    last_layout_mode: ?[]u8 = null,
+    last_tool_reasoning_mode: ?[]u8 = null,
+    last_tool_reasoning_lines: ?usize = null,
+    display_synced: bool = false,
 
     pub fn init(allocator: Allocator) HubMirror {
         return .{ .allocator = allocator };
@@ -117,11 +209,22 @@ pub const HubMirror = struct {
         self.tool_cards.deinit(self.allocator);
         if (self.last_model) |m| self.allocator.free(m);
         if (self.last_effort) |e| self.allocator.free(e);
+        if (self.last_layout_mode) |l| self.allocator.free(l);
+        if (self.last_tool_reasoning_mode) |t| self.allocator.free(t);
     }
 
     pub fn markInitialEntriesSynced(self: *HubMirror, app: *const App, hub: *SurfaceHub) Allocator.Error!void {
-        for (app.entries.items) |entry| {
-            try self.publishFinalEntry(entry, hub);
+        for (app.entries.items, 0..) |entry, idx| {
+            if (entry.kind == .tool_card) {
+                if (entry.tool_card) |card| {
+                    const hub_id = try hub.appendToolCard(toolCardView(card));
+                    try self.tool_cards.put(self.allocator, idx, TrackedToolCard.fromCard(hub_id, card));
+                } else {
+                    _ = try hub.appendEntry("notice", entry.text);
+                }
+            } else {
+                try self.publishFinalEntry(entry, hub);
+            }
         }
         self.synced_entry_count = app.entries.items.len;
         self.skipped_entries.clearRetainingCapacity();
@@ -211,13 +314,7 @@ pub const HubMirror = struct {
                 if (entry.tool_card) |card| {
                     const view = toolCardView(card);
                     const hub_id = try hub.appendToolCard(view);
-                    try self.tool_cards.put(self.allocator, idx, .{
-                        .hub_entry_id = hub_id,
-                        .state = card.state,
-                        .output_len = card.output.len,
-                        .command_len = card.command.len,
-                        .elapsed_ms = card.elapsed_ms,
-                    });
+                    try self.tool_cards.put(self.allocator, idx, TrackedToolCard.fromCard(hub_id, card));
                 } else {
                     _ = try hub.appendEntry("notice", entry.text);
                 }
@@ -246,16 +343,9 @@ pub const HubMirror = struct {
             const card = entry.tool_card orelse continue;
             if (card.state == .running) has_running_tool = true;
             const tracked = kv.value_ptr;
-            if (tracked.state != card.state or
-                tracked.output_len != card.output.len or
-                tracked.command_len != card.command.len or
-                (card.state != .running and tracked.elapsed_ms != card.elapsed_ms))
-            {
+            if (tracked.differsFrom(card)) {
                 try hub.updateToolCard(tracked.hub_entry_id, toolCardView(card));
-                tracked.state = card.state;
-                tracked.output_len = card.output.len;
-                tracked.command_len = card.command.len;
-                tracked.elapsed_ms = card.elapsed_ms;
+                tracked.* = TrackedToolCard.fromCard(tracked.hub_entry_id, card);
             }
         }
 
@@ -280,21 +370,45 @@ pub const HubMirror = struct {
     }
 
     fn syncMetadata(self: *HubMirror, app: *const App, hub: *SurfaceHub) Allocator.Error!bool {
+        var changed = false;
+
         const model = app.model_label orelse "default";
         const effort = app.effort_label orelse "medium";
         const model_same = if (self.last_model) |m| std.mem.eql(u8, m, model) else false;
         const effort_same = if (self.last_effort) |e| std.mem.eql(u8, e, effort) else false;
-        if (model_same and effort_same) return false;
+        if (!model_same or !effort_same) {
+            try hub.setMetadata(model, effort);
+            const model_copy = try self.allocator.dupe(u8, model);
+            errdefer self.allocator.free(model_copy);
+            const effort_copy = try self.allocator.dupe(u8, effort);
+            if (self.last_model) |old| self.allocator.free(old);
+            if (self.last_effort) |old| self.allocator.free(old);
+            self.last_model = model_copy;
+            self.last_effort = effort_copy;
+            changed = true;
+        }
 
-        try hub.setMetadata(model, effort);
-        const model_copy = try self.allocator.dupe(u8, model);
-        errdefer self.allocator.free(model_copy);
-        const effort_copy = try self.allocator.dupe(u8, effort);
-        if (self.last_model) |old| self.allocator.free(old);
-        if (self.last_effort) |old| self.allocator.free(old);
-        self.last_model = model_copy;
-        self.last_effort = effort_copy;
-        return true;
+        const layout_mode = app.layout_mode.name();
+        const tool_reasoning_mode = app.tool_reasoning_mode.name();
+        const tool_reasoning_lines = app.tool_reasoning_lines;
+        const layout_same = if (self.last_layout_mode) |l| std.mem.eql(u8, l, layout_mode) else false;
+        const tool_reasoning_same = if (self.last_tool_reasoning_mode) |t| std.mem.eql(u8, t, tool_reasoning_mode) else false;
+        const lines_same = self.display_synced and self.last_tool_reasoning_lines == tool_reasoning_lines;
+        if (!layout_same or !tool_reasoning_same or !lines_same) {
+            try hub.setDisplayConfig(layout_mode, tool_reasoning_mode, tool_reasoning_lines);
+            const layout_copy = try self.allocator.dupe(u8, layout_mode);
+            errdefer self.allocator.free(layout_copy);
+            const tool_reasoning_copy = try self.allocator.dupe(u8, tool_reasoning_mode);
+            if (self.last_layout_mode) |old| self.allocator.free(old);
+            if (self.last_tool_reasoning_mode) |old| self.allocator.free(old);
+            self.last_layout_mode = layout_copy;
+            self.last_tool_reasoning_mode = tool_reasoning_copy;
+            self.last_tool_reasoning_lines = tool_reasoning_lines;
+            self.display_synced = true;
+            changed = true;
+        }
+
+        return changed;
     }
 
     fn publishFinalEntry(_: *HubMirror, entry: app_mod.Entry, hub: *SurfaceHub) Allocator.Error!void {
@@ -331,6 +445,8 @@ pub const HubMirror = struct {
     }
 };
 
+const UpgradeState = enum { none, draining, ready };
+
 pub const DaemonEngine = struct {
     allocator: Allocator,
     io: Io,
@@ -344,14 +460,25 @@ pub const DaemonEngine = struct {
     command_executor: ?CommandExecutor = null,
     metadata_hook: ?MetadataHook = null,
     setup_notice_hook: ?SetupNoticeHook = null,
+    model_hook: ?ModelHook = null,
     setup_notice: ?[]const u8 = null,
     external_stop: ?*const std.atomic.Value(bool) = null,
     command_pipe: WakePipe,
     cmd_mutex: Io.Mutex = .init,
     pending_cmds: std.ArrayList(DaemonCommand) = .empty,
-    pending_submits: std.ArrayList([]u8) = .empty,
+    pending_model_reqs: std.ArrayList(*PendingModelRequest) = .empty,
+    pending_list_reqs: std.ArrayList(*PendingListModelsRequest) = .empty,
+    pending_submits: std.ArrayList(PendingSubmit) = .empty,
     pending_submit_count: std.atomic.Value(usize) = .init(0),
+    foreground_busy: std.atomic.Value(bool) = .init(false),
+    in_run_loop: std.atomic.Value(bool) = .init(false),
     shutdown_requested: std.atomic.Value(bool) = .init(false),
+    upgrade_mutex: Io.Mutex = .init,
+    upgrade_state: UpgradeState = .none,
+    upgrade_binary: ?[]u8 = null,
+    upgrade_deadline_ms: i64 = 0,
+    upgrade_force: bool = false,
+    upgrade_active_flag: std.atomic.Value(bool) = .init(false),
     deepen: better_prompt_mod.DeepenWorker = .{},
     deepen_origin_rev: ?u64 = null,
     mirror: HubMirror,
@@ -370,6 +497,7 @@ pub const DaemonEngine = struct {
         command_executor: ?CommandExecutor = null,
         metadata_hook: ?MetadataHook = null,
         setup_notice_hook: ?SetupNoticeHook = null,
+        model_hook: ?ModelHook = null,
         setup_notice: ?[]const u8 = null,
         external_stop: ?*const std.atomic.Value(bool) = null,
     };
@@ -388,6 +516,7 @@ pub const DaemonEngine = struct {
             .command_executor = opts.command_executor,
             .metadata_hook = opts.metadata_hook,
             .setup_notice_hook = opts.setup_notice_hook,
+            .model_hook = opts.model_hook,
             .setup_notice = opts.setup_notice,
             .external_stop = opts.external_stop,
             .command_pipe = WakePipe.init(),
@@ -402,9 +531,19 @@ pub const DaemonEngine = struct {
         self.cmd_mutex.lockUncancelable(self.io);
         for (self.pending_cmds.items) |cmd| cmd.deinit(self.allocator);
         self.pending_cmds.deinit(self.allocator);
+        self.pending_model_reqs.deinit(self.allocator);
+        self.pending_list_reqs.deinit(self.allocator);
         self.cmd_mutex.unlock(self.io);
         self.clearPendingSubmits();
         self.pending_submits.deinit(self.allocator);
+        self.upgrade_mutex.lockUncancelable(self.io);
+        if (self.upgrade_binary) |bin| {
+            self.allocator.free(bin);
+            self.upgrade_binary = null;
+        }
+        self.upgrade_state = .none;
+        self.upgrade_active_flag.store(false, .release);
+        self.upgrade_mutex.unlock(self.io);
         self.shown_attention.deinit(self.allocator);
         self.mirror.deinit();
         self.command_pipe.deinit();
@@ -417,10 +556,15 @@ pub const DaemonEngine = struct {
         self.runner.setDaemonCallbacks(.{
             .ctx = self,
             .on_submit = onSubmitCallback,
+            .on_submit_with_attachments = onSubmitWithAttachmentsCallback,
             .on_cancel_turn = onCancelTurnCallback,
             .on_deepen_start = onDeepenStartCallback,
             .on_deepen_cancel = onDeepenCancelCallback,
             .on_shutdown = onShutdownCallback,
+            .on_upgrade = onUpgradeCallback,
+            .is_upgrading = isUpgradingCallback,
+            .on_list_models = onListModelsCallback,
+            .on_set_model = onSetModelCallback,
         });
     }
 
@@ -441,10 +585,29 @@ pub const DaemonEngine = struct {
         return self.command_pipe.write_fd;
     }
 
+    pub fn isIdleForUpgrade(self: *DaemonEngine) bool {
+        return !self.worker.isBusy() and
+            !self.deepen.isBusy() and
+            self.pending_submits.items.len == 0 and
+            self.runner.activeJobCount() == 0;
+    }
+
+    pub fn takeUpgradeBinary(self: *DaemonEngine) ?[]u8 {
+        self.upgrade_mutex.lockUncancelable(self.io);
+        defer self.upgrade_mutex.unlock(self.io);
+        if (self.upgrade_state != .ready) return null;
+        const bin = self.upgrade_binary;
+        self.upgrade_binary = null;
+        return bin;
+    }
+
     pub fn run(self: *DaemonEngine) !void {
+        self.in_run_loop.store(true, .release);
+        defer self.in_run_loop.store(false, .release);
         try self.step();
         while (!self.shouldStop()) {
-            self.waitForActivity(100);
+            const timeout_ms: i32 = if (self.upgrade_active_flag.load(.acquire)) 50 else 100;
+            self.waitForActivity(timeout_ms);
             try self.step();
         }
         if (self.deepen.isBusy()) {
@@ -475,8 +638,11 @@ pub const DaemonEngine = struct {
             self.runner.notifyControlSocketWorkUpdate();
         }
 
+        const draining_for_upgrade = self.upgrade_active_flag.load(.acquire);
         try self.showWorkAttention();
-        try self.dispatchReadyHandoffs();
+        if (!draining_for_upgrade) {
+            try self.dispatchReadyHandoffs();
+        }
 
         const post_work_version = self.runner.store.currentVersion();
         if (post_work_version != self.last_work_version) {
@@ -484,8 +650,42 @@ pub const DaemonEngine = struct {
             self.runner.notifyControlSocketWorkUpdate();
         }
 
+        self.foreground_busy.store(self.worker.isBusy() or self.deepen.isBusy(), .release);
+
         if (self.runner.surfaceHub()) |hub| {
             try self.mirror.sync(self.app, self.session, hub);
+        }
+
+        if (draining_for_upgrade) {
+            try self.pollUpgradeDrain();
+        }
+    }
+
+    fn pollUpgradeDrain(self: *DaemonEngine) Allocator.Error!void {
+        var cancelled_timeout = false;
+        self.upgrade_mutex.lockUncancelable(self.io);
+        if (self.upgrade_state == .draining) {
+            const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+            if (self.isIdleForUpgrade() or (self.upgrade_force and now_ms >= self.upgrade_deadline_ms)) {
+                self.upgrade_state = .ready;
+                self.shutdown_requested.store(true, .release);
+            } else if (now_ms >= self.upgrade_deadline_ms) {
+                if (self.upgrade_binary) |bin| {
+                    self.allocator.free(bin);
+                    self.upgrade_binary = null;
+                }
+                self.upgrade_state = .none;
+                self.upgrade_active_flag.store(false, .release);
+                self.runner.setDraining(false);
+                cancelled_timeout = true;
+            }
+        }
+        self.upgrade_mutex.unlock(self.io);
+
+        if (cancelled_timeout) {
+            if (self.runner.surfaceHub()) |hub| {
+                try hub.publishNotice("Daemon upgrade cancelled: timed out waiting for active work to finish.");
+            }
         }
     }
 
@@ -514,10 +714,25 @@ pub const DaemonEngine = struct {
     }
 
     fn onSubmitCallback(ctx: *anyopaque, prompt: []const u8, client_id: []const u8) bool {
+        return onSubmitWithAttachmentsCallback(ctx, prompt, &.{}, client_id);
+    }
+
+    fn onSubmitWithAttachmentsCallback(
+        ctx: *anyopaque,
+        prompt: []const u8,
+        attachments: []const daemon_hub_mod.UploadedAttachmentView,
+        client_id: []const u8,
+    ) bool {
         const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        if (self.shouldStop() or self.upgrade_active_flag.load(.acquire)) return false;
         const prompt_copy = self.allocator.dupe(u8, prompt) catch return false;
         const client_copy = self.allocator.dupe(u8, client_id) catch {
             self.allocator.free(prompt_copy);
+            return false;
+        };
+        const att_copies = daemon_hub_mod.cloneAttachments(self.allocator, attachments) catch {
+            self.allocator.free(prompt_copy);
+            self.allocator.free(client_copy);
             return false;
         };
 
@@ -525,12 +740,14 @@ pub const DaemonEngine = struct {
         self.pending_cmds.append(self.allocator, .{
             .submit = .{
                 .prompt = prompt_copy,
+                .attachments = att_copies,
                 .client_id = client_copy,
             },
         }) catch {
             self.cmd_mutex.unlock(self.io);
             self.allocator.free(prompt_copy);
             self.allocator.free(client_copy);
+            daemon_hub_mod.freeAttachments(self.allocator, att_copies);
             return false;
         };
         self.cmd_mutex.unlock(self.io);
@@ -603,6 +820,232 @@ pub const DaemonEngine = struct {
         self.requestStop();
     }
 
+    fn isUpgradingCallback(ctx: *anyopaque) bool {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        return self.upgrade_active_flag.load(.acquire);
+    }
+
+    fn onListModelsCallback(ctx: *anyopaque, allocator: Allocator) Allocator.Error!?[][]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        if (!self.in_run_loop.load(.acquire)) {
+            return self.executeListModels(allocator);
+        }
+
+        var req = PendingListModelsRequest{ .allocator = allocator };
+        self.cmd_mutex.lockUncancelable(self.io);
+        self.pending_list_reqs.append(self.allocator, &req) catch {
+            self.cmd_mutex.unlock(self.io);
+            return error.OutOfMemory;
+        };
+        self.cmd_mutex.unlock(self.io);
+        self.command_pipe.notify();
+
+        const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + 5_000;
+        while (!req.done.load(.acquire)) {
+            if (self.shouldStop() or std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline) {
+                self.cmd_mutex.lockUncancelable(self.io);
+                if (!req.done.load(.acquire)) {
+                    for (self.pending_list_reqs.items, 0..) |item, i| {
+                        if (item == &req) {
+                            _ = self.pending_list_reqs.orderedRemove(i);
+                            break;
+                        }
+                    }
+                    self.cmd_mutex.unlock(self.io);
+                    return null;
+                }
+                self.cmd_mutex.unlock(self.io);
+                break;
+            }
+            self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+        if (req.failed_oom) return error.OutOfMemory;
+        return req.result;
+    }
+
+    fn onSetModelCallback(
+        ctx: *anyopaque,
+        allocator: Allocator,
+        model_opt: ?[]const u8,
+        effort_opt: ?[]const u8,
+        _: []const u8,
+    ) Allocator.Error!daemon_hub_mod.ModelSelectionResult {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        if (self.foreground_busy.load(.acquire) or self.pending_submit_count.load(.acquire) > 0) {
+            return self.makeModelError(allocator, "turn_busy", "Cannot switch model or effort while a foreground turn is running.");
+        }
+        if (!self.in_run_loop.load(.acquire)) {
+            return self.applyModelSelection(allocator, model_opt, effort_opt);
+        }
+
+        var req = PendingModelRequest{
+            .allocator = allocator,
+            .model_opt = model_opt,
+            .effort_opt = effort_opt,
+        };
+        self.cmd_mutex.lockUncancelable(self.io);
+        self.pending_model_reqs.append(self.allocator, &req) catch {
+            self.cmd_mutex.unlock(self.io);
+            return error.OutOfMemory;
+        };
+        self.cmd_mutex.unlock(self.io);
+        self.command_pipe.notify();
+
+        const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + 5_000;
+        while (!req.done.load(.acquire)) {
+            if (self.shouldStop() or std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline) {
+                self.cmd_mutex.lockUncancelable(self.io);
+                if (!req.done.load(.acquire)) {
+                    for (self.pending_model_reqs.items, 0..) |item, i| {
+                        if (item == &req) {
+                            _ = self.pending_model_reqs.orderedRemove(i);
+                            break;
+                        }
+                    }
+                    self.cmd_mutex.unlock(self.io);
+                    return self.makeModelError(allocator, "timeout", "Timed out waiting for daemon engine to apply model switch.");
+                }
+                self.cmd_mutex.unlock(self.io);
+                break;
+            }
+            self.io.sleep(.fromMilliseconds(2), .awake) catch {};
+        }
+        return req.result orelse self.makeModelError(allocator, "set_model_failed", "Model switch produced no result.");
+    }
+
+    fn executeListModels(self: *DaemonEngine, allocator: Allocator) Allocator.Error!?[][]u8 {
+        if (self.model_hook) |hook| {
+            if (hook.list_models) |list_fn| {
+                return try list_fn(hook.ctx, allocator);
+            }
+        }
+        const cur = self.app.model_label orelse self.session.model_name orelse return null;
+        if (cur.len == 0) return null;
+        const out = try allocator.alloc([]u8, 1);
+        errdefer allocator.free(out);
+        out[0] = try allocator.dupe(u8, cur);
+        return out;
+    }
+
+    fn applyModelSelection(
+        self: *DaemonEngine,
+        allocator: Allocator,
+        model_opt: ?[]const u8,
+        effort_opt: ?[]const u8,
+    ) Allocator.Error!daemon_hub_mod.ModelSelectionResult {
+        if (self.worker.isBusy() or self.pending_submits.items.len > 0) {
+            return self.makeModelError(allocator, "turn_busy", "Cannot switch model or effort while a foreground turn is running.");
+        }
+        if (model_opt != null and self.providerInUse()) {
+            return self.makeModelError(allocator, "turn_busy", "Cannot switch model until the previous foreground work has stopped.");
+        }
+        if (self.model_hook) |hook| {
+            if (hook.set_model) |set_fn| {
+                const res = try set_fn(hook.ctx, allocator, model_opt, effort_opt, &self.provider);
+                if (res.ok) {
+                    if (self.metadata_hook) |meta| {
+                        meta.refresh(meta.ctx) catch {};
+                    }
+                }
+                return res;
+            }
+        }
+        if (model_opt != null) {
+            return self.makeModelError(allocator, "unsupported", "Model switching requires a configured provider bridge.");
+        }
+        if (effort_opt) |eff_str| {
+            const parsed = provider_mod.ReasoningEffort.parse(eff_str) orelse {
+                return self.makeModelError(allocator, "invalid_effort", "Invalid reasoning effort.");
+            };
+            self.session.reasoning_effort = parsed;
+            if (self.acp_client) |acp| {
+                acp.setEffort(parsed.name()) catch {};
+            }
+            if (!self.session.use_acp) {
+                self.runner.publishNativeEffort(parsed);
+            }
+            self.app.setEffortLabel(parsed.name());
+            const m_copy = try allocator.dupe(u8, self.app.model_label orelse "default");
+            errdefer allocator.free(m_copy);
+            const e_copy = try allocator.dupe(u8, parsed.name());
+            return .{
+                .ok = true,
+                .model = m_copy,
+                .effort = e_copy,
+            };
+        }
+        return self.makeModelError(allocator, "invalid_request", "At least one of 'model' or 'effort' must be provided.");
+    }
+
+    fn makeModelError(
+        self: *const DaemonEngine,
+        allocator: Allocator,
+        code: []const u8,
+        msg: []const u8,
+    ) Allocator.Error!daemon_hub_mod.ModelSelectionResult {
+        const m_copy = try allocator.dupe(u8, self.app.model_label orelse "default");
+        errdefer allocator.free(m_copy);
+        const e_copy = try allocator.dupe(u8, self.app.effort_label orelse "medium");
+        errdefer allocator.free(e_copy);
+        const msg_copy = try allocator.dupe(u8, msg);
+        return .{
+            .ok = false,
+            .code = code,
+            .message = msg_copy,
+            .model = m_copy,
+            .effort = e_copy,
+        };
+    }
+
+    fn onUpgradeCallback(ctx: *anyopaque, req: daemon_hub_mod.UpgradeRequest) daemon_hub_mod.UpgradeDecision {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        self.upgrade_mutex.lockUncancelable(self.io);
+        defer self.upgrade_mutex.unlock(self.io);
+
+        const fg_busy = self.foreground_busy.load(.acquire) or self.pending_submit_count.load(.acquire) > 0;
+        const active_jobs = self.runner.activeJobCount();
+        const idle = !fg_busy and active_jobs == 0;
+
+        if (self.upgrade_state != .none) {
+            return .{
+                .status = .already_upgrading,
+                .idle = idle,
+                .foreground_busy = fg_busy,
+                .active_jobs = active_jobs,
+            };
+        }
+
+        const bin_copy = self.allocator.dupe(u8, req.binary_path) catch {
+            return .{
+                .status = .failed,
+                .idle = idle,
+                .foreground_busy = fg_busy,
+                .active_jobs = active_jobs,
+            };
+        };
+
+        self.upgrade_binary = bin_copy;
+        self.upgrade_force = req.force;
+        const clamped_wait_ms: u64 = @min(req.wait_idle_ms, 600_000);
+        const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
+        self.upgrade_deadline_ms = now_ms + @as(i64, @intCast(clamped_wait_ms));
+        self.upgrade_state = .draining;
+        self.upgrade_active_flag.store(true, .release);
+        self.runner.setDraining(true);
+        self.command_pipe.notify();
+
+        return .{
+            .status = if (idle or (req.force and clamped_wait_ms == 0)) .upgrading else .draining,
+            .idle = idle,
+            .foreground_busy = fg_busy,
+            .active_jobs = active_jobs,
+        };
+    }
+
+    fn providerInUse(self: *DaemonEngine) bool {
+        return self.worker.hasInFlightThreads() or self.deepen.hasOutstandingRuns();
+    }
+
     fn activeSetupNotice(self: *const DaemonEngine) ?[]const u8 {
         if (self.setup_notice_hook) |hook| return hook.current(hook.ctx);
         return self.setup_notice;
@@ -615,13 +1058,34 @@ pub const DaemonEngine = struct {
             batch.deinit(self.allocator);
         }
 
+        var model_reqs: std.ArrayList(*PendingModelRequest) = .empty;
+        defer model_reqs.deinit(self.allocator);
+        var list_reqs: std.ArrayList(*PendingListModelsRequest) = .empty;
+        defer list_reqs.deinit(self.allocator);
+
         self.cmd_mutex.lockUncancelable(self.io);
         std.mem.swap(std.ArrayList(DaemonCommand), &self.pending_cmds, &batch);
+        std.mem.swap(std.ArrayList(*PendingModelRequest), &self.pending_model_reqs, &model_reqs);
+        std.mem.swap(std.ArrayList(*PendingListModelsRequest), &self.pending_list_reqs, &list_reqs);
         self.cmd_mutex.unlock(self.io);
+
+        for (list_reqs.items) |lreq| {
+            if (self.executeListModels(lreq.allocator)) |models_opt| {
+                lreq.result = models_opt;
+            } else |_| {
+                lreq.failed_oom = true;
+            }
+            lreq.done.store(true, .release);
+        }
+
+        for (model_reqs.items) |mreq| {
+            mreq.result = self.applyModelSelection(mreq.allocator, mreq.model_opt, mreq.effort_opt) catch null;
+            mreq.done.store(true, .release);
+        }
 
         for (batch.items) |cmd| {
             switch (cmd) {
-                .submit => |s| try self.handleSubmit(s.prompt),
+                .submit => |s| try self.handleSubmit(s.prompt, s.attachments),
                 .cancel_turn => try self.handleCancelTurn(),
                 .deepen_start => |d| try self.handleDeepenStart(d.draft, d.draft_rev),
                 .deepen_cancel => try self.handleDeepenCancel(),
@@ -634,25 +1098,34 @@ pub const DaemonEngine = struct {
     }
 
     fn clearPendingSubmits(self: *DaemonEngine) void {
-        for (self.pending_submits.items) |prompt| self.allocator.free(prompt);
+        for (self.pending_submits.items) |item| item.deinit(self.allocator);
         self.pending_submits.clearRetainingCapacity();
         self.pending_submit_count.store(0, .release);
     }
 
-    fn enqueuePendingSubmit(self: *DaemonEngine, trimmed: []const u8) Allocator.Error!void {
+    fn enqueuePendingSubmit(
+        self: *DaemonEngine,
+        trimmed: []const u8,
+        attachments: []const daemon_hub_mod.UploadedAttachment,
+    ) Allocator.Error!void {
         const copy = try self.allocator.dupe(u8, trimmed);
         errdefer self.allocator.free(copy);
-        try self.pending_submits.append(self.allocator, copy);
+        const att_copies = try daemon_hub_mod.cloneOwnedAttachments(self.allocator, attachments);
+        errdefer daemon_hub_mod.freeAttachments(self.allocator, att_copies);
+        try self.pending_submits.append(self.allocator, .{
+            .prompt = copy,
+            .attachments = att_copies,
+        });
         self.pending_submit_count.store(self.pending_submits.items.len, .release);
     }
 
     fn drainPendingSubmits(self: *DaemonEngine) !void {
         while (self.pending_submits.items.len > 0) {
             const next = self.pending_submits.items[0];
-            if (!try self.tryDispatchSubmit(next)) break;
+            if (!try self.tryDispatchSubmit(next.prompt, next.attachments)) break;
             _ = self.pending_submits.orderedRemove(0);
             self.pending_submit_count.store(self.pending_submits.items.len, .release);
-            self.allocator.free(next);
+            next.deinit(self.allocator);
         }
     }
 
@@ -742,11 +1215,112 @@ pub const DaemonEngine = struct {
         }
     }
 
-    fn handleSubmit(self: *DaemonEngine, raw_prompt: []const u8) !void {
-        const trimmed = std.mem.trim(u8, raw_prompt, " \t\r\n");
-        if (trimmed.len == 0) return;
+    fn formatAttachmentSize(buf: []u8, bytes: u64) []const u8 {
+        if (bytes < 1024) {
+            return std.fmt.bufPrint(buf, "{d} B", .{bytes}) catch "0 B";
+        }
+        if (bytes < 1024 * 1024) {
+            const tenths = (bytes * 10 + 512) / 1024;
+            return std.fmt.bufPrint(buf, "{d}.{d} KiB", .{ tenths / 10, tenths % 10 }) catch "1 KiB";
+        }
+        const tenths = (bytes * 10 + (512 * 1024)) / (1024 * 1024);
+        return std.fmt.bufPrint(buf, "{d}.{d} MiB", .{ tenths / 10, tenths % 10 }) catch "1 MiB";
+    }
 
-        if (std.mem.eql(u8, trimmed, "/shutdown")) {
+    fn readAttachmentBytes(self: *DaemonEngine, abs_path: []const u8, limit: usize) ?[]u8 {
+        const file = std.Io.Dir.openFileAbsolute(self.io, abs_path, .{}) catch return null;
+        defer file.close(self.io);
+        var read_buf: [4096]u8 = undefined;
+        var reader = file.reader(self.io, &read_buf);
+        return reader.interface.allocRemaining(self.allocator, .limited(limit)) catch null;
+    }
+
+    fn prepareSubmitPayload(
+        self: *DaemonEngine,
+        trimmed: []const u8,
+        attachments: []const daemon_hub_mod.UploadedAttachment,
+    ) Allocator.Error!PreparedSubmit {
+        if (attachments.len == 0) {
+            const display = try self.allocator.dupe(u8, trimmed);
+            errdefer self.allocator.free(display);
+            const model = try self.allocator.dupe(u8, trimmed);
+            return .{ .display_text = display, .model_text = model, .images = &.{} };
+        }
+
+        var loaded_images: std.ArrayList(image_mod.Attachment) = .empty;
+        errdefer {
+            for (loaded_images.items) |img| self.allocator.free(img.bytes);
+            loaded_images.deinit(self.allocator);
+        }
+        var total_image_bytes: usize = 0;
+
+        var context_buf: std.ArrayList(u8) = .empty;
+        defer context_buf.deinit(self.allocator);
+
+        for (attachments) |att| {
+            var loaded_as_image = false;
+            var effective_mime: []const u8 = att.mime;
+
+            if (att.path.len > 0 and (att.is_image or std.mem.startsWith(u8, att.mime, "image/"))) {
+                if (loaded_images.items.len < image_mod.max_attachments and total_image_bytes < image_mod.max_bytes) {
+                    const remaining_budget = image_mod.max_bytes - total_image_bytes;
+                    if (self.readAttachmentBytes(att.path, remaining_budget)) |bytes| {
+                        if (image_mod.Format.sniff(bytes)) |fmt| {
+                            try loaded_images.append(self.allocator, .{ .format = fmt, .bytes = bytes });
+                            total_image_bytes += bytes.len;
+                            effective_mime = fmt.mimeType();
+                            loaded_as_image = true;
+                        } else {
+                            self.allocator.free(bytes);
+                        }
+                    }
+                }
+            }
+
+            if (context_buf.items.len > 0) try context_buf.append(self.allocator, '\n');
+            var size_buf: [32]u8 = undefined;
+            const size_str = formatAttachmentSize(&size_buf, att.size);
+            const label: []const u8 = if (loaded_as_image) "Attached image" else "Attached file";
+            try context_buf.print(
+                self.allocator,
+                "[{s}: {s} ({s}, {s}) at {s}]",
+                .{ label, att.name, effective_mime, size_str, att.path },
+            );
+        }
+
+        const model_text = if (trimmed.len > 0 and context_buf.items.len > 0)
+            try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ trimmed, context_buf.items })
+        else if (context_buf.items.len > 0)
+            try self.allocator.dupe(u8, context_buf.items)
+        else
+            try self.allocator.dupe(u8, trimmed);
+        errdefer self.allocator.free(model_text);
+
+        const display_text = if (trimmed.len > 0)
+            try self.allocator.dupe(u8, trimmed)
+        else if (loaded_images.items.len > 0)
+            try self.allocator.dupe(u8, "")
+        else
+            try self.allocator.dupe(u8, context_buf.items);
+        errdefer self.allocator.free(display_text);
+
+        const images_slice = try loaded_images.toOwnedSlice(self.allocator);
+        return .{
+            .display_text = display_text,
+            .model_text = model_text,
+            .images = images_slice,
+        };
+    }
+
+    fn handleSubmit(
+        self: *DaemonEngine,
+        raw_prompt: []const u8,
+        attachments: []const daemon_hub_mod.UploadedAttachment,
+    ) !void {
+        const trimmed = std.mem.trim(u8, raw_prompt, " \t\r\n");
+        if (trimmed.len == 0 and attachments.len == 0) return;
+
+        if (attachments.len == 0 and std.mem.eql(u8, trimmed, "/shutdown")) {
             if (self.runner.surfaceHub()) |hub| {
                 hub.publishNotice("Assistant daemon shutting down.") catch {};
             }
@@ -755,29 +1329,36 @@ pub const DaemonEngine = struct {
         }
 
         if (self.pending_submits.items.len > 0) {
-            try self.enqueuePendingSubmit(trimmed);
+            try self.enqueuePendingSubmit(trimmed, attachments);
             try self.drainPendingSubmits();
             return;
         }
 
-        if (!try self.tryDispatchSubmit(trimmed)) {
-            try self.enqueuePendingSubmit(trimmed);
+        if (!try self.tryDispatchSubmit(trimmed, attachments)) {
+            try self.enqueuePendingSubmit(trimmed, attachments);
         }
     }
 
-    fn tryDispatchSubmit(self: *DaemonEngine, trimmed: []const u8) !bool {
+    fn tryDispatchSubmit(
+        self: *DaemonEngine,
+        trimmed: []const u8,
+        attachments: []const daemon_hub_mod.UploadedAttachment,
+    ) !bool {
         if (self.worker.isBusy()) {
             if (self.worker.isAdvisoryTurn()) {
                 try self.app.appendNotice("Waiting for scheduled wake turn to finish before accepting new prompts.");
                 return true;
             }
+            const prepared = try self.prepareSubmitPayload(trimmed, attachments);
+            defer prepared.deinit(self.allocator);
+
             const pre_len = self.app.entries.items.len;
-            const enqueued = self.worker.enqueueUserMessage(trimmed) catch |err| switch (err) {
+            const enqueued = self.worker.enqueueUserMessageWithImages(prepared.model_text, prepared.images) catch |err| switch (err) {
                 error.OutOfMemory => return error.OutOfMemory,
                 else => false,
             };
             if (enqueued) {
-                try self.app.appendQueuedUserWithImages(trimmed, &.{});
+                try self.app.appendQueuedUserWithImages(prepared.display_text, prepared.images);
                 try self.mirror.skipPublishedEntry(pre_len);
                 return true;
             }
@@ -789,9 +1370,10 @@ pub const DaemonEngine = struct {
             if (self.worker.isBusy()) return false;
         }
 
-        if (trimmed[0] == '/') {
+        if (attachments.len == 0 and trimmed.len > 0 and trimmed[0] == '/') {
             if (self.command_executor) |exec| {
-                switch (try exec.execute(exec.ctx, trimmed)) {
+                const provider_out = if (self.providerInUse()) null else &self.provider;
+                switch (try exec.execute(exec.ctx, trimmed, provider_out)) {
                     .not_a_command => {},
                     .handled => {
                         if (self.metadata_hook) |hook| hook.refresh(hook.ctx) catch {};
@@ -812,7 +1394,7 @@ pub const DaemonEngine = struct {
                     },
                     .prompt => |expanded| {
                         defer expanded.deinit(self.allocator);
-                        _ = try self.startForegroundTurn(expanded.display_text, expanded.model_text, true);
+                        _ = try self.startForegroundTurn(expanded.display_text, expanded.model_text, &.{}, true);
                         return true;
                     },
                 }
@@ -824,7 +1406,10 @@ pub const DaemonEngine = struct {
             return true;
         }
 
-        const started = try self.startForegroundTurn(trimmed, trimmed, true);
+        const prepared = try self.prepareSubmitPayload(trimmed, attachments);
+        defer prepared.deinit(self.allocator);
+
+        const started = try self.startForegroundTurn(prepared.display_text, prepared.model_text, prepared.images, true);
         if (!started and self.worker.isBusy()) return false;
         return true;
     }
@@ -833,20 +1418,32 @@ pub const DaemonEngine = struct {
         self: *DaemonEngine,
         display_text: []const u8,
         model_text: []const u8,
+        images: []const image_mod.Attachment,
         user_already_in_hub: bool,
     ) !bool {
         if (self.user_profile_sync) |up| {
             try up.sync(up.ctx);
         }
         const pre_len = self.app.entries.items.len;
-        const started = try self.worker.startWithPrompt(
-            self.io,
-            self.session,
-            self.app,
-            self.provider,
-            display_text,
-            model_text,
-        );
+        const started = if (images.len > 0 or display_text.len == 0)
+            try self.worker.startWithPromptAndImages(
+                self.io,
+                self.session,
+                self.app,
+                self.provider,
+                display_text,
+                model_text,
+                images,
+            )
+        else
+            try self.worker.startWithPrompt(
+                self.io,
+                self.session,
+                self.app,
+                self.provider,
+                display_text,
+                model_text,
+            );
         if (started and user_already_in_hub and self.app.entries.items.len > pre_len and self.app.entries.items[pre_len].kind == .user_prose) {
             try self.mirror.skipPublishedEntry(pre_len);
         }
@@ -973,4 +1570,291 @@ test "HubMirror skips already-published user entries preceded by unsynced reason
         try std.testing.expectEqual(@as(usize, 1), hub.entries.items.len);
         try std.testing.expectEqualStrings("post-clear notice", hub.entries.items[0].text);
     }
+}
+
+fn readHubEventsForTest(
+    allocator: Allocator,
+    io: Io,
+    fd: std.posix.fd_t,
+    buf: *std.ArrayList(u8),
+) Allocator.Error!void {
+    var chunk: [4096]u8 = undefined;
+    var waited: usize = 0;
+    while (waited < 50) : (waited += 5) {
+        var got_any = false;
+        while (true) {
+            const n = std.posix.read(fd, &chunk) catch break;
+            if (n == 0) break;
+            try buf.appendSlice(allocator, chunk[0..n]);
+            got_any = true;
+        }
+        if (got_any) return;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+}
+
+fn setFdNonBlockingForTest(fd: std.posix.fd_t) void {
+    const flags = std.c.fcntl(fd, std.posix.F.GETFL, @as(c_int, 0));
+    if (flags >= 0) {
+        _ = std.c.fcntl(fd, std.posix.F.SETFL, flags | @as(c_int, @bitCast(std.posix.O{ .NONBLOCK = true })));
+    }
+}
+
+test "HubMirror emits entry_update when tool card reasoning populates or changes after creation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var hub = try SurfaceHub.start(allocator, io, "/tmp/test-hub-mirror-reasoning");
+    defer hub.stop();
+
+    var peer: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &peer));
+    defer _ = std.c.close(peer[1]);
+    setFdNonBlockingForTest(peer[0]);
+    setFdNonBlockingForTest(peer[1]);
+    _ = try hub.addSubscriber(peer[0], "web-test", "{\"counts\":{},\"jobs\":[]}", true, "");
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var mirror = HubMirror.init(allocator);
+    defer mirror.deinit();
+
+    const card_idx = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, ""),
+        .command = try allocator.dupe(u8, "git status -sb"),
+        .output = try allocator.dupe(u8, ""),
+        .state = .running,
+        .started_at_ms = 1000,
+    });
+    try mirror.sync(&app, &session, hub);
+
+    _ = try app.upsertToolCard(card_idx, .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, "Check git status before staging changes"),
+        .command = try allocator.dupe(u8, "git status -sb"),
+        .output = try allocator.dupe(u8, ""),
+        .state = .running,
+        .started_at_ms = 1000,
+    });
+    try mirror.sync(&app, &session, hub);
+
+    _ = try app.upsertToolCard(card_idx, .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, "Check git branch before staging edits!!"),
+        .command = try allocator.dupe(u8, "git status -sb"),
+        .output = try allocator.dupe(u8, ""),
+        .state = .running,
+        .started_at_ms = 1000,
+    });
+    try mirror.sync(&app, &session, hub);
+
+    var raw_buf: std.ArrayList(u8) = .empty;
+    defer raw_buf.deinit(allocator);
+    var saw_first_update = false;
+    var saw_second_update = false;
+    var rounds: usize = 0;
+    while (rounds < 20 and !(saw_first_update and saw_second_update)) : (rounds += 1) {
+        try readHubEventsForTest(allocator, io, peer[1], &raw_buf);
+        var line_iter = std.mem.splitScalar(u8, raw_buf.items, '\n');
+        while (line_iter.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch continue;
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            const ev_type = if (obj.get("type")) |v| (if (v == .string) v.string else "") else "";
+            if (!std.mem.eql(u8, ev_type, "entry_update")) continue;
+            const entry_obj = obj.get("entry").?.object;
+            const tc = entry_obj.get("tool_card").?.object;
+            const reasoning = tc.get("reasoning").?.string;
+            if (std.mem.eql(u8, reasoning, "Check git status before staging changes")) saw_first_update = true;
+            if (std.mem.eql(u8, reasoning, "Check git branch before staging edits!!")) saw_second_update = true;
+        }
+    }
+
+    try std.testing.expect(saw_first_update);
+    try std.testing.expect(saw_second_update);
+
+    const snap_json = try hub.encodeSnapshotJson(allocator, "{\"counts\":{},\"jobs\":[]}", true);
+    defer allocator.free(snap_json);
+    const snap_parsed = try std.json.parseFromSlice(std.json.Value, allocator, snap_json, .{});
+    defer snap_parsed.deinit();
+    const entries = snap_parsed.value.object.get("entries").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), entries.len);
+    const snap_tc = entries[0].object.get("tool_card").?.object;
+    try std.testing.expectEqualStrings("Check git branch before staging edits!!", snap_tc.get("reasoning").?.string);
+}
+
+test "HubMirror propagates layout_mode, tool_reasoning_mode, and tool_reasoning_lines to snapshot and turn_state" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var hub = try SurfaceHub.start(allocator, io, "/tmp/test-hub-mirror-display");
+    defer hub.stop();
+
+    var peer: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &peer));
+    defer _ = std.c.close(peer[1]);
+    setFdNonBlockingForTest(peer[0]);
+    setFdNonBlockingForTest(peer[1]);
+    _ = try hub.addSubscriber(peer[0], "web-display", "{\"counts\":{},\"jobs\":[]}", true, "");
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var mirror = HubMirror.init(allocator);
+    defer mirror.deinit();
+
+    app.setLayoutMode(.calm);
+    app.setToolReasoningMode(.codeshape);
+    app.setToolReasoningLines(3);
+    try mirror.sync(&app, &session, hub);
+
+    {
+        const snap_json = try hub.encodeSnapshotJson(allocator, "{\"counts\":{},\"jobs\":[]}", true);
+        defer allocator.free(snap_json);
+        const snap = try std.json.parseFromSlice(std.json.Value, allocator, snap_json, .{});
+        defer snap.deinit();
+        const obj = snap.value.object;
+        try std.testing.expectEqualStrings("calm", obj.get("layout_mode").?.string);
+        try std.testing.expectEqualStrings("codeshape", obj.get("tool_reasoning_mode").?.string);
+        try std.testing.expectEqual(@as(i64, 3), obj.get("tool_reasoning_lines").?.integer);
+    }
+
+    app.setLayoutMode(.plain);
+    app.setToolReasoningMode(.compact);
+    app.setToolReasoningLines(null);
+    try mirror.sync(&app, &session, hub);
+
+    var raw_buf: std.ArrayList(u8) = .empty;
+    defer raw_buf.deinit(allocator);
+    var saw_calm_event = false;
+    var saw_plain_event = false;
+    var rounds: usize = 0;
+    while (rounds < 20 and !(saw_calm_event and saw_plain_event)) : (rounds += 1) {
+        try readHubEventsForTest(allocator, io, peer[1], &raw_buf);
+        var line_iter = std.mem.splitScalar(u8, raw_buf.items, '\n');
+        while (line_iter.next()) |line| {
+            const trimmed = std.mem.trim(u8, line, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            const parsed = std.json.parseFromSlice(std.json.Value, allocator, trimmed, .{}) catch continue;
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            const ev_type = if (obj.get("type")) |v| (if (v == .string) v.string else "") else "";
+            if (!std.mem.eql(u8, ev_type, "turn_state")) continue;
+            const lm = obj.get("layout_mode").?.string;
+            const trm = obj.get("tool_reasoning_mode").?.string;
+            const trl = obj.get("tool_reasoning_lines");
+            if (std.mem.eql(u8, lm, "calm") and std.mem.eql(u8, trm, "codeshape") and trl != null and trl.? == .integer and trl.?.integer == 3) {
+                saw_calm_event = true;
+            }
+            if (std.mem.eql(u8, lm, "plain") and std.mem.eql(u8, trm, "compact") and (trl == null or trl.? == .null)) {
+                saw_plain_event = true;
+            }
+        }
+    }
+
+    try std.testing.expect(saw_calm_event);
+    try std.testing.expect(saw_plain_event);
+}
+
+test "DaemonEngine loads PNG upload as native image.Attachment and injects path context for attachment-only submit" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const hub = runner.surfaceHub().?;
+    const assistant_dir = hub.assistantDirPath();
+
+    var uploads_dir = try tmp.dir.createDirPathOpen(io, daemon_hub_mod.uploads_dir_name, .{ .permissions = .fromMode(0o700) });
+    uploads_dir.close(io);
+
+    const png_bytes = "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89";
+    const log_bytes = "ERROR: connection refused\n";
+
+    const uploads_path = try std.fs.path.join(allocator, &.{ assistant_dir, daemon_hub_mod.uploads_dir_name });
+    defer allocator.free(uploads_path);
+    const png_path = try std.fs.path.join(allocator, &.{ uploads_path, "abc12345-shot.png" });
+    defer allocator.free(png_path);
+    const log_path = try std.fs.path.join(allocator, &.{ uploads_path, "def67890-error.log" });
+    defer allocator.free(log_path);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "uploads/abc12345-shot.png", .data = png_bytes });
+    try tmp.dir.writeFile(io, .{ .sub_path = "uploads/def67890-error.log", .data = log_bytes });
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Inspected both attachments." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "fake/vision", &steps);
+    defer scripted.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = scripted.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const atts = [_]daemon_hub_mod.UploadedAttachmentView{
+        .{
+            .id = "abc12345",
+            .name = "shot.png",
+            .mime = "image/png",
+            .size = png_bytes.len,
+            .path = png_path,
+            .url = "/api/uploads/abc12345",
+            .is_image = true,
+        },
+        .{
+            .id = "def67890",
+            .name = "error.log",
+            .mime = "text/plain",
+            .size = log_bytes.len,
+            .path = log_path,
+            .url = "/api/uploads/def67890",
+            .is_image = false,
+        },
+    };
+    const sub_res = try hub.submitWithAttachments("", "web-1", "sub-img-only", &atts);
+    try std.testing.expect(sub_res.accepted);
+
+    var ticks: usize = 0;
+    while (ticks < 200) : (ticks += 1) {
+        try engine.step();
+        if (scripted.recordedCount() > 0 and !worker.isBusy()) break;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expectEqual(@as(usize, 1), scripted.recordedCount());
+    const msgs = scripted.recordedMessages(0);
+    try std.testing.expect(msgs.len >= 1);
+    const user_msg = msgs[msgs.len - 1];
+    try std.testing.expectEqual(provider_mod.Role.user, user_msg.role);
+    try std.testing.expectEqual(@as(usize, 1), user_msg.images.len);
+    try std.testing.expectEqual(image_mod.Format.png, user_msg.images[0].format);
+    try std.testing.expectEqualSlices(u8, png_bytes, user_msg.images[0].bytes);
+    try std.testing.expect(std.mem.indexOf(u8, user_msg.content, png_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_msg.content, log_path) != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_msg.content, "[Attached file: error.log") != null);
 }

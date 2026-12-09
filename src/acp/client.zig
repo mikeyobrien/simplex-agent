@@ -1,12 +1,11 @@
 const bash_mod = @import("../agent/bash.zig");
+const bridges_mod = @import("../external/bridges.zig");
 const std = @import("std");
 const codemode_mod = @import("../agent/codemode.zig");
-const event_bus = @import("event_bus.zig");
 const image = @import("../image.zig");
 const protocol = @import("protocol.zig");
 const provider_mod = @import("../providers/provider.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
-const tool_card_mod = @import("../tui/tool_card.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -15,50 +14,12 @@ const handshake_timeout_ms: i64 = 20_000;
 const config_timeout_ms: i64 = 15_000;
 const cancel_grace_ms: i64 = 2_500;
 
-const bridge_env_var_names = [_][]const u8{
-    event_bus.worker_env_var_name,
-    event_bus.env_var_name,
-    event_bus.delegate_env_var_name,
-    event_bus.shell_job_env_var_name,
-};
-
-pub const ClientError = stdio_rpc.Error || error{
-    Timeout,
-    Cancelled,
-    InvalidModel,
-    InvalidEffort,
-    WorkerCapabilityUnavailable,
-    RpcError,
-};
-
-pub const PromptObserver = struct {
-    ctx: *anyopaque,
-    onPromptSent: ?*const fn (ctx: *anyopaque) void = null,
-    onReasoningDelta: ?*const fn (ctx: *anyopaque, chunk: []const u8) void = null,
-    onMessageDelta: ?*const fn (ctx: *anyopaque, chunk: []const u8) void = null,
-    onToolUpdate: ?*const fn (ctx: *anyopaque, is_update: bool, ev: protocol.ToolEvent) void = null,
-    onNestedToolStarted: ?*const fn (ctx: *anyopaque, card: tool_card_mod.ToolCard) void = null,
-    onNestedToolFinished: ?*const fn (ctx: *anyopaque, card: tool_card_mod.ToolCard) void = null,
-    onDelegationQueued: ?*const fn (ctx: *anyopaque, queued: codemode_mod.DelegationQueued) void = null,
-    pollSteerMessage: ?*const fn (ctx: *anyopaque, allocator: Allocator) error{OutOfMemory}!?[]u8 = null,
-};
-
-pub const PromptOutcome = struct {
-    model: []u8,
-    text: []u8,
-    reasoning: ?[]u8 = null,
-    stop_reason: []u8,
-    usage: ?provider_mod.Usage = null,
-    ttft_ms: ?u64 = null,
-    elapsed_ms: u64 = 0,
-
-    pub fn deinit(self: PromptOutcome, allocator: Allocator) void {
-        allocator.free(self.model);
-        allocator.free(self.text);
-        if (self.reasoning) |r| allocator.free(r);
-        allocator.free(self.stop_reason);
-    }
-};
+pub const BridgeServers = bridges_mod.BridgeServers;
+pub const ClientError = bridges_mod.ClientError;
+pub const PromptObserver = bridges_mod.PromptObserver;
+pub const PromptOutcome = bridges_mod.PromptOutcome;
+pub const ConfigObserver = bridges_mod.ConfigObserver;
+pub const Worker = bridges_mod.Worker;
 
 pub const simplex_agent_name = "simplex";
 
@@ -73,18 +34,6 @@ pub const default_agy_args = [_][]const u8{
 pub const worker_agent_name = "simplex-worker";
 pub const worker_agy_args = [_][]const u8{
     "acp", "--agent", worker_agent_name, "--include-default-customizations=false",
-};
-
-pub const ConfigObserver = struct {
-    ctx: *anyopaque,
-    onApplied: *const fn (*anyopaque, []const u8, ?[]const u8) Allocator.Error!void,
-};
-
-pub const Worker = struct {
-    bridge: codemode_mod.DelegationBridge,
-    deadline_ms: ?i64 = null,
-    advisory_only: bool = false,
-    allow_default_model: bool = false,
 };
 
 pub const Config = struct {
@@ -113,16 +62,9 @@ pub const AcpClient = struct {
     ensure_agent_profile: bool = false,
     agent_profile_dir: ?[]u8 = null,
     stdio: stdio_rpc.Transport = .{},
-    event_server: ?event_bus.EventServer = null,
-    delegation_bridge: ?codemode_mod.DelegationBridge = null,
+    bridges: BridgeServers,
     config_observer: ?ConfigObserver = null,
     worker: ?Worker = null,
-    delegation_server: ?*event_bus.DelegationServer = null,
-    worker_server: ?*event_bus.DelegationServer = null,
-    shell_job_server: ?*event_bus.DelegationServer = null,
-    shell_turn_mutex: Io.Mutex = .init,
-    shell_scope_mutex: Io.Mutex = .init,
-    shell_scope: ?*bash_mod.JobScope = null,
     next_id: u64 = 1,
     session_id: ?[]u8 = null,
     prompt_images_supported: bool = false,
@@ -168,7 +110,14 @@ pub const AcpClient = struct {
             .system_prompt_append = prompt_append,
             .ensure_agent_profile = cfg.ensure_agent_profile,
             .agent_profile_dir = profile_dir,
-            .delegation_bridge = cfg.delegation_bridge,
+            .bridges = .{
+                .allocator = allocator,
+                .io = io,
+                .cwd = cwd_copy,
+                .host_environ = cfg.host_environ,
+                .delegation_bridge = cfg.delegation_bridge,
+                .worker = cfg.worker,
+            },
             .config_observer = cfg.config_observer,
             .worker = cfg.worker,
             .current_model = default_model,
@@ -316,7 +265,7 @@ pub const AcpClient = struct {
             .ensure_agent_profile = self.ensure_agent_profile,
             .agent_profile_dir = self.agent_profile_dir,
             .worker = .{
-                .bridge = .{ .ctx = self, .onCall = rejectAdvisoryTool },
+                .bridge = .{ .ctx = self, .onCall = bridges_mod.rejectAdvisoryTool },
                 .advisory_only = true,
             },
         });
@@ -358,10 +307,6 @@ pub const AcpClient = struct {
         return client;
     }
 
-    fn rejectAdvisoryTool(_: *anyopaque, allocator: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode_mod.DelegationCallResult {
-        return .{ .err = .{ .message = try allocator.dupe(u8, "Scheduled wakes cannot use tools; ask for direct user approval.") } };
-    }
-
     pub fn setSystemPromptAppend(self: *AcpClient, append_prompt: ?[]const u8) error{OutOfMemory}!void {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -381,40 +326,15 @@ pub const AcpClient = struct {
     }
 
     pub fn ensureShellJobEndpoint(self: *AcpClient) ![]const u8 {
-        if (self.shell_job_server == null) {
-            self.shell_job_server = try event_bus.DelegationServer.init(self.allocator, self.io, .{ .ctx = self, .onCall = onShellJobCall });
-        }
-        return self.shell_job_server.?.socketPath();
+        return self.bridges.ensureShellJobEndpoint();
     }
 
     pub fn beginShellTurn(self: *AcpClient, scope: *bash_mod.JobScope) void {
-        self.shell_turn_mutex.lockUncancelable(self.io);
-        self.shell_scope_mutex.lockUncancelable(self.io);
-        defer self.shell_scope_mutex.unlock(self.io);
-        self.shell_scope = scope;
+        self.bridges.beginShellTurn(scope);
     }
 
     pub fn endShellTurn(self: *AcpClient, scope: *bash_mod.JobScope) void {
-        self.shell_scope_mutex.lockUncancelable(self.io);
-        self.shell_scope = null;
-        self.shell_scope_mutex.unlock(self.io);
-        scope.deinit();
-        self.shell_turn_mutex.unlock(self.io);
-    }
-
-    fn onShellJobCall(ctx: *anyopaque, allocator: Allocator, method: []const u8, args: []const std.json.Value) error{OutOfMemory}!codemode_mod.DelegationCallResult {
-        const self: *AcpClient = @ptrCast(@alignCast(ctx));
-        self.shell_scope_mutex.lockUncancelable(self.io);
-        defer self.shell_scope_mutex.unlock(self.io);
-        const scope = self.shell_scope orelse return .{ .err = .{ .message = try allocator.dupe(u8, "No active shell job turn") } };
-        const response = if (std.mem.eql(u8, method, "start"))
-            codemode_mod.startJobRpc(allocator, scope, .{ .workspace_path = self.cwd, .environ_map = self.host_environ }, args)
-        else
-            codemode_mod.jobOperation(allocator, scope, method, args);
-        return if (response) |json| .{ .json = json } else |err| switch (err) {
-            error.OutOfMemory => error.OutOfMemory,
-            else => .{ .err = .{ .message = try allocator.dupe(u8, @errorName(err)) } },
-        };
+        self.bridges.endShellTurn(scope);
     }
 
     pub fn pinWorkerSelection(self: *AcpClient, model: []const u8, effort: ?[]const u8) Allocator.Error!void {
@@ -489,7 +409,7 @@ pub const AcpClient = struct {
         }
 
         var mcp_specs: [1]protocol.McpServerSpec = undefined;
-        var mcp_env: [3]protocol.McpEnvVar = undefined;
+        var mcp_env: [bridges_mod.max_bridge_env_vars]protocol.McpEnvVar = undefined;
         const recall_args = [_][]const u8{ "mcp", "serve" };
         const mcp_slice = self.buildMcpServerSpecsLocked(&mcp_specs, &mcp_env, &recall_args);
 
@@ -535,31 +455,10 @@ pub const AcpClient = struct {
         try self.publishAppliedConfigLocked();
     }
 
-    fn collectBridgeEnvVarsLocked(self: *const AcpClient, env_buf: *[3]protocol.McpEnvVar) []const protocol.McpEnvVar {
-        if (self.worker_server) |server| {
-            env_buf[0] = .{ .name = event_bus.worker_env_var_name, .value = server.socketPath() };
-            return env_buf[0..1];
-        }
-        var env_len: usize = 0;
-        if (self.event_server) |*ev_srv| {
-            env_buf[env_len] = .{ .name = event_bus.env_var_name, .value = ev_srv.socketPath() };
-            env_len += 1;
-        }
-        if (self.delegation_server) |dlg_srv| {
-            env_buf[env_len] = .{ .name = event_bus.delegate_env_var_name, .value = dlg_srv.socketPath() };
-            env_len += 1;
-        }
-        if (self.shell_job_server) |job_server| {
-            env_buf[env_len] = .{ .name = event_bus.shell_job_env_var_name, .value = job_server.socketPath() };
-            env_len += 1;
-        }
-        return env_buf[0..env_len];
-    }
-
     fn buildMcpServerSpecsLocked(
         self: *const AcpClient,
         specs_buf: *[1]protocol.McpServerSpec,
-        env_buf: *[3]protocol.McpEnvVar,
+        env_buf: *[bridges_mod.max_bridge_env_vars]protocol.McpEnvVar,
         recall_args: []const []const u8,
     ) []const protocol.McpServerSpec {
         const exe_path = self.mcp_recall_exe orelse return &.{};
@@ -568,24 +467,9 @@ pub const AcpClient = struct {
             .name = "simplex",
             .command = exe_path,
             .args = recall_args,
-            .env = self.collectBridgeEnvVarsLocked(env_buf),
+            .env = self.bridges.collectBridgeEnvVars(env_buf),
         };
         return specs_buf[0..1];
-    }
-
-    fn buildSpawnEnvironLocked(self: *const AcpClient) Allocator.Error!?std.process.Environ.Map {
-        var env_buf: [3]protocol.McpEnvVar = undefined;
-        const bridge_vars = self.collectBridgeEnvVarsLocked(&env_buf);
-        if (bridge_vars.len == 0) return null;
-
-        var cloned = if (self.host_environ) |host|
-            try host.clone(self.allocator)
-        else
-            std.process.Environ.Map.init(self.allocator);
-        errdefer cloned.deinit();
-        for (bridge_env_var_names) |name| _ = cloned.swapRemove(name);
-        for (bridge_vars) |entry| try cloned.put(entry.name, entry.value);
-        return cloned;
     }
 
     fn applySessionMetaLocked(self: *AcpClient, meta: protocol.SessionMeta) error{OutOfMemory}!void {
@@ -674,21 +558,9 @@ pub const AcpClient = struct {
 
         self.stdio.clearStderr();
 
-        if (self.worker) |worker| {
-            if (self.mcp_recall_exe == null or self.mcp_recall_exe.?.len == 0) return error.WorkerCapabilityUnavailable;
-            self.worker_server = event_bus.DelegationServer.initBounded(self.allocator, self.io, worker.bridge, worker.deadline_ms) catch return error.SpawnFailed;
-        } else if (self.event_server == null) {
-            self.event_server = event_bus.EventServer.init(self.allocator, self.io) catch null;
-        }
-        if (self.worker == null and self.delegation_server == null) {
-            if (self.delegation_bridge) |dlg_bridge| {
-                self.delegation_server = event_bus.DelegationServer.init(self.allocator, self.io, dlg_bridge) catch null;
-            }
-        }
+        try self.bridges.startForSpawn(self.mcp_recall_exe);
 
-        if (self.worker == null and self.mcp_recall_exe != null) _ = self.ensureShellJobEndpoint() catch return error.SpawnFailed;
-
-        var spawn_env_opt = try self.buildSpawnEnvironLocked();
+        var spawn_env_opt = try self.bridges.buildSpawnEnviron(&.{});
         defer if (spawn_env_opt) |*env| env.deinit();
         const effective_env: ?*const std.process.Environ.Map = if (spawn_env_opt) |*env| env else self.host_environ;
 
@@ -806,24 +678,10 @@ pub const AcpClient = struct {
     }
 
     fn closeProcessLocked(self: *AcpClient) void {
-        if (self.shell_job_server) |server| {
-            server.deinit();
-            self.shell_job_server = null;
-        }
+        self.bridges.closeShellJobServer();
         self.stdio.close(self.io);
-        if (self.worker_server) |server| {
-            server.deinit();
-            self.worker_server = null;
-        }
+        self.bridges.close();
         self.prompt_images_supported = false;
-        if (self.event_server) |*ev_srv| {
-            ev_srv.deinit();
-            self.event_server = null;
-        }
-        if (self.delegation_server) |dlg_srv| {
-            dlg_srv.deinit();
-            self.delegation_server = null;
-        }
     }
 
     fn allocId(self: *AcpClient) u64 {
@@ -994,7 +852,7 @@ pub const AcpClient = struct {
 
             try self.pollOnceLocked(25);
             if (cancel_sent_ms == null and !cancelled.load(.acquire) and !self.stdio.hasBufferedLine()) {
-                self.drainNestedEventsLocked(acc.observer);
+                self.bridges.drainNestedEvents(acc.observer);
             }
         }
     }
@@ -1034,7 +892,7 @@ pub const AcpClient = struct {
                         self.allocator.free(r.result_json);
                         return error.Cancelled;
                     }
-                    self.drainNestedEventsLocked(acc.observer);
+                    self.bridges.drainNestedEvents(acc.observer);
                     return r.result_json;
                 }
                 self.allocator.free(r.result_json);
@@ -1097,36 +955,9 @@ pub const AcpClient = struct {
         return next_id;
     }
 
-    fn drainNestedEventsLocked(self: *AcpClient, observer: ?PromptObserver) void {
-        const ev_srv = &(self.event_server orelse return);
-        var events: std.ArrayList(event_bus.NestedToolEvent) = .empty;
-        defer events.deinit(self.allocator);
-        ev_srv.drainEvents(&events) catch return;
-
-        for (events.items) |ev| {
-            var delivered = false;
-            if (observer) |obs| {
-                switch (ev.kind) {
-                    .started => if (obs.onNestedToolStarted) |cb| {
-                        cb(obs.ctx, ev.card);
-                        delivered = true;
-                    },
-                    .finished => if (obs.onNestedToolFinished) |cb| {
-                        cb(obs.ctx, ev.card);
-                        delivered = true;
-                    },
-                    .delegation_queued => if (obs.onDelegationQueued) |cb| {
-                        if (ev.queued) |q| cb(obs.ctx, q);
-                    },
-                }
-            }
-            if (!delivered) ev.deinit(self.allocator);
-        }
-    }
-
     fn pollOnceLocked(self: *AcpClient, wait_ms: i32) ClientError!void {
         var wake_fds: [stdio_rpc.max_wake_fds]std.posix.pollfd = undefined;
-        const wake_len = if (self.event_server) |*ev_srv| ev_srv.appendPollFds(&wake_fds, 0) else 0;
+        const wake_len = self.bridges.appendPollFds(&wake_fds, 0);
         try self.stdio.pollOnce(self.allocator, .{
             .timeout_ms = wait_ms,
             .wake_fds = wake_fds[0..wake_len],
@@ -1171,7 +1002,7 @@ const PromptAccumulator = struct {
             },
             .tool_call_update => |ev| {
                 if (ev.status.isTerminal()) {
-                    client.drainNestedEventsLocked(self.observer);
+                    client.bridges.drainNestedEvents(self.observer);
                 }
                 if (self.observer) |obs| {
                     if (obs.onToolUpdate) |cb| cb(obs.ctx, true, ev);
@@ -1230,7 +1061,7 @@ const worker_agent_description = "Simplex delegation worker with only the job-sc
 const simplex_agent_body =
     \\You are Simplex running via ACP. All execution runs through the `simplex` MCP server via `call_mcp_tool` (`ServerName: "simplex"`), matching Simplex's native execution loop:
     \\- `codemode`: `{"code": "<JS function body>", "reasoning": "<concise imperative Markdown summary>"}` — executes an async JavaScript function body in a fresh QuickJS sandbox (supporting top-level `await`, `Promise.all`, and `Promise.allSettled`):
-    \\  - `delegate.{start(optsOrGoal), list(), status(), open(id), steer(id, instruction), done(id), cancel(id), models({ provider? }?), wake(opts), wakeNow(id), snooze(id, inMs), handoff(opts)}` -> when Simplex Assistant is active, this is the primary API: delegate code edits, builds, tests, git writes, external fetches, and multi-step work immediately so the foreground chat stays unblocked.
+    \\  - `delegate.{start(optsOrGoal), list(), status(), open(id, opts?), steer(id, instruction), done(id), cancel(id), models({ provider? }?), wake(opts), wakeNow(id), snooze(id, inMs), handoff(opts)}` -> when Simplex Assistant is active, this is the primary API: delegate code edits, builds, tests, git writes, external fetches, and multi-step work immediately so the foreground chat stays unblocked.
     \\  - `await bash(command, opts?)` -> `{ exitCode, timedOut, timeoutReason, stdout, stderr, stdoutBytes, stderrBytes, stdoutTruncated, stderrTruncated, stdoutBlob, stderrBlob }`. Large or binary outputs spill losslessly under `.simplex/blobs/`.
     \\  - Set `background: true` to start a turn-owned shell job, or set `waitMs` to yield a job ID only if the command is still running after waiting. Use `jobs.list()`, `jobs.status(jobId)`, `jobs.tail(jobId, bytes?)`, `jobs.send(jobId, text, close?)`, or `jobs.kill(jobId)`. Jobs persist across codemode calls in this turn, not after turn end or cancel.
     \\  - `readFile(path)` / `writeFile(path, content)` -> synchronous file helpers returning a string / `{ bytesWritten }`.
@@ -2158,4 +1989,8 @@ test "unbounded ACP worker runs without a wall-clock deadline while honoring can
     try bounded.pinWorkerSelection("model-a", "low");
     bounded.worker.?.deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + 60;
     try std.testing.expectError(error.Timeout, bounded.prompt(allocator, "hold", &never_cancel, null));
+}
+
+test {
+    std.testing.refAllDecls(bridges_mod);
 }

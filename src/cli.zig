@@ -30,7 +30,11 @@ const cli_help_text =
     \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--source <name>] [--payload <text>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
-    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>]
+    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [--web] [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
+    \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--tailscale] [--json]
+    \\  simplex-agent assistant upgrade [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant reload [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant gc [--dry-run] [--no-fetch] [--include-local-merged] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
     \\  simplex-agent wake --due [--assistant-dir <dir>]
     \\  simplex-agent wake install-timer [--assistant-dir <dir>] [--interval <seconds>] [--unit-dir <dir>]
@@ -49,7 +53,10 @@ const cli_help_text =
     \\  simplex-agent --max-steps <n>              Max model steps per turn (0 = unlimited)
     \\  simplex-agent mcp serve                    Run Simplex stdio MCP server (codemode, recall, proxied MCPs)
     \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
-    \\  simplex-agent hooks list [--json]          Show effective hooks and ignored workspace hooks
+    \\  simplex-agent hooks list [--json]          Show effective hooks and repo-hook trust status
+    \\  simplex-agent hooks trust [path]           SHA-256 pin and trust a repo .simplex/hooks.json
+    \\  simplex-agent hooks untrust [path]         Revoke trust for a repo .simplex/hooks.json
+    \\  simplex-agent hooks import-claude [opts]   Import Claude Code hooks into global config
     \\  simplex-agent hooks test <event> [opts]    Run configured hooks against a synthetic payload
     \\  simplex-agent hooks log [--limit N] [--json]  Show recent hook_event entries from journals
     \\  simplex-agent login                        Sign in with ChatGPT OAuth
@@ -278,6 +285,10 @@ pub const ChatFlags = struct {
     max_steps: ?usize = null,
     max_workers: ?usize = null,
     assistant_dir: ?[]const u8 = null,
+    web: bool = false,
+    web_bind: ?[]const u8 = null,
+    web_port: ?u16 = null,
+    web_tailscale_auth: bool = false,
 };
 
 pub const EffectiveOptions = struct {
@@ -336,7 +347,7 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
         if (parseAuthSubcommand(args[2], args[3..])) |auth_cmd| return auth_cmd;
     }
     if (parseChatFlags(args[1..])) |flags| {
-        if (flags.assistant_dir == null) return .chat;
+        if (flags.assistant_dir == null and !flags.web and flags.web_bind == null and flags.web_port == null and !flags.web_tailscale_auth) return .chat;
     }
     return if (hasInvalidMaxWorkersFlag(args[1..])) .invalid_max_workers else .help;
 }
@@ -370,12 +381,17 @@ fn isAssistantControlSubcommand(sub: []const u8) bool {
         std.mem.eql(u8, sub, "trigger") or
         std.mem.eql(u8, sub, "approve") or
         std.mem.eql(u8, sub, "cancel") or
-        std.mem.eql(u8, sub, "stop");
+        std.mem.eql(u8, sub, "stop") or
+        std.mem.eql(u8, sub, "upgrade") or
+        std.mem.eql(u8, sub, "reload") or
+        std.mem.eql(u8, sub, "restart") or
+        std.mem.eql(u8, sub, "gc") or
+        std.mem.eql(u8, sub, "web-url");
 }
 
 pub const assistant_daemon_usage =
     \\Usage:
-    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [-m|--model <provider/model>] [--effort <level>] [--region <region>]
+    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [-m|--model <provider/model>] [--effort <level>] [--region <region>] [--web] [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
     \\
 ;
 
@@ -386,6 +402,10 @@ pub const AssistantDaemonFlags = struct {
     model: ?[]const u8 = null,
     effort: ?EffortFlag = null,
     region: ?[]const u8 = null,
+    web: bool = false,
+    web_bind: ?[]const u8 = null,
+    web_port: ?u16 = null,
+    web_tailscale_auth: bool = false,
 };
 
 pub fn parseAssistantDaemonFlags(args: []const [:0]const u8) ?AssistantDaemonFlags {
@@ -416,6 +436,17 @@ pub fn parseAssistantDaemonFlags(args: []const [:0]const u8) ?AssistantDaemonFla
         } else if (consumeFlagValue(args, &i, "--region")) |raw| {
             if (flags.region != null or std.mem.trim(u8, raw, " \t\r\n").len == 0) return null;
             flags.region = raw;
+        } else if (std.mem.eql(u8, arg, "--web")) {
+            flags.web = true;
+        } else if (consumeFlagValue(args, &i, "--web-bind")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (flags.web_bind != null or trimmed.len == 0) return null;
+            flags.web_bind = trimmed;
+        } else if (consumeFlagValue(args, &i, "--web-port")) |raw| {
+            if (flags.web_port != null) return null;
+            flags.web_port = std.fmt.parseInt(u16, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return null;
+        } else if (std.mem.eql(u8, arg, "--web-tailscale-auth")) {
+            flags.web_tailscale_auth = true;
         } else {
             return null;
         }
@@ -429,12 +460,14 @@ pub const assistant_control_usage =
     \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--payload <text>] [--isolation <readonly|worktree>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant gc [--dry-run] [--no-fetch] [--include-local-merged] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--tailscale] [--json]
     \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
     \\
 ;
 
 pub const AssistantControlFlags = struct {
-    action: enum { status, trigger, approve, cancel, stop, help },
+    action: enum { status, trigger, approve, cancel, stop, upgrade, gc, web_url, help },
     assistant_dir: ?[]const u8 = null,
     json: bool = false,
     goal: ?[]const u8 = null,
@@ -447,6 +480,13 @@ pub const AssistantControlFlags = struct {
     id: ?[]const u8 = null,
     answer: ?[]const u8 = null,
     rev: ?u64 = null,
+    bin: ?[]const u8 = null,
+    wait_idle_ms: ?u64 = null,
+    force: bool = false,
+    tailscale: bool = false,
+    dry_run: bool = false,
+    no_fetch: bool = false,
+    include_local_merged: bool = false,
 };
 
 pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlFlags {
@@ -460,6 +500,11 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         .{ "approve", .approve },
         .{ "cancel", .cancel },
         .{ "stop", .stop },
+        .{ "upgrade", .upgrade },
+        .{ "reload", .upgrade },
+        .{ "restart", .upgrade },
+        .{ "gc", .gc },
+        .{ "web-url", .web_url },
     }).get(args[0]) orelse return null;
 
     var flags: AssistantControlFlags = .{ .action = action };
@@ -497,6 +542,29 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         } else if (consumeFlagValue(args, &i, "--rev")) |raw_rev| {
             if (flags.action != .approve or flags.rev != null) return null;
             flags.rev = std.fmt.parseInt(u64, std.mem.trim(u8, raw_rev, " \t\r\n"), 10) catch return null;
+        } else if (consumeFlagValue(args, &i, "--bin")) |bin| {
+            if (flags.action != .upgrade or flags.bin != null or std.mem.trim(u8, bin, " \t\r\n").len == 0) return null;
+            flags.bin = bin;
+        } else if (consumeFlagValue(args, &i, "--wait-idle-ms")) |raw_wait| {
+            if (flags.action != .upgrade or flags.wait_idle_ms != null) return null;
+            const parsed = std.fmt.parseInt(u64, std.mem.trim(u8, raw_wait, " \t\r\n"), 10) catch return null;
+            if (parsed > 600_000) return null;
+            flags.wait_idle_ms = parsed;
+        } else if (std.mem.eql(u8, arg, "--force")) {
+            if (flags.action != .upgrade) return null;
+            flags.force = true;
+        } else if (std.mem.eql(u8, arg, "--tailscale")) {
+            if (flags.action != .web_url) return null;
+            flags.tailscale = true;
+        } else if (std.mem.eql(u8, arg, "--dry-run")) {
+            if (flags.action != .gc) return null;
+            flags.dry_run = true;
+        } else if (std.mem.eql(u8, arg, "--no-fetch")) {
+            if (flags.action != .gc) return null;
+            flags.no_fetch = true;
+        } else if (std.mem.eql(u8, arg, "--include-local-merged")) {
+            if (flags.action != .gc) return null;
+            flags.include_local_merged = true;
         } else if (std.mem.startsWith(u8, arg, "-")) {
             return null;
         } else {
@@ -520,7 +588,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
     }
 
     switch (flags.action) {
-        .status, .stop, .help => {},
+        .status, .stop, .upgrade, .gc, .web_url, .help => {},
         .trigger => if (flags.goal == null) return null,
         .approve => if (flags.id == null or flags.answer == null) return null,
         .cancel => if (flags.id == null) return null,
@@ -720,6 +788,24 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
             flags.assistant_dir = raw;
             continue;
         }
+        if (std.mem.eql(u8, args[i], "--web")) {
+            flags.web = true;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--web-bind")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) return null;
+            flags.web_bind = trimmed;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--web-port")) |raw| {
+            flags.web_port = std.fmt.parseInt(u16, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return null;
+            continue;
+        }
+        if (std.mem.eql(u8, args[i], "--web-tailscale-auth")) {
+            flags.web_tailscale_auth = true;
+            continue;
+        }
         switch (parseThinkingFlag(args[i])) {
             .value => |enabled| {
                 flags.show_reasoning = enabled;
@@ -913,12 +999,15 @@ pub const ActiveProvider = struct {
     }
 
     pub fn setModel(self: *ActiveProvider, new_model: []const u8) error{OutOfMemory}!void {
-        const duped = try self.allocator.dupe(u8, new_model);
+        self.setOwnedModel(try self.allocator.dupe(u8, new_model));
+    }
+
+    pub fn setOwnedModel(self: *ActiveProvider, model: []u8) void {
         if (self.owned_model) |prev| self.allocator.free(prev);
-        self.owned_model = duped;
+        self.owned_model = model;
         switch (self.inner) {
             .unconfigured => {},
-            inline else => |*p| p.config.model = duped,
+            inline else => |*p| p.config.model = model,
         }
     }
 
@@ -1396,6 +1485,7 @@ fn runConfigShow(
     } else {
         try out.appendSlice(allocator, "max_workers = auto / profile\n");
     }
+    try out.print(allocator, "review.cdp = {s}\n", .{if (cfg.review().cdp) "true" else "false"});
     if (cfg.provider_profiles.len > 0) {
         try out.appendSlice(allocator, "\nProviders:\n");
         for (cfg.provider_profiles) |profile| {
@@ -1527,11 +1617,14 @@ pub fn runConfigCommand(
 pub const hooks_usage =
     \\Usage:
     \\  simplex-agent hooks list [--json] [--cwd <dir>]
-    \\  simplex-agent hooks test <event> [--command <cmd>] [--path <path>] [--content <text>] [--server <name>] [--tool <name>] [--args <json>] [--cwd <dir>] [--status <status>] [--json]
+    \\  simplex-agent hooks trust [path] [--cwd <dir>] [--json]
+    \\  simplex-agent hooks untrust [path] [--cwd <dir>] [--json]
+    \\  simplex-agent hooks import-claude [--from <path>] [--dry-run] [--apply] [--json]
+    \\  simplex-agent hooks test <event> [--command <cmd>] [--path <path>] [--content <text>] [--server <name>] [--tool <name>] [--args <json>] [--prompt <text>] [--response <text>] [--continuation <N>] [--cwd <dir>] [--status <status>] [--json]
     \\  simplex-agent hooks log [--session <id>] [--limit <N>] [--cwd <dir>] [--json]
     \\
     \\Events:
-    \\  before_bash, before_write, before_mcp, turn_done, delegation_ready, delegation_failed, needs_you
+    \\  before_turn, before_bash, before_write, before_mcp, before_turn_end, turn_done, delegation_ready, delegation_failed, needs_you
     \\
 ;
 
@@ -1541,6 +1634,21 @@ pub const HooksAction = union(enum) {
         json: bool = false,
         cwd: ?[]const u8 = null,
     },
+    trust: struct {
+        path: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        json: bool = false,
+    },
+    untrust: struct {
+        path: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        json: bool = false,
+    },
+    import_claude: struct {
+        from: ?[]const u8 = null,
+        apply: bool = false,
+        json: bool = false,
+    },
     test_event: struct {
         trigger: event_log_mod.HookTrigger,
         command: []const u8 = "echo hello",
@@ -1549,6 +1657,9 @@ pub const HooksAction = union(enum) {
         server: []const u8 = "demo",
         tool: []const u8 = "ping",
         arguments_json: []const u8 = "{}",
+        prompt: ?[]const u8 = null,
+        response: []const u8 = "Synthetic assistant response.",
+        continuation_count: u32 = 0,
         cwd: ?[]const u8 = null,
         status: event_log_mod.TurnOutcome = .completed,
         json: bool = false,
@@ -1594,6 +1705,63 @@ pub fn parseHooksFlags(sub_args: []const [:0]const u8) ?HooksAction {
         return .{ .list = .{ .json = json, .cwd = cwd } };
     }
 
+    if (std.mem.eql(u8, sub, "trust") or std.mem.eql(u8, sub, "untrust")) {
+        const is_trust = std.mem.eql(u8, sub, "trust");
+        var target_path: ?[]const u8 = null;
+        var cwd: ?[]const u8 = null;
+        var json = false;
+        var i: usize = 1;
+        while (i < sub_args.len) : (i += 1) {
+            const arg = sub_args[i];
+            if (std.mem.eql(u8, arg, "--json")) {
+                json = true;
+            } else if (consumeFlagValue(sub_args, &i, "--cwd")) |val| {
+                if (!validDirectoryFlag(val)) return null;
+                cwd = val;
+            } else if (std.mem.startsWith(u8, arg, "-")) {
+                return null;
+            } else if (target_path == null) {
+                if (arg.len == 0) return null;
+                target_path = arg;
+            } else {
+                return null;
+            }
+        }
+        return if (is_trust)
+            .{ .trust = .{ .path = target_path, .cwd = cwd, .json = json } }
+        else
+            .{ .untrust = .{ .path = target_path, .cwd = cwd, .json = json } };
+    }
+
+    if (std.mem.eql(u8, sub, "import-claude")) {
+        var from: ?[]const u8 = null;
+        var dry_run = false;
+        var apply = false;
+        var json = false;
+        var i: usize = 1;
+        while (i < sub_args.len) : (i += 1) {
+            const arg = sub_args[i];
+            if (std.mem.eql(u8, arg, "--dry-run")) {
+                dry_run = true;
+            } else if (std.mem.eql(u8, arg, "--apply")) {
+                apply = true;
+            } else if (std.mem.eql(u8, arg, "--json")) {
+                json = true;
+            } else if (consumeFlagValue(sub_args, &i, "--from")) |val| {
+                if (val.len == 0) return null;
+                from = val;
+            } else {
+                return null;
+            }
+        }
+        if (dry_run and apply) return null;
+        return .{ .import_claude = .{
+            .from = from,
+            .apply = apply,
+            .json = json,
+        } };
+    }
+
     if (std.mem.eql(u8, sub, "test")) {
         if (sub_args.len < 2) return null;
         const trigger = event_log_mod.HookTrigger.parse(sub_args[1]) orelse return null;
@@ -1603,6 +1771,9 @@ pub fn parseHooksFlags(sub_args: []const [:0]const u8) ?HooksAction {
         var server: []const u8 = "demo";
         var tool: []const u8 = "ping";
         var arguments_json: []const u8 = "{}";
+        var prompt: ?[]const u8 = null;
+        var response: []const u8 = "Synthetic assistant response.";
+        var continuation_count: u32 = 0;
         var cwd: ?[]const u8 = null;
         var status: event_log_mod.TurnOutcome = .completed;
         var json = false;
@@ -1627,6 +1798,13 @@ pub fn parseHooksFlags(sub_args: []const [:0]const u8) ?HooksAction {
                 tool = val;
             } else if (consumeFlagValue(sub_args, &i, "--args")) |val| {
                 arguments_json = val;
+            } else if (consumeFlagValue(sub_args, &i, "--prompt")) |val| {
+                prompt = val;
+            } else if (consumeFlagValue(sub_args, &i, "--response")) |val| {
+                response = val;
+            } else if (consumeFlagValue(sub_args, &i, "--continuation")) |val| {
+                const parsed = parseTrimmedUsize(val) orelse return null;
+                continuation_count = std.math.cast(u32, parsed) orelse return null;
             } else if (consumeFlagValue(sub_args, &i, "--cwd")) |val| {
                 if (!validDirectoryFlag(val)) return null;
                 cwd = val;
@@ -1644,6 +1822,9 @@ pub fn parseHooksFlags(sub_args: []const [:0]const u8) ?HooksAction {
             .server = server,
             .tool = tool,
             .arguments_json = arguments_json,
+            .prompt = prompt,
+            .response = response,
+            .continuation_count = continuation_count,
             .cwd = cwd,
             .status = status,
             .json = json,
@@ -1698,36 +1879,106 @@ pub fn executeHooksCommandAlloc(
         .list => |opts| {
             const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
             defer if (global_dir) |d| allocator.free(d);
-            var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const cwd_path: ?[]const u8 = opts.cwd orelse if (std.Io.Dir.cwd().realPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| null;
+            const cwd_owned = try resolveAbsoluteCwdOpt(allocator, io, opts.cwd);
+            defer if (cwd_owned) |c| allocator.free(c);
             const loaded = try config_mod.load(allocator, io, .{
-                .cwd = cwd_path,
+                .cwd = cwd_owned,
                 .global_dir = global_dir,
                 .validate_worker_limits = false,
             });
             defer loaded.deinit(allocator);
             if (opts.json) {
-                const raw = try hooks_mod.formatHooksListJson(
+                const raw = try hooks_mod.formatHooksListJsonWithRepoStatus(
                     allocator,
                     loaded.hooks,
                     loaded.ignored_workspace_hooks,
                     loaded.ignored_workspace_hooks_paths,
+                    loaded.repo_hook_statuses,
                 );
                 defer allocator.free(raw);
                 return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
             }
-            return hooks_mod.formatHooksListText(
+            return hooks_mod.formatHooksListTextWithRepoStatus(
                 allocator,
                 loaded.hooks,
                 loaded.ignored_workspace_hooks,
                 loaded.ignored_workspace_hooks_paths,
+                loaded.repo_hook_statuses,
             );
+        },
+        .trust => |opts| {
+            const global_dir = (try instructions_mod.resolveGlobalDir(allocator, environ_map)) orelse return error.MissingHomeDirectory;
+            defer allocator.free(global_dir);
+            const cwd_owned = (try resolveAbsoluteCwdOpt(allocator, io, opts.cwd)) orelse return error.FileNotFound;
+            defer allocator.free(cwd_owned);
+
+            const res = try config_mod.trustRepoHooksFile(allocator, io, global_dir, cwd_owned, opts.path);
+            defer res.deinit(allocator);
+
+            if (opts.json) {
+                const raw = try hooks_mod.formatTrustResultJson(allocator, res);
+                defer allocator.free(raw);
+                return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
+            }
+            return hooks_mod.formatTrustResultText(allocator, res);
+        },
+        .untrust => |opts| {
+            const global_dir = (try instructions_mod.resolveGlobalDir(allocator, environ_map)) orelse return error.MissingHomeDirectory;
+            defer allocator.free(global_dir);
+            const cwd_owned = (try resolveAbsoluteCwdOpt(allocator, io, opts.cwd)) orelse return error.FileNotFound;
+            defer allocator.free(cwd_owned);
+
+            const res = try config_mod.untrustRepoHooksFile(allocator, io, global_dir, cwd_owned, opts.path);
+            defer res.deinit(allocator);
+
+            if (opts.json) {
+                const raw = try hooks_mod.formatUntrustResultJson(allocator, res);
+                defer allocator.free(raw);
+                return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
+            }
+            return hooks_mod.formatUntrustResultText(allocator, res);
+        },
+        .import_claude => |opts| {
+            const source_path = if (opts.from) |from_arg| blk: {
+                if (std.fs.path.isAbsolute(from_arg)) {
+                    break :blk try allocator.dupe(u8, from_arg);
+                }
+                const cwd_owned = (try resolveAbsoluteCwdOpt(allocator, io, null)) orelse return error.FileNotFound;
+                defer allocator.free(cwd_owned);
+                break :blk try std.fs.path.join(allocator, &.{ cwd_owned, from_arg });
+            } else blk: {
+                const home = environ_map.get("HOME") orelse return error.MissingHomeDirectory;
+                if (home.len == 0) return error.MissingHomeDirectory;
+                break :blk try std.fs.path.join(allocator, &.{ home, ".claude", "settings.json" });
+            };
+            defer allocator.free(source_path);
+
+            const target_config_path = try config_mod.resolveGlobalConfigPath(allocator, environ_map);
+            defer if (target_config_path) |tp| allocator.free(tp);
+            if (opts.apply and target_config_path == null) return error.MissingHomeDirectory;
+
+            var report = try hooks_mod.importClaudeHooksFromFile(
+                allocator,
+                io,
+                source_path,
+                target_config_path,
+                opts.apply,
+            );
+            defer report.deinit();
+
+            if (opts.json) {
+                const raw = try hooks_mod.formatClaudeImportJson(allocator, report);
+                defer allocator.free(raw);
+                return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
+            }
+            return hooks_mod.formatClaudeImportText(allocator, report);
         },
         .test_event => |opts| {
             const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
             defer if (global_dir) |d| allocator.free(d);
-            var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
-            const effective_cwd: []const u8 = opts.cwd orelse if (std.Io.Dir.cwd().realPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| "";
+            const cwd_owned = try resolveAbsoluteCwdOpt(allocator, io, opts.cwd);
+            defer if (cwd_owned) |c| allocator.free(c);
+            const effective_cwd: []const u8 = cwd_owned orelse "";
             const loaded = try config_mod.load(allocator, io, .{
                 .cwd = if (effective_cwd.len > 0) effective_cwd else null,
                 .global_dir = global_dir,
@@ -1743,7 +1994,12 @@ pub fn executeHooksCommandAlloc(
                 .server = opts.server,
                 .tool = opts.tool,
                 .arguments_json = opts.arguments_json,
+                .prompt = opts.prompt orelse "Approve synthetic action?",
+                .user_prompt = opts.prompt orelse "Summarize workspace status",
+                .response_text = opts.response,
+                .continuation_count = opts.continuation_count,
                 .status = opts.status,
+                .trust_store_path = loaded.hooks_trust_store_path,
             }, environ_map);
             defer report.deinit(allocator);
             if (opts.json) {
@@ -1777,6 +2033,35 @@ pub fn executeHooksCommandAlloc(
     }
 }
 
+fn resolveAbsoluteCwdOpt(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    explicit_cwd: ?[]const u8,
+) error{OutOfMemory}!?[]u8 {
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    if (explicit_cwd) |dir| {
+        if (std.fs.path.isAbsolute(dir)) {
+            if (std.Io.Dir.cwd().realPathFile(io, dir, &cwd_buf)) |len| {
+                return try allocator.dupe(u8, cwd_buf[0..len]);
+            } else |_| {
+                return try allocator.dupe(u8, dir);
+            }
+        }
+        const proc_cwd = if (std.Io.Dir.cwd().realPath(io, &cwd_buf)) |n| cwd_buf[0..n] else |_| return try allocator.dupe(u8, dir);
+        const joined = try std.fs.path.join(allocator, &.{ proc_cwd, dir });
+        errdefer allocator.free(joined);
+        var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+        if (std.Io.Dir.cwd().realPathFile(io, joined, &real_buf)) |len| {
+            allocator.free(joined);
+            return try allocator.dupe(u8, real_buf[0..len]);
+        } else |_| {
+            return joined;
+        }
+    }
+    const len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch return null;
+    return try allocator.dupe(u8, cwd_buf[0..len]);
+}
+
 pub fn runHooksCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -1787,6 +2072,26 @@ pub fn runHooksCommand(
         error.InvalidArguments => {
             try writeStderr(io, hooks_usage);
             return error.InvalidArguments;
+        },
+        error.MissingHomeDirectory => {
+            try writeStderr(io, "Could not resolve global Simplex home directory (HOME / SIMPLEX_HOME is unset).\n");
+            return error.MissingHomeDirectory;
+        },
+        error.InvalidHooksFile => {
+            try writeStderr(io, "Target repo hooks file is not a valid Simplex hooks JSON object.\n");
+            return error.InvalidHooksFile;
+        },
+        error.InvalidClaudeSettings => {
+            try writeStderr(io, "Source Claude Code settings file is not valid JSON or has an invalid \"hooks\" field.\n");
+            return error.InvalidClaudeSettings;
+        },
+        error.InvalidConfigFile => {
+            try writeStderr(io, "Global Simplex config.json is not a valid JSON object; refusing to overwrite.\n");
+            return error.InvalidConfigFile;
+        },
+        error.FileNotFound => {
+            try writeStderr(io, "Target file not found.\n");
+            return error.FileNotFound;
         },
         else => return err,
     };
@@ -2474,4 +2779,401 @@ test "hooks CLI list, test, and log inspect configured hooks, warn on ignored wo
         try std.testing.expectEqual(@as(usize, 1), events.len);
         try std.testing.expectEqualStrings("before_mcp", events[0].object.get("trigger").?.string);
     }
+}
+
+test "assistant web flags parse on assistant and daemon commands and assistant web-url routes to control" {
+    const asst_args = [_][:0]const u8{ "simplex-agent", "assistant", "--web", "--web-bind", "100.64.0.5", "--web-port", "0" };
+    try std.testing.expectEqual(CliCommand.assistant, parseCliCommand(&asst_args));
+    const chat_flags = parseChatFlags(asst_args[2..]).?;
+    try std.testing.expect(chat_flags.web);
+    try std.testing.expectEqualStrings("100.64.0.5", chat_flags.web_bind.?);
+    try std.testing.expectEqual(@as(u16, 0), chat_flags.web_port.?);
+
+    const daemon_args = [_][:0]const u8{ "simplex-agent", "assistant", "daemon", "--web", "--web-bind=0.0.0.0", "--web-port=8420" };
+    try std.testing.expectEqual(CliCommand.assistant_daemon, parseCliCommand(&daemon_args));
+    const daemon_flags = parseAssistantDaemonFlags(daemon_args[3..]).?;
+    try std.testing.expect(daemon_flags.web);
+    try std.testing.expectEqualStrings("0.0.0.0", daemon_flags.web_bind.?);
+    try std.testing.expectEqual(@as(u16, 8420), daemon_flags.web_port.?);
+
+    const web_url_args = [_][:0]const u8{ "simplex-agent", "assistant", "web-url", "--assistant-dir", "/tmp/a", "--json" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&web_url_args));
+    const ctrl_flags = parseAssistantControlFlags(web_url_args[2..]).?;
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .web_url), ctrl_flags.action);
+    try std.testing.expect(ctrl_flags.json);
+    try std.testing.expectEqualStrings("/tmp/a", ctrl_flags.assistant_dir.?);
+
+    const plain_web = [_][:0]const u8{ "simplex-agent", "--web" };
+    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&plain_web));
+
+    const ts_asst = [_][:0]const u8{ "simplex-agent", "assistant", "--web", "--web-tailscale-auth" };
+    try std.testing.expectEqual(CliCommand.assistant, parseCliCommand(&ts_asst));
+    try std.testing.expect(parseChatFlags(ts_asst[2..]).?.web_tailscale_auth);
+
+    const ts_daemon = [_][:0]const u8{ "simplex-agent", "assistant", "daemon", "--web", "--web-tailscale-auth" };
+    try std.testing.expectEqual(CliCommand.assistant_daemon, parseCliCommand(&ts_daemon));
+    try std.testing.expect(parseAssistantDaemonFlags(ts_daemon[3..]).?.web_tailscale_auth);
+
+    const ts_url = [_][:0]const u8{ "simplex-agent", "assistant", "web-url", "--tailscale" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&ts_url));
+    try std.testing.expect(parseAssistantControlFlags(ts_url[2..]).?.tailscale);
+
+    const plain_ts = [_][:0]const u8{ "simplex-agent", "--web-tailscale-auth" };
+    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&plain_ts));
+}
+
+test "assistant upgrade, reload, and restart flags parse and reject invalid bounds" {
+    const up_args = [_][:0]const u8{
+        "simplex-agent", "assistant",                    "upgrade",
+        "--bin",         "/usr/local/bin/simplex-agent", "--wait-idle-ms",
+        "12000",         "--force",                      "--assistant-dir",
+        "/tmp/a",        "--json",
+    };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&up_args));
+    const up_flags = parseAssistantControlFlags(up_args[2..]).?;
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .upgrade), up_flags.action);
+    try std.testing.expectEqualStrings("/usr/local/bin/simplex-agent", up_flags.bin.?);
+    try std.testing.expectEqual(@as(?u64, 12_000), up_flags.wait_idle_ms);
+    try std.testing.expect(up_flags.force);
+    try std.testing.expectEqualStrings("/tmp/a", up_flags.assistant_dir.?);
+    try std.testing.expect(up_flags.json);
+
+    const reload_args = [_][:0]const u8{ "simplex-agent", "assistant", "reload" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&reload_args));
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .upgrade), parseAssistantControlFlags(reload_args[2..]).?.action);
+
+    const restart_args = [_][:0]const u8{ "simplex-agent", "assistant", "restart" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&restart_args));
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .upgrade), parseAssistantControlFlags(restart_args[2..]).?.action);
+
+    try std.testing.expect(parseAssistantControlFlags(&.{ "upgrade", "--wait-idle-ms", "600001" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "upgrade", "--wait-idle-ms", "-1" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--bin", "/bin/sh" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--force" }) == null);
+}
+
+test "assistant gc flags parse and reject misplaced gc options" {
+    const gc_args = [_][:0]const u8{
+        "simplex-agent",   "assistant",  "gc",
+        "--dry-run",       "--no-fetch", "--include-local-merged",
+        "--assistant-dir", "/tmp/asst",  "--json",
+    };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&gc_args));
+    const flags = parseAssistantControlFlags(gc_args[2..]).?;
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .gc), flags.action);
+    try std.testing.expect(flags.dry_run);
+    try std.testing.expect(flags.no_fetch);
+    try std.testing.expect(flags.include_local_merged);
+    try std.testing.expectEqualStrings("/tmp/asst", flags.assistant_dir.?);
+    try std.testing.expect(flags.json);
+
+    const basic = parseAssistantControlFlags(&.{"gc"}).?;
+    try std.testing.expectEqual(@as(@FieldType(AssistantControlFlags, "action"), .gc), basic.action);
+    try std.testing.expect(!basic.dry_run);
+    try std.testing.expect(!basic.no_fetch);
+    try std.testing.expect(!basic.include_local_merged);
+
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--dry-run" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--no-fetch" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--include-local-merged" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "gc", "extra" }) == null);
+}
+
+test "hooks CLI list and test support before_turn, before_turn_end retry cap, and redacted webhook targets" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const WebhookOnce = struct {
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        listener: *std.Io.net.Server,
+        auth_header: ?[]u8 = null,
+        body: ?[]u8 = null,
+
+        fn deinit(self: *@This()) void {
+            if (self.auth_header) |a| self.allocator.free(a);
+            if (self.body) |b| self.allocator.free(b);
+        }
+
+        fn serve(self: *@This()) anyerror!void {
+            const stream = try self.listener.accept(self.io);
+            defer stream.close(self.io);
+
+            var read_buf: [4096]u8 = undefined;
+            var write_buf: [4096]u8 = undefined;
+            var input = stream.reader(self.io, &read_buf);
+            var output = stream.writer(self.io, &write_buf);
+            var server = std.http.Server.init(&input.interface, &output.interface);
+
+            var request = try server.receiveHead();
+            var it = request.iterateHeaders();
+            while (it.next()) |hdr| {
+                if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
+                    self.auth_header = try self.allocator.dupe(u8, hdr.value);
+                }
+            }
+            var body_buf: [4096]u8 = undefined;
+            const body_reader = request.readerExpectNone(&body_buf);
+            self.body = try body_reader.allocRemaining(self.allocator, .limited(64 * 1024));
+            try request.respond("ok", .{ .status = .ok, .keep_alive = false });
+        }
+    };
+
+    var listener = try (try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    var webhook_state: WebhookOnce = .{
+        .allocator = allocator,
+        .io = io,
+        .listener = &listener,
+    };
+    defer webhook_state.deinit();
+
+    var server_task = try io.concurrent(WebhookOnce.serve, .{&webhook_state});
+    defer server_task.cancel(io) catch {};
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root_path, "global" });
+    defer allocator.free(global_dir);
+    const ws_dir = try std.fs.path.join(allocator, &.{ root_path, "workspace" });
+    defer allocator.free(ws_dir);
+    const ws_dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{ws_dir}, 0);
+    defer allocator.free(ws_dir_z);
+
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "workspace");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/enrich.sh",
+        .data =
+        \\#!/bin/sh
+        \\cat >/dev/null
+        \\printf '{"additional_context":"cli before_turn context"}\n'
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/end_gate.sh",
+        .data =
+        \\#!/bin/sh
+        \\cat >/dev/null
+        \\printf '{"decision":"deny","reason":"tests not run yet"}\n'
+        \\
+        ,
+    });
+    for ([_][]const u8{ "global/enrich.sh", "global/end_gate.sh" }) |sub| {
+        const f = try tmp.dir.openFile(io, sub, .{});
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+
+    const enrich_path = try std.fs.path.join(allocator, &.{ global_dir, "enrich.sh" });
+    defer allocator.free(enrich_path);
+    const end_gate_path = try std.fs.path.join(allocator, &.{ global_dir, "end_gate.sh" });
+    defer allocator.free(end_gate_path);
+
+    const cfg_json = try std.fmt.allocPrint(allocator,
+        \\{{
+        \\  "hooks": {{
+        \\    "before_turn": [
+        \\      {{ "name": "ctx-enrich", "argv": ["{s}"] }}
+        \\    ],
+        \\    "before_turn_end": [
+        \\      {{ "name": "verify-tests", "argv": ["{s}"] }}
+        \\    ],
+        \\    "before_turn_end_max_retries": 2,
+        \\    "turn_done": [
+        \\      {{
+        \\        "name": "cli-webhook",
+        \\        "url": "http://127.0.0.1:{d}/hook?token=cli-query-secret-111",
+        \\        "headers": {{
+        \\          "Authorization": "Bearer ${{CLI_HOOK_SECRET}}",
+        \\          "X-Api-Key": "cli-literal-secret-222"
+        \\        }}
+        \\      }}
+        \\    ]
+        \\  }}
+        \\}}
+        \\
+    , .{ enrich_path, end_gate_path, port });
+    defer allocator.free(cfg_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "global/config.json", .data = cfg_json });
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", global_dir);
+    try env.put("CLI_HOOK_SECRET", "cli-env-secret-333");
+
+    const list_text = try executeHooksCommandAlloc(allocator, io, &env, &.{ "list", "--cwd", ws_dir_z });
+    defer allocator.free(list_text);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "before_turn (1):") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "before_turn_end (1, max_retries=2):") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "(redacted; env: " ++ "$" ++ "{CLI_HOOK_SECRET})") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "X-Api-Key=(redacted)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "/hook?...") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "cli-env-secret-333") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "cli-literal-secret-222") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "cli-query-secret-111") == null);
+
+    const list_json = try executeHooksCommandAlloc(allocator, io, &env, &.{ "list", "--json", "--cwd", ws_dir_z });
+    defer allocator.free(list_json);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "cli-env-secret-333") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "cli-literal-secret-222") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "cli-query-secret-111") == null);
+
+    const bt_text = try executeHooksCommandAlloc(allocator, io, &env, &.{ "test", "before_turn", "--prompt", "check status", "--cwd", ws_dir_z });
+    defer allocator.free(bt_text);
+    try std.testing.expect(std.mem.indexOf(u8, bt_text, "cli before_turn context") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bt_text, "Overall decision: allow") != null);
+
+    const bte_deny_text = try executeHooksCommandAlloc(allocator, io, &env, &.{ "test", "before_turn_end", "--prompt", "run tests", "--response", "done", "--continuation", "0", "--cwd", ws_dir_z });
+    defer allocator.free(bte_deny_text);
+    try std.testing.expect(std.mem.indexOf(u8, bte_deny_text, "Overall decision: deny") != null);
+
+    const bte_cap_text = try executeHooksCommandAlloc(allocator, io, &env, &.{ "test", "before_turn_end", "--prompt", "run tests", "--response", "done", "--continuation", "2", "--cwd", ws_dir_z });
+    defer allocator.free(bte_cap_text);
+    try std.testing.expect(std.mem.indexOf(u8, bte_cap_text, "-> capped") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bte_cap_text, "Overall decision: allow") != null);
+
+    const wh_text = try executeHooksCommandAlloc(allocator, io, &env, &.{ "test", "turn_done", "--cwd", ws_dir_z });
+    defer allocator.free(wh_text);
+    try server_task.await(io);
+
+    try std.testing.expect(std.mem.indexOf(u8, wh_text, "-> notified (http=200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wh_text, "cli-env-secret-333") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wh_text, "cli-literal-secret-222") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wh_text, "cli-query-secret-111") == null);
+    try std.testing.expectEqualStrings("Bearer cli-env-secret-333", webhook_state.auth_header.?);
+}
+
+test "hooks CLI trust, untrust, list, and import-claude subcommands work end-to-end" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expect(parseHooksFlags(&.{ "import-claude", "--dry-run", "--apply" }) == null);
+    try std.testing.expect(parseHooksFlags(&.{ "trust", "--json" }) != null);
+    try std.testing.expect(parseHooksFlags(&.{ "untrust", "--json" }) != null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root_path, "global" });
+    defer allocator.free(global_dir);
+    const ws_dir = try std.fs.path.join(allocator, &.{ root_path, "workspace" });
+    defer allocator.free(ws_dir);
+    const ws_dir_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{ws_dir}, 0);
+    defer allocator.free(ws_dir_z);
+    const claude_path = try std.fs.path.join(allocator, &.{ root_path, "claude.json" });
+    defer allocator.free(claude_path);
+    const claude_path_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{claude_path}, 0);
+    defer allocator.free(claude_path_z);
+
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "workspace/.simplex");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/config.json",
+        .data =
+        \\{
+        \\  "model": "openai/gpt-5"
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "workspace/.simplex/hooks.json",
+        .data =
+        \\{
+        \\  "before_bash": [
+        \\    {
+        \\      "name": "repo-check",
+        \\      "argv": ["/usr/bin/true"]
+        \\    }
+        \\  ]
+        \\}
+        \\
+        ,
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "claude.json",
+        .data =
+        \\{
+        \\  "hooks": {
+        \\    "PreToolUse": [
+        \\      {
+        \\        "matcher": "Bash",
+        \\        "hooks": [{ "type": "command", "command": "/usr/bin/true" }]
+        \\      }
+        \\    ],
+        \\    "PostToolUse": [
+        \\      {
+        \\        "matcher": "Write",
+        \\        "hooks": [{ "type": "command", "command": "/usr/bin/true" }]
+        \\      }
+        \\    ]
+        \\  }
+        \\}
+        \\
+        ,
+    });
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", global_dir);
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "list", "--cwd", ws_dir_z });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "untrusted repo hooks were NOT executed") != null);
+    }
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "list", "--json", "--cwd", ws_dir_z });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"status\": \"untrusted\"") != null);
+    }
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "trust", "--cwd", ws_dir_z });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Trusted repo hooks file:") != null);
+    }
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "list", "--cwd", ws_dir_z });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Trusted repo hooks:") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "repo-check") != null);
+    }
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "untrust", "--cwd", ws_dir_z });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "Removed repo hooks trust:") != null);
+    }
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "import-claude", "--from", claude_path_z, "--dry-run" });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "dry-run preview") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "PostToolUse") != null);
+    }
+
+    {
+        const out = try executeHooksCommandAlloc(allocator, io, &env, &.{ "import-claude", "--from", claude_path_z, "--apply", "--json" });
+        defer allocator.free(out);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"applied\": true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, out, "\"added_count\": 1") != null);
+    }
+
+    const loaded = try config_mod.load(allocator, io, .{ .global_dir = global_dir });
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqualStrings("openai/gpt-5", loaded.model.?);
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.before_bash.len);
 }

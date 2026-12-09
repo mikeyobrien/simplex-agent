@@ -25,6 +25,18 @@ pub fn thumbnail(attachment: image.Attachment, available_cols: usize) ?Size {
     return .{ .cols = @intCast(cols), .rows = @intCast(rows) };
 }
 
+pub fn fitViewport(width: u32, height: u32, available_cols: usize, available_rows: usize) ?Size {
+    if (width == 0 or height == 0 or available_cols == 0 or available_rows == 0) return null;
+    if (@as(u64, width) * height > 32_000_000) return null;
+    const cols_for_rows = @max(1, @as(u64, width) * @as(u64, available_rows) * 2 / @as(u64, height));
+    const cols: u64 = @min(@as(u64, available_cols), cols_for_rows);
+    const rows: u64 = @min(
+        @as(u64, available_rows),
+        @max(1, std.math.divCeil(u64, cols * @as(u64, height), @as(u64, width) * 2) catch unreachable),
+    );
+    return .{ .cols = @intCast(cols), .rows = @intCast(rows) };
+}
+
 pub fn appendPng(out: *std.ArrayList(u8), allocator: std.mem.Allocator, id: u32, size: Size, png: []const u8) error{OutOfMemory}!void {
     const encoder = std.base64.standard.Encoder;
     var buffer: [4096]u8 = undefined;
@@ -57,6 +69,20 @@ pub fn appendDeletePlacement(out: *std.ArrayList(u8), allocator: std.mem.Allocat
 
 pub fn appendDelete(out: *std.ArrayList(u8), allocator: std.mem.Allocator, id: u32) error{OutOfMemory}!void {
     try out.print(allocator, "\x1b_Ga=d,d=I,i={d},q=2\x1b\\", .{id});
+}
+
+pub fn appendScreencastFrame(
+    out: *std.ArrayList(u8),
+    allocator: std.mem.Allocator,
+    id: u32,
+    size: Size,
+    png: []const u8,
+    replace_existing: bool,
+) error{OutOfMemory}!void {
+    if (replace_existing) {
+        try appendDeletePlacement(out, allocator, id);
+    }
+    try appendPng(out, allocator, id, size, png);
 }
 
 test "Kitty uploads non-repeating bytes across APC base64 chunk boundaries and round-trips byte-for-byte" {
@@ -125,4 +151,23 @@ test "Kitty places existing images and deletes placements without freeing upload
         "\x1b_Ga=d,d=i,i=42,q=2\x1b\\\x1b_Ga=p,q=2,i=42,c=10,r=4,C=1\x1b\\\x1b_Ga=d,d=I,i=42,q=2\x1b\\",
         out.items,
     );
+}
+
+test "Kitty fitViewport scales review panes while preserving aspect ratio and replaces screencast frames" {
+    const allocator = std.testing.allocator;
+    const fitted = fitViewport(1280, 720, 80, 24).?;
+    try std.testing.expect(fitted.cols <= 80 and fitted.cols >= 1);
+    try std.testing.expect(fitted.rows <= 24 and fitted.rows >= 1);
+    try std.testing.expectEqual(@as(?Size, null), fitViewport(0, 720, 80, 24));
+    try std.testing.expectEqual(@as(?Size, null), fitViewport(1280, 720, 0, 24));
+
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(allocator);
+    try appendScreencastFrame(&out, allocator, 77, fitted, "\x89PNG\r\n\x1a\n", false);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "a=d,d=i,i=77") == null);
+    try std.testing.expect(std.mem.indexOf(u8, out.items, "a=T,t=d,f=100,q=2,i=77") != null);
+
+    out.clearRetainingCapacity();
+    try appendScreencastFrame(&out, allocator, 77, fitted, "\x89PNG\r\n\x1a\n", true);
+    try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b_Ga=d,d=i,i=77,q=2\x1b\\\x1b_Ga=T,t=d,f=100,q=2,i=77"));
 }

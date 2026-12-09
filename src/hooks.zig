@@ -18,6 +18,32 @@ pub const max_reason_bytes: usize = 512;
 pub const max_output_bytes: usize = 64 * 1024;
 pub const max_pending_notifications: usize = 64;
 
+pub const BeforeTurnInput = struct {
+    prompt: []const u8,
+    cwd: []const u8 = "",
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    message_count: usize = 0,
+    session_id: []const u8 = "",
+    request_offset: ?event_log.Offset = null,
+    journal: ?*event_log.SessionWriter = null,
+    blob_workspace: ?Io.Dir = null,
+};
+
+pub const BeforeTurnEndInput = struct {
+    prompt: []const u8 = "",
+    response_text: []const u8,
+    cwd: []const u8 = "",
+    provider: []const u8 = "",
+    model: []const u8 = "",
+    model_calls: usize = 0,
+    continuation_count: u32 = 0,
+    session_id: []const u8 = "",
+    request_offset: ?event_log.Offset = null,
+    journal: ?*event_log.SessionWriter = null,
+    blob_workspace: ?Io.Dir = null,
+};
+
 pub const BeforeBashInput = struct {
     command: []const u8,
     argv: ?[]const []const u8 = null,
@@ -62,6 +88,7 @@ pub const GateDecision = struct {
     additional_context_blob: ?[]u8 = null,
     additional_context_truncated: bool = false,
     hook_name: ?[]u8 = null,
+    cap_reached: bool = false,
 
     pub fn deinit(self: GateDecision, allocator: Allocator) void {
         if (self.reason) |r| allocator.free(r);
@@ -116,6 +143,7 @@ pub const RunnerOptions = struct {
     environ_map: ?*const std.process.Environ.Map = null,
     default_cwd: ?[]const u8 = null,
     journal: ?*event_log.SessionWriter = null,
+    trust_store_path: ?[]const u8 = null,
 };
 
 const PendingNotification = struct {
@@ -162,6 +190,7 @@ pub const Runner = struct {
     config: config_mod.HooksConfig,
     environ_map: ?*const std.process.Environ.Map = null,
     default_cwd: ?[]u8 = null,
+    trust_store_path: ?[]u8 = null,
 
     journal_mutex: Io.Mutex = .init,
     journal: ?*event_log.SessionWriter = null,
@@ -187,6 +216,11 @@ pub const Runner = struct {
             if (cwd.len > 0) try allocator.dupe(u8, cwd) else null
         else
             null;
+        errdefer if (cwd_copy) |c| allocator.free(c);
+        const trust_copy = if (opts.trust_store_path) |p|
+            if (p.len > 0) try allocator.dupe(u8, p) else null
+        else
+            null;
         return .{
             .allocator = allocator,
             .io = io,
@@ -194,6 +228,7 @@ pub const Runner = struct {
             .config = cloned_cfg,
             .environ_map = opts.environ_map,
             .default_cwd = cwd_copy,
+            .trust_store_path = trust_copy,
             .journal = opts.journal,
         };
     }
@@ -216,6 +251,7 @@ pub const Runner = struct {
         self.queue_mutex.unlock(self.io);
 
         if (self.default_cwd) |cwd| self.allocator.free(cwd);
+        if (self.trust_store_path) |p| self.allocator.free(p);
         self.hooks_arena.deinit();
     }
 
@@ -231,6 +267,10 @@ pub const Runner = struct {
         self.journal = null;
     }
 
+    pub fn hasEnabledBeforeTurn(self: *const Runner) bool {
+        return hasEnabledSpecs(self.config.before_turn);
+    }
+
     pub fn hasEnabledBeforeBash(self: *const Runner) bool {
         return hasEnabledSpecs(self.config.before_bash);
     }
@@ -241,6 +281,14 @@ pub const Runner = struct {
 
     pub fn hasEnabledBeforeMcp(self: *const Runner) bool {
         return hasEnabledSpecs(self.config.before_mcp);
+    }
+
+    pub fn hasEnabledBeforeTurnEnd(self: *const Runner) bool {
+        return hasEnabledSpecs(self.config.before_turn_end);
+    }
+
+    pub fn maxTurnEndRetries(self: *const Runner) u32 {
+        return self.config.effectiveBeforeTurnEndMaxRetries();
     }
 
     pub fn waitForIdle(self: *Runner, timeout_ms: u64) bool {
@@ -261,6 +309,115 @@ pub const Runner = struct {
             }) catch {};
         }
         return true;
+    }
+
+    pub fn checkBeforeTurn(
+        self: *Runner,
+        allocator: Allocator,
+        input: BeforeTurnInput,
+        cancelled: *const std.atomic.Value(bool),
+    ) error{ OutOfMemory, Cancelled }!GateDecision {
+        const effective_cwd: ?[]const u8 = if (input.cwd.len > 0) input.cwd else self.default_cwd;
+        const match_ctx: MatchContext = .{
+            .cwd = effective_cwd orelse "",
+        };
+        if (!hasMatchingSpecs(self.config.before_turn, match_ctx)) {
+            return .{ .allowed = true };
+        }
+        if (cancelled.load(.acquire)) return error.Cancelled;
+
+        var sid_buf: [128]u8 = undefined;
+        const sid = self.resolveSessionId(input.session_id, &sid_buf);
+        var payload_input = input;
+        payload_input.cwd = effective_cwd orelse "";
+        const payload = try encodeBeforeTurnPayload(allocator, self.io, payload_input, sid);
+        defer allocator.free(payload);
+
+        const blob_ws: ?Io.Dir = if (input.blob_workspace) |ws|
+            ws
+        else if (input.journal) |j|
+            j.workspace
+        else
+            null;
+
+        return self.runGateSpecs(
+            allocator,
+            .before_turn,
+            self.config.before_turn,
+            match_ctx,
+            payload,
+            effective_cwd,
+            null,
+            input.request_offset,
+            input.journal,
+            blob_ws,
+            cancelled,
+        );
+    }
+
+    pub fn checkBeforeTurnEnd(
+        self: *Runner,
+        allocator: Allocator,
+        input: BeforeTurnEndInput,
+        cancelled: *const std.atomic.Value(bool),
+    ) error{ OutOfMemory, Cancelled }!GateDecision {
+        const effective_cwd: ?[]const u8 = if (input.cwd.len > 0) input.cwd else self.default_cwd;
+        const match_ctx: MatchContext = .{
+            .cwd = effective_cwd orelse "",
+        };
+        if (!hasMatchingSpecs(self.config.before_turn_end, match_ctx)) {
+            return .{ .allowed = true };
+        }
+        if (cancelled.load(.acquire)) return error.Cancelled;
+
+        const max_continuations = self.config.effectiveBeforeTurnEndMaxRetries();
+        var sid_buf: [128]u8 = undefined;
+        const sid = self.resolveSessionId(input.session_id, &sid_buf);
+        var payload_input = input;
+        payload_input.cwd = effective_cwd orelse "";
+        const payload = try encodeBeforeTurnEndPayload(allocator, self.io, payload_input, max_continuations, sid);
+        defer allocator.free(payload);
+
+        const blob_ws: ?Io.Dir = if (input.blob_workspace) |ws|
+            ws
+        else if (input.journal) |j|
+            j.workspace
+        else
+            null;
+
+        const decision = try self.runGateSpecs(
+            allocator,
+            .before_turn_end,
+            self.config.before_turn_end,
+            match_ctx,
+            payload,
+            effective_cwd,
+            null,
+            input.request_offset,
+            input.journal,
+            blob_ws,
+            cancelled,
+        );
+        if (!decision.allowed and input.continuation_count >= max_continuations) {
+            errdefer decision.deinit(allocator);
+            const cap_reason = try std.fmt.allocPrint(
+                allocator,
+                "before_turn_end continuation cap reached ({d}/{d}); allowing turn to finish",
+                .{ input.continuation_count, max_continuations },
+            );
+            defer allocator.free(cap_reason);
+            self.recordHookEvent(input.journal, .{
+                .request = input.request_offset,
+                .trigger = .before_turn_end,
+                .outcome = .capped,
+                .name = decision.hook_name,
+                .argv0 = "before_turn_end",
+                .reason = cap_reason,
+            });
+            decision.deinit(allocator);
+            return .{ .allowed = true, .cap_reached = true };
+        }
+        return decision;
     }
 
     pub fn checkBeforeBash(
@@ -298,6 +455,7 @@ pub const Runner = struct {
             payload,
             effective_cwd,
             input.execution_offset,
+            null,
             input.journal,
             blob_ws,
             cancelled,
@@ -339,6 +497,7 @@ pub const Runner = struct {
             payload,
             effective_cwd,
             input.execution_offset,
+            null,
             input.journal,
             blob_ws,
             cancelled,
@@ -380,6 +539,7 @@ pub const Runner = struct {
             payload,
             effective_cwd,
             input.execution_offset,
+            null,
             input.journal,
             blob_ws,
             cancelled,
@@ -395,6 +555,7 @@ pub const Runner = struct {
         payload: []const u8,
         effective_cwd: ?[]const u8,
         execution_offset: ?event_log.Offset,
+        request_offset: ?event_log.Offset,
         journal: ?*event_log.SessionWriter,
         blob_workspace: ?Io.Dir,
         cancelled: *const std.atomic.Value(bool),
@@ -406,6 +567,23 @@ pub const Runner = struct {
             if (!spec.enabled or !spec.valid()) continue;
             if (!matchesSpec(spec, match_ctx)) continue;
             if (cancelled.load(.acquire)) return error.Cancelled;
+
+            const trust_check = try verifyRepoHookSpecAtExecution(allocator, self.io, spec, self.trust_store_path);
+            if (trust_check != .ok) {
+                const reason = try formatRepoHookExecRefusalReason(allocator, spec.source_path orelse "(repo hook)", trust_check);
+                defer allocator.free(reason);
+                self.recordHookEvent(journal, .{
+                    .execution = execution_offset,
+                    .request = request_offset,
+                    .trigger = trigger,
+                    .outcome = .failed,
+                    .name = spec.name,
+                    .argv0 = spec.argv[0],
+                    .reason = reason,
+                    .elapsed_ms = 0,
+                });
+                continue;
+            }
 
             const timeout_ms: u64 = spec.effectiveTimeoutMs();
             const started = Io.Clock.awake.now(self.io);
@@ -425,6 +603,7 @@ pub const Runner = struct {
                     errdefer allocator.free(reason);
                     self.recordHookEvent(journal, .{
                         .execution = execution_offset,
+                        .request = request_offset,
                         .trigger = trigger,
                         .outcome = .failed,
                         .name = spec.name,
@@ -448,6 +627,7 @@ pub const Runner = struct {
 
             self.recordHookEvent(journal, .{
                 .execution = execution_offset,
+                .request = request_offset,
                 .trigger = trigger,
                 .outcome = step.outcome,
                 .name = spec.name,
@@ -668,6 +848,60 @@ pub const Runner = struct {
             if (!spec.enabled or !spec.valid()) continue;
             if (!matchesSpec(spec, match_ctx)) continue;
 
+            const trust_check = verifyRepoHookSpecAtExecution(self.allocator, self.io, spec, self.trust_store_path) catch .untrusted;
+            if (trust_check != .ok) {
+                const reason = formatRepoHookExecRefusalReason(self.allocator, spec.source_path orelse "(repo hook)", trust_check) catch null;
+                defer if (reason) |r| self.allocator.free(r);
+                const target = if (spec.isWebhook()) formatSafeWebhookTarget(self.allocator, spec.method, spec.url.?) catch null else null;
+                defer if (target) |t| self.allocator.free(t);
+                const argv0 = if (spec.isWebhook())
+                    (target orelse spec.method.name())
+                else if (spec.argv.len > 0)
+                    spec.argv[0]
+                else
+                    "";
+                self.recordHookEvent(null, .{
+                    .request = item.request_offset,
+                    .trigger = item.trigger,
+                    .outcome = .failed,
+                    .name = spec.name,
+                    .argv0 = argv0,
+                    .reason = reason,
+                    .job_id = item.job_id,
+                    .elapsed_ms = 0,
+                });
+                continue;
+            }
+
+            if (spec.isWebhook()) {
+                const target = formatSafeWebhookTarget(self.allocator, spec.method, spec.url.?) catch null;
+                defer if (target) |t| self.allocator.free(t);
+                const webhook_res = sendWebhookRequest(
+                    self.allocator,
+                    self.io,
+                    spec,
+                    item.payload_json,
+                    self.environ_map,
+                    &self.cancel_async,
+                ) catch |err| {
+                    if (err == error.Cancelled) return;
+                    continue;
+                };
+                defer webhook_res.deinit(self.allocator);
+                self.recordHookEvent(null, .{
+                    .request = item.request_offset,
+                    .trigger = item.trigger,
+                    .outcome = webhook_res.outcome,
+                    .name = spec.name,
+                    .argv0 = target orelse spec.method.name(),
+                    .http_status = webhook_res.http_status,
+                    .reason = webhook_res.reason,
+                    .job_id = item.job_id,
+                    .elapsed_ms = webhook_res.elapsed_ms,
+                });
+                continue;
+            }
+
             const timeout_ms: u64 = spec.effectiveTimeoutMs();
             const started = Io.Clock.awake.now(self.io);
             const maybe_res = bash_mod.runArgv(self.allocator, self.io, spec.argv, &self.cancel_async, .{
@@ -768,9 +1002,11 @@ pub const Runner = struct {
 
 pub fn specsForTriggerInConfig(cfg: config_mod.HooksConfig, trigger: event_log.HookTrigger) []const config_mod.HookSpec {
     return switch (trigger) {
+        .before_turn => cfg.before_turn,
         .before_bash => cfg.before_bash,
         .before_write => cfg.before_write,
         .before_mcp => cfg.before_mcp,
+        .before_turn_end => cfg.before_turn_end,
         .turn_done => cfg.turn_done,
         .delegation_ready => cfg.delegation_ready,
         .delegation_failed => if (cfg.has_delegation_failed)
@@ -1348,6 +1584,341 @@ fn tailUtf8(text: []const u8, max_bytes: usize) []const u8 {
     return text[start..];
 }
 
+fn encodeBeforeTurnPayload(allocator: Allocator, io: Io, input: BeforeTurnInput, session_id: []const u8) error{OutOfMemory}![]u8 {
+    const clean_prompt = try sanitizeMultiline(allocator, input.prompt, max_command_bytes + 1);
+    defer allocator.free(clean_prompt);
+    const prompt_truncated = clean_prompt.len > max_command_bytes;
+    const bounded_prompt = if (prompt_truncated)
+        instructions.truncateUtf8(clean_prompt, max_command_bytes)
+    else
+        clean_prompt;
+
+    const clean_cwd = try sanitizeSingleLine(allocator, input.cwd, 1024);
+    defer allocator.free(clean_cwd);
+    const clean_provider = try sanitizeSingleLine(allocator, input.provider, 128);
+    defer allocator.free(clean_provider);
+    const clean_model = try sanitizeSingleLine(allocator, input.model, 256);
+    defer allocator.free(clean_model);
+    const clean_sid = try sanitizeSingleLine(allocator, session_id, 128);
+    defer allocator.free(clean_sid);
+
+    const Payload = struct {
+        version: u32,
+        event: []const u8,
+        timestamp_ms: i64,
+        session_id: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        provider: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+        message_count: usize,
+        prompt: []const u8,
+        prompt_truncated: bool = false,
+    };
+
+    return std.json.Stringify.valueAlloc(allocator, Payload{
+        .version = payload_version,
+        .event = "before_turn",
+        .timestamp_ms = nowMs(io),
+        .session_id = if (clean_sid.len > 0) clean_sid else null,
+        .cwd = if (clean_cwd.len > 0) clean_cwd else null,
+        .provider = if (clean_provider.len > 0) clean_provider else null,
+        .model = if (clean_model.len > 0) clean_model else null,
+        .message_count = input.message_count,
+        .prompt = bounded_prompt,
+        .prompt_truncated = prompt_truncated,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+fn encodeBeforeTurnEndPayload(
+    allocator: Allocator,
+    io: Io,
+    input: BeforeTurnEndInput,
+    max_continuations: u32,
+    session_id: []const u8,
+) error{OutOfMemory}![]u8 {
+    const clean_prompt = try sanitizeMultiline(allocator, input.prompt, max_text_bytes);
+    defer allocator.free(clean_prompt);
+    const clean_response = try sanitizeMultiline(allocator, input.response_text, max_write_preview_bytes + 1);
+    defer allocator.free(clean_response);
+    const response_truncated = clean_response.len > max_write_preview_bytes;
+    const bounded_response = if (response_truncated)
+        instructions.truncateUtf8(clean_response, max_write_preview_bytes)
+    else
+        clean_response;
+
+    const clean_cwd = try sanitizeSingleLine(allocator, input.cwd, 1024);
+    defer allocator.free(clean_cwd);
+    const clean_provider = try sanitizeSingleLine(allocator, input.provider, 128);
+    defer allocator.free(clean_provider);
+    const clean_model = try sanitizeSingleLine(allocator, input.model, 256);
+    defer allocator.free(clean_model);
+    const clean_sid = try sanitizeSingleLine(allocator, session_id, 128);
+    defer allocator.free(clean_sid);
+
+    const Payload = struct {
+        version: u32,
+        event: []const u8,
+        timestamp_ms: i64,
+        session_id: ?[]const u8 = null,
+        cwd: ?[]const u8 = null,
+        provider: ?[]const u8 = null,
+        model: ?[]const u8 = null,
+        model_calls: usize,
+        continuation_count: u32,
+        max_continuations: u32,
+        prompt: []const u8,
+        response: []const u8,
+        response_truncated: bool = false,
+    };
+
+    return std.json.Stringify.valueAlloc(allocator, Payload{
+        .version = payload_version,
+        .event = "before_turn_end",
+        .timestamp_ms = nowMs(io),
+        .session_id = if (clean_sid.len > 0) clean_sid else null,
+        .cwd = if (clean_cwd.len > 0) clean_cwd else null,
+        .provider = if (clean_provider.len > 0) clean_provider else null,
+        .model = if (clean_model.len > 0) clean_model else null,
+        .model_calls = input.model_calls,
+        .continuation_count = input.continuation_count,
+        .max_continuations = max_continuations,
+        .prompt = clean_prompt,
+        .response = bounded_response,
+        .response_truncated = response_truncated,
+    }, .{ .emit_null_optional_fields = false });
+}
+
+pub fn formatSafeWebhookUrl(allocator: Allocator, raw_url: []const u8) error{OutOfMemory}![]u8 {
+    if (std.mem.indexOfScalar(u8, raw_url, '?')) |q_idx| {
+        return std.fmt.allocPrint(allocator, "{s}?...", .{raw_url[0..q_idx]});
+    }
+    return allocator.dupe(u8, raw_url);
+}
+
+pub fn formatSafeWebhookTarget(allocator: Allocator, method: config_mod.HookHttpMethod, raw_url: []const u8) error{OutOfMemory}![]u8 {
+    const safe_url = try formatSafeWebhookUrl(allocator, raw_url);
+    defer allocator.free(safe_url);
+    return std.fmt.allocPrint(allocator, "{s} {s}", .{ method.name(), safe_url });
+}
+
+pub fn formatMaskedHeaderValue(allocator: Allocator, raw_template: []const u8) error{OutOfMemory}![]u8 {
+    var env_vars: std.ArrayList([]const u8) = .empty;
+    defer env_vars.deinit(allocator);
+
+    var i: usize = 0;
+    while (i < raw_template.len) {
+        if (i + 2 < raw_template.len and raw_template[i] == '$' and raw_template[i + 1] == '{') {
+            if (std.mem.indexOfScalarPos(u8, raw_template, i + 2, '}')) |close| {
+                const var_name = raw_template[i + 2 .. close];
+                if (var_name.len > 0) {
+                    var seen = false;
+                    for (env_vars.items) |existing| {
+                        if (std.mem.eql(u8, existing, var_name)) {
+                            seen = true;
+                            break;
+                        }
+                    }
+                    if (!seen) try env_vars.append(allocator, var_name);
+                    i = close + 1;
+                    continue;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if (env_vars.items.len == 0) {
+        return allocator.dupe(u8, "(redacted)");
+    }
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+    w.writeAll("(redacted; env: ") catch return error.OutOfMemory;
+    for (env_vars.items, 0..) |name, idx| {
+        if (idx > 0) w.writeAll(", ") catch return error.OutOfMemory;
+        w.writeAll("$" ++ "{") catch return error.OutOfMemory;
+        w.writeAll(name) catch return error.OutOfMemory;
+        w.writeByte('}') catch return error.OutOfMemory;
+    }
+    w.writeByte(')') catch return error.OutOfMemory;
+    return out.toOwnedSlice();
+}
+
+const WebhookResult = struct {
+    outcome: event_log.HookOutcome,
+    http_status: ?u16 = null,
+    timed_out: bool = false,
+    elapsed_ms: u64 = 0,
+    reason: ?[]u8 = null,
+
+    fn deinit(self: WebhookResult, allocator: Allocator) void {
+        if (self.reason) |r| allocator.free(r);
+    }
+};
+
+fn sendWebhookRequest(
+    allocator: Allocator,
+    io: Io,
+    spec: config_mod.HookSpec,
+    payload_json: []const u8,
+    environ_map: ?*const std.process.Environ.Map,
+    cancelled: *const std.atomic.Value(bool),
+) error{ OutOfMemory, Cancelled }!WebhookResult {
+    if (cancelled.load(.acquire)) return error.Cancelled;
+
+    const raw_url = spec.url orelse {
+        return .{
+            .outcome = .failed,
+            .reason = try allocator.dupe(u8, "webhook missing URL"),
+        };
+    };
+    const uri = std.Uri.parse(raw_url) catch {
+        return .{
+            .outcome = .failed,
+            .reason = try allocator.dupe(u8, "webhook has invalid URL"),
+        };
+    };
+
+    var ephemeral = std.heap.ArenaAllocator.init(allocator);
+    defer ephemeral.deinit();
+    const arena = ephemeral.allocator();
+
+    var content_type: []const u8 = "application/json";
+    var extra_headers: std.ArrayList(std.http.Header) = .empty;
+    for (spec.headers) |entry| {
+        const expanded = try config_mod.expandEnvTemplate(arena, entry.value, environ_map);
+        if (!config_mod.isValidHookHeaderValue(expanded)) {
+            return .{
+                .outcome = .failed,
+                .reason = try std.fmt.allocPrint(allocator, "webhook header '{s}' invalid after env expansion", .{entry.name}),
+            };
+        }
+        if (std.ascii.eqlIgnoreCase(entry.name, "content-type")) {
+            if (expanded.len > 0) content_type = expanded;
+            continue;
+        }
+        try extra_headers.append(arena, .{ .name = entry.name, .value = expanded });
+    }
+
+    const body = try arena.dupe(u8, payload_json);
+    const timeout_ms: u64 = spec.effectiveTimeoutMs();
+    const started = Io.Clock.awake.now(io);
+
+    const SelectResult = union(enum) {
+        response: anyerror!u16,
+        watchdog: error{ Cancelled, Timeout },
+    };
+    var results: [2]SelectResult = undefined;
+    var select = Io.Select(SelectResult).init(io, &results);
+    defer while (select.cancel()) |_| {};
+
+    select.concurrent(.watchdog, watchWebhook, .{ io, @as(i64, @intCast(timeout_ms)), cancelled }) catch {
+        const elapsed_ms = elapsedMsSince(io, started);
+        return .{
+            .outcome = .failed,
+            .elapsed_ms = elapsed_ms,
+            .reason = try allocator.dupe(u8, "webhook scheduler unavailable"),
+        };
+    };
+    select.concurrent(.response, executeWebhookHttp, .{
+        allocator,
+        io,
+        spec.method.toStdMethod(),
+        uri,
+        body,
+        content_type,
+        extra_headers.items,
+    }) catch {
+        const elapsed_ms = elapsedMsSince(io, started);
+        return .{
+            .outcome = .failed,
+            .elapsed_ms = elapsed_ms,
+            .reason = try allocator.dupe(u8, "webhook scheduler unavailable"),
+        };
+    };
+
+    const awaited = select.await() catch return error.Cancelled;
+    const elapsed_ms = elapsedMsSince(io, started);
+
+    switch (awaited) {
+        .watchdog => |err| switch (err) {
+            error.Cancelled => return error.Cancelled,
+            error.Timeout => return .{
+                .outcome = .timed_out,
+                .timed_out = true,
+                .elapsed_ms = elapsed_ms,
+                .reason = try std.fmt.allocPrint(allocator, "webhook timed out after {d}ms", .{timeout_ms}),
+            },
+        },
+        .response => |resp| {
+            if (resp) |status_code| {
+                if (status_code >= 200 and status_code < 300) {
+                    return .{
+                        .outcome = .notified,
+                        .http_status = status_code,
+                        .elapsed_ms = elapsed_ms,
+                    };
+                }
+                return .{
+                    .outcome = .failed,
+                    .http_status = status_code,
+                    .elapsed_ms = elapsed_ms,
+                    .reason = try std.fmt.allocPrint(allocator, "webhook returned HTTP {d}", .{status_code}),
+                };
+            } else |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+                if (cancelled.load(.acquire)) return error.Cancelled;
+                return .{
+                    .outcome = .failed,
+                    .elapsed_ms = elapsed_ms,
+                    .reason = try std.fmt.allocPrint(allocator, "webhook request failed ({s})", .{@errorName(err)}),
+                };
+            }
+        },
+    }
+}
+
+fn watchWebhook(io: Io, timeout_ms: i64, cancelled: *const std.atomic.Value(bool)) error{ Cancelled, Timeout } {
+    const started = Io.Clock.awake.now(io).toMilliseconds();
+    const limit = @max(timeout_ms, 1);
+    while (!cancelled.load(.acquire)) {
+        const elapsed = Io.Clock.awake.now(io).toMilliseconds() - started;
+        const remaining = limit - elapsed;
+        if (remaining <= 0) return error.Timeout;
+        io.sleep(.fromMilliseconds(@min(remaining, 25)), .awake) catch return error.Cancelled;
+    }
+    return error.Cancelled;
+}
+
+fn executeWebhookHttp(
+    allocator: Allocator,
+    io: Io,
+    method: std.http.Method,
+    uri: std.Uri,
+    body: []u8,
+    content_type: []const u8,
+    extra_headers: []const std.http.Header,
+) anyerror!u16 {
+    var client: std.http.Client = .{ .allocator = allocator, .io = io };
+    defer client.deinit();
+
+    var request = try client.request(method, uri, .{
+        .redirect_behavior = .unhandled,
+        .keep_alive = false,
+        .headers = .{
+            .content_type = .{ .override = content_type },
+            .accept_encoding = .{ .override = "identity" },
+        },
+        .extra_headers = extra_headers,
+    });
+    defer request.deinit();
+    if (request.connection) |conn| conn.closing = true;
+    try request.sendBodyComplete(body);
+    const response = try request.receiveHead(&.{});
+    return @backingInt(response.head.status);
+}
+
 fn encodeBeforeBashPayload(allocator: Allocator, io: Io, input: BeforeBashInput) error{OutOfMemory}![]u8 {
     const utf8_cmd = try event_log.sanitizeUtf8Alloc(allocator, input.command);
     defer allocator.free(utf8_cmd);
@@ -1656,9 +2227,11 @@ fn encodeNeedsYouPayload(allocator: Allocator, io: Io, input: NeedsYouInput, ses
 }
 
 pub const all_triggers = [_]event_log.HookTrigger{
+    .before_turn,
     .before_bash,
     .before_write,
     .before_mcp,
+    .before_turn_end,
     .turn_done,
     .delegation_ready,
     .delegation_failed,
@@ -1721,11 +2294,63 @@ fn writeMatchSummary(writer: *std.Io.Writer, match: config_mod.HookMatch) !void 
     }
 }
 
+pub fn formatUntrustedRepoHooksNotice(
+    allocator: Allocator,
+    repo_statuses: []const config_mod.RepoHookStatus,
+) error{OutOfMemory}!?[]u8 {
+    var count: usize = 0;
+    for (repo_statuses) |st| {
+        if (st.state != .trusted) count += 1;
+    }
+    if (count == 0) return null;
+
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+
+    var idx: usize = 0;
+    for (repo_statuses) |st| {
+        if (st.state == .trusted) continue;
+        if (idx > 0) w.writeByte('\n') catch return error.OutOfMemory;
+        switch (st.state) {
+            .untrusted => {
+                w.print("Warning: untrusted repo hooks not executed: {s} (sha256={s}). Approve with: simplex-agent hooks trust {s}", .{
+                    st.path,
+                    st.sha256[0..12],
+                    st.path,
+                }) catch return error.OutOfMemory;
+            },
+            .modified => {
+                w.print("Warning: modified repo hooks not executed (SHA-256 mismatch): {s}. Re-approve after review with: simplex-agent hooks trust {s}", .{
+                    st.path,
+                    st.path,
+                }) catch return error.OutOfMemory;
+            },
+            .invalid => {
+                w.print("Warning: trusted repo hooks file could not be parsed: {s}", .{st.path}) catch return error.OutOfMemory;
+            },
+            .trusted => unreachable,
+        }
+        idx += 1;
+    }
+    return try out.toOwnedSlice();
+}
+
 pub fn formatHooksListText(
     allocator: Allocator,
     cfg: config_mod.HooksConfig,
     ignored_workspace_hooks: bool,
     ignored_paths: []const []const u8,
+) error{OutOfMemory}![]u8 {
+    return formatHooksListTextWithRepoStatus(allocator, cfg, ignored_workspace_hooks, ignored_paths, &.{});
+}
+
+pub fn formatHooksListTextWithRepoStatus(
+    allocator: Allocator,
+    cfg: config_mod.HooksConfig,
+    ignored_workspace_hooks: bool,
+    ignored_paths: []const []const u8,
+    repo_statuses: []const config_mod.RepoHookStatus,
 ) error{OutOfMemory}![]u8 {
     var out: std.Io.Writer.Allocating = .init(allocator);
     errdefer out.deinit();
@@ -1743,12 +2368,63 @@ pub fn formatHooksListText(
         w.writeAll("\n\n") catch return error.OutOfMemory;
     }
 
+    var has_trusted_repo = false;
+    var has_untrusted_repo = false;
+    for (repo_statuses) |st| {
+        if (st.state == .trusted) has_trusted_repo = true else has_untrusted_repo = true;
+    }
+
+    if (has_untrusted_repo) {
+        for (repo_statuses) |st| {
+            switch (st.state) {
+                .untrusted => {
+                    w.print("Warning: untrusted repo hooks were NOT executed: {s}\n", .{st.path}) catch return error.OutOfMemory;
+                    w.print("  sha256: {s}\n", .{st.sha256[0..]}) catch return error.OutOfMemory;
+                    w.print("  Approve with: simplex-agent hooks trust {s}\n", .{st.path}) catch return error.OutOfMemory;
+                },
+                .modified => {
+                    w.print("Warning: modified repo hooks were NOT executed (SHA-256 mismatch): {s}\n", .{st.path}) catch return error.OutOfMemory;
+                    w.print("  actual sha256:   {s}\n", .{st.sha256[0..]}) catch return error.OutOfMemory;
+                    if (st.expected_sha256) |exp| {
+                        w.print("  approved sha256: {s}\n", .{exp[0..]}) catch return error.OutOfMemory;
+                    }
+                    w.print("  Re-approve after review with: simplex-agent hooks trust {s}\n", .{st.path}) catch return error.OutOfMemory;
+                },
+                .invalid => {
+                    w.print("Warning: trusted repo hooks file could not be parsed: {s} (sha256={s})\n", .{
+                        st.path,
+                        st.sha256[0..],
+                    }) catch return error.OutOfMemory;
+                },
+                .trusted => {},
+            }
+        }
+        w.writeByte('\n') catch return error.OutOfMemory;
+    }
+
+    if (has_trusted_repo) {
+        w.writeAll("Trusted repo hooks:\n") catch return error.OutOfMemory;
+        for (repo_statuses) |st| {
+            if (st.state != .trusted) continue;
+            w.print("  {s} ({d} hook(s), sha256={s})\n", .{
+                st.path,
+                st.hook_count,
+                st.sha256[0..12],
+            }) catch return error.OutOfMemory;
+        }
+        w.writeByte('\n') catch return error.OutOfMemory;
+    }
+
     if (cfg.isEmpty()) {
         w.writeAll("No hooks configured (configure under \"hooks\" in ~/.simplex/config.json).\n") catch return error.OutOfMemory;
         return out.toOwnedSlice();
     }
 
-    w.writeAll("Configured hooks (global-only):\n") catch return error.OutOfMemory;
+    if (has_trusted_repo) {
+        w.writeAll("Configured hooks (global + trusted repo hooks):\n") catch return error.OutOfMemory;
+    } else {
+        w.writeAll("Configured hooks (global-only):\n") catch return error.OutOfMemory;
+    }
     for (all_triggers) |trigger| {
         const inherited = trigger == .delegation_failed and !cfg.has_delegation_failed and cfg.delegation_ready.len > 0;
         const specs = specsForTriggerInConfig(cfg, trigger);
@@ -1756,34 +2432,101 @@ pub fn formatHooksListText(
 
         if (inherited) {
             w.print("  {s} (inherited from delegation_ready):\n", .{@tagName(trigger)}) catch return error.OutOfMemory;
+        } else if (trigger == .before_turn_end) {
+            w.print("  {s} ({d}, max_retries={d}):\n", .{ @tagName(trigger), specs.len, cfg.effectiveBeforeTurnEndMaxRetries() }) catch return error.OutOfMemory;
         } else {
             w.print("  {s} ({d}):\n", .{ @tagName(trigger), specs.len }) catch return error.OutOfMemory;
         }
         for (specs, 0..) |spec, idx| {
             const label = spec.name orelse "(unnamed)";
             const state = if (spec.enabled) "enabled" else "disabled";
-            w.print("    [{d}] {s} ({s}, timeout={d}ms, fail_mode={s})\n", .{
-                idx,
-                label,
-                state,
-                spec.effectiveTimeoutMs(),
-                spec.fail_mode.name(),
-            }) catch return error.OutOfMemory;
-            if (!spec.match.isEmpty()) {
-                w.writeAll("        match: ") catch return error.OutOfMemory;
-                writeMatchSummary(w, spec.match) catch return error.OutOfMemory;
+            if (spec.isWebhook()) {
+                w.print("    [{d}] {s} ({s}, webhook, timeout={d}ms)\n", .{
+                    idx,
+                    label,
+                    state,
+                    spec.effectiveTimeoutMs(),
+                }) catch return error.OutOfMemory;
+                if (spec.source_path) |src_path| {
+                    w.print("        source: repo ({s})\n", .{src_path}) catch return error.OutOfMemory;
+                }
+                if (!spec.match.isEmpty()) {
+                    w.writeAll("        match: ") catch return error.OutOfMemory;
+                    writeMatchSummary(w, spec.match) catch return error.OutOfMemory;
+                    w.writeByte('\n') catch return error.OutOfMemory;
+                }
+                const target = try formatSafeWebhookTarget(allocator, spec.method, spec.url.?);
+                defer allocator.free(target);
+                w.print("        target: {s}\n", .{target}) catch return error.OutOfMemory;
+                if (spec.headers.len > 0) {
+                    w.writeAll("        headers: ") catch return error.OutOfMemory;
+                    for (spec.headers, 0..) |header, hidx| {
+                        if (hidx > 0) w.writeAll(", ") catch return error.OutOfMemory;
+                        const masked = try formatMaskedHeaderValue(allocator, header.value);
+                        defer allocator.free(masked);
+                        w.print("{s}={s}", .{ header.name, masked }) catch return error.OutOfMemory;
+                    }
+                    w.writeByte('\n') catch return error.OutOfMemory;
+                }
+            } else {
+                w.print("    [{d}] {s} ({s}, timeout={d}ms, fail_mode={s})\n", .{
+                    idx,
+                    label,
+                    state,
+                    spec.effectiveTimeoutMs(),
+                    spec.fail_mode.name(),
+                }) catch return error.OutOfMemory;
+                if (spec.source_path) |src_path| {
+                    w.print("        source: repo ({s})\n", .{src_path}) catch return error.OutOfMemory;
+                }
+                if (!spec.match.isEmpty()) {
+                    w.writeAll("        match: ") catch return error.OutOfMemory;
+                    writeMatchSummary(w, spec.match) catch return error.OutOfMemory;
+                    w.writeByte('\n') catch return error.OutOfMemory;
+                }
+                w.writeAll("        argv: ") catch return error.OutOfMemory;
+                for (spec.argv, 0..) |arg, aidx| {
+                    if (aidx > 0) w.writeByte(' ') catch return error.OutOfMemory;
+                    w.writeAll(arg) catch return error.OutOfMemory;
+                }
                 w.writeByte('\n') catch return error.OutOfMemory;
             }
-            w.writeAll("        argv: ") catch return error.OutOfMemory;
-            for (spec.argv, 0..) |arg, aidx| {
-                if (aidx > 0) w.writeByte(' ') catch return error.OutOfMemory;
-                w.writeAll(arg) catch return error.OutOfMemory;
-            }
-            w.writeByte('\n') catch return error.OutOfMemory;
         }
     }
 
     return out.toOwnedSlice();
+}
+
+fn cloneRedactedSpecSlice(arena: Allocator, specs: []const config_mod.HookSpec) error{OutOfMemory}![]const config_mod.HookSpec {
+    if (specs.len == 0) return &.{};
+    const copied = try arena.alloc(config_mod.HookSpec, specs.len);
+    for (specs, 0..) |spec, idx| {
+        var redacted_headers: []const config_mod.HeaderEntry = &.{};
+        if (spec.headers.len > 0) {
+            const headers = try arena.alloc(config_mod.HeaderEntry, spec.headers.len);
+            for (spec.headers, 0..) |h, hidx| {
+                headers[hidx] = .{
+                    .name = try arena.dupe(u8, h.name),
+                    .value = try formatMaskedHeaderValue(arena, h.value),
+                };
+            }
+            redacted_headers = headers;
+        }
+        copied[idx] = .{
+            .name = spec.name,
+            .argv = spec.argv,
+            .url = if (spec.url) |u| try formatSafeWebhookUrl(arena, u) else null,
+            .method = spec.method,
+            .headers = redacted_headers,
+            .match = spec.match,
+            .timeout_ms = spec.timeout_ms,
+            .enabled = spec.enabled,
+            .fail_mode = spec.fail_mode,
+            .source_path = spec.source_path,
+            .source_sha256 = spec.source_sha256,
+        };
+    }
+    return copied;
 }
 
 pub fn formatHooksListJson(
@@ -1792,15 +2535,65 @@ pub fn formatHooksListJson(
     ignored_workspace_hooks: bool,
     ignored_paths: []const []const u8,
 ) error{OutOfMemory}![]u8 {
+    return formatHooksListJsonWithRepoStatus(allocator, cfg, ignored_workspace_hooks, ignored_paths, &.{});
+}
+
+pub fn formatHooksListJsonWithRepoStatus(
+    allocator: Allocator,
+    cfg: config_mod.HooksConfig,
+    ignored_workspace_hooks: bool,
+    ignored_paths: []const []const u8,
+    repo_statuses: []const config_mod.RepoHookStatus,
+) error{OutOfMemory}![]u8 {
+    var arena_state = std.heap.ArenaAllocator.init(allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const redacted_cfg: config_mod.HooksConfig = .{
+        .before_turn = cfg.before_turn,
+        .before_bash = cfg.before_bash,
+        .before_write = cfg.before_write,
+        .before_mcp = cfg.before_mcp,
+        .before_turn_end = cfg.before_turn_end,
+        .before_turn_end_max_retries = cfg.effectiveBeforeTurnEndMaxRetries(),
+        .turn_done = try cloneRedactedSpecSlice(arena, cfg.turn_done),
+        .delegation_ready = try cloneRedactedSpecSlice(arena, cfg.delegation_ready),
+        .delegation_failed = try cloneRedactedSpecSlice(arena, cfg.delegation_failed),
+        .has_delegation_failed = cfg.has_delegation_failed,
+        .needs_you = try cloneRedactedSpecSlice(arena, cfg.needs_you),
+    };
+
+    const JsonRepoHookStatus = struct {
+        path: []const u8,
+        status: []const u8,
+        sha256: []const u8,
+        expected_sha256: ?[]const u8 = null,
+        approved_at_ms: ?i64 = null,
+        hook_count: usize,
+    };
+    const repo_items = try allocator.alloc(JsonRepoHookStatus, repo_statuses.len);
+    defer allocator.free(repo_items);
+    for (repo_statuses, 0..) |st, i| {
+        repo_items[i] = .{
+            .path = st.path,
+            .status = st.state.name(),
+            .sha256 = st.sha256[0..],
+            .expected_sha256 = if (st.expected_sha256) |*exp| exp[0..] else null,
+            .approved_at_ms = st.approved_at_ms,
+            .hook_count = st.hook_count,
+        };
+    }
     const Payload = struct {
         hooks: config_mod.HooksConfig,
         ignored_workspace_hooks: bool,
         ignored_workspace_hooks_paths: []const []const u8,
+        repo_hooks: []const JsonRepoHookStatus,
     };
     return std.json.Stringify.valueAlloc(allocator, Payload{
-        .hooks = cfg,
+        .hooks = redacted_cfg,
         .ignored_workspace_hooks = ignored_workspace_hooks,
         .ignored_workspace_hooks_paths = ignored_paths,
+        .repo_hooks = repo_items,
     }, .{ .whitespace = .indent_2 });
 }
 
@@ -1818,13 +2611,18 @@ pub const HookTestInput = struct {
     job_id: []const u8 = "dlg_test",
     title: []const u8 = "Synthetic delegation",
     prompt: []const u8 = "Approve synthetic action?",
+    user_prompt: []const u8 = "Summarize workspace status",
+    response_text: []const u8 = "Synthetic assistant response.",
+    continuation_count: u32 = 0,
     choices: []const []const u8 = &.{ "Approve", "Reject" },
+    trust_store_path: ?[]const u8 = null,
 };
 
 pub const HookTestStatus = enum {
     matched,
     skipped_disabled,
     skipped_no_match,
+    skipped_untrusted,
 };
 
 pub const HookTestEntry = struct {
@@ -1833,6 +2631,7 @@ pub const HookTestEntry = struct {
     argv0: []u8,
     status: HookTestStatus,
     exit_code: ?i32 = null,
+    http_status: ?u16 = null,
     timed_out: bool = false,
     elapsed_ms: u64 = 0,
     outcome: ?event_log.HookOutcome = null,
@@ -1883,7 +2682,22 @@ pub fn runHooksTest(
         break :blk resolved_buf orelse input.path;
     } else "";
 
+    const max_continuations = cfg.effectiveBeforeTurnEndMaxRetries();
     const payload = switch (input.trigger) {
+        .before_turn => try encodeBeforeTurnPayload(allocator, io, .{
+            .prompt = input.user_prompt,
+            .cwd = input.cwd,
+            .message_count = 1,
+            .session_id = "test_session",
+        }, "test_session"),
+        .before_turn_end => try encodeBeforeTurnEndPayload(allocator, io, .{
+            .prompt = input.user_prompt,
+            .response_text = input.response_text,
+            .cwd = input.cwd,
+            .model_calls = 1,
+            .continuation_count = input.continuation_count,
+            .session_id = "test_session",
+        }, max_continuations, "test_session"),
         .before_bash => try encodeBeforeBashPayload(allocator, io, .{
             .command = input.command,
             .cwd = input.cwd,
@@ -1938,6 +2752,7 @@ pub fn runHooksTest(
     errdefer allocator.free(payload);
 
     const match_ctx: MatchContext = switch (input.trigger) {
+        .before_turn, .before_turn_end => .{ .cwd = input.cwd },
         .before_bash => .{ .cwd = input.cwd, .command = input.command },
         .before_write => .{ .cwd = input.cwd, .path = input.path, .resolved_path = resolved_path },
         .before_mcp => .{ .cwd = input.cwd, .mcp_server = input.server, .mcp_tool = input.tool },
@@ -1960,7 +2775,10 @@ pub fn runHooksTest(
     for (specs, 0..) |spec, idx| {
         const name_copy = if (spec.name) |n| try allocator.dupe(u8, n) else null;
         errdefer if (name_copy) |n| allocator.free(n);
-        const argv0_copy = try allocator.dupe(u8, if (spec.argv.len > 0) spec.argv[0] else "");
+        const argv0_copy = if (spec.isWebhook())
+            try formatSafeWebhookTarget(allocator, spec.method, spec.url.?)
+        else
+            try allocator.dupe(u8, if (spec.argv.len > 0) spec.argv[0] else "");
         errdefer allocator.free(argv0_copy);
 
         if (!spec.enabled or !spec.valid()) {
@@ -1978,6 +2796,46 @@ pub fn runHooksTest(
                 .name = name_copy,
                 .argv0 = argv0_copy,
                 .status = .skipped_no_match,
+            });
+            continue;
+        }
+
+        const trust_check = try verifyRepoHookSpecAtExecution(allocator, io, spec, input.trust_store_path);
+        if (trust_check != .ok) {
+            const reason = try formatRepoHookExecRefusalReason(allocator, spec.source_path orelse "(repo hook)", trust_check);
+            try entries.append(allocator, .{
+                .index = idx,
+                .name = name_copy,
+                .argv0 = argv0_copy,
+                .status = .skipped_untrusted,
+                .outcome = .failed,
+                .reason = reason,
+            });
+            continue;
+        }
+
+        if (spec.isWebhook()) {
+            const webhook_res = sendWebhookRequest(
+                allocator,
+                io,
+                spec,
+                payload,
+                environ_map,
+                &cancelled,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.Cancelled => unreachable,
+            };
+            try entries.append(allocator, .{
+                .index = idx,
+                .name = name_copy,
+                .argv0 = argv0_copy,
+                .status = .matched,
+                .http_status = webhook_res.http_status,
+                .timed_out = webhook_res.timed_out,
+                .elapsed_ms = webhook_res.elapsed_ms,
+                .outcome = webhook_res.outcome,
+                .reason = webhook_res.reason,
             });
             continue;
         }
@@ -2024,21 +2882,44 @@ pub fn runHooksTest(
 
         if (input.trigger.isGate()) {
             const step = try evaluateGateProcessOutput(allocator, input.trigger, spec, maybe_res, timeout_ms);
-            if (!step.allowed) overall_allowed = false;
-            try entries.append(allocator, .{
-                .index = idx,
-                .name = name_copy,
-                .argv0 = argv0_copy,
-                .status = .matched,
-                .exit_code = maybe_res.exit_code,
-                .timed_out = maybe_res.timed_out,
-                .elapsed_ms = elapsed_ms,
-                .outcome = step.outcome,
-                .allowed = step.allowed,
-                .reason = step.reason,
-                .additional_context = step.additional_context,
-                .stderr = stderr_opt,
-            });
+            if (input.trigger == .before_turn_end and !step.allowed and input.continuation_count >= max_continuations) {
+                if (step.reason) |r| allocator.free(r);
+                const cap_reason = try std.fmt.allocPrint(
+                    allocator,
+                    "before_turn_end continuation cap reached ({d}/{d}); allowing turn to finish",
+                    .{ input.continuation_count, max_continuations },
+                );
+                try entries.append(allocator, .{
+                    .index = idx,
+                    .name = name_copy,
+                    .argv0 = argv0_copy,
+                    .status = .matched,
+                    .exit_code = maybe_res.exit_code,
+                    .timed_out = maybe_res.timed_out,
+                    .elapsed_ms = elapsed_ms,
+                    .outcome = .capped,
+                    .allowed = true,
+                    .reason = cap_reason,
+                    .additional_context = step.additional_context,
+                    .stderr = stderr_opt,
+                });
+            } else {
+                if (!step.allowed) overall_allowed = false;
+                try entries.append(allocator, .{
+                    .index = idx,
+                    .name = name_copy,
+                    .argv0 = argv0_copy,
+                    .status = .matched,
+                    .exit_code = maybe_res.exit_code,
+                    .timed_out = maybe_res.timed_out,
+                    .elapsed_ms = elapsed_ms,
+                    .outcome = step.outcome,
+                    .allowed = step.allowed,
+                    .reason = step.reason,
+                    .additional_context = step.additional_context,
+                    .stderr = stderr_opt,
+                });
+            }
         } else {
             const outcome: event_log.HookOutcome = if (maybe_res.timed_out)
                 .timed_out
@@ -2086,6 +2967,12 @@ pub fn formatHooksTestText(allocator: Allocator, report: HookTestReport) error{O
             .skipped_no_match => {
                 w.print("  [{d}] {s}: skipped (matcher did not match)\n", .{ entry.index, label }) catch return error.OutOfMemory;
             },
+            .skipped_untrusted => {
+                w.print("  [{d}] {s}: refused (untrusted repo hook)\n", .{ entry.index, label }) catch return error.OutOfMemory;
+                if (entry.reason) |r| {
+                    w.print("      reason: {s}\n", .{r}) catch return error.OutOfMemory;
+                }
+            },
             .matched => {
                 w.print("  [{d}] {s}: matched", .{ entry.index, label }) catch return error.OutOfMemory;
                 if (entry.outcome) |oc| {
@@ -2093,6 +2980,8 @@ pub fn formatHooksTestText(allocator: Allocator, report: HookTestReport) error{O
                 }
                 if (entry.exit_code) |code| {
                     w.print(" (exit={d}, {d}ms)", .{ code, entry.elapsed_ms }) catch return error.OutOfMemory;
+                } else if (entry.http_status) |status_code| {
+                    w.print(" (http={d}, {d}ms)", .{ status_code, entry.elapsed_ms }) catch return error.OutOfMemory;
                 } else {
                     w.print(" ({d}ms)", .{entry.elapsed_ms}) catch return error.OutOfMemory;
                 }
@@ -2122,6 +3011,7 @@ pub fn formatHooksTestJson(allocator: Allocator, report: HookTestReport) error{O
         argv0: []const u8,
         status: []const u8,
         exit_code: ?i32 = null,
+        http_status: ?u16 = null,
         timed_out: bool = false,
         elapsed_ms: u64 = 0,
         outcome: ?[]const u8 = null,
@@ -2139,6 +3029,7 @@ pub fn formatHooksTestJson(allocator: Allocator, report: HookTestReport) error{O
             .argv0 = e.argv0,
             .status = @tagName(e.status),
             .exit_code = e.exit_code,
+            .http_status = e.http_status,
             .timed_out = e.timed_out,
             .elapsed_ms = e.elapsed_ms,
             .outcome = if (e.outcome) |o| @tagName(o) else null,
@@ -2169,6 +3060,7 @@ pub const HookLogEntry = struct {
     name: ?[]u8 = null,
     argv0: []u8,
     exit_code: ?i32 = null,
+    http_status: ?u16 = null,
     reason: ?[]u8 = null,
     job_id: ?[]u8 = null,
     elapsed_ms: u64,
@@ -2232,6 +3124,7 @@ pub fn collectHooksLog(
                 .name = name_copy,
                 .argv0 = argv0_copy,
                 .exit_code = ev.exit_code,
+                .http_status = ev.http_status,
                 .reason = reason_copy,
                 .job_id = job_copy,
                 .elapsed_ms = ev.elapsed_ms,
@@ -2299,6 +3192,9 @@ pub fn formatHooksLogText(allocator: Allocator, entries: []const HookLogEntry) e
         if (entry.exit_code) |code| {
             w.print("  exit={d}", .{code}) catch return error.OutOfMemory;
         }
+        if (entry.http_status) |status_code| {
+            w.print("  http={d}", .{status_code}) catch return error.OutOfMemory;
+        }
         w.print("  session={s}", .{entry.session_id}) catch return error.OutOfMemory;
         if (entry.reason) |r| {
             w.print("  reason={s}", .{r}) catch return error.OutOfMemory;
@@ -2317,6 +3213,7 @@ pub fn formatHooksLogJson(allocator: Allocator, entries: []const HookLogEntry) e
         name: ?[]const u8 = null,
         argv0: []const u8,
         exit_code: ?i32 = null,
+        http_status: ?u16 = null,
         reason: ?[]const u8 = null,
         job_id: ?[]const u8 = null,
         elapsed_ms: u64,
@@ -2332,6 +3229,7 @@ pub fn formatHooksLogJson(allocator: Allocator, entries: []const HookLogEntry) e
             .name = e.name,
             .argv0 = e.argv0,
             .exit_code = e.exit_code,
+            .http_status = e.http_status,
             .reason = e.reason,
             .job_id = e.job_id,
             .elapsed_ms = e.elapsed_ms,
@@ -2351,6 +3249,1033 @@ fn stripNulBytes(allocator: Allocator, text: []const u8) error{OutOfMemory}![]u8
         if (byte != 0) out.appendAssumeCapacity(byte);
     }
     return out.toOwnedSlice(allocator);
+}
+
+pub const RepoHookExecVerifyResult = enum {
+    ok,
+    missing_or_unreadable,
+    modified,
+    untrusted,
+};
+
+fn readAbsoluteFileAll(allocator: Allocator, io: Io, path: []const u8) error{OutOfMemory}!?[]u8 {
+    const file = Io.Dir.openFileAbsolute(io, path, .{}) catch return null;
+    defer file.close(io);
+    const stat = file.stat(io) catch return null;
+    if (stat.kind != .file) return null;
+
+    var read_buf: [4096]u8 = undefined;
+    var reader = file.reader(io, &read_buf);
+    var out: Io.Writer.Allocating = .init(allocator);
+    defer out.deinit();
+    _ = reader.interface.streamRemaining(&out.writer) catch return null;
+    return try out.toOwnedSlice();
+}
+
+pub fn verifyRepoHookSpecAtExecution(
+    allocator: Allocator,
+    io: Io,
+    spec: config_mod.HookSpec,
+    trust_store_path: ?[]const u8,
+) error{OutOfMemory}!RepoHookExecVerifyResult {
+    const src_path = spec.source_path orelse return .ok;
+    const pinned_digest = spec.source_sha256 orelse return .untrusted;
+
+    const bytes = (try readAbsoluteFileAll(allocator, io, src_path)) orelse return .missing_or_unreadable;
+    defer allocator.free(bytes);
+
+    const actual_digest = config_mod.computeSha256(bytes);
+    if (!config_mod.sha256EqlConstantTime(actual_digest, pinned_digest)) {
+        return .modified;
+    }
+
+    if (trust_store_path) |store_path| {
+        const store = try config_mod.loadHookTrustStore(allocator, io, store_path);
+        defer store.deinit(allocator);
+        const entry = store.find(src_path) orelse return .untrusted;
+        const store_digest = config_mod.parseSha256Hex(entry.sha256[0..]) orelse return .modified;
+        if (!config_mod.sha256EqlConstantTime(actual_digest, store_digest)) {
+            return .modified;
+        }
+    }
+
+    return .ok;
+}
+
+fn formatRepoHookExecRefusalReason(
+    allocator: Allocator,
+    src_path: []const u8,
+    status: RepoHookExecVerifyResult,
+) error{OutOfMemory}![]u8 {
+    return switch (status) {
+        .ok => allocator.dupe(u8, ""),
+        .missing_or_unreadable => std.fmt.allocPrint(
+            allocator,
+            "untrusted repo hook refused: {s} (file missing or unreadable)",
+            .{src_path},
+        ),
+        .modified => std.fmt.allocPrint(
+            allocator,
+            "untrusted repo hook refused: {s} (modified since trust approval; re-run simplex-agent hooks trust)",
+            .{src_path},
+        ),
+        .untrusted => std.fmt.allocPrint(
+            allocator,
+            "untrusted repo hook refused: {s} (not approved in global trust store)",
+            .{src_path},
+        ),
+    };
+}
+
+pub fn formatTrustResultText(allocator: Allocator, res: config_mod.RepoHookTrustResult) error{OutOfMemory}![]u8 {
+    return std.fmt.allocPrint(
+        allocator,
+        "Trusted repo hooks file:\n  path:   {s}\n  sha256: {s}\n  hooks:  {d}\n  store:  {s}\n",
+        .{ res.path, res.sha256[0..], res.hook_count, res.trust_store_path },
+    );
+}
+
+pub fn formatTrustResultJson(allocator: Allocator, res: config_mod.RepoHookTrustResult) error{OutOfMemory}![]u8 {
+    const Payload = struct {
+        trusted: bool,
+        path: []const u8,
+        sha256: []const u8,
+        approved_at_ms: i64,
+        hook_count: usize,
+        trust_store_path: []const u8,
+    };
+    return std.json.Stringify.valueAlloc(allocator, Payload{
+        .trusted = true,
+        .path = res.path,
+        .sha256 = res.sha256[0..],
+        .approved_at_ms = res.approved_at_ms,
+        .hook_count = res.hook_count,
+        .trust_store_path = res.trust_store_path,
+    }, .{ .whitespace = .indent_2 });
+}
+
+pub fn formatUntrustResultText(allocator: Allocator, res: config_mod.RepoHookUntrustResult) error{OutOfMemory}![]u8 {
+    if (res.removed) {
+        return std.fmt.allocPrint(
+            allocator,
+            "Removed repo hooks trust:\n  path:  {s}\n  store: {s}\n",
+            .{ res.path, res.trust_store_path },
+        );
+    }
+    return std.fmt.allocPrint(
+        allocator,
+        "No trust entry found for:\n  path:  {s}\n  store: {s}\n",
+        .{ res.path, res.trust_store_path },
+    );
+}
+
+pub fn formatUntrustResultJson(allocator: Allocator, res: config_mod.RepoHookUntrustResult) error{OutOfMemory}![]u8 {
+    const Payload = struct {
+        removed: bool,
+        path: []const u8,
+        trust_store_path: []const u8,
+    };
+    return std.json.Stringify.valueAlloc(allocator, Payload{
+        .removed = res.removed,
+        .path = res.path,
+        .trust_store_path = res.trust_store_path,
+    }, .{ .whitespace = .indent_2 });
+}
+
+pub const ImportedClaudeHook = struct {
+    trigger: event_log.HookTrigger,
+    spec: config_mod.HookSpec,
+    source_event: []const u8,
+    source_matcher: ?[]const u8 = null,
+    note: ?[]const u8 = null,
+};
+
+pub const SkippedClaudeHook = struct {
+    source_event: []const u8,
+    source_matcher: ?[]const u8 = null,
+    command: ?[]const u8 = null,
+    reason: []const u8,
+};
+
+pub const ClaudeImportReport = struct {
+    arena: std.heap.ArenaAllocator,
+    source_path: []const u8,
+    target_config_path: ?[]const u8 = null,
+    applied: bool = false,
+    imported: []const ImportedClaudeHook = &.{},
+    skipped: []const SkippedClaudeHook = &.{},
+    added_count: usize = 0,
+    already_present_count: usize = 0,
+    skipped_capacity_count: usize = 0,
+
+    pub fn deinit(self: *ClaudeImportReport) void {
+        self.arena.deinit();
+    }
+
+    pub fn toHooksConfig(self: *const ClaudeImportReport, allocator: Allocator) error{OutOfMemory}!struct {
+        arena: std.heap.ArenaAllocator,
+        hooks: config_mod.HooksConfig,
+    } {
+        var arena = std.heap.ArenaAllocator.init(allocator);
+        errdefer arena.deinit();
+        const aa = arena.allocator();
+
+        var before_turn: std.ArrayList(config_mod.HookSpec) = .empty;
+        var before_bash: std.ArrayList(config_mod.HookSpec) = .empty;
+        var before_write: std.ArrayList(config_mod.HookSpec) = .empty;
+        var before_mcp: std.ArrayList(config_mod.HookSpec) = .empty;
+        var before_turn_end: std.ArrayList(config_mod.HookSpec) = .empty;
+        var turn_done: std.ArrayList(config_mod.HookSpec) = .empty;
+        var delegation_ready: std.ArrayList(config_mod.HookSpec) = .empty;
+        var delegation_failed: std.ArrayList(config_mod.HookSpec) = .empty;
+        var needs_you: std.ArrayList(config_mod.HookSpec) = .empty;
+
+        for (self.imported) |item| {
+            const list = switch (item.trigger) {
+                .before_turn => &before_turn,
+                .before_bash => &before_bash,
+                .before_write => &before_write,
+                .before_mcp => &before_mcp,
+                .before_turn_end => &before_turn_end,
+                .turn_done => &turn_done,
+                .delegation_ready => &delegation_ready,
+                .delegation_failed => &delegation_failed,
+                .needs_you => &needs_you,
+            };
+            const argv_copy = try aa.alloc([]const u8, item.spec.argv.len);
+            for (item.spec.argv, 0..) |arg, i| argv_copy[i] = try aa.dupe(u8, arg);
+            try list.append(aa, .{
+                .name = if (item.spec.name) |n| try aa.dupe(u8, n) else null,
+                .argv = argv_copy,
+                .match = try item.spec.match.cloneIntoArena(aa),
+                .timeout_ms = item.spec.timeout_ms,
+                .enabled = item.spec.enabled,
+                .fail_mode = item.spec.fail_mode,
+            });
+        }
+
+        return .{
+            .arena = arena,
+            .hooks = .{
+                .before_turn = try before_turn.toOwnedSlice(aa),
+                .before_bash = try before_bash.toOwnedSlice(aa),
+                .before_write = try before_write.toOwnedSlice(aa),
+                .before_mcp = try before_mcp.toOwnedSlice(aa),
+                .before_turn_end = try before_turn_end.toOwnedSlice(aa),
+                .turn_done = try turn_done.toOwnedSlice(aa),
+                .delegation_ready = try delegation_ready.toOwnedSlice(aa),
+                .delegation_failed = try delegation_failed.toOwnedSlice(aa),
+                .has_delegation_failed = delegation_failed.items.len > 0,
+                .needs_you = try needs_you.toOwnedSlice(aa),
+            },
+        };
+    }
+};
+
+const TranslatedTarget = struct {
+    trigger: event_log.HookTrigger,
+    match: config_mod.HookMatch = .{},
+    label: []const u8,
+    note: ?[]const u8 = null,
+};
+
+fn hasRegexMeta(text: []const u8) bool {
+    for (text) |c| {
+        switch (c) {
+            '^', '$', '(', ')', '[', ']', '{', '}', '+', '?', '\\', '|', '.' => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn hasShellMeta(cmd: []const u8) bool {
+    for (cmd) |c| {
+        switch (c) {
+            '|', '&', ';', '<', '>', '$', 0x60, '\n', '\r', '(', ')', '{', '}', '*', '?', '[', ']', '~', '#', '=' => return true,
+            else => {},
+        }
+    }
+    return false;
+}
+
+fn parseCommandToArgv(arena: Allocator, raw_command: []const u8) error{OutOfMemory}!?[]const []const u8 {
+    const trimmed = std.mem.trim(u8, raw_command, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (std.mem.indexOfScalar(u8, trimmed, 0) != null) return null;
+
+    if (!hasShellMeta(trimmed)) {
+        if (try splitSimpleShellWords(arena, trimmed)) |words| {
+            if (words.len > 0 and words.len <= config_mod.max_hook_argv) {
+                return words;
+            }
+        }
+    }
+
+    const argv = try arena.alloc([]const u8, 3);
+    argv[0] = try arena.dupe(u8, "/bin/sh");
+    argv[1] = try arena.dupe(u8, "-c");
+    argv[2] = try arena.dupe(u8, trimmed);
+    return argv;
+}
+
+fn splitSimpleShellWords(arena: Allocator, input: []const u8) error{OutOfMemory}!?[]const []const u8 {
+    var words: std.ArrayList([]const u8) = .empty;
+    var i: usize = 0;
+    while (i < input.len) {
+        while (i < input.len and (input[i] == ' ' or input[i] == '\t')) : (i += 1) {}
+        if (i >= input.len) break;
+
+        var buf: std.ArrayList(u8) = .empty;
+        while (i < input.len and input[i] != ' ' and input[i] != '\t') {
+            const c = input[i];
+            if (c == '\'' or c == '"') {
+                const quote = c;
+                i += 1;
+                var closed = false;
+                while (i < input.len) : (i += 1) {
+                    if (input[i] == '\\' and quote == '"' and i + 1 < input.len) {
+                        i += 1;
+                        try buf.append(arena, input[i]);
+                        continue;
+                    }
+                    if (input[i] == quote) {
+                        i += 1;
+                        closed = true;
+                        break;
+                    }
+                    try buf.append(arena, input[i]);
+                }
+                if (!closed) return null;
+            } else if (c == '\\') {
+                if (i + 1 >= input.len) return null;
+                i += 1;
+                try buf.append(arena, input[i]);
+                i += 1;
+            } else {
+                try buf.append(arena, c);
+                i += 1;
+            }
+        }
+        try words.append(arena, try buf.toOwnedSlice(arena));
+    }
+    return try words.toOwnedSlice(arena);
+}
+
+fn stripRegexAnchorsAndParens(raw: []const u8) []const u8 {
+    var s = std.mem.trim(u8, raw, " \t\r\n");
+    if (s.len > 0 and s[0] == '^') s = s[1..];
+    if (s.len > 0 and s[s.len - 1] == '$') s = s[0 .. s.len - 1];
+    while (s.len >= 2 and s[0] == '(' and s[s.len - 1] == ')') {
+        var depth: usize = 0;
+        var wraps_all = true;
+        for (s, 0..) |c, idx| {
+            if (c == '(') depth += 1 else if (c == ')') {
+                depth -= 1;
+                if (depth == 0 and idx + 1 < s.len) {
+                    wraps_all = false;
+                    break;
+                }
+            }
+        }
+        if (!wraps_all or depth != 0) break;
+        s = std.mem.trim(u8, s[1 .. s.len - 1], " \t\r\n");
+    }
+    return s;
+}
+
+fn splitTopLevelAlternation(arena: Allocator, expr: []const u8) error{OutOfMemory}![]const []const u8 {
+    var parts: std.ArrayList([]const u8) = .empty;
+    var depth: usize = 0;
+    var start: usize = 0;
+    for (expr, 0..) |c, idx| {
+        if (c == '(') {
+            depth += 1;
+        } else if (c == ')' and depth > 0) {
+            depth -= 1;
+        } else if (c == '|' and depth == 0) {
+            const seg = std.mem.trim(u8, expr[start..idx], " \t\r\n");
+            if (seg.len > 0) try parts.append(arena, seg);
+            start = idx + 1;
+        }
+    }
+    const tail = std.mem.trim(u8, expr[start..], " \t\r\n");
+    if (tail.len > 0) try parts.append(arena, tail);
+    return try parts.toOwnedSlice(arena);
+}
+
+fn parseBashMatcherArg(arena: Allocator, inner_raw: []const u8) error{OutOfMemory}!config_mod.HookMatch {
+    const inner = std.mem.trim(u8, inner_raw, " \t\r\n");
+    if (inner.len == 0 or std.mem.eql(u8, inner, "*") or std.mem.eql(u8, inner, ".*")) return .{};
+
+    if (std.mem.endsWith(u8, inner, ":*")) {
+        const prefix_part = std.mem.trim(u8, inner[0 .. inner.len - 2], " \t\r\n");
+        if (prefix_part.len > 0 and std.mem.indexOfAny(u8, prefix_part, "*?") == null) {
+            var words: std.ArrayList([]const u8) = .empty;
+            var it = std.mem.tokenizeAny(u8, prefix_part, " \t");
+            while (it.next()) |w| try words.append(arena, try arena.dupe(u8, w));
+            if (words.items.len > 0 and words.items.len <= config_mod.max_hook_match_items) {
+                return .{ .command_prefix = try words.toOwnedSlice(arena) };
+            }
+        }
+        return .{ .command_glob = try std.fmt.allocPrint(arena, "{s}*", .{prefix_part}) };
+    }
+
+    if (std.mem.indexOfAny(u8, inner, "*?") != null) {
+        return .{ .command_glob = try arena.dupe(u8, inner) };
+    }
+
+    var words: std.ArrayList([]const u8) = .empty;
+    var it = std.mem.tokenizeAny(u8, inner, " \t");
+    while (it.next()) |w| try words.append(arena, try arena.dupe(u8, w));
+    if (words.items.len > 0 and words.items.len <= config_mod.max_hook_match_items) {
+        return .{ .command_prefix = try words.toOwnedSlice(arena) };
+    }
+    return .{ .command_contains = try arena.dupe(u8, inner) };
+}
+
+fn targetAlreadyInList(list: []const TranslatedTarget, candidate: TranslatedTarget) bool {
+    for (list) |item| {
+        if (item.trigger != candidate.trigger) continue;
+        if (item.match.command_prefix.len != candidate.match.command_prefix.len) continue;
+        var same_prefix = true;
+        for (item.match.command_prefix, candidate.match.command_prefix) |a, b| {
+            if (!std.mem.eql(u8, a, b)) {
+                same_prefix = false;
+                break;
+            }
+        }
+        if (!same_prefix) continue;
+        const opt_eq = struct {
+            fn f(a: ?[]const u8, b: ?[]const u8) bool {
+                if (a == null and b == null) return true;
+                if (a == null or b == null) return false;
+                return std.mem.eql(u8, a.?, b.?);
+            }
+        }.f;
+        if (opt_eq(item.match.command_glob, candidate.match.command_glob) and
+            opt_eq(item.match.command_contains, candidate.match.command_contains) and
+            opt_eq(item.match.path_glob, candidate.match.path_glob) and
+            opt_eq(item.match.mcp_server, candidate.match.mcp_server) and
+            opt_eq(item.match.mcp_tool, candidate.match.mcp_tool))
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+fn translatePreToolUseMatcher(
+    arena: Allocator,
+    raw_matcher: ?[]const u8,
+    targets: *std.ArrayList(TranslatedTarget),
+    unsupported_tokens: *std.ArrayList([]const u8),
+) error{OutOfMemory}!void {
+    const trimmed = std.mem.trim(u8, raw_matcher orelse "", " \t\r\n");
+    if (trimmed.len == 0 or
+        std.mem.eql(u8, trimmed, "*") or
+        std.mem.eql(u8, trimmed, ".*") or
+        std.mem.eql(u8, trimmed, ".+"))
+    {
+        const note = "wildcard PreToolUse matcher expanded to before_bash, before_write, and before_mcp (read-only tools have no Simplex gate)";
+        try targets.append(arena, .{ .trigger = .before_bash, .label = "Bash", .note = note });
+        try targets.append(arena, .{ .trigger = .before_write, .label = "Write", .note = note });
+        try targets.append(arena, .{ .trigger = .before_mcp, .label = "MCP", .note = note });
+        return;
+    }
+
+    const stripped = stripRegexAnchorsAndParens(trimmed);
+    const tokens = try splitTopLevelAlternation(arena, stripped);
+    for (tokens) |raw_tok| {
+        const tok = stripRegexAnchorsAndParens(raw_tok);
+        if (tok.len == 0) continue;
+
+        if (std.ascii.eqlIgnoreCase(tok, "Bash")) {
+            const t: TranslatedTarget = .{ .trigger = .before_bash, .label = "Bash" };
+            if (!targetAlreadyInList(targets.items, t)) try targets.append(arena, t);
+            continue;
+        }
+
+        if (tok.len > 6 and std.ascii.eqlIgnoreCase(tok[0..5], "Bash(") and tok[tok.len - 1] == ')') {
+            const inner = tok[5 .. tok.len - 1];
+            const m = try parseBashMatcherArg(arena, inner);
+            const t: TranslatedTarget = .{ .trigger = .before_bash, .match = m, .label = tok };
+            if (!targetAlreadyInList(targets.items, t)) try targets.append(arena, t);
+            continue;
+        }
+
+        if (std.ascii.eqlIgnoreCase(tok, "Write") or
+            std.ascii.eqlIgnoreCase(tok, "Edit") or
+            std.ascii.eqlIgnoreCase(tok, "MultiEdit") or
+            std.ascii.eqlIgnoreCase(tok, "NotebookEdit"))
+        {
+            const t: TranslatedTarget = .{ .trigger = .before_write, .label = "Write" };
+            if (!targetAlreadyInList(targets.items, t)) try targets.append(arena, t);
+            continue;
+        }
+
+        const write_prefixes = [_][]const u8{ "Write(", "Edit(", "MultiEdit(", "NotebookEdit(" };
+        var matched_write_arg = false;
+        for (write_prefixes) |wp| {
+            if (tok.len > wp.len + 1 and std.ascii.eqlIgnoreCase(tok[0..wp.len], wp) and tok[tok.len - 1] == ')') {
+                const inner = std.mem.trim(u8, tok[wp.len .. tok.len - 1], " \t\r\n");
+                const m: config_mod.HookMatch = if (inner.len > 0 and !std.mem.eql(u8, inner, "*") and !std.mem.eql(u8, inner, ".*"))
+                    .{ .path_glob = try arena.dupe(u8, inner) }
+                else
+                    .{};
+                const t: TranslatedTarget = .{ .trigger = .before_write, .match = m, .label = tok };
+                if (!targetAlreadyInList(targets.items, t)) try targets.append(arena, t);
+                matched_write_arg = true;
+                break;
+            }
+        }
+        if (matched_write_arg) continue;
+
+        if (std.ascii.eqlIgnoreCase(tok, "MCP") or
+            std.mem.eql(u8, tok, "mcp__*") or
+            std.mem.eql(u8, tok, "mcp__.*") or
+            std.mem.eql(u8, tok, "mcp__.+"))
+        {
+            const t: TranslatedTarget = .{ .trigger = .before_mcp, .label = "MCP" };
+            if (!targetAlreadyInList(targets.items, t)) try targets.append(arena, t);
+            continue;
+        }
+
+        if (std.mem.startsWith(u8, tok, "mcp__")) {
+            const rest = tok["mcp__".len..];
+            if (std.mem.indexOf(u8, rest, "__")) |sep| {
+                const server = rest[0..sep];
+                const tool = rest[sep + 2 ..];
+                if (server.len > 0 and !hasRegexMeta(server) and !std.mem.eql(u8, server, "*")) {
+                    if (tool.len == 0 or std.mem.eql(u8, tool, "*") or std.mem.eql(u8, tool, ".*") or std.mem.eql(u8, tool, ".+")) {
+                        const t: TranslatedTarget = .{
+                            .trigger = .before_mcp,
+                            .match = .{ .mcp_server = try arena.dupe(u8, server) },
+                            .label = tok,
+                        };
+                        if (!targetAlreadyInList(targets.items, t)) try targets.append(arena, t);
+                        continue;
+                    } else if (!hasRegexMeta(tool) and std.mem.indexOfScalar(u8, tool, '*') == null) {
+                        const t: TranslatedTarget = .{
+                            .trigger = .before_mcp,
+                            .match = .{
+                                .mcp_server = try arena.dupe(u8, server),
+                                .mcp_tool = try arena.dupe(u8, tool),
+                            },
+                            .label = tok,
+                        };
+                        if (!targetAlreadyInList(targets.items, t)) try targets.append(arena, t);
+                        continue;
+                    }
+                }
+            } else {
+                var server = rest;
+                if (std.mem.endsWith(u8, server, ".*")) server = server[0 .. server.len - 2] else if (std.mem.endsWith(u8, server, "*")) server = server[0 .. server.len - 1];
+                server = std.mem.trimEnd(u8, server, "_");
+                if (server.len > 0 and !hasRegexMeta(server)) {
+                    const t: TranslatedTarget = .{
+                        .trigger = .before_mcp,
+                        .match = .{ .mcp_server = try arena.dupe(u8, server) },
+                        .label = tok,
+                    };
+                    if (!targetAlreadyInList(targets.items, t)) try targets.append(arena, t);
+                    continue;
+                }
+            }
+        }
+
+        try unsupported_tokens.append(arena, try arena.dupe(u8, tok));
+    }
+}
+
+fn parseClaudeTimeoutMs(obj: std.json.ObjectMap) u32 {
+    if (obj.get("timeout_ms")) |v| {
+        if (v == .integer and v.integer >= 1) {
+            return if (v.integer > config_mod.max_hook_timeout_ms)
+                config_mod.max_hook_timeout_ms
+            else
+                @intCast(v.integer);
+        }
+    }
+    if (obj.get("timeout")) |v| {
+        switch (v) {
+            .integer => |secs| {
+                if (secs >= 1) {
+                    const ms: i128 = @as(i128, secs) * 1000;
+                    return if (ms > config_mod.max_hook_timeout_ms)
+                        config_mod.max_hook_timeout_ms
+                    else
+                        @intCast(ms);
+                }
+            },
+            .float => |secs_f| {
+                if (secs_f > 0) {
+                    const ms_f = secs_f * 1000.0;
+                    if (ms_f >= @as(f64, @floatFromInt(config_mod.max_hook_timeout_ms))) {
+                        return config_mod.max_hook_timeout_ms;
+                    }
+                    const ms: u32 = @intFromFloat(@max(1.0, ms_f));
+                    return ms;
+                }
+            },
+            else => {},
+        }
+    }
+    return config_mod.default_hook_timeout_ms;
+}
+
+fn buildClaudeHookName(arena: Allocator, event_name: []const u8, label: ?[]const u8) error{OutOfMemory}![]const u8 {
+    const raw = if (label) |l|
+        if (l.len > 0)
+            try std.fmt.allocPrint(arena, "claude:{s}:{s}", .{ event_name, l })
+        else
+            try std.fmt.allocPrint(arena, "claude:{s}", .{event_name})
+    else
+        try std.fmt.allocPrint(arena, "claude:{s}", .{event_name});
+
+    var clean: std.ArrayList(u8) = .empty;
+    for (raw) |c| {
+        if (clean.items.len >= config_mod.max_hook_name_bytes) break;
+        if (c < 0x20 or c == 0x7f) {
+            try clean.append(arena, '_');
+        } else {
+            try clean.append(arena, c);
+        }
+    }
+    return try clean.toOwnedSlice(arena);
+}
+
+pub fn parseClaudeHooksJson(
+    allocator: Allocator,
+    source_path: []const u8,
+    json_bytes: []const u8,
+) error{ OutOfMemory, InvalidClaudeSettings }!ClaudeImportReport {
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    errdefer arena.deinit();
+    const aa = arena.allocator();
+
+    const owned_source = try aa.dupe(u8, source_path);
+
+    const parsed_value = std.json.parseFromSliceLeaky(std.json.Value, aa, json_bytes, .{
+        .allocate = .alloc_always,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return error.InvalidClaudeSettings,
+    };
+    if (parsed_value != .object) return error.InvalidClaudeSettings;
+
+    const hooks_val = parsed_value.object.get("hooks") orelse {
+        return .{
+            .arena = arena,
+            .source_path = owned_source,
+        };
+    };
+    if (hooks_val == .null) {
+        return .{
+            .arena = arena,
+            .source_path = owned_source,
+        };
+    }
+    if (hooks_val != .object) return error.InvalidClaudeSettings;
+
+    var imported: std.ArrayList(ImportedClaudeHook) = .empty;
+    var skipped: std.ArrayList(SkippedClaudeHook) = .empty;
+
+    var ev_it = hooks_val.object.iterator();
+    while (ev_it.next()) |ev_kv| {
+        const event_name = try aa.dupe(u8, ev_kv.key_ptr.*);
+        const event_val = ev_kv.value_ptr.*;
+
+        if (event_val != .array) {
+            try skipped.append(aa, .{
+                .source_event = event_name,
+                .reason = "expected array of hook rule objects",
+            });
+            continue;
+        }
+
+        const is_pre_tool_use = std.mem.eql(u8, event_name, "PreToolUse");
+        const is_stop = std.mem.eql(u8, event_name, "Stop");
+        const is_notification = std.mem.eql(u8, event_name, "Notification");
+
+        if (!is_pre_tool_use and !is_stop and !is_notification) {
+            if (event_val.array.items.len == 0) {
+                try skipped.append(aa, .{
+                    .source_event = event_name,
+                    .reason = "unsupported Claude Code hook event (no Simplex equivalent)",
+                });
+                continue;
+            }
+            for (event_val.array.items) |rule_val| {
+                const matcher_str: ?[]const u8 = if (rule_val == .object)
+                    if (rule_val.object.get("matcher")) |mv|
+                        if (mv == .string and mv.string.len > 0) try aa.dupe(u8, mv.string) else null
+                    else
+                        null
+                else
+                    null;
+
+                var reported_child = false;
+                if (rule_val == .object) {
+                    if (rule_val.object.get("hooks")) |hv| {
+                        if (hv == .array) {
+                            for (hv.array.items) |hval| {
+                                const cmd_str: ?[]const u8 = if (hval == .object)
+                                    if (hval.object.get("command")) |cv|
+                                        if (cv == .string) try aa.dupe(u8, cv.string) else null
+                                    else
+                                        null
+                                else
+                                    null;
+                                try skipped.append(aa, .{
+                                    .source_event = event_name,
+                                    .source_matcher = matcher_str,
+                                    .command = cmd_str,
+                                    .reason = "unsupported Claude Code hook event (no Simplex equivalent)",
+                                });
+                                reported_child = true;
+                            }
+                        }
+                    }
+                }
+                if (!reported_child) {
+                    try skipped.append(aa, .{
+                        .source_event = event_name,
+                        .source_matcher = matcher_str,
+                        .reason = "unsupported Claude Code hook event (no Simplex equivalent)",
+                    });
+                }
+            }
+            continue;
+        }
+
+        for (event_val.array.items) |rule_val| {
+            if (rule_val != .object) {
+                try skipped.append(aa, .{
+                    .source_event = event_name,
+                    .reason = "malformed hook rule (expected object)",
+                });
+                continue;
+            }
+            const rule_obj = rule_val.object;
+            const matcher_opt: ?[]const u8 = if (rule_obj.get("matcher")) |mv| switch (mv) {
+                .string => if (mv.string.len > 0) try aa.dupe(u8, mv.string) else null,
+                .null => null,
+                else => null,
+            } else null;
+
+            const hooks_arr_val = rule_obj.get("hooks") orelse {
+                try skipped.append(aa, .{
+                    .source_event = event_name,
+                    .source_matcher = matcher_opt,
+                    .reason = "hook rule missing \"hooks\" array",
+                });
+                continue;
+            };
+            if (hooks_arr_val != .array) {
+                try skipped.append(aa, .{
+                    .source_event = event_name,
+                    .source_matcher = matcher_opt,
+                    .reason = "hook rule \"hooks\" field is not an array",
+                });
+                continue;
+            }
+
+            var targets: std.ArrayList(TranslatedTarget) = .empty;
+            var unsupported_tokens: std.ArrayList([]const u8) = .empty;
+
+            if (is_pre_tool_use) {
+                try translatePreToolUseMatcher(aa, matcher_opt, &targets, &unsupported_tokens);
+            } else if (is_stop) {
+                const note: ?[]const u8 = if (matcher_opt != null and !std.mem.eql(u8, matcher_opt.?, "*") and !std.mem.eql(u8, matcher_opt.?, ".*"))
+                    "Stop matcher ignored (Simplex turn_done runs on turn completion)"
+                else
+                    null;
+                try targets.append(aa, .{ .trigger = .turn_done, .label = "", .note = note });
+            } else if (is_notification) {
+                const note: ?[]const u8 = if (matcher_opt) |m|
+                    if (!std.mem.eql(u8, m, "*") and !std.mem.eql(u8, m, ".*"))
+                        try std.fmt.allocPrint(aa, "Notification matcher \"{s}\" generalized to Simplex needs_you", .{m})
+                    else
+                        null
+                else
+                    null;
+                try targets.append(aa, .{ .trigger = .needs_you, .label = matcher_opt orelse "", .note = note });
+            }
+
+            for (hooks_arr_val.array.items) |hook_val| {
+                if (hook_val != .object) {
+                    try skipped.append(aa, .{
+                        .source_event = event_name,
+                        .source_matcher = matcher_opt,
+                        .reason = "malformed hook entry (expected object)",
+                    });
+                    continue;
+                }
+                const hobj = hook_val.object;
+
+                const cmd_raw: ?[]const u8 = if (hobj.get("command")) |cv|
+                    if (cv == .string) try aa.dupe(u8, cv.string) else null
+                else
+                    null;
+
+                if (hobj.get("type")) |tv| {
+                    if (tv != .string or !std.mem.eql(u8, tv.string, "command")) {
+                        const type_name = if (tv == .string) tv.string else "(non-string)";
+                        try skipped.append(aa, .{
+                            .source_event = event_name,
+                            .source_matcher = matcher_opt,
+                            .command = cmd_raw,
+                            .reason = try std.fmt.allocPrint(aa, "unsupported hook type \"{s}\" (only \"command\" hooks can be imported)", .{type_name}),
+                        });
+                        continue;
+                    }
+                }
+
+                const cmd = cmd_raw orelse {
+                    try skipped.append(aa, .{
+                        .source_event = event_name,
+                        .source_matcher = matcher_opt,
+                        .reason = "command hook missing non-empty \"command\" string",
+                    });
+                    continue;
+                };
+
+                const argv = (try parseCommandToArgv(aa, cmd)) orelse {
+                    try skipped.append(aa, .{
+                        .source_event = event_name,
+                        .source_matcher = matcher_opt,
+                        .command = cmd,
+                        .reason = "command string is empty or contains invalid characters",
+                    });
+                    continue;
+                };
+
+                const timeout_ms = parseClaudeTimeoutMs(hobj);
+
+                for (unsupported_tokens.items) |bad_tok| {
+                    try skipped.append(aa, .{
+                        .source_event = event_name,
+                        .source_matcher = bad_tok,
+                        .command = cmd,
+                        .reason = "unsupported PreToolUse matcher (Simplex gates before_bash, before_write, before_mcp)",
+                    });
+                }
+
+                for (targets.items) |target| {
+                    const name = try buildClaudeHookName(aa, event_name, if (target.label.len > 0) target.label else null);
+                    const spec: config_mod.HookSpec = .{
+                        .name = name,
+                        .argv = argv,
+                        .match = try target.match.cloneIntoArena(aa),
+                        .timeout_ms = timeout_ms,
+                        .enabled = true,
+                        .fail_mode = .closed,
+                    };
+                    if (!spec.valid()) {
+                        try skipped.append(aa, .{
+                            .source_event = event_name,
+                            .source_matcher = matcher_opt,
+                            .command = cmd,
+                            .reason = "translated hook spec failed Simplex validation",
+                        });
+                        continue;
+                    }
+                    try imported.append(aa, .{
+                        .trigger = target.trigger,
+                        .spec = spec,
+                        .source_event = event_name,
+                        .source_matcher = matcher_opt,
+                        .note = target.note,
+                    });
+                }
+            }
+        }
+    }
+
+    return .{
+        .arena = arena,
+        .source_path = owned_source,
+        .imported = try imported.toOwnedSlice(aa),
+        .skipped = try skipped.toOwnedSlice(aa),
+    };
+}
+
+pub fn importClaudeHooksFromFile(
+    allocator: Allocator,
+    io: Io,
+    source_path: []const u8,
+    target_config_path: ?[]const u8,
+    apply: bool,
+) !ClaudeImportReport {
+    const file = try Io.Dir.openFileAbsolute(io, source_path, .{});
+    const content = blk: {
+        defer file.close(io);
+        var read_buf: [4096]u8 = undefined;
+        var reader = file.reader(io, &read_buf);
+        var out: Io.Writer.Allocating = .init(allocator);
+        defer out.deinit();
+        _ = try reader.interface.streamRemaining(&out.writer);
+        break :blk try out.toOwnedSlice();
+    };
+    defer allocator.free(content);
+
+    var report = try parseClaudeHooksJson(allocator, source_path, content);
+    errdefer report.deinit();
+
+    if (target_config_path) |tp| {
+        report.target_config_path = try report.arena.allocator().dupe(u8, tp);
+    }
+
+    if (apply) {
+        const dest = target_config_path orelse return error.MissingHomeDirectory;
+        var converted = try report.toHooksConfig(allocator);
+        defer converted.arena.deinit();
+        const merge_res = try config_mod.mergeHooksIntoConfigFile(allocator, io, dest, converted.hooks);
+        report.applied = true;
+        report.added_count = merge_res.added;
+        report.already_present_count = merge_res.already_present;
+        report.skipped_capacity_count = merge_res.skipped_capacity;
+    }
+
+    return report;
+}
+
+pub fn formatClaudeImportText(allocator: Allocator, report: ClaudeImportReport) error{OutOfMemory}![]u8 {
+    var out: Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    const w = &out.writer;
+
+    w.print("Claude Code hook import ({s}):\n", .{if (report.applied) "applied" else "dry-run preview"}) catch return error.OutOfMemory;
+    w.print("  source: {s}\n", .{report.source_path}) catch return error.OutOfMemory;
+    if (report.target_config_path) |tp| {
+        w.print("  target: {s}\n", .{tp}) catch return error.OutOfMemory;
+    }
+
+    w.print("\nTranslated hooks ({d}):\n", .{report.imported.len}) catch return error.OutOfMemory;
+    if (report.imported.len == 0) {
+        w.writeAll("  (none)\n") catch return error.OutOfMemory;
+    }
+    for (report.imported, 0..) |item, idx| {
+        const label = item.spec.name orelse "(unnamed)";
+        w.print("  [{d}] {s} -> {s} ({s}, timeout={d}ms)\n", .{
+            idx,
+            item.source_event,
+            @tagName(item.trigger),
+            label,
+            item.spec.effectiveTimeoutMs(),
+        }) catch return error.OutOfMemory;
+        if (!item.spec.match.isEmpty()) {
+            w.writeAll("      match: ") catch return error.OutOfMemory;
+            writeMatchSummary(w, item.spec.match) catch return error.OutOfMemory;
+            w.writeByte('\n') catch return error.OutOfMemory;
+        }
+        w.writeAll("      argv: ") catch return error.OutOfMemory;
+        for (item.spec.argv, 0..) |arg, aidx| {
+            if (aidx > 0) w.writeByte(' ') catch return error.OutOfMemory;
+            w.writeAll(arg) catch return error.OutOfMemory;
+        }
+        w.writeByte('\n') catch return error.OutOfMemory;
+        if (item.note) |note| {
+            w.print("      note: {s}\n", .{note}) catch return error.OutOfMemory;
+        }
+    }
+
+    w.print("\nSkipped / unsupported entries ({d}):\n", .{report.skipped.len}) catch return error.OutOfMemory;
+    if (report.skipped.len == 0) {
+        w.writeAll("  (none)\n") catch return error.OutOfMemory;
+    }
+    for (report.skipped, 0..) |item, idx| {
+        w.print("  [{d}] {s}", .{ idx, item.source_event }) catch return error.OutOfMemory;
+        if (item.source_matcher) |m| {
+            w.print(" (matcher=\"{s}\")", .{m}) catch return error.OutOfMemory;
+        }
+        w.print(": {s}\n", .{item.reason}) catch return error.OutOfMemory;
+        if (item.command) |cmd| {
+            w.print("      command: {s}\n", .{cmd}) catch return error.OutOfMemory;
+        }
+    }
+
+    if (report.applied) {
+        w.print("\nApplied to {s}: {d} added, {d} already present", .{
+            report.target_config_path orelse "~/.simplex/config.json",
+            report.added_count,
+            report.already_present_count,
+        }) catch return error.OutOfMemory;
+        if (report.skipped_capacity_count > 0) {
+            w.print(", {d} skipped (per-event cap reached)", .{report.skipped_capacity_count}) catch return error.OutOfMemory;
+        }
+        w.writeByte('\n') catch return error.OutOfMemory;
+    } else {
+        w.print("\nDry run only; no files modified. Re-run with --apply to write to {s}.\n", .{
+            report.target_config_path orelse "~/.simplex/config.json",
+        }) catch return error.OutOfMemory;
+    }
+
+    return out.toOwnedSlice();
+}
+
+pub fn formatClaudeImportJson(allocator: Allocator, report: ClaudeImportReport) error{OutOfMemory}![]u8 {
+    const JsonImported = struct {
+        trigger: []const u8,
+        source_event: []const u8,
+        source_matcher: ?[]const u8 = null,
+        name: ?[]const u8 = null,
+        argv: []const []const u8,
+        match: config_mod.HookMatch,
+        timeout_ms: u32,
+        note: ?[]const u8 = null,
+    };
+    const JsonSkipped = struct {
+        source_event: []const u8,
+        source_matcher: ?[]const u8 = null,
+        command: ?[]const u8 = null,
+        reason: []const u8,
+    };
+    const imp_items = try allocator.alloc(JsonImported, report.imported.len);
+    defer allocator.free(imp_items);
+    for (report.imported, 0..) |item, i| {
+        imp_items[i] = .{
+            .trigger = @tagName(item.trigger),
+            .source_event = item.source_event,
+            .source_matcher = item.source_matcher,
+            .name = item.spec.name,
+            .argv = item.spec.argv,
+            .match = item.spec.match,
+            .timeout_ms = item.spec.effectiveTimeoutMs(),
+            .note = item.note,
+        };
+    }
+    const skip_items = try allocator.alloc(JsonSkipped, report.skipped.len);
+    defer allocator.free(skip_items);
+    for (report.skipped, 0..) |item, i| {
+        skip_items[i] = .{
+            .source_event = item.source_event,
+            .source_matcher = item.source_matcher,
+            .command = item.command,
+            .reason = item.reason,
+        };
+    }
+    const Payload = struct {
+        source_path: []const u8,
+        target_config_path: ?[]const u8 = null,
+        applied: bool,
+        imported: []const JsonImported,
+        skipped: []const JsonSkipped,
+        added_count: usize,
+        already_present_count: usize,
+        skipped_capacity_count: usize,
+    };
+    return std.json.Stringify.valueAlloc(allocator, Payload{
+        .source_path = report.source_path,
+        .target_config_path = report.target_config_path,
+        .applied = report.applied,
+        .imported = imp_items,
+        .skipped = skip_items,
+        .added_count = report.added_count,
+        .already_present_count = report.already_present_count,
+        .skipped_capacity_count = report.skipped_capacity_count,
+    }, .{ .whitespace = .indent_2, .emit_null_optional_fields = false });
 }
 
 pub fn sanitizeMultiline(allocator: Allocator, raw: []const u8, max_bytes: usize) error{OutOfMemory}![]u8 {
@@ -2573,7 +4498,7 @@ test "before_bash hook denies blocked commands, allows safe commands, executes l
             .allowed => saw_allowed += 1,
             .failed => saw_failed += 1,
             .timed_out => saw_timed_out += 1,
-            .notified => {},
+            .notified, .capped => {},
         }
     }
     try std.testing.expectEqual(@as(usize, 1), saw_denied);
@@ -3155,5 +5080,895 @@ test "gate protocol v1.1 supports empty exit-0 allow, exit-2 stderr/stdout denia
         try std.testing.expect(blob_data.len > 6000);
         try std.testing.expect(std.mem.startsWith(u8, blob_data, "HEAD-"));
         try std.testing.expect(std.mem.endsWith(u8, blob_data, "-TAIL"));
+    }
+}
+
+test "before_turn hook injects additional_context with >4KiB blob spill, honors cwd_prefix matcher, and can block turns" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const capture_path = try std.fs.path.join(allocator, &.{ root_path, "before_turn_payload.json" });
+    defer allocator.free(capture_path);
+
+    const enrich_script = try writeExecutableScript(
+        allocator,
+        io,
+        tmp.dir,
+        "enrich_turn.sh",
+        \\#!/bin/sh
+        \\cat > "$1"
+        \\printf '{"additional_context":"Active branch: main"}\n'
+        \\
+        ,
+    );
+    defer allocator.free(enrich_script);
+
+    const big_script = try writeExecutableScript(
+        allocator,
+        io,
+        tmp.dir,
+        "big_turn_ctx.sh",
+        \\#!/bin/sh
+        \\cat >/dev/null
+        \\python3 -c 'import json; print(json.dumps({"additional_context": "START-" + ("z" * 6000) + "-END"}))'
+        \\
+        ,
+    );
+    defer allocator.free(big_script);
+
+    const block_script = try writeExecutableScript(
+        allocator,
+        io,
+        tmp.dir,
+        "block_turn.sh",
+        \\#!/bin/sh
+        \\cat >/dev/null
+        \\printf '{"decision":"deny","reason":"maintenance window active"}\n'
+        \\
+        ,
+    );
+    defer allocator.free(block_script);
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "test-model" });
+    defer journal.close();
+    const req_off = try journal.append(.{ .user_request = .{ .text = "deploy release" } });
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    {
+        const enrich_argv = [_][]const u8{ enrich_script, capture_path };
+        var runner = try Runner.init(allocator, io, .{
+            .before_turn = &.{.{
+                .name = "prod-enrich",
+                .argv = &enrich_argv,
+                .match = .{ .cwd_prefix = "/nonexistent/other/workspace" },
+                .timeout_ms = 5000,
+            }},
+        }, .{ .default_cwd = root_path, .journal = &journal });
+        defer runner.deinit();
+
+        const res = try runner.checkBeforeTurn(allocator, .{
+            .prompt = "deploy release",
+            .cwd = root_path,
+            .provider = "stub",
+            .model = "test-model",
+            .message_count = 1,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.allowed);
+        try std.testing.expect(res.additional_context == null);
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "before_turn_payload.json", .{}));
+    }
+    {
+        const enrich_argv = [_][]const u8{ enrich_script, capture_path };
+        var runner = try Runner.init(allocator, io, .{
+            .before_turn = &.{.{
+                .name = "repo-enrich",
+                .argv = &enrich_argv,
+                .match = .{ .cwd_prefix = root_path },
+                .timeout_ms = 5000,
+            }},
+        }, .{ .default_cwd = root_path, .journal = &journal });
+        defer runner.deinit();
+
+        const res = try runner.checkBeforeTurn(allocator, .{
+            .prompt = "deploy release",
+            .cwd = root_path,
+            .provider = "stub",
+            .model = "test-model",
+            .message_count = 3,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.allowed);
+        try std.testing.expectEqualStrings("Active branch: main", res.additional_context.?);
+        try std.testing.expect(!res.additional_context_truncated);
+
+        const raw_payload = try tmp.dir.readFileAlloc(io, "before_turn_payload.json", allocator, .limited(64 * 1024));
+        defer allocator.free(raw_payload);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_payload, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("before_turn", parsed.value.object.get("event").?.string);
+        try std.testing.expectEqualStrings("deploy release", parsed.value.object.get("prompt").?.string);
+        try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("message_count").?.integer);
+    }
+    {
+        const big_argv = [_][]const u8{big_script};
+        var runner = try Runner.init(allocator, io, .{
+            .before_turn = &.{.{ .name = "big-ctx", .argv = &big_argv, .timeout_ms = 5000 }},
+        }, .{ .default_cwd = root_path, .journal = &journal });
+        defer runner.deinit();
+
+        const res = try runner.checkBeforeTurn(allocator, .{
+            .prompt = "need lots of context",
+            .cwd = root_path,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.allowed);
+        try std.testing.expect(res.additional_context_truncated);
+        try std.testing.expect(res.additional_context.?.len <= max_additional_context_bytes);
+        try std.testing.expect(std.mem.startsWith(u8, res.additional_context.?, "START-"));
+        try std.testing.expect(std.mem.endsWith(u8, res.additional_context.?, "-END"));
+        try std.testing.expect(res.additional_context_blob != null);
+        const blob_data = try event_log.readBlob(allocator, io, tmp.dir, res.additional_context_blob.?, null);
+        defer allocator.free(blob_data);
+        try std.testing.expectEqual(@as(usize, 6010), blob_data.len);
+    }
+    {
+        const block_argv = [_][]const u8{block_script};
+        var runner = try Runner.init(allocator, io, .{
+            .before_turn = &.{.{ .name = "freeze-gate", .argv = &block_argv, .timeout_ms = 5000 }},
+        }, .{ .default_cwd = root_path, .journal = &journal });
+        defer runner.deinit();
+
+        const res = try runner.checkBeforeTurn(allocator, .{
+            .prompt = "deploy now",
+            .cwd = root_path,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer res.deinit(allocator);
+        try std.testing.expect(!res.allowed);
+        try std.testing.expectEqualStrings("maintenance window active", res.reason.?);
+    }
+}
+
+test "before_turn_end hook enforces continuation retry cap and records capped outcome cleanly in journal" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const payload_path = try std.fs.path.join(allocator, &.{ root_path, "turn_end_payload.json" });
+    defer allocator.free(payload_path);
+
+    const deny_script = try writeExecutableScript(
+        allocator,
+        io,
+        tmp.dir,
+        "always_deny_end.sh",
+        \\#!/bin/sh
+        \\cat > "$1"
+        \\printf '{"decision":"deny","reason":"unit tests still failing","additional_context":"Run zig build test"}\n'
+        \\
+        ,
+    );
+    defer allocator.free(deny_script);
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "test-model" });
+    defer journal.close();
+    const req_off = try journal.append(.{ .user_request = .{ .text = "fix tests" } });
+
+    const deny_argv = [_][]const u8{ deny_script, payload_path };
+    var runner = try Runner.init(allocator, io, .{
+        .before_turn_end = &.{.{ .name = "test-gate", .argv = &deny_argv, .timeout_ms = 5000 }},
+        .before_turn_end_max_retries = 2,
+    }, .{ .default_cwd = root_path, .journal = &journal });
+    defer runner.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    {
+        const d0 = try runner.checkBeforeTurnEnd(allocator, .{
+            .prompt = "fix tests",
+            .response_text = "draft 1",
+            .model_calls = 1,
+            .continuation_count = 0,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer d0.deinit(allocator);
+        try std.testing.expect(!d0.allowed);
+        try std.testing.expect(!d0.cap_reached);
+        try std.testing.expectEqualStrings("unit tests still failing", d0.reason.?);
+        try std.testing.expectEqualStrings("Run zig build test", d0.additional_context.?);
+    }
+    {
+        const d1 = try runner.checkBeforeTurnEnd(allocator, .{
+            .prompt = "fix tests",
+            .response_text = "draft 2",
+            .model_calls = 2,
+            .continuation_count = 1,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer d1.deinit(allocator);
+        try std.testing.expect(!d1.allowed);
+        try std.testing.expect(!d1.cap_reached);
+    }
+    {
+        const d2 = try runner.checkBeforeTurnEnd(allocator, .{
+            .prompt = "fix tests",
+            .response_text = "draft 3",
+            .model_calls = 3,
+            .continuation_count = 2,
+            .request_offset = req_off,
+            .journal = &journal,
+        }, &cancelled);
+        defer d2.deinit(allocator);
+        try std.testing.expect(d2.allowed);
+        try std.testing.expect(d2.cap_reached);
+
+        const raw_payload = try tmp.dir.readFileAlloc(io, "turn_end_payload.json", allocator, .limited(64 * 1024));
+        defer allocator.free(raw_payload);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, raw_payload, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings("before_turn_end", parsed.value.object.get("event").?.string);
+        try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("continuation_count").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), parsed.value.object.get("max_continuations").?.integer);
+        try std.testing.expectEqualStrings("draft 3", parsed.value.object.get("response").?.string);
+    }
+
+    const log_entries = try collectHooksLog(allocator, io, tmp.dir, null, 20);
+    defer freeHookLogEntries(allocator, log_entries);
+    var saw_denied: usize = 0;
+    var saw_capped: usize = 0;
+    for (log_entries) |entry| {
+        if (entry.trigger != .before_turn_end) continue;
+        if (entry.outcome == .denied) saw_denied += 1;
+        if (entry.outcome == .capped) saw_capped += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 3), saw_denied);
+    try std.testing.expectEqual(@as(usize, 1), saw_capped);
+}
+
+test "declarative HTTP/webhook notifications deliver structured JSON off-thread with env header expansion and zero secret leakage" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const CapturedReq = struct {
+        method: std.http.Method,
+        target: []u8,
+        authorization: ?[]u8 = null,
+        custom_header: ?[]u8 = null,
+        content_type: ?[]u8 = null,
+        body: []u8,
+
+        fn deinit(self: @This(), alloc: Allocator) void {
+            alloc.free(self.target);
+            if (self.authorization) |v| alloc.free(v);
+            if (self.custom_header) |v| alloc.free(v);
+            if (self.content_type) |v| alloc.free(v);
+            alloc.free(self.body);
+        }
+    };
+
+    const ServerState = struct {
+        allocator: Allocator,
+        io: Io,
+        listener: *Io.net.Server,
+        expected_requests: usize,
+        mutex: Io.Mutex = .init,
+        captured: std.ArrayList(CapturedReq) = .empty,
+
+        fn deinit(self: *@This()) void {
+            for (self.captured.items) |req| req.deinit(self.allocator);
+            self.captured.deinit(self.allocator);
+        }
+
+        fn serve(self: *@This()) anyerror!void {
+            var count: usize = 0;
+            while (count < self.expected_requests) : (count += 1) {
+                const stream = try self.listener.accept(self.io);
+                defer stream.close(self.io);
+
+                var read_buf: [4096]u8 = undefined;
+                var write_buf: [4096]u8 = undefined;
+                var input = stream.reader(self.io, &read_buf);
+                var output = stream.writer(self.io, &write_buf);
+                var server = std.http.Server.init(&input.interface, &output.interface);
+
+                var request = try server.receiveHead();
+                const target = try self.allocator.dupe(u8, request.head.target);
+                errdefer self.allocator.free(target);
+                const content_type = if (request.head.content_type) |ct| try self.allocator.dupe(u8, ct) else null;
+                errdefer if (content_type) |ct| self.allocator.free(ct);
+
+                var authorization: ?[]u8 = null;
+                errdefer if (authorization) |a| self.allocator.free(a);
+                var custom_header: ?[]u8 = null;
+                errdefer if (custom_header) |c| self.allocator.free(c);
+
+                var it = request.iterateHeaders();
+                while (it.next()) |hdr| {
+                    if (std.ascii.eqlIgnoreCase(hdr.name, "authorization")) {
+                        authorization = try self.allocator.dupe(u8, hdr.value);
+                    } else if (std.ascii.eqlIgnoreCase(hdr.name, "x-static-secret")) {
+                        custom_header = try self.allocator.dupe(u8, hdr.value);
+                    }
+                }
+
+                var body_buf: [4096]u8 = undefined;
+                const body_reader = request.readerExpectNone(&body_buf);
+                const body = try body_reader.allocRemaining(self.allocator, .limited(64 * 1024));
+                errdefer self.allocator.free(body);
+
+                self.mutex.lockUncancelable(self.io);
+                try self.captured.append(self.allocator, .{
+                    .method = request.head.method,
+                    .target = target,
+                    .authorization = authorization,
+                    .custom_header = custom_header,
+                    .content_type = content_type,
+                    .body = body,
+                });
+                self.mutex.unlock(self.io);
+
+                if (std.mem.startsWith(u8, target, "/slow")) {
+                    self.io.sleep(.fromMilliseconds(400), .awake) catch {};
+                    request.respond("late", .{ .status = .ok, .keep_alive = false }) catch {};
+                } else if (std.mem.startsWith(u8, target, "/fail")) {
+                    try request.respond("server error", .{ .status = .internal_server_error, .keep_alive = false });
+                } else {
+                    try request.respond("ok", .{ .status = .ok, .keep_alive = false });
+                }
+            }
+        }
+    };
+
+    var listener = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{});
+    defer listener.deinit(io);
+    const port = listener.socket.address.getPort();
+
+    var state: ServerState = .{
+        .allocator = allocator,
+        .io = io,
+        .listener = &listener,
+        .expected_requests = 5,
+    };
+    defer state.deinit();
+
+    var server_task = try io.concurrent(ServerState.serve, .{&state});
+    defer server_task.cancel(io) catch {};
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "test-model" });
+    defer journal.close();
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("WEBHOOK_SECRET", "super-secret-token-xyz-999");
+
+    const ok_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/notify?token=query-secret-777", .{port});
+    defer allocator.free(ok_url);
+    const fail_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/fail", .{port});
+    defer allocator.free(fail_url);
+    const ready_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/delegation", .{port});
+    defer allocator.free(ready_url);
+    const slow_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/slow", .{port});
+    defer allocator.free(slow_url);
+
+    const headers = [_]config_mod.HeaderEntry{
+        .{ .name = "Authorization", .value = "Bearer " ++ "$" ++ "{WEBHOOK_SECRET}" },
+        .{ .name = "X-Static-Secret", .value = "literal-secret-abc-123" },
+    };
+
+    const hooks_cfg: config_mod.HooksConfig = .{
+        .turn_done = &.{
+            .{
+                .name = "primary-webhook",
+                .url = ok_url,
+                .method = .POST,
+                .headers = &headers,
+                .timeout_ms = 5000,
+            },
+            .{
+                .name = "failing-webhook",
+                .url = fail_url,
+                .method = .POST,
+                .timeout_ms = 5000,
+            },
+        },
+        .delegation_ready = &.{.{
+            .name = "ready-webhook",
+            .url = ready_url,
+            .method = .PUT,
+            .headers = &headers,
+            .timeout_ms = 5000,
+        }},
+        .needs_you = &.{.{
+            .name = "slow-webhook",
+            .url = slow_url,
+            .method = .POST,
+            .timeout_ms = 120,
+        }},
+    };
+
+    var runner = try Runner.init(allocator, io, hooks_cfg, .{
+        .environ_map = &env,
+        .journal = &journal,
+    });
+    defer runner.deinit();
+    runner.notifyTurnDone(.{
+        .status = .completed,
+        .summary = "All checks passed",
+        .elapsed_ms = 42,
+        .model_calls = 1,
+        .provider = "stub",
+        .model = "test-model",
+    });
+    runner.notifyDelegationReady(.{
+        .job_id = "dlg_42",
+        .title = "Build release",
+        .summary = "Build green",
+        .recipient = "Main thread",
+    });
+    runner.notifyNeedsYou(.{
+        .job_id = "dlg_43",
+        .title = "Approve deploy",
+        .prompt = "Ship to prod?",
+        .choices = &.{ "Approve", "Cancel" },
+    });
+
+    try std.testing.expect(runner.waitForIdle(5000));
+    const test_cfg: config_mod.HooksConfig = .{
+        .turn_done = hooks_cfg.turn_done[0..1],
+    };
+    const test_report = try runHooksTest(allocator, io, test_cfg, .{
+        .trigger = .turn_done,
+        .summary = "CLI webhook test",
+    }, &env);
+    defer test_report.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), test_report.entries.len);
+    try std.testing.expectEqual(event_log.HookOutcome.notified, test_report.entries[0].outcome.?);
+    try std.testing.expectEqual(@as(u16, 200), test_report.entries[0].http_status.?);
+
+    try server_task.await(io);
+    try std.testing.expectEqual(@as(usize, 5), state.captured.items.len);
+    const first = state.captured.items[0];
+    try std.testing.expectEqual(std.http.Method.POST, first.method);
+    try std.testing.expectEqualStrings("application/json", first.content_type.?);
+    try std.testing.expectEqualStrings("Bearer super-secret-token-xyz-999", first.authorization.?);
+    try std.testing.expectEqualStrings("literal-secret-abc-123", first.custom_header.?);
+    const first_json = try std.json.parseFromSlice(std.json.Value, allocator, first.body, .{});
+    defer first_json.deinit();
+    try std.testing.expectEqualStrings("turn_done", first_json.value.object.get("event").?.string);
+    try std.testing.expectEqualStrings("All checks passed", first_json.value.object.get("summary").?.string);
+
+    const ready_req = state.captured.items[2];
+    try std.testing.expectEqual(std.http.Method.PUT, ready_req.method);
+    try std.testing.expectEqualStrings("Bearer super-secret-token-xyz-999", ready_req.authorization.?);
+    const ready_json = try std.json.parseFromSlice(std.json.Value, allocator, ready_req.body, .{});
+    defer ready_json.deinit();
+    try std.testing.expectEqualStrings("delegation_ready", ready_json.value.object.get("event").?.string);
+    try std.testing.expectEqualStrings("dlg_42", ready_json.value.object.get("job_id").?.string);
+    const log_entries = try collectHooksLog(allocator, io, tmp.dir, null, 20);
+    defer freeHookLogEntries(allocator, log_entries);
+    var saw_notified: usize = 0;
+    var saw_http_500: usize = 0;
+    var saw_timed_out: usize = 0;
+    for (log_entries) |entry| {
+        if (entry.outcome == .notified and entry.http_status == 200) saw_notified += 1;
+        if (entry.outcome == .failed and entry.http_status == 500) saw_http_500 += 1;
+        if (entry.outcome == .timed_out) saw_timed_out += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 2), saw_notified);
+    try std.testing.expectEqual(@as(usize, 1), saw_http_500);
+    try std.testing.expectEqual(@as(usize, 1), saw_timed_out);
+    const list_text = try formatHooksListText(allocator, hooks_cfg, false, &.{});
+    defer allocator.free(list_text);
+    const list_json = try formatHooksListJson(allocator, hooks_cfg, false, &.{});
+    defer allocator.free(list_json);
+    const test_text = try formatHooksTestText(allocator, test_report);
+    defer allocator.free(test_text);
+    const test_json = try formatHooksTestJson(allocator, test_report);
+    defer allocator.free(test_json);
+    const log_text = try formatHooksLogText(allocator, log_entries);
+    defer allocator.free(log_text);
+    const log_json = try formatHooksLogJson(allocator, log_entries);
+    defer allocator.free(log_json);
+
+    const secrets = [_][]const u8{
+        "super-secret-token-xyz-999",
+        "literal-secret-abc-123",
+        "query-secret-777",
+    };
+    const outputs = [_][]const u8{ list_text, list_json, test_text, test_json, log_text, log_json };
+    for (outputs) |out| {
+        for (secrets) |secret| {
+            try std.testing.expect(std.mem.indexOf(u8, out, secret) == null);
+        }
+    }
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "(redacted; env: " ++ "$" ++ "{WEBHOOK_SECRET})") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "X-Static-Secret=(redacted)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_text, "/notify?...") != null);
+    try std.testing.expect(std.mem.indexOf(u8, list_json, "(redacted; env: " ++ "$" ++ "{WEBHOOK_SECRET})") != null);
+    try std.testing.expect(std.mem.indexOf(u8, test_text, "http=200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "http=200") != null);
+    try std.testing.expect(std.mem.indexOf(u8, log_text, "http=500") != null);
+}
+
+test "unapproved, approved, 1-byte-modified, and untrusted repo hooks enforce SHA-256 pinning at load and execution time" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root_path, "global" });
+    defer allocator.free(global_dir);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_path, "repo" });
+    defer allocator.free(repo_dir);
+    const marker_path = try std.fs.path.join(allocator, &.{ root_path, "repo_hook_ran.marker" });
+    defer allocator.free(marker_path);
+
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "repo/.simplex");
+
+    const script_body = try std.fmt.allocPrint(allocator,
+        \\#!/bin/sh
+        \\printf 'ran' > "{s}"
+        \\input=$(cat)
+        \\case "$input" in
+        \\  *"--forbidden"*)
+        \\    echo "blocked by repo hook" >&2
+        \\    exit 2
+        \\    ;;
+        \\  *)
+        \\    printf '{{"additional_context":"repo hook verified"}}\n'
+        \\    ;;
+        \\esac
+        \\
+    , .{marker_path});
+    defer allocator.free(script_body);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/hook.sh", .data = script_body });
+    {
+        const f = try tmp.dir.openFile(io, "repo/hook.sh", .{});
+        defer f.close(io);
+        try f.setPermissions(io, .fromMode(0o755));
+    }
+    const script_path = try std.fs.path.join(allocator, &.{ repo_dir, "hook.sh" });
+    defer allocator.free(script_path);
+
+    const repo_hooks_json = try std.fmt.allocPrint(allocator,
+        \\{{
+        \\  "before_bash": [
+        \\    {{
+        \\      "name": "repo-guard",
+        \\      "argv": ["{s}"]
+        \\    }}
+        \\  ]
+        \\}}
+        \\
+    , .{script_path});
+    defer allocator.free(repo_hooks_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.simplex/hooks.json", .data = repo_hooks_json });
+
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    {
+        const loaded = try config_mod.load(allocator, io, .{
+            .cwd = repo_dir,
+            .global_dir = global_dir,
+        });
+        defer loaded.deinit(allocator);
+
+        try std.testing.expectEqual(@as(usize, 0), loaded.hooks.before_bash.len);
+        try std.testing.expectEqual(@as(usize, 1), loaded.repo_hook_statuses.len);
+        try std.testing.expectEqual(config_mod.RepoHookTrustState.untrusted, loaded.repo_hook_statuses[0].state);
+        try std.testing.expect(loaded.hasUntrustedOrModifiedRepoHooks());
+
+        const notice = (try formatUntrustedRepoHooksNotice(allocator, loaded.repo_hook_statuses)).?;
+        defer allocator.free(notice);
+        try std.testing.expect(std.mem.indexOf(u8, notice, "untrusted repo hooks not executed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, notice, "simplex-agent hooks trust") != null);
+
+        var runner = try Runner.init(allocator, io, loaded.hooks, .{
+            .default_cwd = repo_dir,
+            .trust_store_path = loaded.hooks_trust_store_path,
+        });
+        defer runner.deinit();
+
+        const res = try runner.checkBeforeBash(allocator, .{
+            .command = "echo --forbidden",
+            .cwd = repo_dir,
+        }, &cancelled);
+        defer res.deinit(allocator);
+        try std.testing.expect(res.allowed);
+        try std.testing.expectError(error.FileNotFound, Io.Dir.openFileAbsolute(io, marker_path, .{}));
+    }
+
+    const trust_res = try config_mod.trustRepoHooksFile(allocator, io, global_dir, repo_dir, null);
+    defer trust_res.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), trust_res.hook_count);
+    {
+        const tf = try Io.Dir.openFileAbsolute(io, trust_res.trust_store_path, .{});
+        defer tf.close(io);
+        const st = try tf.stat(io);
+        try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode())) & 0o777);
+    }
+
+    const trusted_loaded = try config_mod.load(allocator, io, .{
+        .cwd = repo_dir,
+        .global_dir = global_dir,
+    });
+    defer trusted_loaded.deinit(allocator);
+
+    try std.testing.expectEqual(@as(usize, 1), trusted_loaded.repo_hook_statuses.len);
+    try std.testing.expectEqual(config_mod.RepoHookTrustState.trusted, trusted_loaded.repo_hook_statuses[0].state);
+    try std.testing.expect(!trusted_loaded.hasUntrustedOrModifiedRepoHooks());
+    try std.testing.expect(try formatUntrustedRepoHooksNotice(allocator, trusted_loaded.repo_hook_statuses) == null);
+    try std.testing.expectEqual(@as(usize, 1), trusted_loaded.hooks.before_bash.len);
+
+    var live_runner = try Runner.init(allocator, io, trusted_loaded.hooks, .{
+        .default_cwd = repo_dir,
+        .trust_store_path = trusted_loaded.hooks_trust_store_path,
+    });
+    defer live_runner.deinit();
+
+    {
+        const allow_res = try live_runner.checkBeforeBash(allocator, .{
+            .command = "echo safe",
+            .cwd = repo_dir,
+        }, &cancelled);
+        defer allow_res.deinit(allocator);
+        try std.testing.expect(allow_res.allowed);
+        try std.testing.expectEqualStrings("repo hook verified", allow_res.additional_context.?);
+
+        const mf = try Io.Dir.openFileAbsolute(io, marker_path, .{});
+        mf.close(io);
+        try tmp.dir.deleteFile(io, "repo_hook_ran.marker");
+
+        const deny_res = try live_runner.checkBeforeBash(allocator, .{
+            .command = "echo --forbidden",
+            .cwd = repo_dir,
+        }, &cancelled);
+        defer deny_res.deinit(allocator);
+        try std.testing.expect(!deny_res.allowed);
+        try std.testing.expectEqualStrings("blocked by repo hook", deny_res.reason.?);
+        try tmp.dir.deleteFile(io, "repo_hook_ran.marker");
+    }
+
+    const tampered_json = try std.fmt.allocPrint(allocator, "{s} ", .{repo_hooks_json});
+    defer allocator.free(tampered_json);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.simplex/hooks.json", .data = tampered_json });
+
+    {
+        const tampered_res = try live_runner.checkBeforeBash(allocator, .{
+            .command = "echo --forbidden",
+            .cwd = repo_dir,
+        }, &cancelled);
+        defer tampered_res.deinit(allocator);
+        try std.testing.expect(tampered_res.allowed);
+        try std.testing.expectError(error.FileNotFound, Io.Dir.openFileAbsolute(io, marker_path, .{}));
+    }
+
+    {
+        const reloaded = try config_mod.load(allocator, io, .{
+            .cwd = repo_dir,
+            .global_dir = global_dir,
+        });
+        defer reloaded.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 0), reloaded.hooks.before_bash.len);
+        try std.testing.expectEqual(@as(usize, 1), reloaded.repo_hook_statuses.len);
+        try std.testing.expectEqual(config_mod.RepoHookTrustState.modified, reloaded.repo_hook_statuses[0].state);
+
+        const notice = (try formatUntrustedRepoHooksNotice(allocator, reloaded.repo_hook_statuses)).?;
+        defer allocator.free(notice);
+        try std.testing.expect(std.mem.indexOf(u8, notice, "SHA-256 mismatch") != null);
+    }
+
+    const retrusted = try config_mod.trustRepoHooksFile(allocator, io, global_dir, repo_dir, null);
+    defer retrusted.deinit(allocator);
+    try tmp.dir.deleteFile(io, "repo/.simplex/hooks.json");
+
+    const untrusted = try config_mod.untrustRepoHooksFile(allocator, io, global_dir, repo_dir, null);
+    defer untrusted.deinit(allocator);
+    try std.testing.expect(untrusted.removed);
+}
+
+test "Claude Code hook importer translates supported PreToolUse, Stop, and Notification hooks, reports unsupported entries, and preserves existing global config keys with 0600 permissions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root_path, "global" });
+    defer allocator.free(global_dir);
+    const global_cfg_path = try std.fs.path.join(allocator, &.{ global_dir, "config.json" });
+    defer allocator.free(global_cfg_path);
+    const claude_settings_path = try std.fs.path.join(allocator, &.{ root_path, "claude-settings.json" });
+    defer allocator.free(claude_settings_path);
+
+    try tmp.dir.createDirPath(io, "global");
+
+    const initial_global_cfg =
+        \\{
+        \\  "model": "openai/gpt-5",
+        \\  "layout": "calm",
+        \\  "providers": {
+        \\    "local": {
+        \\      "dialect": "openai",
+        \\      "base_url": "http://127.0.0.1:8080/v1"
+        \\    }
+        \\  },
+        \\  "hooks": {
+        \\    "before_bash": [
+        \\      {
+        \\        "name": "existing-guard",
+        \\        "argv": ["/usr/bin/true"]
+        \\      }
+        \\    ]
+        \\  }
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "global/config.json", .data = initial_global_cfg });
+
+    const claude_settings =
+        \\{
+        \\  "permissions": { "allow": ["Read"] },
+        \\  "hooks": {
+        \\    "PreToolUse": [
+        \\      {
+        \\        "matcher": "Bash(git push:*)",
+        \\        "hooks": [
+        \\          { "type": "command", "command": "/usr/local/bin/check-push.sh", "timeout": 5 }
+        \\        ]
+        \\      },
+        \\      {
+        \\        "matcher": "Write(*.env)|Edit(*.env)",
+        \\        "hooks": [
+        \\          { "type": "command", "command": "/usr/local/bin/protect-env.sh" }
+        \\        ]
+        \\      },
+        \\      {
+        \\        "matcher": "mcp__github__create_issue",
+        \\        "hooks": [
+        \\          { "type": "command", "command": "/usr/local/bin/check-mcp.sh" }
+        \\        ]
+        \\      },
+        \\      {
+        \\        "matcher": "Read|Bash",
+        \\        "hooks": [
+        \\          { "type": "command", "command": "echo $CLAUDE_PROJECT_DIR" }
+        \\        ]
+        \\      },
+        \\      {
+        \\        "matcher": "Bash",
+        \\        "hooks": [
+        \\          { "type": "prompt", "prompt": "Is this safe?" }
+        \\        ]
+        \\      }
+        \\    ],
+        \\    "PostToolUse": [
+        \\      {
+        \\        "matcher": "Write",
+        \\        "hooks": [
+        \\          { "type": "command", "command": "prettier --write" }
+        \\        ]
+        \\      }
+        \\    ],
+        \\    "Stop": [
+        \\      {
+        \\        "hooks": [
+        \\          { "type": "command", "command": "/usr/local/bin/on-stop.sh" }
+        \\        ]
+        \\      }
+        \\    ],
+        \\    "Notification": [
+        \\      {
+        \\        "matcher": "permission_prompt",
+        \\        "hooks": [
+        \\          { "type": "command", "command": "/usr/local/bin/notify.sh --urgent" }
+        \\        ]
+        \\      }
+        \\    ]
+        \\  }
+        \\}
+        \\
+    ;
+    try tmp.dir.writeFile(io, .{ .sub_path = "claude-settings.json", .data = claude_settings });
+
+    {
+        var dry_report = try importClaudeHooksFromFile(allocator, io, claude_settings_path, global_cfg_path, false);
+        defer dry_report.deinit();
+
+        try std.testing.expect(!dry_report.applied);
+        try std.testing.expectEqual(@as(usize, 6), dry_report.imported.len);
+        try std.testing.expectEqual(@as(usize, 3), dry_report.skipped.len);
+
+        const text = try formatClaudeImportText(allocator, dry_report);
+        defer allocator.free(text);
+        try std.testing.expect(std.mem.indexOf(u8, text, "dry-run preview") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "PostToolUse") != null);
+        try std.testing.expect(std.mem.indexOf(u8, text, "unsupported hook type") != null);
+
+        const unchanged = (try readAbsoluteFileAll(allocator, io, global_cfg_path)).?;
+        defer allocator.free(unchanged);
+        try std.testing.expectEqualStrings(initial_global_cfg, unchanged);
+    }
+
+    {
+        var apply_report = try importClaudeHooksFromFile(allocator, io, claude_settings_path, global_cfg_path, true);
+        defer apply_report.deinit();
+
+        try std.testing.expect(apply_report.applied);
+        try std.testing.expectEqual(@as(usize, 6), apply_report.added_count);
+        try std.testing.expectEqual(@as(usize, 0), apply_report.already_present_count);
+
+        const cf = try Io.Dir.openFileAbsolute(io, global_cfg_path, .{});
+        defer cf.close(io);
+        const st = try cf.stat(io);
+        try std.testing.expectEqual(@as(u32, 0o600), @as(u32, @intCast(st.permissions.toMode())) & 0o777);
+    }
+
+    {
+        const loaded = try config_mod.load(allocator, io, .{
+            .global_dir = global_dir,
+        });
+        defer loaded.deinit(allocator);
+
+        try std.testing.expectEqualStrings("openai/gpt-5", loaded.model.?);
+        try std.testing.expectEqualStrings("calm", @tagName(loaded.layout.?));
+        try std.testing.expect(loaded.findProviderProfile("local") != null);
+
+        try std.testing.expectEqual(@as(usize, 3), loaded.hooks.before_bash.len);
+        try std.testing.expectEqualStrings("existing-guard", loaded.hooks.before_bash[0].name.?);
+        try std.testing.expectEqual(@as(usize, 2), loaded.hooks.before_bash[1].match.command_prefix.len);
+        try std.testing.expectEqualStrings("git", loaded.hooks.before_bash[1].match.command_prefix[0]);
+        try std.testing.expectEqualStrings("push", loaded.hooks.before_bash[1].match.command_prefix[1]);
+        try std.testing.expectEqual(@as(u32, 5000), loaded.hooks.before_bash[1].timeout_ms);
+        try std.testing.expectEqualStrings("/bin/sh", loaded.hooks.before_bash[2].argv[0]);
+        try std.testing.expectEqualStrings("-c", loaded.hooks.before_bash[2].argv[1]);
+
+        try std.testing.expectEqual(@as(usize, 1), loaded.hooks.before_write.len);
+        try std.testing.expectEqualStrings("*.env", loaded.hooks.before_write[0].match.path_glob.?);
+
+        try std.testing.expectEqual(@as(usize, 1), loaded.hooks.before_mcp.len);
+        try std.testing.expectEqualStrings("github", loaded.hooks.before_mcp[0].match.mcp_server.?);
+        try std.testing.expectEqualStrings("create_issue", loaded.hooks.before_mcp[0].match.mcp_tool.?);
+
+        try std.testing.expectEqual(@as(usize, 1), loaded.hooks.turn_done.len);
+        try std.testing.expectEqualStrings("/usr/local/bin/on-stop.sh", loaded.hooks.turn_done[0].argv[0]);
+
+        try std.testing.expectEqual(@as(usize, 1), loaded.hooks.needs_you.len);
+        try std.testing.expectEqualStrings("/usr/local/bin/notify.sh", loaded.hooks.needs_you[0].argv[0]);
+        try std.testing.expectEqualStrings("--urgent", loaded.hooks.needs_you[0].argv[1]);
+    }
+
+    {
+        var second_apply = try importClaudeHooksFromFile(allocator, io, claude_settings_path, global_cfg_path, true);
+        defer second_apply.deinit();
+        try std.testing.expectEqual(@as(usize, 0), second_apply.added_count);
+        try std.testing.expectEqual(@as(usize, 6), second_apply.already_present_count);
     }
 }

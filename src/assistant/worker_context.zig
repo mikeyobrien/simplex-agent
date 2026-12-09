@@ -20,6 +20,12 @@ pub fn isWatch(snap: WorkSnapshot) bool {
     return wake.trigger.watch != null;
 }
 
+pub fn isEvidenceOnly(snap: WorkSnapshot) bool {
+    const wake = snap.workflow.wake orelse return false;
+    const barrier = wake.trigger.barrier orelse return false;
+    return barrier.evidence_only;
+}
+
 pub fn isExternalTrigger(snap: WorkSnapshot) bool {
     if (snap.workflow.authority != .advisory) return false;
     const packet = snap.workflow.handoff_packet orelse return false;
@@ -101,7 +107,7 @@ pub fn formatWorkerContext(allocator: Allocator, snap: WorkSnapshot, boundary: s
     errdefer out.deinit(allocator);
 
     try out.print(allocator, "Delegation #{d} ({s}): {s}\n", .{ snap.numeric_id, snap.id, snap.title });
-    const packet_is_fresh = if (snap.workflow.wake) |wake| wake.trigger.fresh_context else false;
+    const packet_is_fresh = if (snap.workflow.wake) |wake| wake.trigger.fresh_context or isEvidenceOnly(snap) else false;
     const fresh = packet_is_fresh or snap.gate_retry_index != 0;
 
     try appendGoalOrPacket(&out, allocator, snap, packet_is_fresh);

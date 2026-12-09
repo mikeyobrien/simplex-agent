@@ -92,6 +92,7 @@ pub const Attempt = struct {
             .worker = .{
                 .bridge = .{ .ctx = &bridge, .onCall = Bridge.call },
                 .deadline_ms = self.deadline_ms,
+                .disable_recall = self.tools.disable_recall,
             },
         });
         defer client.deinit();
@@ -200,3 +201,132 @@ const Bridge = struct {
         return failure(allocator, "This delegation cannot call foreground delegation tools");
     }
 };
+
+test "acp_worker with disable_recall propagates disable-recall env, omits recall_* MCP tools, and blocks codemode recall()" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const event_bus = @import("../acp/event_bus.zig");
+    const journal = @import("../journal/event_log.zig");
+    const recall_server = @import("../mcp/recall_server.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try journal.SessionWriter.open(allocator, io, tmp.dir);
+    defer writer.close();
+    _ = try writer.append(.{ .user_request = .{ .text = "ACP_RECALL_SECRET_TOKEN_99" } });
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "peer.py",
+        .data =
+        \\import json, os, socket, sys
+        \\def send(obj):
+        \\    sys.stdout.write(json.dumps(obj) + chr(10))
+        \\    sys.stdout.flush()
+        \\def result(mid, res): send(dict(jsonrpc='2.0', id=mid, result=res))
+        \\def config():
+        \\    return [
+        \\        dict(id='model', type='select', currentValue='fixed-model', options=[dict(value='fixed-model', name='fixed-model')]),
+        \\        dict(id='thought_level', type='select', currentValue='low', options=[dict(value='low', name='low')]),
+        \\    ]
+        \\for line in sys.stdin:
+        \\    msg = json.loads(line)
+        \\    mid, method, params = msg.get('id'), msg.get('method'), msg.get('params', {})
+        \\    if method == 'initialize':
+        \\        result(mid, dict(protocolVersion=1, agentCapabilities=dict(_meta=dict(antigravity=dict(systemPrompt=dict(append=True))))))
+        \\    elif method == 'session/new':
+        \\        mcp_env = {e['name']: e['value'] for e in params['mcpServers'][0]['env']}
+        \\        assert 'SIMPLEX_ACP_WORKER_SOCKET' in mcp_env
+        \\        assert mcp_env.get('SIMPLEX_ACP_WORKER_DISABLE_RECALL') == '1'
+        \\        assert os.environ.get('SIMPLEX_ACP_WORKER_DISABLE_RECALL') == '1'
+        \\        assert 'recall' not in params['_meta']['antigravity']['systemPrompt']['append'].lower()
+        \\        result(mid, dict(sessionId='s-evidence-only', configOptions=config()))
+        \\    elif method == 'session/prompt':
+        \\        with socket.socket(socket.AF_UNIX) as bridge:
+        \\            bridge.connect(os.environ['SIMPLEX_ACP_WORKER_SOCKET'])
+        \\            bridge.sendall((json.dumps(dict(method='codemode', args=["return await recall('ACP_RECALL_SECRET_TOKEN_99', 5);", 'Try recall'])) + chr(10)).encode())
+        \\            blocked = json.loads(bridge.makefile().readline())
+        \\            assert blocked['kind'] == 'err' and 'disabled' in blocked['message'], blocked
+        \\        with socket.socket(socket.AF_UNIX) as bridge:
+        \\            bridge.connect(os.environ['SIMPLEX_ACP_WORKER_SOCKET'])
+        \\            bridge.sendall((json.dumps(dict(method='codemode', args=["delegate.finish('reviewed without recall'); return 'done';", 'Finish'])) + chr(10)).encode())
+        \\            ok = json.loads(bridge.makefile().readline())
+        \\            assert ok['kind'] == 'json', ok
+        \\        result(mid, dict(stopReason='end_turn'))
+        \\        break
+        \\    else:
+        \\        raise AssertionError(method)
+        ,
+    });
+
+    const backend: ToolContext.Backend = .{
+        .allocator = allocator,
+        .io = io,
+        .state_dir = tmp.dir,
+        .workspace = tmp.dir,
+        .environ_map = null,
+        .mcp = null,
+    };
+    var prepared = try backend.prepare(null, .{ .kind = .shared }, null);
+    defer prepared.deinit(allocator);
+    var tools = try backend.attach(null, prepared);
+    defer _ = tools.teardown();
+    tools.disable_recall = true;
+
+    const State = struct {
+        finished: std.atomic.Value(bool) = .init(false),
+        fn isCurrent(_: *anyopaque) bool {
+            return true;
+        }
+        fn reportTool(_: *anyopaque, _: []const u8) void {}
+        fn hasOutcome(raw: *anyopaque) bool {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            return s.finished.load(.acquire);
+        }
+        fn onDelegate(raw: *anyopaque, alloc: Allocator, method: []const u8, _: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
+            const s: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, method, "finish")) s.finished.store(true, .release);
+            return .{ .json = try alloc.dupe(u8, "{\"ok\":true}") };
+        }
+        fn onTool(_: *anyopaque, card: @import("../agent/tools.zig").ToolCard) void {
+            card.deinit(std.testing.allocator);
+        }
+    };
+    var state = State{};
+    const cancel = Flag.init(false);
+    const peer_args = [_][]const u8{"peer.py"};
+    const attempt: Attempt = .{
+        .backend = .{ .executable = "/simplex-test", .binary = "python3", .args = &peer_args, .ensure_profile = false },
+        .io = io,
+        .tools = &tools,
+        .model = "fixed-model",
+        .effort = "low",
+        .system_prompt = "Evidence-only reviewer prompt without prior log lookup.",
+        .prompt = "Review commit abcdef1",
+        .deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + 10_000,
+        .job_cancel = &cancel,
+        .observer = .{ .ctx = &state, .onToolStarted = State.onTool, .onToolFinished = State.onTool },
+        .delegation = .{ .ctx = &state, .onCall = State.onDelegate },
+        .hooks = .{
+            .ctx = &state,
+            .is_current = State.isCurrent,
+            .report_tool = State.reportTool,
+            .has_outcome = State.hasOutcome,
+        },
+    };
+    const outcome = try attempt.run(allocator);
+    defer outcome.deinit(allocator);
+    try std.testing.expect(state.finished.load(.acquire));
+
+    try std.testing.expectEqualStrings("SIMPLEX_ACP_WORKER_DISABLE_RECALL", event_bus.worker_disable_recall_env_var_name);
+    const list_reply = (try recall_server.handleRequestLineWithContext(allocator, io, .{
+        .workspace = tmp.dir,
+        .worker = .{ .ctx = &state, .onCall = State.onDelegate },
+        .disable_recall = true,
+    }, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\"}")).?;
+    defer allocator.free(list_reply);
+    try std.testing.expect(std.mem.indexOf(u8, list_reply, "recall_search") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_reply, "recall_read_event") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_reply, "recall_read_turn") == null);
+    try std.testing.expect(std.mem.indexOf(u8, list_reply, "recall") == null);
+}

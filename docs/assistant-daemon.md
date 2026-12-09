@@ -148,11 +148,126 @@ Requests graceful daemon termination:
 
 ---
 
-## 3. Phased Implementation Roadmap (D1–D4)
+## 3. Web PWA: Connecting to a Remote Daemon over Loopback
+
+The Assistant daemon includes an optional authenticated HTTP/WebSocket bridge (`src/assistant/web_server.zig`) serving a Progressive Web App (PWA) directly over the daemon's `SurfaceHub`.
+
+### Recommended Security Posture
+
+Keep the daemon bound to **loopback** (`127.0.0.1:8420`, the default for `simplex-agent assistant --web` and `simplex-agent assistant daemon --web`) rather than binding `0.0.0.0` directly on a LAN or public interface. Loopback binding ensures no unencrypted socket is exposed on external interfaces while letting SSH or Tailscale Serve handle transport encryption and access control.
+
+**Enabling the Web bridge** (CLI flags or global-only config):
+
+- **Interactive launch (spawns daemon if none is running):**
+  ```sh
+  simplex-agent assistant --web [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
+  ```
+- **Headless daemon (recommended on remote servers):**
+  ```sh
+  simplex-agent assistant daemon --web [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
+  ```
+- **Global config (`~/.simplex/config.json`):**
+  ```json
+  {
+    "assistant": {
+      "web": {
+        "enabled": true,
+        "bind": "127.0.0.1",
+        "port": 8420
+      }
+    }
+  }
+  ```
+  `assistant.web` settings (`enabled`, `bind`, `port`, optional `token`, `allow_tailscale`, and `tailscale_allowed_users`) are loaded **only from global config**—repository `.simplex/config.json` files cannot enable or override them. When no token is supplied via `SIMPLEX_WEB_TOKEN` or `assistant.web.token`, the daemon generates a random 32-byte hex token and stores it owner-only (`0600`) in `<assistant_dir>/web.token`.
+
+*(If an Assistant daemon is already running without the Web bridge, stop it with `simplex-agent assistant stop` before restarting with `--web`.)*
+
+### Option A — SSH Local Port Forwarding (Loopback-to-Loopback)
+
+Use SSH local port forwarding to reach a remote loopback-bound daemon from your local browser without opening any firewall ports.
+
+1. **Start the remote daemon on loopback:**
+   ```sh
+   simplex-agent assistant daemon --web
+   ```
+   (Or run `simplex-agent assistant --web`, or set `assistant.web.enabled: true` in the remote host's `~/.simplex/config.json`.)
+
+2. **Open an SSH tunnel from your local machine** mapping local loopback to remote loopback:
+   ```sh
+   ssh -N -L 8420:127.0.0.1:8420 user@remote-host
+   ```
+   - **If local port `8420` is already occupied** (for instance, by a local Assistant daemon), remap the local port:
+     ```sh
+     ssh -N -L 18420:127.0.0.1:8420 user@remote-host
+     ```
+     The server's CSWSH check compares the browser's `Origin` header against the incoming HTTP `Host` header—not against the daemon's own listening port. Opening `http://127.0.0.1:18420/#token=<token>` sends `Host: 127.0.0.1:18420` and `Origin: http://127.0.0.1:18420`, which passes validation cleanly on both `/ws` upgrades and cookie-authenticated `POST` requests.
+   - **Optional persistent background tunnel:**
+     ```sh
+     ssh -fN -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes -L 8420:127.0.0.1:8420 user@remote-host
+     ```
+
+3. **Fetch the pairing URL from the remote host:**
+   ```sh
+   ssh user@remote-host 'simplex-agent assistant web-url'
+   ```
+   This prints `http://127.0.0.1:8420/#token=<token>` (pass `--json` for structured output). Open that URL in your local browser; if you remapped the local tunnel port (e.g. `18420`), replace `:8420` with `:18420` before opening it.
+
+**Why `#token=...` is safe in the URL fragment:** Browsers never transmit the URL fragment (`#...`) in HTTP request lines, server or proxy logs, or `Referer` headers. On page load, the PWA immediately extracts the token, strips `#token=...` from the address bar via `history.replaceState`, and exchanges it over `POST /api/auth` for an `HttpOnly; SameSite=Strict; Path=/` session cookie (`simplex_session`).
+
+### Option B — Tailscale Serve over Loopback (HTTPS for Mobile / PWA Install)
+
+Browsers require HTTPS to install a PWA on mobile or desktop outside `localhost`. You can keep the daemon safely bound to loopback and let Tailscale Serve terminate tailnet-only TLS in front of it:
+
+1. **Start the remote daemon on loopback (`127.0.0.1:8420`)** as in Option A.
+
+2. **Expose it privately to your tailnet with `tailscale serve`:**
+   ```sh
+   tailscale serve --bg --https=8420 http://127.0.0.1:8420
+   ```
+   Using a dedicated HTTPS port such as `--https=8420` avoids colliding with anything already served on port `443`.
+
+3. **Pair once and install the PWA:** Run `simplex-agent assistant web-url` on the remote host to get `<token>`, then open the Tailscale HTTPS URL on your phone or desktop:
+   ```text
+   https://<host>.<tailnet>.ts.net:8420/#token=<token>
+   ```
+   Tailscale Serve sets `X-Forwarded-Proto: https`, which causes the daemon to automatically add the `Secure` attribute to the `simplex_session` cookie (`HttpOnly; SameSite=Strict; Path=/; Secure`). Once paired, use your browser's **Add to Home Screen** / **Install App** action to install the PWA.
+
+**Optional tokenless sign-in via Tailscale Serve identity (opt-in):** Instead of pasting a bearer token on every tailnet device, you can enable Tailscale identity auth with `--web-tailscale-auth` (on `assistant --web` or `assistant daemon --web`) or in global `~/.simplex/config.json`:
+
+```json
+{
+  "assistant": {
+    "web": {
+      "enabled": true,
+      "allow_tailscale": true,
+      "tailscale_allowed_users": ["user@example.com"]
+    }
+  }
+}
+```
+
+When enabled, loopback-proxied HTTPS requests carrying `Tailscale-User-Login` are verified against local `tailscale whois` for the forwarded client IP (requests with `Tailscale-Funnel-Request` are always rejected, and `tagged-devices` are rejected unless explicitly listed in `tailscale_allowed_users`), while bearer-token pairing still works as a fallback. To print the detected Tailscale Serve HTTPS URL for the running bridge without a `#token=...` fragment, run:
+
+```sh
+simplex-agent assistant web-url --tailscale
+```
+
+> **Never use `tailscale funnel` for an Assistant daemon.** `tailscale funnel` exposes the service to the public internet, whereas `tailscale serve` restricts access to authenticated devices on your private tailnet.
+
+### Troubleshooting
+
+- **`401 Unauthorized`:** The session cookie is missing or stale, the token does not match, or the token was passed as a query parameter (`?token=...`). Query-string tokens are rejected by design so secrets stay out of HTTP logs; open the `#token=<token>` pairing URL or paste the token into the sign-in form. (Repeated failed attempts to `POST /api/auth` are also rate-limited per client IP with `429 Too Many Requests`.)
+- **`403 Forbidden` on WebSocket (`/ws`) or `POST` requests:** CSWSH protection rejected a cookie-authenticated request because the `Origin` header did not match the `Host` header (`forbidden_origin`). Open the PWA via the exact loopback host and port matching your tunnel (or the exact Tailscale Serve hostname and port) and ensure any reverse proxy preserves `Host`/`Origin` parity.
+- **Port already in use locally:** Keep the remote daemon on `127.0.0.1:8420` and remap only the local side of the SSH tunnel (`ssh -N -L <local_port>:127.0.0.1:8420 user@remote-host`), then open `http://127.0.0.1:<local_port>/#token=<token>`.
+- **`simplex-agent assistant web-url` reports the web bridge is disabled:** Ensure the daemon is running with `--web` or `assistant.web.enabled: true` in global `~/.simplex/config.json`. If a daemon was already running without Web enabled, restart it with `simplex-agent assistant stop` followed by `simplex-agent assistant daemon --web`.
+
+---
+
+## 4. Phased Implementation Roadmap (D1–D4)
 
 | Phase | Scope | Status |
 | --- | --- | --- |
-| **D1** | Architecture spec (`docs/assistant-daemon.md`); `SurfaceHub` (`src/assistant/daemon_hub.zig`) with canonical snapshot state, bounded non-blocking subscriber queues, and `subscribe` / `snapshot` / `draft_update` / `submit` / `cancel_turn` / `shutdown` over `control.sock`; headless `simplex-agent assistant daemon` (enforcing exclusive `scheduler.lock`) and `simplex-agent assistant stop`. | **Implemented in this PR** |
-| **D2** | Thin TUI attach mode: `simplex-agent assistant` auto-attaches to an existing daemon over `control.sock` or auto-spawns the daemon if none is running. Multiple terminals/Rex panes mirror transcript, live streaming tokens, Work rail updates, and shared composer drafts in near real time. | Planned |
-| **D3** | Graceful binary upgrade / daemon handoff: detect a newer `simplex-agent` binary, drain active turns/workers at an idle boundary, transfer or restart the daemon cleanly, and let attached surfaces auto-reconnect via `snapshot` without losing context. | Planned |
-| **D4** | Optional authenticated WebSocket/HTTP bridge over Tailscale so mobile and web surfaces attach to the same local `SurfaceHub` over `control.sock` with zero duplicate Assistant logic. | Planned |
+| **D1** | Architecture spec (`docs/assistant-daemon.md`); `SurfaceHub` (`src/assistant/daemon_hub.zig`) with canonical snapshot state, bounded non-blocking subscriber queues, and `subscribe` / `snapshot` / `draft_update` / `submit` / `cancel_turn` / `shutdown` over `control.sock`; headless `simplex-agent assistant daemon` (enforcing exclusive `scheduler.lock`) and `simplex-agent assistant stop`. | **Implemented** |
+| **D2** | Thin TUI attach mode: `simplex-agent assistant` auto-attaches to an existing daemon over `control.sock` or auto-spawns the daemon if none is running. Multiple terminals/Rex panes mirror transcript, live streaming tokens, Work rail updates, and shared composer drafts in near real time. | **Implemented** |
+| **D3** | Graceful binary upgrade / daemon handoff: detect a newer `simplex-agent` binary, drain active turns/workers at an idle boundary, transfer or restart the daemon cleanly, and let attached surfaces auto-reconnect via `snapshot` without losing context. | **Implemented** |
+| **D4** | Optional authenticated WebSocket/HTTP bridge over Tailscale so mobile and web surfaces attach to the same local `SurfaceHub` over `control.sock` with zero duplicate Assistant logic. | **Implemented** |

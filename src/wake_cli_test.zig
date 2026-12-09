@@ -193,3 +193,91 @@ test "wake CLI: wake install-timer and uninstall-timer write and remove native u
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "Library", .{}));
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "systemd", .{}));
 }
+
+const RecurringFakeProvider = struct {
+    fn serve(server: *std.Io.net.Server) !void {
+        const stream = try server.accept(io);
+        defer stream.close(io);
+        var read_buf: [8192]u8 = undefined;
+        var write_buf: [2048]u8 = undefined;
+        var reader = stream.reader(io, &read_buf);
+        var writer = stream.writer(io, &write_buf);
+        var http = std.http.Server.init(&reader.interface, &writer.interface);
+        var request = try http.receiveHead();
+        try std.testing.expectEqualStrings("/v1/chat/completions", request.head.target);
+        var body_buf: [4096]u8 = undefined;
+        const body = try request.readerExpectNone(&body_buf).allocRemaining(allocator, .limited(64 * 1024));
+        defer allocator.free(body);
+        try std.testing.expect(std.mem.indexOf(u8, body, "Collect recurring health snapshot") != null);
+        try request.respond(
+            \\{"choices":[{"message":{"role":"assistant","content":"Recurring tick complete"},"finish_reason":"stop"}]}
+        , .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+    }
+};
+
+test "wake CLI: wake --due fires a due recurring wake once, runs its child worker, and advances the standing schedule" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", path);
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("SIMPLEX_ASSISTANT_DIR", path);
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var endpoint = try addr.listen(io, .{ .reuse_address = true });
+    defer endpoint.deinit(io);
+    var url_buf: [80]u8 = undefined;
+    try env.put("SIMPLEX_BASE_URL", try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1", .{endpoint.socket.address.getPort()}));
+
+    const due_before_ms = blk: {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+        defer store.closeCleanly();
+        const now = store.nowMs();
+        const standing = try store.createJob(.{
+            .title = "Recurring health snapshot",
+            .goal = "Collect recurring health snapshot",
+            .model_name = "openai/test-model",
+            .workflow = .{
+                .wake = .{
+                    .missed_policy = .fire_once,
+                    .trigger = .{
+                        .every_ms = 60_000,
+                        .run_after_ms = now - 180_000,
+                    },
+                },
+            },
+        });
+        defer standing.deinit(allocator);
+        break :blk now;
+    };
+
+    var server_thread = try std.Thread.spawn(.{}, RecurringFakeProvider.serve, .{&endpoint});
+    var joined = false;
+    errdefer if (!joined) server_thread.join();
+    try run(&env, &.{ "--due", "--assistant-dir", path }, 0);
+    server_thread.join();
+    joined = true;
+
+    try run(&env, &.{ "--due", "--assistant-dir", path }, 0);
+
+    var attached = try Store.open(allocator, io, tmp.dir);
+    defer attached.deinit();
+    defer attached.closeCleanly();
+
+    const standing_tr = (try attached.snapshotTranscript("dlg_1")).?;
+    defer standing_tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.scheduled, standing_tr.state);
+    try std.testing.expect(standing_tr.workflow.wake.?.trigger.run_after_ms.? > due_before_ms);
+
+    const child_tr = (try attached.snapshotTranscript("dlg_2")).?;
+    defer child_tr.deinit(allocator);
+    try std.testing.expectEqualStrings("dlg_1", child_tr.parent_id.?);
+    try std.testing.expectEqual(store_mod.JobState.ready, child_tr.state);
+    try std.testing.expectEqualStrings("Recurring tick complete", child_tr.outcome);
+
+    try std.testing.expect((try attached.snapshotTranscript("dlg_3")) == null);
+}
