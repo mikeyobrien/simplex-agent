@@ -60,10 +60,10 @@ to run later) — their parents summarize them via `children_total`,
 | `scheduled` | Jobs armed to run later (wake-based), including child delegations parked for a future wake. |
 | `queued` | Authorized jobs waiting for a worker slot; not yet executing. |
 | `running` | Jobs whose worker is actively executing right now. A top-level job waiting on children counts as `running` while at least one child is running. |
-| `waiting` | Jobs parked on a known external condition (for example a dependency or a wake time), not on you. |
+| `waiting` | Jobs that spawned child delegations and are waiting for them to finish. |
 | `needs_you` | Jobs blocked on a user decision or approval — the only count where you can unblock something directly. A top-level job counts here when any child is `needs_you`, even if the parent itself is still running. |
 | `ready` | **Finished work awaiting your review, not active work.** The worker is done and its outcome is recorded; the job sits idle until you review and acknowledge it (it becomes `handled`) or send it back for rework. A `ready` job is not running anything. |
-| `paused` | Jobs cleanly stopped mid-work and resumable later (for example after a confirmed container stop). |
+| `paused` | Jobs that were running when the Assistant closed cleanly. |
 | `contact_lost` | Jobs whose worker stopped reporting; progress and liveness unknown. |
 | `failed` | Jobs that ended in a terminal failure. |
 
