@@ -2037,6 +2037,11 @@ pub const SurfaceHub = struct {
                 .ts_ms = now_ms,
                 .delegation_id = delegation_copy,
             });
+            if (std.mem.eql(u8, role, "assistant")) {
+                self.streaming_text.clearRetainingCapacity();
+            } else if (std.mem.eql(u8, role, "reasoning")) {
+                self.streaming_reasoning.clearRetainingCapacity();
+            }
             self.trimEntriesLocked();
             self.seq = next_seq;
             self.broadcastLocked(event_line);
