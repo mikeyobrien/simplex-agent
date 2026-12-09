@@ -1967,6 +1967,20 @@ pub const SurfaceHub = struct {
         text: []const u8,
         delegation_id: ?[]const u8,
     ) Allocator.Error!u64 {
+        return self.appendEntryInternal(role, text, delegation_id, isJournalableRole(role, delegation_id));
+    }
+
+    pub fn appendDisplayUserEntry(self: *SurfaceHub, text: []const u8) Allocator.Error!void {
+        _ = try self.appendEntryInternal("user", text, null, false);
+    }
+
+    fn appendEntryInternal(
+        self: *SurfaceHub,
+        role: []const u8,
+        text: []const u8,
+        delegation_id: ?[]const u8,
+        journalable: bool,
+    ) Allocator.Error!u64 {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
 
         self.mutex.lockUncancelable(self.io);
@@ -1995,7 +2009,7 @@ pub const SurfaceHub = struct {
             defer self.allocator.free(event_line);
 
             try self.entries.ensureUnusedCapacity(self.allocator, 1);
-            const entry_jseq: ?u64 = if (isJournalableRole(role_copy, delegation_copy)) blk_jseq: {
+            const entry_jseq: ?u64 = if (journalable) blk_jseq: {
                 const jseq = self.next_journal_seq;
                 self.next_journal_seq += 1;
                 break :blk_jseq jseq;
@@ -4075,7 +4089,7 @@ fn computeJournalSeamForSlice(
 
     var mem_j: std.ArrayList(SeamMemItem) = .empty;
     for (items) |e| {
-        if (!isJournalableRole(e.role, e.delegation_id)) continue;
+        if (e.journal_seq == null) continue;
         try mem_j.append(allocator, .{
             .journal_seq = e.journal_seq,
             .role = e.role,
@@ -4102,14 +4116,14 @@ fn findJournalTargetForSliceIndex(
     if (idx >= items.len or journal.len == 0) return null;
     var j_before: usize = 0;
     for (items[0..idx]) |e| {
-        if (isJournalableRole(e.role, e.delegation_id)) j_before += 1;
+        if (e.journal_seq != null) j_before += 1;
     }
     const target_j = seam + j_before;
     if (target_j >= journal.len) return null;
 
     var k = idx;
     while (k < items.len) : (k += 1) {
-        if (!isJournalableRole(items[k].role, items[k].delegation_id)) continue;
+        if (items[k].journal_seq == null) continue;
         if (std.mem.eql(u8, journal[target_j].role, items[k].role) and
             std.mem.eql(u8, journal[target_j].text, items[k].text))
         {
@@ -4129,7 +4143,7 @@ fn findMemIndexForJournalOrdinal(
     const wanted = j_idx - seam;
     var seen: usize = 0;
     for (entries, 0..) |e, idx| {
-        if (!isJournalableRole(e.role, e.delegation_id)) continue;
+        if (e.journal_seq == null) continue;
         if (seen == wanted) return idx;
         seen += 1;
     }
@@ -5017,6 +5031,37 @@ test "surface hub durable cursor for evicted entry returns only older history an
         try std.testing.expect(!obj.get("has_more").?.bool);
         try std.testing.expect(obj.get("oldest_cursor") == null or obj.get("oldest_cursor").? == .null);
     }
+}
+
+test "display-only trigger rows do not shift the conversation journal seam" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .provider = "test", .model = "test-model" });
+    defer writer.close();
+    const hub = try SurfaceHub.start(allocator, io, dir_path);
+    defer hub.stop();
+
+    _ = try writer.appendUserRequest(allocator, "Earlier prompt", .prompt, &.{});
+    _ = try writer.appendUserRequest(allocator, "Current prompt", .prompt, &.{});
+    _ = try hub.appendEntry("user", "Current prompt");
+    try hub.appendDisplayUserEntry("bot: Inspect logs");
+    _ = try writer.appendUserRequest(allocator, "Later prompt", .prompt, &.{});
+    _ = try hub.appendEntry("user", "Later prompt");
+
+    const json = try hub.encodeTranscriptPageJson(allocator, null, 4);
+    defer allocator.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const entries = obj.get("entries").?.array.items;
+    const expected = [_][]const u8{ "Earlier prompt", "Current prompt", "bot: Inspect logs", "Later prompt" };
+    try std.testing.expectEqual(expected.len, entries.len);
+    for (expected, entries) |text, entry| try std.testing.expectEqualStrings(text, entry.object.get("text").?.string);
+    try std.testing.expect(!obj.get("has_more").?.bool);
 }
 
 test "surface hub journal seam resolves exact ordinals for alternating repeated-text messages on stationary ring" {
