@@ -184,15 +184,15 @@ pub const TruncationAction = enum {
 };
 
 pub const LoopGuard = struct {
-    const window_size: usize = 8;
-    const repeat_nudge_threshold: usize = 3;
-    const repeat_abort_threshold: usize = 6;
-    const oscillation_nudge_len: usize = 4;
-    const oscillation_abort_len: usize = 8;
-    const js_error_nudge_step: usize = 3;
-    const js_error_abort_threshold: usize = 8;
-    const invalid_call_nudge_threshold: usize = 2;
-    const truncation_nudge_threshold: usize = 2;
+    pub const window_size: usize = 8;
+    pub const repeat_nudge_threshold: usize = 3;
+    pub const repeat_abort_threshold: usize = 6;
+    pub const oscillation_nudge_len: usize = 4;
+    pub const oscillation_abort_len: usize = 8;
+    pub const js_error_nudge_step: usize = 3;
+    pub const js_error_abort_threshold: usize = 8;
+    pub const invalid_call_nudge_threshold: usize = 2;
+    pub const truncation_nudge_threshold: usize = 2;
     pub const truncation_stop_threshold: usize = 4;
 
     ring: [window_size]StepSig = undefined,
@@ -329,6 +329,61 @@ pub const LoopGuard = struct {
         }, failed);
     }
 };
+
+test "LoopGuard ignores identical calls when outcomes change (polling)" {
+    var guard: LoopGuard = .{};
+    var i: usize = 0;
+    while (i < 8) : (i += 1) {
+        var buf: [32]u8 = undefined;
+        const out = try std.fmt.bufPrint(&buf, "tick-{d}", .{i});
+        const action = guard.recordToolStep("codemode", "{\"code\":\"poll()\"}", out, false);
+        try std.testing.expectEqual(GuardAction.none, action);
+    }
+}
+
+test "LoopGuard nudges then aborts exact 1-cycle repeats with identical outcomes" {
+    var guard: LoopGuard = .{};
+    var saw_nudge = false;
+    var i: usize = 0;
+    while (i < 6) : (i += 1) {
+        const action = guard.recordToolStep("codemode", "{\"code\":\"stuck()\"}", "same", false);
+        if (i + 1 == 3) {
+            try std.testing.expectEqual(GuardAction.nudge_repeat, action);
+            saw_nudge = true;
+        } else if (i + 1 >= 6) {
+            try std.testing.expectEqual(GuardAction.abort_repeat, action);
+        } else {
+            try std.testing.expectEqual(GuardAction.none, action);
+        }
+    }
+    try std.testing.expect(saw_nudge);
+}
+
+test "LoopGuard.reset clears repeat and JS-error state so mid-turn steer does not trip a stale nudge" {
+    var guard: LoopGuard = .{};
+
+    try std.testing.expectEqual(GuardAction.none, guard.recordToolStep("codemode", "{\"code\":\"stuck()\"}", "same", false));
+    try std.testing.expectEqual(GuardAction.none, guard.recordToolStep("codemode", "{\"code\":\"stuck()\"}", "same", false));
+
+    try std.testing.expectEqual(GuardAction.none, guard.recordStep(.{
+        .call_hash = 1,
+        .outcome_hash = 1,
+    }, true));
+    try std.testing.expectEqual(GuardAction.none, guard.recordStep(.{
+        .call_hash = 2,
+        .outcome_hash = 2,
+    }, true));
+
+    guard.reset();
+    try std.testing.expectEqual(@as(usize, 0), guard.len);
+    try std.testing.expectEqual(@as(usize, 0), guard.consecutive_js_errors);
+
+    try std.testing.expectEqual(GuardAction.none, guard.recordToolStep("codemode", "{\"code\":\"stuck()\"}", "same", false));
+    try std.testing.expectEqual(GuardAction.none, guard.recordStep(.{
+        .call_hash = 3,
+        .outcome_hash = 3,
+    }, true));
+}
 
 fn isToolIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == ':';

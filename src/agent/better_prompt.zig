@@ -572,6 +572,10 @@ pub const DeepenWorker = struct {
         return self.active != null;
     }
 
+    pub fn hasOutstandingRuns(self: *const DeepenWorker) bool {
+        return self.active != null or self.retired.items.len != 0;
+    }
+
     pub fn start(
         self: *DeepenWorker,
         allocator: std.mem.Allocator,

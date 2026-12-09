@@ -395,10 +395,22 @@ pub const Session = struct {
         model_text: []const u8,
     ) error{OutOfMemory}!bool {
         if ((display_text.len == 0 or model_text.len == 0) and app.pendingImages().len == 0) return false;
+        return self.beginTurnWithPromptAndImages(app, display_text, model_text, &.{});
+    }
+
+    pub fn beginTurnWithPromptAndImages(
+        self: *Session,
+        app: *App,
+        display_text: []const u8,
+        model_text: []const u8,
+        attachments: []const image.Attachment,
+    ) error{OutOfMemory}!bool {
+        const effective_images = if (attachments.len > 0) attachments else app.pendingImages();
+        if (display_text.len == 0 and model_text.len == 0 and effective_images.len == 0) return false;
         self.resetTurnEntries();
-        try self.appendUserHistory(model_text, app.pendingImages());
-        _ = try app.recordPromptHistory(display_text);
-        try app.appendUserWithImages(display_text, app.pendingImages());
+        try self.appendUserHistory(model_text, effective_images);
+        if (display_text.len > 0) _ = try app.recordPromptHistory(display_text);
+        try app.appendUserWithImages(display_text, effective_images);
         app.clearPending();
         app.setBusy(true);
         return true;

@@ -262,6 +262,7 @@ pub const FrameStateKey = struct {
     active_thread_scroll: ?ScrollState = null,
     active_thread_selection: ?DragSelection = null,
     tools_expanded: bool = false,
+    tools_folded: bool = false,
 };
 
 pub const FrameGeometry = struct {
@@ -410,6 +411,7 @@ pub const DelegationThread = struct {
     rendered_prose_measure: ?usize = null,
     rendered_color: bool = true,
     rendered_tools_expanded: bool = false,
+    rendered_tools_folded: bool = false,
     rendered_rex_file_links: bool = false,
     rendered_store_version: u64 = 0,
     rendered_wall_ms: i64 = 0,
@@ -606,6 +608,7 @@ pub const App = struct {
     show_reasoning: bool = false,
     show_tools: bool = false,
     tools_expanded: bool = false,
+    tools_folded: bool = false,
     tool_clock_ms: i64 = 0,
     last_tool_tick_sec: ?u64 = null,
     pending_inputs: PendingInputs = .{},
@@ -1278,6 +1281,7 @@ pub const App = struct {
             .active_thread_scroll = if (self.active_thread) |t| t.scroll else null,
             .active_thread_selection = if (self.active_thread) |t| t.selection else null,
             .tools_expanded = self.tools_expanded,
+            .tools_folded = self.tools_folded,
         };
     }
 
@@ -1311,6 +1315,7 @@ pub const App = struct {
             thread.rendered_prose_measure != prose_measure or
             thread.rendered_color != self.color or
             thread.rendered_tools_expanded != self.tools_expanded or
+            thread.rendered_tools_folded != self.tools_folded or
             thread.rendered_rex_file_links != self.rex_file_links_active or
             thread.rendered_store_version != store_version or
             thread.header_width != safe_width;
@@ -1533,9 +1538,9 @@ pub const App = struct {
             }
             self.rail.last_divider_click = null;
             if (col < offset) {
-                const view = side_rail.View.init(dock.mode, window.rows, self.work_projection, self.railHeaderContext());
+                const view = side_rail.View.init(dock.mode, window.rows, self.work_projection, self.railContext());
                 const handled = switch (view.rowAt(self.rail, row)) {
-                    .assistant, .header => self.closeDelegationThread(window) or self.clearSelection(),
+                    .assistant => self.closeDelegationThread(window) or self.clearSelection(),
                     .job => |job| self.selectRailJob(window, job.entry) catch false,
                     .footer => switch (side_rail.footerActionAt(dock.cols, col)) {
                         .open_work => blk: {
@@ -2098,7 +2103,8 @@ pub const App = struct {
 
         const full_rebuild = self.needs_full_layout or measure_changed or
             self.rendered_width != safe_width or
-            self.rendered_entry_count > self.entries.items.len;
+            self.rendered_entry_count > self.entries.items.len or
+            (self.tools_folded and self.rendered_entry_count < self.entries.items.len);
 
         self.invalidatePendingFilePress();
         if (full_rebuild) {
@@ -2124,6 +2130,37 @@ pub const App = struct {
         while (entry_index < self.entries.items.len) : (entry_index += 1) {
             const entry = &self.entries.items[entry_index];
             if (!self.entryVisible(entry)) continue;
+
+            if (self.tools_folded) {
+                if (self.findFoldableToolRun(self.entries.items, entry_index)) |run| {
+                    const prev_is_tool = self.rendered_rows.items.len > 0 and blk: {
+                        const last_entry_idx = self.rendered_rows.items[self.rendered_rows.items.len - 1].entry_index orelse break :blk false;
+                        break :blk self.entries.items[last_entry_idx].isTool();
+                    };
+                    if (self.rendered_rows.items.len > 0 and !prev_is_tool) {
+                        try self.rendered_rows.append(self.allocator, .{
+                            .text = try self.allocator.dupe(u8, ""),
+                            .plain = try self.allocator.dupe(u8, ""),
+                            .entry_index = null,
+                        });
+                    }
+                    const fold_rows = try self.formatFoldedToolGroupRows(run, safe_width);
+                    defer codeshape.freeRows(self.allocator, fold_rows);
+                    for (fold_rows) |row| {
+                        const plain = try codeshape.stripAnsi(self.allocator, row);
+                        errdefer self.allocator.free(plain);
+                        const owned = try self.allocator.dupe(u8, row);
+                        errdefer self.allocator.free(owned);
+                        try self.rendered_rows.append(self.allocator, .{
+                            .text = owned,
+                            .plain = plain,
+                            .entry_index = entry_index,
+                        });
+                    }
+                    entry_index = run.last_idx;
+                    continue;
+                }
+            }
             if ((entry.kind == .assistant_prose or entry.kind == .user_prose) and !self.saw_file_uri) {
                 if (rex_mod.containsIgnoreCase(entry.text, "file://")) {
                     self.saw_file_uri = true;
@@ -4240,8 +4277,99 @@ pub const App = struct {
         self.version += 1;
     }
 
+    const tool_fold_threshold: usize = 3;
+
+    const FoldableToolRun = struct {
+        last_idx: usize,
+        count: usize,
+        total_ms: u64,
+    };
+
+    fn isFoldableCompletedTool(self: *const App, entry: *const Entry) bool {
+        if (entry.kind != .tool_card) return false;
+        if (!self.entryVisible(entry)) return false;
+        const card = entry.tool_card orelse return false;
+        return card.state == .success;
+    }
+
+    fn findFoldableToolRun(self: *const App, entries: []const Entry, start_idx: usize) ?FoldableToolRun {
+        if (start_idx >= entries.len) return null;
+        if (!self.isFoldableCompletedTool(&entries[start_idx])) return null;
+
+        var count: usize = 0;
+        var total_ms: u64 = 0;
+        var last_idx: usize = start_idx;
+        var idx = start_idx;
+        while (idx < entries.len) : (idx += 1) {
+            const e = &entries[idx];
+            if (!self.entryVisible(e)) continue;
+            if (!self.isFoldableCompletedTool(e)) break;
+            count += 1;
+            last_idx = idx;
+            if (e.tool_card) |card| {
+                total_ms += card.elapsed_ms;
+            }
+        }
+        if (count < tool_fold_threshold) return null;
+        return .{
+            .last_idx = last_idx,
+            .count = count,
+            .total_ms = total_ms,
+        };
+    }
+
+    fn hasFoldableToolRun(self: *const App, entries: []const Entry) bool {
+        var idx: usize = 0;
+        while (idx < entries.len) : (idx += 1) {
+            if (self.findFoldableToolRun(entries, idx)) |_| return true;
+        }
+        return false;
+    }
+
+    fn formatFoldedToolGroupRows(self: *const App, run: FoldableToolRun, width: usize) error{OutOfMemory}![][]u8 {
+        var elapsed_buf: [32]u8 = undefined;
+        const label = if (run.total_ms > 0) blk: {
+            const elapsed = tool_card_mod.formatElapsed(&elapsed_buf, run.total_ms, false);
+            break :blk try std.fmt.allocPrint(
+                self.allocator,
+                "▸ {d} completed steps · {s} · 0 errors (Ctrl+O)",
+                .{ run.count, elapsed },
+            );
+        } else try std.fmt.allocPrint(
+            self.allocator,
+            "▸ {d} completed steps · 0 errors (Ctrl+O)",
+            .{run.count},
+        );
+        defer self.allocator.free(label);
+
+        const rows = try codeshape.formatLiteral(self.allocator, label, width);
+        errdefer codeshape.freeRows(self.allocator, rows);
+        if (self.color) {
+            for (rows) |*row| {
+                const styled = try std.fmt.allocPrint(self.allocator, "\x1b[2m{s}\x1b[0m", .{row.*});
+                self.allocator.free(row.*);
+                row.* = styled;
+            }
+        }
+        return rows;
+    }
+
     pub fn toggleToolsExpanded(self: *App) bool {
-        self.tools_expanded = !self.tools_expanded;
+        const has_foldable = if (self.active_thread) |*thread|
+            self.hasFoldableToolRun(thread.entries.items)
+        else
+            self.hasFoldableToolRun(self.entries.items);
+
+        if (!self.tools_expanded and !self.tools_folded) {
+            self.tools_expanded = true;
+        } else if (self.tools_expanded) {
+            self.tools_expanded = false;
+            if (has_foldable) self.tools_folded = true;
+        } else {
+            self.tools_folded = false;
+            self.tools_expanded = false;
+        }
+
         var has_main_tool = false;
         for (self.entries.items) |*entry| {
             if (entry.kind == .tool_card and self.entryVisible(entry)) {
@@ -4462,7 +4590,7 @@ pub const App = struct {
     }
 
     pub fn appendHandoffSent(self: *App, id: []const u8, title: []const u8) error{OutOfMemory}!void {
-        const text = try std.fmt.allocPrint(self.allocator, assistant_prompt_prefix ++ "Handoff sent · {s} · {s}", .{ id, title });
+        const text = try std.fmt.allocPrint(self.allocator, assistant_prompt_prefix ++ "Handoff · {s} · {s}", .{ id, title });
         errdefer self.allocator.free(text);
         const entry_index = self.entries.items.len;
         try self.entries.append(self.allocator, .{ .kind = .handoff_sent, .text = text });
@@ -5016,14 +5144,8 @@ pub const App = struct {
         return side_rail.dock(cols, self.assistant_mode, self.rail.visibility, self.work_projection, self.rail.preferred_width);
     }
 
-    pub fn railHeaderContext(self: *const App) side_rail.HeaderContext {
-        const space_label = if (self.cwd_label) |cwd| blk: {
-            const trimmed = std.mem.trimEnd(u8, cwd, "/");
-            const base = std.fs.path.basename(trimmed);
-            break :blk if (base.len != 0) base else "Work";
-        } else "Work";
+    pub fn railContext(self: *const App) side_rail.Context {
         return .{
-            .space_label = space_label,
             .work_roots = self.work_roots,
             .selected = self.rail.selected,
         };
@@ -5102,7 +5224,7 @@ pub const App = struct {
         const dock = self.workDock(window.cols);
         if (col >= dock.chatOffset()) return null;
         if (col == dock.cols) return false;
-        const view = side_rail.View.init(dock.mode, window.rows, self.work_projection, self.railHeaderContext());
+        const view = side_rail.View.init(dock.mode, window.rows, self.work_projection, self.railContext());
         if (!view.scroll(&self.rail, row, delta)) return false;
         self.work_cue_revision += 1;
         return true;
@@ -5134,7 +5256,7 @@ pub const App = struct {
             }
         }
         if (!self.hasOverlay() and dock.mode != .hidden) {
-            const view = side_rail.View.init(dock.mode, window.rows, projection, self.railHeaderContext());
+            const view = side_rail.View.init(dock.mode, window.rows, projection, self.railContext());
             for (0..window.rows) |row| switch (view.rowAt(self.rail, row)) {
                 .job => |job| {
                     timeout = earliestCountdownTimeout(timeout, job.entry, wall_ms);
@@ -6218,7 +6340,7 @@ pub const App = struct {
                 wl.cancelInput(allocator);
                 return self.workDirty(true);
             }
-            const receipt = (if (answering) store.answerDecision(target, guard, wl.input_buf.items) else store.steerAtRevision(target, guard, wl.input_buf.items)) catch |err| {
+            const receipt = (if (answering) store.answerDecision(target, guard, wl.input_buf.items) else store.steerAtRevisionAs(target, guard, wl.input_buf.items, .user)) catch |err| {
                 wl.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
                 try wl.setStatusBanner(allocator, if (wl.stale_input) "Target changed. Nothing sent. Esc to reread." else "Not sent. Draft kept.");
                 return self.workDirty(false);
@@ -6813,6 +6935,7 @@ pub const App = struct {
             thread.rendered_prose_measure != prose_measure or
             thread.rendered_color != self.color or
             thread.rendered_tools_expanded != self.tools_expanded or
+            thread.rendered_tools_folded != self.tools_folded or
             thread.rendered_rex_file_links != self.rex_file_links_active;
         const needs_header = needs_entries or thread.header_width != safe_width or thread.rendered_color != self.color;
 
@@ -6848,7 +6971,8 @@ pub const App = struct {
             if (needs_entries or
                 thread.rendered_width != safe_width or
                 thread.rendered_prose_measure != prose_measure or
-                thread.rendered_tools_expanded != self.tools_expanded)
+                thread.rendered_tools_expanded != self.tools_expanded or
+                thread.rendered_tools_folded != self.tools_folded)
             {
                 thread.selection = null;
             }
@@ -6857,6 +6981,7 @@ pub const App = struct {
             thread.rendered_prose_measure = prose_measure;
             thread.rendered_color = self.color;
             thread.rendered_tools_expanded = self.tools_expanded;
+            thread.rendered_tools_folded = self.tools_folded;
             thread.rendered_rex_file_links = self.rex_file_links_active;
         }
         thread.needs_rebuild = false;
@@ -6938,6 +7063,12 @@ pub const App = struct {
                 const safe_ids = try assistant_store_mod.sanitizePublicText(allocator, joined);
                 defer allocator.free(safe_ids);
                 try buf.print(allocator, "**Waiting** ({s}): {s}", .{ @tagName(wait_spec.mode), safe_ids });
+            } else if (trigger.every_ms) |every_ms| {
+                try buf.print(allocator, "**Recurring** (`every {f}`)", .{assistant_store_mod.wakeDuration(every_ms)});
+            } else if (trigger.cron) |expr| {
+                const safe_expr = try assistant_store_mod.sanitizePublicText(allocator, expr);
+                defer allocator.free(safe_expr);
+                try buf.print(allocator, "**Recurring** (`cron {s}`)", .{safe_expr});
             } else if (trigger.run_after_ms != null) {
                 try buf.appendSlice(allocator, "**Scheduled**");
             }
@@ -7227,7 +7358,39 @@ pub const App = struct {
     fn renderThreadEntries(self: *App, thread: *DelegationThread, safe_width: usize, prose_measure: ?usize) error{OutOfMemory}!void {
         thread.clearRenderedRows(self.allocator);
 
-        for (thread.entries.items, 0..) |*entry, entry_index| {
+        var entry_index: usize = 0;
+        while (entry_index < thread.entries.items.len) : (entry_index += 1) {
+            const entry = &thread.entries.items[entry_index];
+            if (self.tools_folded) {
+                if (self.findFoldableToolRun(thread.entries.items, entry_index)) |run| {
+                    const prev_is_tool = thread.rendered_rows.items.len > 0 and blk: {
+                        const last_entry_idx = thread.rendered_rows.items[thread.rendered_rows.items.len - 1].entry_index orelse break :blk false;
+                        break :blk thread.entries.items[last_entry_idx].isTool();
+                    };
+                    if (thread.rendered_rows.items.len > 0 and !prev_is_tool) {
+                        try thread.rendered_rows.append(self.allocator, .{
+                            .text = try self.allocator.dupe(u8, ""),
+                            .plain = try self.allocator.dupe(u8, ""),
+                            .entry_index = null,
+                        });
+                    }
+                    const fold_rows = try self.formatFoldedToolGroupRows(run, safe_width);
+                    defer codeshape.freeRows(self.allocator, fold_rows);
+                    for (fold_rows) |row| {
+                        const plain = try codeshape.stripAnsi(self.allocator, row);
+                        errdefer self.allocator.free(plain);
+                        const owned = try self.allocator.dupe(u8, row);
+                        errdefer self.allocator.free(owned);
+                        try thread.rendered_rows.append(self.allocator, .{
+                            .text = owned,
+                            .plain = plain,
+                            .entry_index = entry_index,
+                        });
+                    }
+                    entry_index = run.last_idx;
+                    continue;
+                }
+            }
             const prev_is_tool = thread.rendered_rows.items.len > 0 and blk: {
                 const last_entry_idx = thread.rendered_rows.items[thread.rendered_rows.items.len - 1].entry_index orelse break :blk false;
                 break :blk thread.entries.items[last_entry_idx].isTool();
@@ -7448,6 +7611,8 @@ pub const App = struct {
                         "Watching"
                     else if (wake.trigger.barrier != null)
                         "Waiting"
+                    else if (wake.trigger.isRecurring())
+                        "Recurring"
                     else
                         "Scheduled";
                     if (try side_rail.subtitle(allocator, entry, self.work_wall_ms)) |sub| {
@@ -7968,7 +8133,7 @@ pub const App = struct {
                 const receipt = (if (mode == .answer)
                     store.answerDecision(thread.delegation_id, guard, text)
                 else
-                    store.steerAtRevision(thread.delegation_id, guard, text)) catch |err| {
+                    store.steerAtRevisionAs(thread.delegation_id, guard, text, .user)) catch |err| {
                     thread.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
                     try thread.setStatusBanner(self.allocator, if (thread.stale_input) "Target changed. Nothing sent. Esc to cancel." else "Not sent. Draft kept.");
                     return .{ .dirty = true };
@@ -8200,7 +8365,7 @@ test "sent handoff renders a green transcript band with the Assistant glyph and 
     try app.appendHandoffSent("dlg_12", "Verify cache warmup");
 
     const window = Window{ .rows = 8, .cols = 60 };
-    const label = "⋔ Handoff sent · dlg_12 · Verify cache warmup";
+    const label = "⋔ Handoff · dlg_12 · Verify cache warmup";
     try app.prepareLayout(window.cols);
     const row = app.rowText(window, app.frameGeometry(window).layout.first_message_row);
     try std.testing.expect(std.mem.startsWith(u8, row, "\x1b[48;2;24;44;30m" ++ label));
@@ -9932,7 +10097,7 @@ test "armed timers, watches, barriers and loops stay visible at all rail breakpo
                 try std.testing.expect(std.mem.indexOf(u8, rendered.items, label) != null);
             }
         } else {
-            const view = side_rail.View.init(mode, window.rows, app.work_projection, app.railHeaderContext());
+            const view = side_rail.View.init(mode, window.rows, app.work_projection, app.railContext());
             for (0..window.rows) |row| {
                 const line = try side_rail.renderRow(tmp, view.rowAt(app.rail, row), dock.cols, null, false, 10_000);
                 try std.testing.expect(codeshape.displayWidth(line) <= dock.cols - 1);
@@ -9954,7 +10119,7 @@ test "armed timers, watches, barriers and loops stay visible at all rail breakpo
     try std.testing.expect(app.tickWorkCountdown(window, 11_000));
     try std.testing.expect(std.mem.indexOf(u8, app.work_row_text.?, "In 29s") != null);
 
-    const view = side_rail.View.init(.wide, window.rows, app.work_projection, app.railHeaderContext());
+    const view = side_rail.View.init(.wide, window.rows, app.work_projection, app.railContext());
     for (0..window.rows) |row| {
         const item = view.rowAt(app.rail, row);
         if (item != .job or item.job.entry.numeric_id != timer.numeric_id) continue;
@@ -10040,7 +10205,7 @@ test {
     std.testing.refAllDecls(side_rail);
 }
 
-test "railHeaderContext shortens assistant state dir and rail footer clicks open work list or hide rail" {
+test "rail row 0 returns to main assistant chat and rail footer clicks open work list or hide rail" {
     const allocator = std.testing.allocator;
     var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
     defer store.deinit();
@@ -10055,16 +10220,24 @@ test "railHeaderContext shortens assistant state dir and rail footer clicks open
     app.setAssistantMode(true);
     app.attachDelegationStore(&store);
 
-    try std.testing.expectEqualStrings("Work", app.railHeaderContext().space_label);
-    try app.setWorkingDirectory("/Users/tester/.simplex/assistant", "/Users/tester");
-    try std.testing.expectEqualStrings("assistant", app.railHeaderContext().space_label);
-    try app.setWorkingDirectory("/Users/tester/projects/simple-agent/", "/Users/tester");
-    try std.testing.expectEqualStrings("simple-agent", app.railHeaderContext().space_label);
-
     const window: Window = .{ .rows = 24, .cols = 132 };
     try app.prepareLayout(window.cols);
-    const footer_row = window.rows - 1;
 
+    const view = side_rail.View.init(.wide, window.rows, app.work_projection, app.railContext());
+    try std.testing.expect(view.rowAt(app.rail, 0) == .assistant);
+    try std.testing.expect(view.rowAt(app.rail, 1) == .rule);
+    try std.testing.expect(view.rowAt(app.rail, 2) == .section);
+    try std.testing.expect(view.rowAt(app.rail, 3) == .job);
+
+    try std.testing.expect(app.handleMouse(window, .press, 3, 4));
+    try std.testing.expect(app.hasActiveThread());
+    try std.testing.expectEqual(@as(?u64, job.numeric_id), app.rail.selected);
+
+    try std.testing.expect(app.handleMouse(window, .press, 0, 4));
+    try std.testing.expect(!app.hasActiveThread());
+    try std.testing.expectEqual(@as(?u64, null), app.rail.selected);
+
+    const footer_row = window.rows - 1;
     try std.testing.expect(app.handleMouse(window, .press, footer_row, 4));
     try std.testing.expect(app.overlay == .work_list);
     _ = app.closeOverlay(window);
@@ -11035,7 +11208,7 @@ test "Ctrl+B and Hide rail footer collapse and restore the rail even when an arm
     try std.testing.expectEqual(@as(usize, 1), app.work_projection.?.armed_count);
     try std.testing.expectEqual(window.cols - initial_dock.chatOffset(), app.rendered_width);
 
-    const view = side_rail.View.init(initial_dock.mode, window.rows, app.work_projection, app.railHeaderContext());
+    const view = side_rail.View.init(initial_dock.mode, window.rows, app.work_projection, app.railContext());
     for (0..window.rows) |row| {
         const item = view.rowAt(app.rail, row);
         if (item == .job and item.job.entry.numeric_id == timer.numeric_id) {
@@ -11540,7 +11713,7 @@ test "Main-pane thread swap reuses main-chat Markdown and collapsible tool cards
 
     const window: Window = .{ .rows = 24, .cols = 124 };
     try app.prepareLayout(window.cols);
-    const view = side_rail.View.init(.wide, window.rows, app.work_projection, app.railHeaderContext());
+    const view = side_rail.View.init(.wide, window.rows, app.work_projection, app.railContext());
 
     var job1_row: ?usize = null;
     var job2_row: ?usize = null;
@@ -11556,7 +11729,7 @@ test "Main-pane thread swap reuses main-chat Markdown and collapsible tool cards
             else => {},
         }
     }
-    try std.testing.expect(assistant_row != null);
+    try std.testing.expectEqual(@as(?usize, 0), assistant_row);
     try std.testing.expect(job1_row != null);
     try std.testing.expect(job2_row != null);
 
@@ -11614,7 +11787,7 @@ test "Main-pane thread swap reuses main-chat Markdown and collapsible tool cards
     try std.testing.expect(!app.activeThreadAcceptsText());
     try std.testing.expect(app.shouldHideCursor());
 
-    const view2 = side_rail.View.init(.wide, window.rows, app.work_projection, app.railHeaderContext());
+    const view2 = side_rail.View.init(.wide, window.rows, app.work_projection, app.railContext());
     var cur_job2_row: ?usize = null;
     for (0..window.rows) |r| {
         switch (view2.rowAt(app.rail, r)) {
@@ -11691,7 +11864,7 @@ test "live store refresh before mouse press still processes navigation clicks wh
 
     const findRailRows = struct {
         fn call(a: *const App, win: Window, n1: u64, n2: u64) struct { asst: usize, j1: usize, j2: usize } {
-            const view = side_rail.View.init(.wide, win.rows, a.work_projection, a.railHeaderContext());
+            const view = side_rail.View.init(.wide, win.rows, a.work_projection, a.railContext());
             var asst: ?usize = null;
             var j1: ?usize = null;
             var j2: ?usize = null;
@@ -11800,7 +11973,7 @@ test "clicking a rail row retains numeric_id highlight when transcript snapshot 
 
     const window: Window = .{ .rows = 24, .cols = 124 };
     try app.prepareLayout(window.cols);
-    const view = side_rail.View.init(.wide, window.rows, app.work_projection, app.railHeaderContext());
+    const view = side_rail.View.init(.wide, window.rows, app.work_projection, app.railContext());
     var job2_row: ?usize = null;
     for (0..window.rows) |r| {
         switch (view.rowAt(app.rail, r)) {
@@ -11913,6 +12086,13 @@ test "swapped thread tool card expand preserves manual viewport anchor, clears s
     try std.testing.expect(std.mem.indexOf(u8, app.active_thread.?.rendered_rows.items[top_after_expand].plain, "ANCHOR_SENTINEL_ROW") != null);
 
     try std.testing.expect(app.toggleToolsExpandedInWindow(window));
+    try std.testing.expect(app.tools_folded);
+    const top_after_fold = app.firstVisibleRow(app.layoutFor(window).history_rows);
+    try std.testing.expect(top_after_fold < anchor_row_idx.?);
+    try std.testing.expect(std.mem.indexOf(u8, app.active_thread.?.rendered_rows.items[top_after_fold].plain, "ANCHOR_SENTINEL_ROW") != null);
+
+    try std.testing.expect(app.toggleToolsExpandedInWindow(window));
+    try std.testing.expect(!app.tools_folded);
     const top_after_collapse = app.firstVisibleRow(app.layoutFor(window).history_rows);
     try std.testing.expectEqual(anchor_row_idx.?, top_after_collapse);
     try std.testing.expect(std.mem.indexOf(u8, app.active_thread.?.rendered_rows.items[top_after_collapse].plain, "ANCHOR_SENTINEL_ROW") != null);
@@ -11930,4 +12110,84 @@ test "swapped thread tool card expand preserves manual viewport anchor, clears s
     const expected_uri = try std.fmt.allocPrint(allocator, "file://{s}/notes.zig#L1", .{ws_path});
     defer allocator.free(expected_uri);
     try std.testing.expectEqualStrings(expected_uri, opened);
+}
+
+test "opt-in Ctrl+O tool step folding collapses >=3 completed tool cards while keeping running and failed cards visible" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.color = false;
+
+    try sendText(&app, "inspect repo");
+    for (0..3) |i| {
+        const cmd = try std.fmt.allocPrint(allocator, "step-{d}", .{i + 1});
+        _ = try app.upsertToolCard(null, .{
+            .tool_name = try allocator.dupe(u8, "bash"),
+            .reasoning = try allocator.dupe(u8, ""),
+            .command = cmd,
+            .output = try allocator.dupe(u8, "ok"),
+            .state = .success,
+            .elapsed_ms = 250,
+            .depth = 0,
+        });
+    }
+    _ = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, ""),
+        .command = try allocator.dupe(u8, "failing-step"),
+        .output = try allocator.dupe(u8, "boom"),
+        .state = .failed,
+        .exit_code = 1,
+        .elapsed_ms = 100,
+        .depth = 0,
+    });
+    _ = try app.upsertToolCard(null, .{
+        .tool_name = try allocator.dupe(u8, "bash"),
+        .reasoning = try allocator.dupe(u8, ""),
+        .command = try allocator.dupe(u8, "live-step"),
+        .output = try allocator.dupe(u8, ""),
+        .state = .running,
+        .depth = 0,
+    });
+
+    const window = Window{ .rows = 24, .cols = 80 };
+    try app.prepareLayout(window.cols);
+
+    try std.testing.expect(!app.tools_folded);
+    var saw_step1_default = false;
+    var saw_fold_default = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.plain, "step-1") != null) saw_step1_default = true;
+        if (std.mem.indexOf(u8, row.plain, "3 completed steps") != null) saw_fold_default = true;
+    }
+    try std.testing.expect(saw_step1_default);
+    try std.testing.expect(!saw_fold_default);
+
+    try std.testing.expect(app.toggleToolsExpandedInWindow(window));
+    try std.testing.expect(app.tools_expanded);
+    try std.testing.expect(!app.tools_folded);
+
+    try std.testing.expect(app.toggleToolsExpandedInWindow(window));
+    try std.testing.expect(!app.tools_expanded);
+    try std.testing.expect(app.tools_folded);
+    try app.prepareLayout(window.cols);
+
+    var saw_fold_row = false;
+    var saw_step1_folded = false;
+    var saw_failed_folded = false;
+    var saw_live_folded = false;
+    for (app.rendered_rows.items) |row| {
+        if (std.mem.indexOf(u8, row.plain, "3 completed steps") != null) saw_fold_row = true;
+        if (std.mem.indexOf(u8, row.plain, "step-1") != null) saw_step1_folded = true;
+        if (std.mem.indexOf(u8, row.plain, "failing-step") != null) saw_failed_folded = true;
+        if (std.mem.indexOf(u8, row.plain, "live-step") != null) saw_live_folded = true;
+    }
+    try std.testing.expect(saw_fold_row);
+    try std.testing.expect(!saw_step1_folded);
+    try std.testing.expect(saw_failed_folded);
+    try std.testing.expect(saw_live_folded);
+
+    try std.testing.expect(app.toggleToolsExpandedInWindow(window));
+    try std.testing.expect(!app.tools_expanded);
+    try std.testing.expect(!app.tools_folded);
 }

@@ -271,13 +271,17 @@ fn appendViewportFittedRows(
     const prefix = if (out.items.len == 0) first_prefix else rest_prefix;
     if (safe_viewport <= prefix_cols) {
         const clipped = prefix[0..nextColumnEnd(prefix, safe_viewport)];
-        try out.append(allocator, try allocator.dupe(u8, clipped));
+        const line = try allocator.dupe(u8, clipped);
+        errdefer allocator.free(line);
+        try out.append(allocator, line);
         return;
     }
 
     const inner_viewport = safe_viewport - prefix_cols;
     if (displayWidth(body) <= inner_viewport) {
-        try out.append(allocator, try std.mem.concat(allocator, u8, &.{ prefix, body }));
+        const line = try std.mem.concat(allocator, u8, &.{ prefix, body });
+        errdefer allocator.free(line);
+        try out.append(allocator, line);
         return;
     }
 
@@ -294,7 +298,9 @@ fn appendViewportFittedRows(
     try appendAnsiWrapped(allocator, &chunks, body, inner_viewport);
     for (chunks.items) |chunk| {
         const chunk_prefix = if (out.items.len == 0) first_prefix else rest_prefix;
-        try out.append(allocator, try std.mem.concat(allocator, u8, &.{ chunk_prefix, chunk }));
+        const line = try std.mem.concat(allocator, u8, &.{ chunk_prefix, chunk });
+        errdefer allocator.free(line);
+        try out.append(allocator, line);
     }
 }
 
@@ -363,10 +369,10 @@ fn appendAnsiWrapped(
             continue;
         }
 
-        const step = utf8SequenceLen(line[index]);
-        const next = @min(index + step, line.len);
+        const g = nextGrapheme(line, index);
+        const next = @min(index + g.len, line.len);
         const glyph = line[index..next];
-        const w = displayWidth(glyph);
+        const w = g.width;
 
         if (used_cols > 0 and used_cols + w > limit) {
             if (active_hyperlink != null) {
@@ -416,6 +422,123 @@ fn formatPlainRow(allocator: std.mem.Allocator, row: *const ShapedRow) error{Out
     return out.toOwnedSlice(allocator);
 }
 
+const ListContext = struct {
+    source_content_indent: usize,
+    rendered_indent_cols: usize,
+};
+
+fn leadingIndentCols(line: []const u8) usize {
+    var cols: usize = 0;
+    for (line) |ch| {
+        if (ch == ' ') {
+            cols += 1;
+        } else if (ch == '\t') {
+            cols += 4 - (cols % 4);
+        } else {
+            break;
+        }
+    }
+    return cols;
+}
+
+fn stripLeadingIndentCols(line: []const u8, max_cols: usize) []const u8 {
+    var idx: usize = 0;
+    var cols: usize = 0;
+    while (idx < line.len and cols < max_cols) : (idx += 1) {
+        if (line[idx] == ' ') {
+            cols += 1;
+        } else if (line[idx] == '\t') {
+            cols += 4 - (cols % 4);
+        } else {
+            break;
+        }
+    }
+    return line[idx..];
+}
+
+fn pruneListStack(stack: *std.ArrayList(ListContext), indent_cols: usize) void {
+    while (stack.items.len > 0 and stack.items[stack.items.len - 1].source_content_indent > indent_cols) {
+        _ = stack.pop();
+    }
+}
+
+fn listItemRenderedIndentCols(parsed: ListItem, target_width: usize) usize {
+    const base_indent_cols = @min(2 + parsed.nest_level * 2, if (target_width > 6) target_width - 6 else 0);
+    return base_indent_cols + parsed.marker.len + 1;
+}
+
+fn appendIndentedListContinuation(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(ShapedRow),
+    lines: []const []const u8,
+    index: *usize,
+    ctx: ListContext,
+    viewport_width: usize,
+    prose_width: usize,
+    target_width: usize,
+    layout: LayoutMode,
+    quote_depth: usize,
+) error{OutOfMemory}!void {
+    var sub_lines: std.ArrayList([]const u8) = .empty;
+    defer sub_lines.deinit(allocator);
+
+    const first_stripped = stripLeadingIndentCols(lines[index.*], ctx.source_content_indent);
+    const first_trimmed = std.mem.trim(u8, first_stripped, " \t");
+    if (parseFenceHeader(first_trimmed)) |fence| {
+        try sub_lines.append(allocator, first_stripped);
+        index.* += 1;
+        while (index.* < lines.len) {
+            const raw = lines[index.*];
+            const stripped = stripLeadingIndentCols(raw, ctx.source_content_indent);
+            try sub_lines.append(allocator, stripped);
+            index.* += 1;
+            if (isClosingFence(std.mem.trim(u8, stripped, " \t"), fence)) break;
+        }
+    } else {
+        while (index.* < lines.len) {
+            const raw = lines[index.*];
+            const raw_trimmed = std.mem.trim(u8, raw, " \t");
+            if (raw_trimmed.len == 0) break;
+            if (leadingIndentCols(raw) < ctx.source_content_indent) break;
+            if (!isHorizontalRule(raw_trimmed) and parseListItem(raw) != null) break;
+            try sub_lines.append(allocator, stripLeadingIndentCols(raw, ctx.source_content_indent));
+            index.* += 1;
+        }
+    }
+
+    const inner_viewport = if (viewport_width > ctx.rendered_indent_cols) viewport_width - ctx.rendered_indent_cols else 1;
+    const inner_prose_width = if (prose_width > ctx.rendered_indent_cols) prose_width - ctx.rendered_indent_cols else 1;
+    const inner_target = @min(if (target_width > ctx.rendered_indent_cols) target_width - ctx.rendered_indent_cols else 1, inner_prose_width);
+
+    var inner_rows: std.ArrayList(ShapedRow) = .empty;
+    defer {
+        for (inner_rows.items) |*row| allocator.free(row.text);
+        inner_rows.deinit(allocator);
+    }
+    try shapeLines(allocator, &inner_rows, sub_lines.items, inner_viewport, inner_prose_width, inner_target, layout, 0);
+
+    const indent_spaces = try allocator.alloc(u8, ctx.rendered_indent_cols);
+    defer allocator.free(indent_spaces);
+    @memset(indent_spaces, ' ');
+
+    for (inner_rows.items) |*inner| {
+        if (inner.text.len == 0) {
+            try out.append(allocator, .{
+                .text = try allocator.dupe(u8, ""),
+                .kind = .blank,
+                .quote_depth = quote_depth,
+            });
+        } else {
+            try out.append(allocator, .{
+                .text = try std.mem.concat(allocator, u8, &.{ indent_spaces, inner.text }),
+                .kind = inner.kind,
+                .sentence_start = inner.sentence_start,
+                .quote_depth = quote_depth,
+            });
+        }
+    }
+}
+
 fn shapeLines(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(ShapedRow),
@@ -428,6 +551,8 @@ fn shapeLines(
 ) error{OutOfMemory}!void {
     const start_len = out.items.len;
     var index: usize = 0;
+    var list_stack: std.ArrayList(ListContext) = .empty;
+    defer list_stack.deinit(allocator);
 
     while (index < lines.len) {
         const line = lines[index];
@@ -435,6 +560,28 @@ fn shapeLines(
 
         if (trimmed.len == 0) {
             index += 1;
+            continue;
+        }
+
+        const line_indent = leadingIndentCols(line);
+        const is_list_item = !isHorizontalRule(trimmed) and parseListItem(line) != null;
+        pruneListStack(&list_stack, line_indent);
+
+        if (!is_list_item and list_stack.items.len > 0) {
+            const ctx = list_stack.items[list_stack.items.len - 1];
+            try appendBlankSeparator(allocator, out, start_len, quote_depth);
+            try appendIndentedListContinuation(
+                allocator,
+                out,
+                lines,
+                &index,
+                ctx,
+                viewport_width,
+                prose_width,
+                target_width,
+                layout,
+                quote_depth,
+            );
             continue;
         }
 
@@ -542,7 +689,20 @@ fn shapeLines(
             if (isHorizontalRule(current_trimmed)) break;
             if (parseBlockquoteLine(current) != null) break;
 
-            const parsed_line = parseHardBreak(current, parseListItem(current) != null);
+            const current_indent = leadingIndentCols(current);
+            const current_list_item = parseListItem(current);
+            if (current_list_item) |item| {
+                pruneListStack(&list_stack, item.leading_spaces);
+                try list_stack.append(allocator, .{
+                    .source_content_indent = item.content_indent,
+                    .rendered_indent_cols = listItemRenderedIndentCols(item, target_width),
+                });
+            } else {
+                pruneListStack(&list_stack, current_indent);
+            }
+
+            var parsed_line = parseHardBreak(current, current_list_item != null);
+            parsed_line.leading_cols = current_indent;
             try block_lines.append(allocator, parsed_line);
             index += 1;
         }
@@ -554,6 +714,7 @@ fn shapeLines(
 const BlockLine = struct {
     text: []const u8,
     hard_break: bool,
+    leading_cols: usize = 0,
 };
 
 fn parseHardBreak(raw: []const u8, preserve_leading_space: bool) BlockLine {
@@ -744,6 +905,7 @@ const LineGroup = struct {
     text: std.ArrayList(u8) = .empty,
     items: std.ArrayList(BlockLine) = .empty,
     last_line: BlockLine = .{ .text = "", .hard_break = false },
+    last_list_content_indent: usize = 0,
     continued_prose: bool = false,
 
     fn deinit(self: *LineGroup, allocator: std.mem.Allocator) void {
@@ -780,6 +942,11 @@ fn shapeBlock(
             }
             if (kind == .list and prev.kind == .list) {
                 try prev.items.append(allocator, line);
+                if (parseListItem(line.text)) |item| prev.last_list_content_indent = item.content_indent;
+                continue;
+            }
+            if (kind == .prose and prev.kind == .list and line.leading_cols >= prev.last_list_content_indent) {
+                try prev.items.append(allocator, line);
                 continue;
             }
         }
@@ -794,6 +961,7 @@ fn shapeBlock(
 
         if (kind == .list) {
             try group.items.append(allocator, line);
+            if (parseListItem(line.text)) |item| group.last_list_content_indent = item.content_indent;
         } else {
             try group.text.appendSlice(allocator, line.text);
         }
@@ -812,8 +980,22 @@ fn shapeBlock(
                 try appendWrappedLine(allocator, out, heading, 0, viewport_width, target_width, .heading, true, quote_depth);
             },
             .list => {
-                for (group.items.items) |raw_item| {
-                    try shapeListItem(allocator, out, raw_item.text, viewport_width, target_width, layout, quote_depth);
+                var item_idx: usize = 0;
+                while (item_idx < group.items.items.len) {
+                    const head = group.items.items[item_idx];
+                    var next_idx = item_idx + 1;
+                    while (next_idx < group.items.items.len and parseListItem(group.items.items[next_idx].text) == null) : (next_idx += 1) {}
+                    try shapeListItem(
+                        allocator,
+                        out,
+                        head,
+                        group.items.items[item_idx + 1 .. next_idx],
+                        viewport_width,
+                        target_width,
+                        layout,
+                        quote_depth,
+                    );
+                    item_idx = next_idx;
                 }
             },
             .prose => {
@@ -848,6 +1030,8 @@ fn formatHeadingText(allocator: std.mem.Allocator, line: []const u8) error{OutOf
 }
 
 const ListItem = struct {
+    leading_spaces: usize,
+    content_indent: usize,
     nest_level: usize,
     marker: []const u8,
     body: []const u8,
@@ -861,14 +1045,35 @@ fn parseListItem(line: []const u8) ?ListItem {
 
     if (trimmed.len >= 3 and (trimmed[0] == '-' or trimmed[0] == '*' or trimmed[0] == '+') and trimmed[1] == ' ') {
         const body = std.mem.trimStart(u8, trimmed[2..], " \t");
-        if (body.len > 0) return .{ .nest_level = nest_level, .marker = trimmed[0..1], .body = body };
+        if (body.len > 0) {
+            const spaces_after = @intFromPtr(body.ptr) - @intFromPtr(trimmed.ptr) - 1;
+            const content_indent = leading_spaces + 1 + (if (spaces_after <= 4) spaces_after else 1);
+            return .{
+                .leading_spaces = leading_spaces,
+                .content_indent = content_indent,
+                .nest_level = nest_level,
+                .marker = trimmed[0..1],
+                .body = body,
+            };
+        }
     }
 
     var digits: usize = 0;
     while (digits < trimmed.len and digits < 3 and std.ascii.isDigit(trimmed[digits])) : (digits += 1) {}
     if (digits >= 1 and digits + 2 < trimmed.len and (trimmed[digits] == '.' or trimmed[digits] == ')') and trimmed[digits + 1] == ' ') {
         const body = std.mem.trimStart(u8, trimmed[digits + 2 ..], " \t");
-        if (body.len > 0) return .{ .nest_level = nest_level, .marker = trimmed[0 .. digits + 1], .body = body };
+        if (body.len > 0) {
+            const marker_len = digits + 1;
+            const spaces_after = @intFromPtr(body.ptr) - @intFromPtr(trimmed.ptr) - marker_len;
+            const content_indent = leading_spaces + marker_len + (if (spaces_after <= 4) spaces_after else 1);
+            return .{
+                .leading_spaces = leading_spaces,
+                .content_indent = content_indent,
+                .nest_level = nest_level,
+                .marker = trimmed[0..marker_len],
+                .body = body,
+            };
+        }
     }
 
     return null;
@@ -883,14 +1088,15 @@ fn isJoinableProseLine(prev_line: []const u8) bool {
 fn shapeListItem(
     allocator: std.mem.Allocator,
     out: *std.ArrayList(ShapedRow),
-    raw_item: []const u8,
+    raw_item: BlockLine,
+    continuations: []const BlockLine,
     viewport_width: usize,
     target_width: usize,
     layout: LayoutMode,
     quote_depth: usize,
 ) error{OutOfMemory}!void {
-    const parsed = parseListItem(raw_item) orelse {
-        try appendWrappedLine(allocator, out, raw_item, 0, viewport_width, target_width, .prose, true, quote_depth);
+    const parsed = parseListItem(raw_item.text) orelse {
+        try appendWrappedLine(allocator, out, raw_item.text, 0, viewport_width, target_width, .prose, true, quote_depth);
         return;
     };
 
@@ -915,7 +1121,24 @@ fn shapeListItem(
         for (inner_rows.items) |*row| allocator.free(row.text);
         inner_rows.deinit(allocator);
     }
-    try shapeProseParagraph(allocator, &inner_rows, parsed.body, body_viewport, body_width, layout, 0);
+
+    var current_para: std.ArrayList(u8) = .empty;
+    defer current_para.deinit(allocator);
+    try current_para.appendSlice(allocator, parsed.body);
+    var prev_hard_break = raw_item.hard_break;
+
+    for (continuations) |cont| {
+        if (prev_hard_break) {
+            try shapeProseParagraph(allocator, &inner_rows, current_para.items, body_viewport, body_width, layout, 0);
+            current_para.clearRetainingCapacity();
+            try current_para.appendSlice(allocator, cont.text);
+        } else {
+            try current_para.append(allocator, ' ');
+            try current_para.appendSlice(allocator, cont.text);
+        }
+        prev_hard_break = cont.hard_break;
+    }
+    try shapeProseParagraph(allocator, &inner_rows, current_para.items, body_viewport, body_width, layout, 0);
 
     for (inner_rows.items, 0..) |*inner, line_index| {
         const prefix = if (line_index == 0) marker_prefix else continuation_indent;
@@ -2578,4 +2801,210 @@ test "keeps trailing punctuation attached to parentheticals and wraps long backt
     try std.testing.expect(!isJoinableProseLine("This line ends with a period and is plenty long enough."));
     try std.testing.expect(!isJoinableProseLine("This line ends with a colon and is plenty long enough:"));
     try std.testing.expect(isJoinableProseLine("This line wraps naturally mid sentence without ending"));
+}
+
+test "table cells with pipes inside inline code keep exact column count and align following cells" {
+    const allocator = std.testing.allocator;
+    const input =
+        \\| A | B |
+        \\| --- | --- |
+        \\| `a|b` | LAST |
+    ;
+
+    const rows = try formatProseStyled(allocator, input, 60, .{ .color = true });
+    defer freeRows(allocator, rows);
+    try std.testing.expectEqual(@as(usize, 3), rows.len);
+
+    const header_plain = try stripAnsi(allocator, rows[0]);
+    defer allocator.free(header_plain);
+    const divider_plain = try stripAnsi(allocator, rows[1]);
+    defer allocator.free(divider_plain);
+    const body_plain = try stripAnsi(allocator, rows[2]);
+    defer allocator.free(body_plain);
+
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, header_plain, " │ "));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, divider_plain, "─┼─"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, body_plain, " │ "));
+
+    const header_sep = std.mem.indexOf(u8, header_plain, " │ ").?;
+    const body_sep = std.mem.indexOf(u8, body_plain, " │ ").?;
+    try std.testing.expectEqual(displayWidth(header_plain[0..header_sep]), displayWidth(body_plain[0..body_sep]));
+
+    const col0 = std.mem.trim(u8, body_plain[0..body_sep], " ");
+    const col1 = std.mem.trim(u8, body_plain[body_sep + " │ ".len ..], " ");
+    try std.testing.expectEqualStrings("a|b", col0);
+    try std.testing.expectEqualStrings("LAST", col1);
+}
+
+test "narrow table wrapping preserves ZWJ emoji clusters, inline code spaces, and OSC 8 URLs on every wrapped row" {
+    const allocator = std.testing.allocator;
+    const url = "https://example.com/docs/guide";
+    const open_osc8 = "\x1b]8;;" ++ url ++ "\x1b\\";
+    const close_osc8 = "\x1b]8;;\x1b\\";
+    const code_open = palette.inline_code_bg ++ palette.inline_code;
+    const code_close = palette.default_fg ++ palette.default_bg;
+    const emoji = "👩‍💻";
+
+    const two_col_table =
+        \\| Kind | Value |
+        \\| --- | --- |
+        \\| Emoji | 👩‍💻👩‍💻👩‍💻👩‍💻 |
+        \\| Code | `a   b   c   d` |
+        \\| Link | [Simplex documentation guide](https://example.com/docs/guide) |
+    ;
+
+    const three_col_table =
+        \\| Kind | Value | Extra |
+        \\| --- | --- | --- |
+        \\| Emoji | 👩‍💻👩‍💻👩‍💻👩‍💻 | ok |
+        \\| Code | `a   b   c   d` | ok |
+        \\| Link | [Simplex documentation guide](https://example.com/docs/guide) | ok |
+    ;
+
+    const tables = [_][]const u8{ two_col_table, three_col_table };
+    const widths = [_]usize{ 15, 16, 18, 22, 30 };
+
+    for (tables) |table_md| {
+        for (widths) |width| {
+            const rows = try formatProseStyled(allocator, table_md, width, .{ .color = true });
+            defer freeRows(allocator, rows);
+
+            var emoji_count: usize = 0;
+            var code_buf: std.ArrayList(u8) = .empty;
+            defer code_buf.deinit(allocator);
+            var link_rows_seen: usize = 0;
+            var link_text_buf: std.ArrayList(u8) = .empty;
+            defer link_text_buf.deinit(allocator);
+
+            for (rows) |row| {
+                const scan = scanDisplayRow(row);
+                try std.testing.expect(scan.cols <= width);
+                try std.testing.expect(!scan.unclosed_osc8);
+
+                const plain = try stripAnsi(allocator, row);
+                defer allocator.free(plain);
+
+                const row_emojis = std.mem.count(u8, plain, emoji);
+                emoji_count += row_emojis;
+                try std.testing.expectEqual(row_emojis, std.mem.count(u8, plain, "👩"));
+                try std.testing.expectEqual(row_emojis, std.mem.count(u8, plain, "💻"));
+                try std.testing.expectEqual(row_emojis, std.mem.count(u8, plain, "\u{200D}"));
+
+                var code_pos: usize = 0;
+                while (std.mem.indexOfPos(u8, row, code_pos, code_open)) |start| {
+                    const inner_start = start + code_open.len;
+                    const inner_end = std.mem.indexOfPos(u8, row, inner_start, code_close) orelse return error.TestUnexpectedResult;
+                    try code_buf.appendSlice(allocator, row[inner_start..inner_end]);
+                    code_pos = inner_end + code_close.len;
+                }
+
+                if (std.mem.indexOf(u8, row, open_osc8) != null) {
+                    link_rows_seen += 1;
+                    try std.testing.expect(std.mem.indexOf(u8, row, close_osc8) != null);
+                    var lpos: usize = 0;
+                    while (std.mem.indexOfPos(u8, row, lpos, open_osc8)) |lstart| {
+                        const body_start = lstart + open_osc8.len;
+                        const body_end = std.mem.indexOfPos(u8, row, body_start, close_osc8) orelse return error.TestUnexpectedResult;
+                        const label_plain = try stripAnsi(allocator, row[body_start..body_end]);
+                        defer allocator.free(label_plain);
+                        try link_text_buf.appendSlice(allocator, label_plain);
+                        lpos = body_end + close_osc8.len;
+                    }
+                } else {
+                    try std.testing.expect(std.mem.indexOf(u8, plain, "Simplex") == null);
+                    try std.testing.expect(std.mem.indexOf(u8, plain, "documen") == null);
+                    try std.testing.expect(std.mem.indexOf(u8, plain, "tation") == null);
+                    try std.testing.expect(std.mem.indexOf(u8, plain, "guide") == null);
+                }
+            }
+
+            try std.testing.expectEqual(@as(usize, 4), emoji_count);
+            try std.testing.expectEqualStrings("a   b   c   d", code_buf.items);
+            try std.testing.expect(link_rows_seen >= 2);
+            try std.testing.expect(std.mem.indexOf(u8, link_text_buf.items, "Simplex") != null);
+            try std.testing.expect(std.mem.indexOf(u8, link_text_buf.items, "documentation") != null);
+            try std.testing.expect(std.mem.indexOf(u8, link_text_buf.items, "guide") != null);
+        }
+    }
+}
+
+test "bold wrapping across lines preserves literal emphasis delimiters inside inline code with zero stray markers" {
+    const allocator = std.testing.allocator;
+    const input = "**A `**` B**";
+
+    for ([_]usize{ 8, 12, 40 }) |width| {
+        const rows = try formatProseStyled(allocator, input, width, .{ .color = true });
+        defer freeRows(allocator, rows);
+
+        var joined: std.ArrayList(u8) = .empty;
+        defer joined.deinit(allocator);
+        var saw_code_stars = false;
+        for (rows, 0..) |row, idx| {
+            if (std.mem.indexOf(u8, row, palette.inline_code_bg ++ palette.inline_code ++ "**") != null) {
+                saw_code_stars = true;
+            }
+            const plain = try stripAnsi(allocator, row);
+            defer allocator.free(plain);
+            try std.testing.expect(std.mem.indexOfScalar(u8, plain, '`') == null);
+            if (idx > 0) try joined.append(allocator, ' ');
+            try joined.appendSlice(allocator, std.mem.trim(u8, plain, " "));
+        }
+        try std.testing.expect(saw_code_stars);
+        try std.testing.expectEqualStrings("A ** B", joined.items);
+    }
+}
+
+test "keeps loose-list continuation paragraphs indented under their list item across blank lines" {
+    const allocator = std.testing.allocator;
+    const loose = "- first\n\n  second";
+
+    const plain_rows = try formatProse(allocator, loose, 80);
+    defer freeRows(allocator, plain_rows);
+    try std.testing.expectEqual(@as(usize, 3), plain_rows.len);
+    try std.testing.expectEqualStrings("  - first", plain_rows[0]);
+    try std.testing.expectEqualStrings("", plain_rows[1]);
+    try std.testing.expectEqualStrings("    second", plain_rows[2]);
+
+    const styled_rows = try formatProseStyled(allocator, loose, 80, .{ .color = true });
+    defer freeRows(allocator, styled_rows);
+    try std.testing.expectEqual(@as(usize, 3), styled_rows.len);
+    const styled_second = try stripAnsi(allocator, styled_rows[2]);
+    defer allocator.free(styled_second);
+    try std.testing.expectEqualStrings("    second", styled_second);
+
+    const with_after = "- first\n\n  second\n\nAfter list";
+    const after_rows = try formatProse(allocator, with_after, 80);
+    defer freeRows(allocator, after_rows);
+    try std.testing.expectEqual(@as(usize, 5), after_rows.len);
+    try std.testing.expectEqualStrings("  - first", after_rows[0]);
+    try std.testing.expectEqualStrings("", after_rows[1]);
+    try std.testing.expectEqualStrings("    second", after_rows[2]);
+    try std.testing.expectEqualStrings("", after_rows[3]);
+    try std.testing.expectEqualStrings("After list", after_rows[4]);
+
+    const ordered = "1. first\n\n   second";
+    const ordered_rows = try formatProse(allocator, ordered, 80);
+    defer freeRows(allocator, ordered_rows);
+    try std.testing.expectEqual(@as(usize, 3), ordered_rows.len);
+    try std.testing.expectEqualStrings("  1. first", ordered_rows[0]);
+    try std.testing.expectEqualStrings("", ordered_rows[1]);
+    try std.testing.expectEqualStrings("     second", ordered_rows[2]);
+
+    const nested =
+        \\- outer
+        \\  - inner
+        \\
+        \\    inner second
+        \\
+        \\  outer second
+    ;
+    const nested_rows = try formatProse(allocator, nested, 80);
+    defer freeRows(allocator, nested_rows);
+    try std.testing.expectEqual(@as(usize, 6), nested_rows.len);
+    try std.testing.expectEqualStrings("  - outer", nested_rows[0]);
+    try std.testing.expectEqualStrings("    - inner", nested_rows[1]);
+    try std.testing.expectEqualStrings("", nested_rows[2]);
+    try std.testing.expectEqualStrings("      inner second", nested_rows[3]);
+    try std.testing.expectEqualStrings("", nested_rows[4]);
+    try std.testing.expectEqualStrings("    outer second", nested_rows[5]);
 }

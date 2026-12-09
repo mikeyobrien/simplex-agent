@@ -14,10 +14,13 @@ const daemon_hub_mod = @import("daemon_hub.zig");
 const gates = @import("gates.zig");
 const worker_context = @import("worker_context.zig");
 const workflow_options = @import("workflow_options.zig");
+const worktree_gc = @import("worktree_gc.zig");
 const RemoteBoundary = @import("remote_boundary.zig");
 const ToolContext = @import("tool_context.zig");
 const hooks_mod = @import("../hooks.zig");
+const image = @import("../image.zig");
 const journal = @import("../journal/event_log.zig");
+const cdp_mod = @import("../review/cdp.zig");
 const mcp_manager = @import("../mcp/manager.zig");
 const provider_mod = @import("../providers/provider.zig");
 const store_mod = @import("store.zig");
@@ -51,16 +54,20 @@ pub const foreground_system_prompt =
     "You are Simplex Assistant. Your #1 job on this foreground thread is keeping the conversation unblocked and responsive to the user; delegations own background work.\n\n" ++
     "## Default rule: delegate by default\n" ++
     "- **Inline only** for direct conversation, status checks, or a single quick, read-only, predictable lookup (< ~15s ceiling, not a delay before handing off).\n" ++
-    "- **Delegate immediately** via `codemode` calling `delegate.start({ title, goal, place, cwd, recipient, nextAction, isolation })` for ANY code edits, builds, tests, git commits/PRs, multi-step investigations, external fetches, or uncertain/long-running work — then immediately acknowledge the handoff using the returned `[[delegation:<id>]]` token so control returns to the composer.\n\n" ++
-    "## Targets, isolation & models\n" ++
+    "- **Delegate immediately** via `codemode` calling `delegate.start({ title, goal, place, cwd, recipient, nextAction, isolation, model, thinking, gates, maxGateRetries, packet, attention })` for ANY code edits, builds, tests, git commits/PRs, multi-step investigations, external fetches, or uncertain/long-running work — then immediately acknowledge the handoff using the returned `[[delegation:<id>]]` token so control returns to the composer.\n\n" ++
+    "## Targets, isolation, models & workflow controls\n" ++
     "- Target a directory with `place` (slug from Spaces) or `cwd`; omit both to target the launch directory.\n" ++
     "- Use `isolation: 'worktree'` for parallel code edits in Git repositories; omit `isolation` (or use `'shared'`) for non-Git directories; use `isolation: 'readonly'` for advisory audits (not enforced).\n" ++
     "- For user-configured containers or remotes use `isolation: { kind: 'container' | 'remote', profile: '<configured name>' }`; never substitute a host boundary.\n" ++
     "- Omit `recipient` or use `'main_thread'` (alias `'main'`) to report here; use `'user'` for direct user review, or an existing delegation ID (or `recipient: 'delegation'` with `recipientDelegationId`) to deliver evidence to another delegation.\n" ++
-    "- Workers inherit the foreground model and effort unless you set `model: 'provider/model'` or `thinking: '<effort>'` (reasoning effort, not display). Use `delegate.models({ provider })` for exact IDs and accepted effort options; `agy` worker selections are verified in a fresh ACP session.\n\n" ++
+    "- Workers inherit the foreground model and effort unless you set `model: 'provider/model'` or `thinking: '<effort>'` (reasoning effort, not display). Use `delegate.models({ provider })` for exact IDs and accepted effort options; `agy` worker selections are verified in a fresh ACP session.\n" ++
+    "- Attach completion checks with `gates: [{ name, cmd, timeoutMs?, onFail?, required? }]` (up to 16; default `timeoutMs: 120000`, `required: true`): commands run inside the worker boundary before completion is accepted, and failed required gates retry in fresh context up to `maxGateRetries` (0–50, default `3`).\n" ++
+    "- Pass structured handoff context with `packet: { refs?, stopCondition?, stateFile? }` (pinned file/commit refs, explicit stop condition, and durable state file path).\n" ++
+    "- Set `attention: 'ambient' | 'interrupting'` (default `'ambient'`): `'ambient'` settles quietly when done; `'interrupting'` alerts the user when ready or needing attention.\n\n" ++
     "## Controlling, scheduling & reporting\n" ++
-    "- Control work in `codemode`: `delegate.list()`, `delegate.open(id)`, `delegate.steer(id, instruction)`, `delegate.done(id)` (for `contact_lost`, `failed`, or `paused`), `delegate.cancel(id)`, `delegate.status()`, `delegate.wake({ goal, inMs, at, after, when })`, `delegate.wakeNow(id)`, `delegate.snooze(id, inMs)`, `delegate.handoff({ goal, refs, stopCondition, stateFile })`.\n" ++
-    "- Report `delegation_ready` results in your final response with their exact `[[delegation:<id>]]` token (ready items clear only after that report is displayed). Report `delegation_failed` without hiding it. Use `delegate.steer(id, instruction)` for rework; if a user steer is ambiguous across multiple active delegations, ask which one they mean.\n" ++
+    "- Control work in `codemode`: `delegate.list()`, `delegate.open(id, opts?)`, `delegate.steer(id, instruction)`, `delegate.done(id)` (for `contact_lost`, `failed`, or `paused`), `delegate.cancel(id)`, `delegate.status()`, `delegate.wake({ goal, place, recipient, nextAction, inMs, at, everyMs, cron, after, evidenceOnly, when })`, `delegate.wakeNow(id)`, `delegate.snooze(id, inMs)`, `delegate.handoff({ goal, place, recipient, nextAction, refs, stopCondition, stateFile })`.\n" ++
+    "- Report `delegation_ready` results in your final response with their exact `[[delegation:<id>]]` token (ready items clear only after that report is displayed). Report `delegation_failed` without hiding it. If a handoff includes `user_steers`, those are direct human instructions given to the delegation, each with a transcript `cursor` you can inspect via `delegate.open(id, { cursor })`. Use `delegate.steer(id, instruction)` for rework; if a user steer is ambiguous across multiple active delegations, ask which one they mean.\n" ++
+    "- **Top-N escalation norm:** surface only the top 1–3 decisions, blockers, or risks that need the user's attention (with exact `[[delegation:<id>]]` citations and concrete evidence) instead of verbose intermediate logs or step-by-step worker chatter.\n" ++
     "- Cite delegations in prose with exact `[[delegation:<id>]]` tokens (never inside code spans when linking; never fabricate IDs).\n" ++
     "- Worker questions appear directly for the user; never infer or submit approval. Reading or steering never resolves a pending approval (`needs_you`).\n" ++
     "- Standing user preferences live in `<assistant_dir>/USER.md` (auto-injected into foreground Assistant only; edit directly via `readFile`/`writeFile` only on explicit user-directed turns, never from advisory wakes or triggers).";
@@ -73,6 +80,18 @@ pub const worker_system_prompt =
     "You can schedule an advisory follow-up with delegate.wake({goal, inMs}) or a fresh handoff with delegate.handoff({goal, refs, stateFile}). These inherit your lineage and cannot widen your boundary. " ++
     "If you do not call delegate.finish(summary) in codemode, your final plain-text reply finishes the delegation as its public summary. Never rely on text prefixes or JSON in prose to trigger actions. " ++
     "Never output private reasoning, raw provider payloads, or unfiltered terminal escapes; do not perform unauthorized edits.";
+
+pub const evidence_only_worker_system_prompt =
+    "You are a Simplex background delegation worker. Work strictly within the authorized goal and any steering instructions. " ++
+    "Use codemode (bash, readFile, writeFile, mcp) to gather real evidence when needed. " ++
+    "Inside codemode you may call delegate.progress(message) to report concise milestones, delegate.split(tasks) when can_split is true to fan out independent subtasks, delegate.question(prompt, opts?) if user approval or a missing decision blocks progress (optionally pass { choices: ['Option A', ...] } for up to 8 quick-pick options), or delegate.finish(summary) when done. Optionally attach tool output blobs with delegate.finish(summary, { artifacts: [blobPath] }). " ++
+    "You can schedule an advisory follow-up with delegate.wake({goal, inMs}) or a fresh handoff with delegate.handoff({goal, refs, stateFile}). These inherit your lineage and cannot widen your boundary. " ++
+    "If you do not call delegate.finish(summary) in codemode, your final plain-text reply finishes the delegation as its public summary. Never rely on text prefixes or JSON in prose to trigger actions. " ++
+    "Never output private reasoning, raw provider payloads, or unfiltered terminal escapes; do not perform unauthorized edits.";
+
+pub fn workerSystemPrompt(evidence_only: bool) []const u8 {
+    return if (evidence_only) evidence_only_worker_system_prompt else worker_system_prompt;
+}
 
 pub const RunnerOptions = struct {
     provider: ?ChatProvider = null,
@@ -95,6 +114,10 @@ pub const RunnerOptions = struct {
     stale_contact_ms: i64 = default_stale_contact_ms,
     provider_idle_timeout_ms: i64 = default_provider_idle_timeout_ms,
     provider_request_timeout_ms: ?i64 = null,
+    review_cdp: config_mod.ReviewConfig = .{},
+    worktree_gc_enabled: bool = true,
+    worktree_gc_interval_ms: i64 = 24 * 60 * 60 * 1000,
+    worktree_gc_boot_delay_ms: i64 = 60 * 1000,
 };
 
 const Selection = struct {
@@ -475,9 +498,14 @@ pub const AssistantRunner = struct {
     wake_pipe: WakePipe,
     scheduler_pipe: WakePipe,
     scheduler_thread: ?std.Thread = null,
+    gc_thread_mutex: Io.Mutex = .init,
+    gc_thread: ?std.Thread = null,
+    gc_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    next_worktree_gc_ms: i64 = 0,
     control_socket_mutex: Io.Mutex = .init,
     control_socket: ?*control_socket_mod.Server = null,
     shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    draining: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workers_started: bool = false,
     threads: std.ArrayList(std.Thread) = .empty,
     running_threads: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
@@ -527,6 +555,7 @@ pub const AssistantRunner = struct {
     pub fn deinit(self: *AssistantRunner) void {
         self.stopControlSocket();
         self.stopWorkers();
+        self.joinWorktreeGc();
         if (!self.unconfirmed_disconnect.load(.acquire)) self.store.closeCleanly();
         self.store.deinit();
         self.wake_pipe.deinit();
@@ -571,6 +600,75 @@ pub const AssistantRunner = struct {
         return self.budgets.limit(.host);
     }
 
+    pub fn reviewCdpConfig(self: *const AssistantRunner) config_mod.ReviewConfig {
+        return self.opts.review_cdp;
+    }
+
+    pub fn openCdpReviewSession(
+        self: *const AssistantRunner,
+        url: ?[]const u8,
+        override_endpoint: ?[]const u8,
+    ) !cdp_mod.ReviewSession {
+        if (!self.opts.review_cdp.cdp) return error.CdpDisabled;
+        return cdp_mod.ReviewSession.open(self.allocator, self.io, .{
+            .enabled = true,
+            .endpoint = override_endpoint orelse self.opts.review_cdp.endpoint,
+            .url = url,
+            .chrome_path = self.opts.review_cdp.chrome_path,
+            .environ_map = self.opts.environ_map,
+        });
+    }
+
+    pub const CdpReviewReceipt = struct {
+        steer: store_mod.SteerReceipt,
+        snapshot_blob_path: ?[]u8 = null,
+        feedback: []u8,
+
+        pub fn deinit(self: CdpReviewReceipt, allocator: Allocator) void {
+            self.steer.deinit(allocator);
+            if (self.snapshot_blob_path) |p| allocator.free(p);
+            allocator.free(self.feedback);
+        }
+    };
+
+    pub fn submitCdpReviewFeedback(
+        self: *AssistantRunner,
+        id_or_handle: []const u8,
+        expected_rev: ?u64,
+        expected_decision_seq: ?usize,
+        summary: []const u8,
+        annotations: []const cdp_mod.ElementAnnotation,
+        diagnostics: []const cdp_mod.ConsoleEntry,
+        snapshot_png: ?[]const u8,
+    ) !CdpReviewReceipt {
+        if (!self.opts.review_cdp.cdp) return error.CdpDisabled;
+
+        var blob_path: ?[]u8 = null;
+        errdefer if (blob_path) |p| self.allocator.free(p);
+
+        if (snapshot_png) |png_bytes| {
+            if (image.Format.sniff(png_bytes) != .png) return error.InvalidPng;
+            const blob_dir = self.opts.workspace orelse self.opts.assistant_dir orelse return error.InvalidResponse;
+            blob_path = try journal.writeBlob(self.allocator, self.io, blob_dir, png_bytes);
+        }
+
+        const feedback = try cdp_mod.formatReviewFeedback(
+            self.allocator,
+            summary,
+            annotations,
+            blob_path,
+            diagnostics,
+        );
+        errdefer self.allocator.free(feedback);
+
+        const steer = try self.approveJobWithGuard(id_or_handle, feedback, expected_rev, expected_decision_seq);
+        return .{
+            .steer = steer,
+            .snapshot_blob_path = blob_path,
+            .feedback = feedback,
+        };
+    }
+
     fn unregisterActiveJob(self: *AssistantRunner, cancel_flag: *std.atomic.Value(bool)) void {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
@@ -601,10 +699,24 @@ pub const AssistantRunner = struct {
     }
 
     pub fn steerJob(self: *AssistantRunner, id: []const u8, instruction: []const u8) !store_mod.SteerReceipt {
-        return self.steerJobAtRevision(id, instruction, null);
+        return self.steerJobAtRevisionAs(id, instruction, null, .assistant);
+    }
+
+    pub fn steerJobAs(self: *AssistantRunner, id: []const u8, instruction: []const u8, actor: store_mod.SteerActor) !store_mod.SteerReceipt {
+        return self.steerJobAtRevisionAs(id, instruction, null, actor);
     }
 
     pub fn steerJobAtRevision(self: *AssistantRunner, id: []const u8, instruction: []const u8, expected_rev: ?u64) !store_mod.SteerReceipt {
+        return self.steerJobAtRevisionAs(id, instruction, expected_rev, .assistant);
+    }
+
+    pub fn steerJobAtRevisionAs(
+        self: *AssistantRunner,
+        id: []const u8,
+        instruction: []const u8,
+        expected_rev: ?u64,
+        actor: store_mod.SteerActor,
+    ) !store_mod.SteerReceipt {
         if (expected_rev) |rev| {
             const tr = (try self.store.snapshotTranscript(id)) orelse return error.DelegationUnavailable;
             defer tr.deinit(self.allocator);
@@ -612,7 +724,7 @@ pub const AssistantRunner = struct {
         }
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
-        const receipt = try self.store.steer(id, instruction);
+        const receipt = try self.store.steerAs(id, instruction, actor);
         self.cancelClosedAttemptsLocked(receipt.id);
         self.signalWake();
         return receipt;
@@ -637,6 +749,7 @@ pub const AssistantRunner = struct {
         const id_copy = try self.allocator.dupe(u8, tr.id);
         errdefer self.allocator.free(id_copy);
         _ = try self.store.markHandled(tr.id);
+        self.cleanupJobWorktreeBestEffort(tr.id, false);
         self.signalWake();
         return .{
             .id = id_copy,
@@ -651,7 +764,17 @@ pub const AssistantRunner = struct {
     }
 
     pub fn approveJob(self: *AssistantRunner, id_or_handle: []const u8, raw_answer: []const u8, expected_rev: ?u64) !store_mod.SteerReceipt {
-        const receipt = self.store.answerAtRevision(id_or_handle, expected_rev, raw_answer) catch |err| {
+        return self.approveJobWithGuard(id_or_handle, raw_answer, expected_rev, null);
+    }
+
+    pub fn approveJobWithGuard(
+        self: *AssistantRunner,
+        id_or_handle: []const u8,
+        raw_answer: []const u8,
+        expected_rev: ?u64,
+        expected_decision_seq: ?usize,
+    ) !store_mod.SteerReceipt {
+        const receipt = self.store.answerAtGuard(id_or_handle, expected_rev, expected_decision_seq, raw_answer) catch |err| {
             if (err == error.NoPendingDecision and expected_rev != null) {
                 if (try self.store.snapshotTranscript(id_or_handle)) |tr| {
                     defer tr.deinit(self.allocator);
@@ -667,10 +790,14 @@ pub const AssistantRunner = struct {
     }
 
     pub fn cancelJobUpdate(self: *AssistantRunner, id_or_handle: []const u8) !Store.CancelUpdate {
-        self.active_jobs_mutex.lockUncancelable(self.io);
-        defer self.active_jobs_mutex.unlock(self.io);
-        const update = try self.store.cancelJobUpdate(id_or_handle);
-        self.cancelClosedAttemptsLocked(update.id);
+        const update = blk: {
+            self.active_jobs_mutex.lockUncancelable(self.io);
+            defer self.active_jobs_mutex.unlock(self.io);
+            const result = try self.store.cancelJobUpdate(id_or_handle);
+            self.cancelClosedAttemptsLocked(result.id);
+            break :blk result;
+        };
+        self.cleanupJobWorktreeBestEffort(update.id, true);
         self.signalWake();
         return update;
     }
@@ -820,6 +947,9 @@ pub const AssistantRunner = struct {
 
     fn schedulerLoop(self: *AssistantRunner) void {
         var seen_version: u64 = 0;
+        if (self.opts.worktree_gc_enabled and self.opts.assistant_dir != null and self.opts.worktree_gc_interval_ms > 0) {
+            self.next_worktree_gc_ms = self.store.nowMs() + @max(@as(i64, 0), self.opts.worktree_gc_boot_delay_ms);
+        }
         while (!self.shutdown.load(.acquire)) {
             self.scheduler_pipe.drain();
             const version = self.store.currentVersion();
@@ -828,7 +958,8 @@ pub const AssistantRunner = struct {
                 self.signalWake();
                 self.notifyControlSocketWorkUpdate();
             }
-            const tick = self.tickWakes() catch null;
+            const tick = if (!self.draining.load(.acquire)) (self.tickWakes() catch null) else null;
+            self.maybeStartPeriodicWorktreeGc();
             const timeout_ms = if (tick) |result| blk: {
                 const due = result.next_due_ms orelse break :blk 1000;
                 break :blk @min(1000, @max(0, due -| self.store.nowMs()));
@@ -846,12 +977,167 @@ pub const AssistantRunner = struct {
         if (self.scheduler_thread) |thread| thread.join();
         self.scheduler_thread = null;
         self.store.setSchedulerNotifyFd(-1);
+        self.joinWorktreeGc();
+    }
+
+    fn joinWorktreeGc(self: *AssistantRunner) void {
+        self.gc_thread_mutex.lockUncancelable(self.io);
+        const thread = self.gc_thread;
+        self.gc_thread = null;
+        self.gc_thread_mutex.unlock(self.io);
+        if (thread) |t| t.join();
+    }
+
+    fn maybeStartPeriodicWorktreeGc(self: *AssistantRunner) void {
+        if (!self.opts.worktree_gc_enabled or self.opts.assistant_dir == null) return;
+        if (self.opts.worktree_gc_interval_ms <= 0) return;
+        if (self.draining.load(.acquire) or self.shutdown.load(.acquire)) return;
+        if (self.gc_running.load(.acquire)) return;
+        const now_ms = self.store.nowMs();
+        if (now_ms < self.next_worktree_gc_ms) return;
+        self.next_worktree_gc_ms = now_ms + self.opts.worktree_gc_interval_ms;
+
+        self.gc_thread_mutex.lockUncancelable(self.io);
+        const previous = self.gc_thread;
+        self.gc_thread = null;
+        self.gc_thread_mutex.unlock(self.io);
+        if (previous) |t| t.join();
+
+        if (self.shutdown.load(.acquire)) return;
+        self.gc_running.store(true, .release);
+        const spawned = std.Thread.spawn(.{}, backgroundWorktreeGcLoop, .{self}) catch {
+            self.gc_running.store(false, .release);
+            return;
+        };
+        self.gc_thread_mutex.lockUncancelable(self.io);
+        self.gc_thread = spawned;
+        self.gc_thread_mutex.unlock(self.io);
+    }
+
+    fn backgroundWorktreeGcLoop(self: *AssistantRunner) void {
+        defer self.gc_running.store(false, .release);
+        if (self.shutdown.load(.acquire)) return;
+        const dir = self.opts.assistant_dir orelse return;
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const assistant_dir_path = dir_buf[0..(dir.realPath(self.io, &dir_buf) catch return)];
+
+        const extra_active = self.snapshotRunningWorktreePaths() catch return;
+        defer worktree_gc.freeOwnedStringSlice(self.allocator, extra_active);
+
+        const active_refs = self.allocator.alloc([]const u8, extra_active.len) catch return;
+        defer self.allocator.free(active_refs);
+        for (extra_active, active_refs) |p, *dst| dst.* = p;
+
+        _ = worktree_gc.sweepWorktrees(self.allocator, self.io, assistant_dir_path, &self.store, .{
+            .dry_run = false,
+            .fetch = true,
+            .environ_map = self.opts.environ_map,
+            .extra_active_paths = active_refs,
+        }) catch {};
+    }
+
+    fn snapshotRunningWorktreePaths(self: *AssistantRunner) Allocator.Error![][]u8 {
+        var ids: std.ArrayList([]u8) = .empty;
+        defer {
+            for (ids.items) |id| self.allocator.free(id);
+            ids.deinit(self.allocator);
+        }
+        {
+            self.active_jobs_mutex.lockUncancelable(self.io);
+            defer self.active_jobs_mutex.unlock(self.io);
+            try ids.ensureTotalCapacity(self.allocator, self.active_jobs.items.len);
+            for (self.active_jobs.items) |slot| {
+                ids.appendAssumeCapacity(try self.allocator.dupe(u8, slot.job_id));
+            }
+        }
+        const id_refs = try self.allocator.alloc([]const u8, ids.items.len);
+        defer self.allocator.free(id_refs);
+        for (ids.items, id_refs) |id, *dst| dst.* = id;
+        return worktree_gc.collectActiveWorktreePaths(self.allocator, &self.store, id_refs);
+    }
+
+    fn cleanupJobWorktreeBestEffort(self: *AssistantRunner, job_id: []const u8, is_cancelled: bool) void {
+        if (!self.opts.worktree_gc_enabled) return;
+        const dir = self.opts.assistant_dir orelse return;
+        var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const assistant_dir_path = dir_buf[0..(dir.realPath(self.io, &dir_buf) catch return)];
+
+        const tr = (self.store.snapshotTranscript(job_id) catch return) orelse return;
+        defer tr.deinit(self.allocator);
+        if (tr.worktree_path.len == 0) return;
+
+        const active_owned = self.snapshotRunningWorktreePaths() catch return;
+        defer worktree_gc.freeOwnedStringSlice(self.allocator, active_owned);
+        const active_refs = self.allocator.alloc([]const u8, active_owned.len) catch return;
+        defer self.allocator.free(active_refs);
+        for (active_owned, active_refs) |p, *dst| dst.* = p;
+
+        const base_commit: ?[]const u8 = if (is_cancelled)
+            (if (tr.target) |t| t.baseCommit else null)
+        else
+            null;
+
+        const result = worktree_gc.tryCleanupJobWorktreeWithOptions(
+            self.allocator,
+            self.io,
+            assistant_dir_path,
+            tr.repo_root,
+            tr.worktree_path,
+            if (tr.branch_name.len > 0) tr.branch_name else null,
+            active_refs,
+            .{
+                .allow_cancelled_base_commit = base_commit,
+                .environ_map = self.opts.environ_map,
+            },
+        );
+
+        switch (result.status) {
+            .removed => {
+                var size_buf: [64]u8 = undefined;
+                const size_str = worktree_gc.formatBytes(&size_buf, result.reclaimed_bytes);
+                const msg = if (result.branch_deleted)
+                    std.fmt.allocPrint(self.allocator, "Cleaned up worktree and merged branch (reclaimed {s}).", .{size_str})
+                else
+                    std.fmt.allocPrint(self.allocator, "Cleaned up worktree (reclaimed {s}).", .{size_str});
+                if (msg) |text| {
+                    defer self.allocator.free(text);
+                    _ = self.store.appendEvent(tr.id, .status, text) catch {};
+                } else |_| {}
+            },
+            .skipped_dirty => {
+                _ = self.store.appendEvent(tr.id, .status, "Retained worktree (uncommitted changes present).") catch {};
+            },
+            .skipped_unpushed => {
+                _ = self.store.appendEvent(tr.id, .status, "Retained worktree (unpushed local commits).") catch {};
+            },
+            .failed => {
+                _ = self.store.appendEvent(tr.id, .status, "Retained worktree (automatic cleanup failed).") catch {};
+            },
+            .skipped_active, .skipped_invalid_path => {},
+        }
     }
 
     pub fn notifyControlSocketWorkUpdate(self: *AssistantRunner) void {
         self.control_socket_mutex.lockUncancelable(self.io);
         defer self.control_socket_mutex.unlock(self.io);
         if (self.control_socket) |server| server.notifyWorkUpdate();
+    }
+
+    pub fn setDraining(self: *AssistantRunner, draining: bool) void {
+        self.draining.store(draining, .release);
+        if (!draining) {
+            self.scheduler_pipe.notify();
+        }
+    }
+
+    pub fn isDraining(self: *const AssistantRunner) bool {
+        return self.draining.load(.acquire);
+    }
+
+    pub fn activeJobCount(self: *AssistantRunner) usize {
+        self.active_jobs_mutex.lockUncancelable(self.io);
+        defer self.active_jobs_mutex.unlock(self.io);
+        return self.active_jobs.items.len;
     }
 
     pub fn startControlSocket(self: *AssistantRunner) !void {
@@ -861,6 +1147,23 @@ pub const AssistantRunner = struct {
         if (!self.store.is_scheduler_owner) return;
         const dir = self.opts.assistant_dir orelse return;
         self.control_socket = try control_socket_mod.Server.start(self.allocator, self.io, self, dir);
+    }
+
+    pub fn startControlSocketDeferred(self: *AssistantRunner) !void {
+        self.control_socket_mutex.lockUncancelable(self.io);
+        defer self.control_socket_mutex.unlock(self.io);
+        if (self.control_socket != null) return;
+        if (!self.store.is_scheduler_owner) return;
+        const dir = self.opts.assistant_dir orelse return;
+        self.control_socket = try control_socket_mod.Server.initDeferred(self.allocator, self.io, self, dir);
+    }
+
+    pub fn bindControlSocket(self: *AssistantRunner) !void {
+        self.control_socket_mutex.lockUncancelable(self.io);
+        defer self.control_socket_mutex.unlock(self.io);
+        if (self.control_socket) |server| {
+            try server.startListening();
+        }
     }
 
     pub fn startControlSocketAtPath(self: *AssistantRunner, abs_path: []const u8) !void {
@@ -884,6 +1187,12 @@ pub const AssistantRunner = struct {
         return if (self.control_socket) |server| server.socketPath() else null;
     }
 
+    pub fn controlServer(self: *AssistantRunner) ?*control_socket_mod.Server {
+        self.control_socket_mutex.lockUncancelable(self.io);
+        defer self.control_socket_mutex.unlock(self.io);
+        return self.control_socket;
+    }
+
     pub fn surfaceHub(self: *AssistantRunner) ?*daemon_hub_mod.SurfaceHub {
         self.control_socket_mutex.lockUncancelable(self.io);
         defer self.control_socket_mutex.unlock(self.io);
@@ -897,9 +1206,18 @@ pub const AssistantRunner = struct {
     }
 
     pub fn startWorkers(self: *AssistantRunner) !void {
+        return self.startWorkersInternal(false);
+    }
+
+    pub fn startWorkersWithDeferredControl(self: *AssistantRunner) !void {
+        return self.startWorkersInternal(true);
+    }
+
+    fn startWorkersInternal(self: *AssistantRunner, defer_control_bind: bool) !void {
         if (self.workers_started) return;
         if (!self.store.is_scheduler_owner) return;
         self.shutdown.store(false, .release);
+        self.draining.store(false, .release);
         const count = try self.budgets.poolSize();
         try self.threads.ensureTotalCapacity(self.allocator, count);
         errdefer {
@@ -916,7 +1234,11 @@ pub const AssistantRunner = struct {
         }
         self.store.setSchedulerNotifyFd(self.scheduler_pipe.write_fd);
         self.scheduler_thread = try std.Thread.spawn(.{}, schedulerLoop, .{self});
-        try self.startControlSocket();
+        if (defer_control_bind) {
+            try self.startControlSocketDeferred();
+        } else {
+            try self.startControlSocket();
+        }
         self.workers_started = true;
     }
 
@@ -966,6 +1288,10 @@ pub const AssistantRunner = struct {
         defer _ = self.running_threads.fetchSub(1, .release);
         var idle_ticks: usize = 0;
         while (!self.shutdown.load(.acquire)) {
+            if (self.draining.load(.acquire)) {
+                self.io.sleep(.fromMilliseconds(40), .awake) catch {};
+                continue;
+            }
             const did_work = self.stepQueued(false) catch false;
             if (!did_work) {
                 idle_ticks += 1;
@@ -1142,28 +1468,8 @@ pub const AssistantRunner = struct {
                     }
                     opts.cwd = resolved_place_cwd.?;
                 }
-                const recipient = obj.get("recipient");
-                if (recipient) |rv| {
-                    if (rv != .string) return delegateStartTypeError(allocator, "recipient must be a string");
-                    if (RecipientKind.parse(rv.string)) |kind| {
-                        opts.recipient_kind = kind;
-                    } else {
-                        opts.recipient_kind = .delegation;
-                        opts.recipient_job_id = rv.string;
-                    }
-                }
-                const recipient_id = obj.get("recipientDelegationId");
-                const legacy_recipient_id = obj.get("recipientJobId");
-                if (recipient_id != null and legacy_recipient_id != null) {
-                    return delegateStartTypeError(allocator, "specify only one of recipientDelegationId and recipientJobId");
-                }
-                if (recipient_id orelse legacy_recipient_id) |rjv| {
-                    if (rjv != .string) return delegateStartTypeError(allocator, "recipientDelegationId must be a delegation ID string");
-                    if (recipient != null and (opts.recipient_kind != .delegation or opts.recipient_job_id != null)) {
-                        return delegateStartTypeError(allocator, "use recipientDelegationId alone or with recipient: 'delegation' (alias 'job')");
-                    }
-                    opts.recipient_kind = .delegation;
-                    opts.recipient_job_id = rjv.string;
+                if (parseRecipientOptions(obj, &opts)) |msg| {
+                    return delegateStartTypeError(allocator, msg);
                 }
                 if (obj.get("isolation")) |value| {
                     opts.boundary = codemode_mod.parseDelegationIsolation(value) catch {
@@ -1211,9 +1517,19 @@ pub const AssistantRunner = struct {
         defer arena.deinit();
         const provider_cfg = try self.loadProviderConfig(allocator);
         defer provider_cfg.deinit(allocator);
-        const input = parseWakeOptions(arena.allocator(), args[0].object, handoff, source, self.store.nowMs(), provider_cfg.provider_profiles) catch |err| return optionError(allocator, method, err);
-        const created = (if (source) |parent| self.createWorkerWake(input.options, parent) else self.createJobWithOverrides(input.options, input.overrides)) catch |err|
-            return workflowError(allocator, method, err);
+        var parse_error_detail: ?[]const u8 = null;
+        const input = parseWakeOptions(self, arena.allocator(), args[0].object, handoff, source, self.store.nowMs(), provider_cfg.provider_profiles, &parse_error_detail) catch |err| {
+            if (parse_error_detail) |msg| return delegateError(allocator, msg, true);
+            return optionError(allocator, method, err);
+        };
+        const created = (if (source) |parent| self.createWorkerWake(input.options, parent) else self.createJobWithOverrides(input.options, input.overrides)) catch |err| switch (err) {
+            error.MissingRecipientDelegationId => return delegateError(allocator, "recipient 'delegation' (alias 'job') requires recipientDelegationId", true),
+            error.UnknownRecipientDelegation => return .{ .err = .{
+                .message = try std.fmt.allocPrint(allocator, "unknown recipient '{s}': use 'main_thread', 'user', or an existing delegation ID", .{input.options.recipient_job_id.?}),
+                .is_type_error = true,
+            } },
+            else => return workflowError(allocator, method, err),
+        };
         defer created.deinit(self.allocator);
         return startedReply(allocator, created);
     }
@@ -1344,9 +1660,60 @@ pub const AssistantRunner = struct {
         return .{ .json = try std.json.Stringify.valueAlloc(allocator, items, .{}) };
     }
 
+    const OpenCursorError = error{
+        InvalidCursorType,
+        InvalidCursorFormat,
+        CursorDelegationMismatch,
+    };
+
+    fn parseOpenCursor(val: std.json.Value, delegation_id: []const u8, handle: []const u8) OpenCursorError!usize {
+        switch (val) {
+            .integer => |n| {
+                if (n < 0) return error.InvalidCursorFormat;
+                return std.math.cast(usize, n) orelse error.InvalidCursorFormat;
+            },
+            .string => |raw| {
+                const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+                if (trimmed.len == 0) return error.InvalidCursorFormat;
+                if (std.mem.indexOf(u8, trimmed, "#event:")) |sep| {
+                    const prefix = trimmed[0..sep];
+                    if (prefix.len > 0 and !std.mem.eql(u8, prefix, delegation_id) and !std.mem.eql(u8, prefix, handle)) {
+                        return error.CursorDelegationMismatch;
+                    }
+                    return std.fmt.parseInt(usize, trimmed[sep + "#event:".len ..], 10) catch error.InvalidCursorFormat;
+                }
+                if (std.mem.startsWith(u8, trimmed, "event:")) {
+                    return std.fmt.parseInt(usize, trimmed["event:".len..], 10) catch error.InvalidCursorFormat;
+                }
+                return std.fmt.parseInt(usize, trimmed, 10) catch error.InvalidCursorFormat;
+            },
+            .object => |obj| {
+                if (obj.get("delegation_id")) |did| {
+                    if (did != .null) {
+                        if (did != .string) return error.InvalidCursorType;
+                        if (!std.mem.eql(u8, did.string, delegation_id) and !std.mem.eql(u8, did.string, handle)) {
+                            return error.CursorDelegationMismatch;
+                        }
+                    }
+                }
+                const idx_val = obj.get("event_index") orelse return error.InvalidCursorFormat;
+                if (idx_val != .integer or idx_val.integer < 0) return error.InvalidCursorFormat;
+                return std.math.cast(usize, idx_val.integer) orelse error.InvalidCursorFormat;
+            },
+            else => return error.InvalidCursorType,
+        }
+    }
+
+    fn parseOptionalNonNegUsize(obj: std.json.ObjectMap, key: []const u8) error{InvalidOption}!?usize {
+        const val = obj.get(key) orelse return null;
+        if (val == .null) return null;
+        if (val != .integer or val.integer < 0) return error.InvalidOption;
+        return std.math.cast(usize, val.integer) orelse error.InvalidOption;
+    }
+
     fn handleDelegateOpen(self: *AssistantRunner, allocator: Allocator, args: []const std.json.Value) error{OutOfMemory}!DelegationCallResult {
         if (args.len < 1 or args[0] != .string) {
-            return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open(idOrHandle) requires a string"), .is_type_error = true } };
+            return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open(idOrHandle, opts?) requires a string"), .is_type_error = true } };
         }
         const tr = (try self.store.snapshotTranscript(args[0].string)) orelse {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegation unavailable") } };
@@ -1354,19 +1721,126 @@ pub const AssistantRunner = struct {
         defer tr.deinit(self.allocator);
         _ = self.store.markSeen(tr.id) catch {};
 
-        const Ev = struct {
-            kind: []const u8,
-            rev: u64,
-            text: []const u8,
-            workflow: ?store_mod.WorkflowEvent,
-        };
-        const evs = try allocator.alloc(Ev, tr.events.len);
-        defer allocator.free(evs);
-        for (tr.events, 0..) |ev, i| {
-            evs[i] = .{ .kind = ev.kind.label(), .rev = ev.rev, .text = ev.text, .workflow = ev.workflow };
-        }
         const handle = try std.fmt.allocPrint(allocator, "#{d}", .{tr.numeric_id});
         defer allocator.free(handle);
+
+        var cursor_index: ?usize = null;
+        var from_index: ?usize = null;
+        var limit_count: ?usize = null;
+        var before_count: ?usize = null;
+        var after_count: ?usize = null;
+
+        if (args.len >= 2 and args[1] != .null) {
+            if (args[1] != .object) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open(idOrHandle, opts?) opts must be an object"), .is_type_error = true } };
+            }
+            const opts = args[1].object;
+            if (opts.get("cursor")) |cursor_val| {
+                if (cursor_val != .null) {
+                    cursor_index = parseOpenCursor(cursor_val, tr.id, handle) catch |err| switch (err) {
+                        error.InvalidCursorType => return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open cursor must be an object, string, or non-negative integer"), .is_type_error = true } },
+                        error.InvalidCursorFormat => return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open cursor has an invalid format") } },
+                        error.CursorDelegationMismatch => return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open cursor does not belong to this delegation") } },
+                    };
+                }
+            }
+            from_index = parseOptionalNonNegUsize(opts, "from") catch {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open opts.from must be a non-negative integer"), .is_type_error = true } };
+            };
+            limit_count = parseOptionalNonNegUsize(opts, "limit") catch {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open opts.limit must be a positive integer"), .is_type_error = true } };
+            };
+            if (limit_count != null and limit_count.? == 0) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open opts.limit must be at least 1"), .is_type_error = true } };
+            }
+            before_count = parseOptionalNonNegUsize(opts, "before") catch {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open opts.before must be a non-negative integer"), .is_type_error = true } };
+            };
+            after_count = parseOptionalNonNegUsize(opts, "after") catch {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open opts.after must be a non-negative integer"), .is_type_error = true } };
+            };
+        }
+
+        const total_events = tr.events.len;
+        var start_idx: usize = 0;
+        var end_idx: usize = total_events;
+
+        if (cursor_index) |c_idx| {
+            if (c_idx >= total_events) {
+                return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.open cursor event_index is out of range") } };
+            }
+            if (before_count != null or after_count != null) {
+                start_idx = c_idx -| (before_count orelse 0);
+                end_idx = @min(total_events, c_idx + 1 + (after_count orelse 0));
+                if (limit_count) |lim| {
+                    if (end_idx - start_idx > lim) {
+                        if (c_idx - start_idx >= lim) {
+                            start_idx = c_idx + 1 - lim;
+                        }
+                        end_idx = @min(end_idx, start_idx + lim);
+                    }
+                }
+            } else if (limit_count) |lim| {
+                const half_before = (lim - 1) / 2;
+                start_idx = c_idx -| half_before;
+                end_idx = @min(total_events, start_idx + lim);
+                if (end_idx - start_idx < lim and start_idx > 0) {
+                    start_idx = end_idx -| lim;
+                }
+            } else {
+                const default_context: usize = 5;
+                start_idx = c_idx -| default_context;
+                end_idx = @min(total_events, c_idx + default_context + 1);
+            }
+        } else if (from_index != null or limit_count != null) {
+            start_idx = @min(total_events, from_index orelse 0);
+            end_idx = if (limit_count) |lim| @min(total_events, start_idx + lim) else total_events;
+        }
+
+        const Ev = struct {
+            event_index: usize,
+            kind: []const u8,
+            rev: u64,
+            ts_ms: i64,
+            actor: ?[]const u8 = null,
+            text: []const u8,
+            workflow: ?store_mod.WorkflowEvent = null,
+
+            pub fn jsonStringify(self_ev: @This(), writer: anytype) !void {
+                try writer.beginObject();
+                try writer.objectField("event_index");
+                try writer.write(self_ev.event_index);
+                try writer.objectField("kind");
+                try writer.write(self_ev.kind);
+                try writer.objectField("rev");
+                try writer.write(self_ev.rev);
+                try writer.objectField("ts_ms");
+                try writer.write(self_ev.ts_ms);
+                if (self_ev.actor) |actor_name| {
+                    try writer.objectField("actor");
+                    try writer.write(actor_name);
+                }
+                try writer.objectField("text");
+                try writer.write(self_ev.text);
+                try writer.objectField("workflow");
+                try writer.write(self_ev.workflow);
+                try writer.endObject();
+            }
+        };
+        const visible = tr.events[start_idx..end_idx];
+        const evs = try allocator.alloc(Ev, visible.len);
+        defer allocator.free(evs);
+        for (visible, 0..) |ev, i| {
+            evs[i] = .{
+                .event_index = ev.event_index,
+                .kind = ev.kind.label(),
+                .rev = ev.rev,
+                .ts_ms = ev.timestamp_ms,
+                .actor = if (ev.actor) |actor| @tagName(actor) else null,
+                .text = ev.text,
+                .workflow = ev.workflow,
+            };
+        }
         const json = try std.json.Stringify.valueAlloc(allocator, .{
             .id = tr.id,
             .handle = handle,
@@ -1391,6 +1865,15 @@ pub const AssistantRunner = struct {
             .parentId = tr.parent_id,
             .lineageRootId = tr.lineage_root_id,
             .workflow = tr.workflow,
+            .totalEvents = total_events,
+            .window = .{
+                .startIndex = start_idx,
+                .endIndex = end_idx,
+                .cursorIndex = cursor_index,
+                .totalEvents = total_events,
+                .hasBefore = start_idx > 0,
+                .hasAfter = end_idx < total_events,
+            },
             .events = evs,
         }, .{});
         return .{ .json = json };
@@ -1400,7 +1883,7 @@ pub const AssistantRunner = struct {
         if (args.len < 2 or args[0] != .string or args[1] != .string) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.steer(idOrHandle, instruction) requires two strings"), .is_type_error = true } };
         }
-        const receipt = self.steerJob(args[0].string, args[1].string) catch |err| {
+        const receipt = self.steerJobAs(args[0].string, args[1].string, .assistant) catch |err| {
             return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "steer failed: {s}", .{delegationErrorName(err)}) } };
         };
         defer receipt.deinit(self.allocator);
@@ -1433,6 +1916,7 @@ pub const AssistantRunner = struct {
             return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "done failed: {s}", .{delegationErrorName(err)}) } };
         };
         defer self.allocator.free(handled_id);
+        self.cleanupJobWorktreeBestEffort(handled_id, false);
         self.signalWake();
         return .{ .json = try std.json.Stringify.valueAlloc(allocator, .{
             .ok = true,
@@ -1476,7 +1960,12 @@ pub const AssistantRunner = struct {
         var job_cancel = std.atomic.Value(bool).init(false);
         const snap = (try self.claimWork(&job_cancel, scheduled_only)) orelse return false;
         defer snap.deinit(self.allocator);
-        defer self.unregisterActiveJob(&job_cancel);
+        defer {
+            self.unregisterActiveJob(&job_cancel);
+            if (job_cancel.load(.acquire) and !self.shutdown.load(.acquire)) {
+                self.cleanupJobWorktreeBestEffort(snap.id, true);
+            }
+        }
         self.signalWake();
 
         self.runWorkSnapshot(snap, &job_cancel) catch |err| {
@@ -1742,6 +2231,7 @@ pub const AssistantRunner = struct {
             if (!tool_context.disconnect() and self.shutdown.load(.acquire)) self.unconfirmed_disconnect.store(true, .release);
             _ = tool_context.teardown();
         }
+        tool_context.disable_recall = worker_context.isEvidenceOnly(snap);
 
         if (job_cancel.load(.acquire)) {
             if (!self.store.isRevCurrent(snap.id, snap.rev)) _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
@@ -1763,7 +2253,7 @@ pub const AssistantRunner = struct {
             turn_policy.modelContextWindowTokens(snap.model_name);
         const worker_compact_bytes = turn_policy.proactiveCompactBytes(worker_context_tokens);
 
-        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, &tool_context, worker_system_prompt, snap);
+        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, &tool_context, workerSystemPrompt(tool_context.disable_recall), snap);
         defer self.allocator.free(system_prompt);
 
         var messages: std.ArrayList(OwnedMessage) = .empty;
@@ -1773,7 +2263,12 @@ pub const AssistantRunner = struct {
         }
         {
             const initial_user = try worker_context.formatWorkerContext(self.allocator, snap, prepared);
-            const initial_msg = try OwnedMessage.create(self.allocator, .user, initial_user, &.{}, null, null);
+            const loaded_images = try self.loadReviewSnapshotAttachments(initial_user);
+            defer image.free(self.allocator, loaded_images);
+            const initial_msg = if (loaded_images.len > 0) blk: {
+                defer self.allocator.free(initial_user);
+                break :blk try OwnedMessage.createUser(self.allocator, initial_user, loaded_images);
+            } else try OwnedMessage.create(self.allocator, .user, initial_user, &.{}, null, null);
             errdefer initial_msg.deinit(self.allocator);
             try messages.append(self.allocator, initial_msg);
         }
@@ -1829,7 +2324,7 @@ pub const AssistantRunner = struct {
             }
             const resp = self.completeProviderBounded(provider, snap, job_cancel, turn_deadline_ms, .{
                 .messages = wire,
-                .tools = tools_mod.worker_tools,
+                .tools = if (tool_context.disable_recall) tools_mod.worker_tools_no_recall else tools_mod.worker_tools,
                 .reasoning_effort = step_effort,
                 .error_detail = &err_detail,
             }) catch |err| {
@@ -2150,7 +2645,7 @@ pub const AssistantRunner = struct {
 
     fn runAcpAttempt(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, model: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
         const backend = self.opts.acp_workers orelse return error.AcpWorkersUnavailable;
-        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, tools, worker_system_prompt, snap);
+        const system_prompt = try worker_context.loadSystemPrompt(self.allocator, tools, workerSystemPrompt(tools.disable_recall), snap);
         defer self.allocator.free(system_prompt);
         const prompt = try worker_context.formatWorkerContext(self.allocator, snap, tools.boundary);
         defer self.allocator.free(prompt);
@@ -2398,6 +2893,43 @@ pub const AssistantRunner = struct {
         _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = msg });
     }
 
+    fn loadReviewSnapshotAttachments(self: *const AssistantRunner, text: []const u8) Allocator.Error![]image.Attachment {
+        const blob_dir = self.opts.workspace orelse self.opts.assistant_dir orelse return &.{};
+        const paths = try cdp_mod.extractSnapshotBlobPaths(self.allocator, text);
+        defer {
+            for (paths) |p| self.allocator.free(p);
+            self.allocator.free(paths);
+        }
+        if (paths.len == 0) return &.{};
+
+        var attachments: std.ArrayList(image.Attachment) = .empty;
+        errdefer {
+            for (attachments.items) |att| self.allocator.free(att.bytes);
+            attachments.deinit(self.allocator);
+        }
+
+        for (paths) |blob_path| {
+            if (attachments.items.len >= image.max_attachments) break;
+            const bytes = journal.readBlob(self.allocator, self.io, blob_dir, blob_path, image.max_bytes) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            const fmt = image.Format.sniff(bytes) orelse {
+                self.allocator.free(bytes);
+                continue;
+            };
+            if (fmt != .png) {
+                self.allocator.free(bytes);
+                continue;
+            }
+            try attachments.append(self.allocator, .{
+                .format = .png,
+                .bytes = bytes,
+            });
+        }
+        return attachments.toOwnedSlice(self.allocator);
+    }
+
     pub fn evaluateCompletionGates(self: *AssistantRunner, arena: Allocator, snap: WorkSnapshot, ctx: *const ToolContext, cancelled: *const std.atomic.Value(bool)) !bool {
         const specs = snap.workflow.gates;
         if (specs.len == 0) return true;
@@ -2509,23 +3041,71 @@ fn parseWorkflow(arena: Allocator, obj: std.json.ObjectMap, goal: []const u8) !s
     };
 }
 
-fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, source: ?WorkSnapshot, now_ms: i64, profiles: []const config_mod.ProviderProfile) !WakeOptions {
-    const common = [_][]const u8{ "goal", "title", "target", "packet", "cwd", "isolation", "model", "thinking", "gates", "maxGateRetries", "attention", "caps" };
+fn parseRecipientOptions(obj: std.json.ObjectMap, opts: *store_mod.CreateJobOptions) ?[]const u8 {
+    const recipient = obj.get("recipient");
+    if (recipient) |rv| {
+        if (rv != .string) return "recipient must be a string";
+        if (RecipientKind.parse(rv.string)) |kind| {
+            opts.recipient_kind = kind;
+        } else {
+            opts.recipient_kind = .delegation;
+            opts.recipient_job_id = rv.string;
+        }
+    }
+    const recipient_id = obj.get("recipientDelegationId");
+    const legacy_recipient_id = obj.get("recipientJobId");
+    if (recipient_id != null and legacy_recipient_id != null) {
+        return "specify only one of recipientDelegationId and recipientJobId";
+    }
+    if (recipient_id orelse legacy_recipient_id) |rjv| {
+        if (rjv != .string) return "recipientDelegationId must be a delegation ID string";
+        if (recipient != null and (opts.recipient_kind != .delegation or opts.recipient_job_id != null)) {
+            return "use recipientDelegationId alone or with recipient: 'delegation' (alias 'job')";
+        }
+        opts.recipient_kind = .delegation;
+        opts.recipient_job_id = rjv.string;
+    }
+    return null;
+}
+
+fn parseWakeOptions(self: *AssistantRunner, arena: Allocator, obj: std.json.ObjectMap, handoff: bool, source: ?WorkSnapshot, now_ms: i64, profiles: []const config_mod.ProviderProfile, detail_out: *?[]const u8) !WakeOptions {
+    const common = [_][]const u8{ "goal", "title", "target", "packet", "place", "cwd", "recipient", "recipientDelegationId", "recipientJobId", "nextAction", "isolation", "model", "thinking", "gates", "maxGateRetries", "attention", "caps" };
     try workflow_options.checkKeys(obj, if (handoff)
         &(common ++ [_][]const u8{ "refs", "stopCondition", "stateFile" })
     else
-        &(common ++ [_][]const u8{ "inMs", "at", "after", "mode", "onDependencyFailed", "when", "fresh", "missedPolicy" }));
+        &(common ++ [_][]const u8{ "inMs", "at", "everyMs", "cron", "after", "mode", "onDependencyFailed", "evidenceOnly", "when", "fresh", "missedPolicy" }));
     const goal = try workflow_options.field([]const u8, arena, obj, "goal") orelse return error.InvalidWorkflowOptions;
     if (!workflow_options.nonempty(goal)) return error.InvalidWorkflowOptions;
     var opts: store_mod.CreateJobOptions = .{
         .goal = goal,
         .title = try workflow_options.field([]const u8, arena, obj, "title"),
         .cwd = try workflow_options.field([]const u8, arena, obj, "cwd"),
+        .next_action = try workflow_options.field([]const u8, arena, obj, "nextAction") orelse "",
         .boundary = if (obj.get("isolation")) |value| try codemode_mod.parseDelegationIsolation(value) else null,
         .workflow = try parseWorkflow(arena, obj, goal),
         .now_ms = now_ms,
     };
     if (opts.cwd) |cwd| if (!workflow_options.nonempty(cwd)) return error.InvalidWorkflowOptions;
+    if (obj.get("place")) |pv| {
+        if (pv != .string or !workflow_options.nonempty(pv.string)) {
+            detail_out.* = "place must be a non-empty area or project slug";
+            return error.InvalidWorkflowOptions;
+        }
+        if (opts.cwd != null) {
+            detail_out.* = "specify either place or cwd, not both";
+            return error.InvalidWorkflowOptions;
+        }
+        const resolved = try self.resolvePlacePath(arena, pv.string);
+        if (resolved == null) {
+            detail_out.* = try std.fmt.allocPrint(arena, "unknown place '{s}': check Spaces in the prompt or run /spaces", .{pv.string});
+            return error.InvalidWorkflowOptions;
+        }
+        opts.cwd = resolved.?;
+    }
+    if (parseRecipientOptions(obj, &opts)) |msg| {
+        detail_out.* = msg;
+        return error.InvalidWorkflowOptions;
+    }
     const model = if (obj.get("model")) |value| codemode_mod.parseDelegationModelWithProfiles(value, profiles) orelse return error.InvalidWorkerModel else null;
     const effort = if (try workflow_options.field([]const u8, arena, obj, "thinking")) |text| ReasoningEffort.parse(text) orelse return error.InvalidWorkerEffort else null;
     if (obj.get("caps")) |value| opts.workflow.caps = try workflow_options.caps(arena, value, now_ms, source != null or opts.workflow.handoff_packet != null and opts.workflow.handoff_packet.?.parent_id != null);
@@ -2533,28 +3113,52 @@ fn parseWakeOptions(arena: Allocator, obj: std.json.ObjectMap, handoff: bool, so
         if (opts.workflow.handoff_packet != null) return error.InvalidWorkflowOptions;
         opts.workflow.handoff_packet = try workflow_options.makePacket(goal, try workflow_options.field([]const []const u8, arena, obj, "refs") orelse &.{}, try workflow_options.field([]const u8, arena, obj, "stopCondition") orelse "", try workflow_options.field([]const u8, arena, obj, "stateFile"), null);
     }
+    const explicit_fresh = try workflow_options.field(bool, arena, obj, "fresh");
     var wake: store_mod.WakeSpec = .{
         .target = try workflow_options.field(store_mod.WakeTarget, arena, obj, "target") orelse .worker,
         .missed_policy = try workflow_options.field(store_mod.MissedPolicy, arena, obj, "missedPolicy") orelse .ask,
         .trigger = .{
-            .fresh_context = handoff or (try workflow_options.field(bool, arena, obj, "fresh") orelse false),
+            .fresh_context = handoff or (explicit_fresh orelse false),
         },
     };
     if (obj.contains("after")) {
+        const evidence_only = try workflow_options.field(bool, arena, obj, "evidenceOnly") orelse false;
+        if (evidence_only) {
+            if (explicit_fresh) |fresh_flag| if (!fresh_flag) return error.InvalidWakeBarrier;
+            wake.trigger.fresh_context = true;
+        }
         wake.trigger.barrier = .{
             .after = (try workflow_options.field([]const []const u8, arena, obj, "after")).?,
             .mode = try workflow_options.field(@FieldType(store_mod.BarrierSpec, "mode"), arena, obj, "mode") orelse .all,
             .on_dependency_failed = try workflow_options.field(@FieldType(store_mod.BarrierSpec, "on_dependency_failed"), arena, obj, "onDependencyFailed") orelse .wake,
+            .evidence_only = evidence_only,
         };
-    } else if (obj.contains("mode") or obj.contains("onDependencyFailed")) return error.InvalidWakeBarrier;
+    } else if (obj.contains("mode") or obj.contains("onDependencyFailed") or obj.contains("evidenceOnly")) return error.InvalidWakeBarrier;
     if (obj.get("when")) |value| wake.trigger.watch = try workflow_options.watch(arena, value);
     const relative = try workflow_options.field(i64, arena, obj, "inMs");
     const absolute = obj.get("at");
-    if (relative != null and absolute != null) return error.ConflictingWakeTimers;
+    const every_ms = try workflow_options.field(i64, arena, obj, "everyMs");
+    const cron_expr = try workflow_options.field([]const u8, arena, obj, "cron");
+    const recurring = every_ms != null or cron_expr != null;
+    if (recurring and source != null) return error.WorkerRecurringWakeForbidden;
+    const schedule_count: usize = @as(usize, @intFromBool(relative != null)) +
+        @as(usize, @intFromBool(absolute != null)) +
+        @as(usize, @intFromBool(every_ms != null)) +
+        @as(usize, @intFromBool(cron_expr != null));
+    if (schedule_count > 1) return error.ConflictingWakeTimers;
+    if (recurring and (wake.trigger.barrier != null or wake.trigger.watch != null)) return error.ConflictingWakeTimers;
     if (handoff or relative != null) {
         wake.trigger.run_after_ms = now_ms +| try workflow_options.delay(relative orelse 0);
     } else if (absolute) |value| {
         wake.trigger.run_after_ms = try workflow_options.absoluteTime(value);
+    } else if (every_ms) |interval| {
+        const valid = try workflow_options.everyInterval(interval);
+        wake.trigger.every_ms = valid;
+        wake.trigger.run_after_ms = now_ms +| valid;
+    } else if (cron_expr) |raw_cron| {
+        const trimmed = std.mem.trim(u8, raw_cron, " \t\r\n");
+        wake.trigger.run_after_ms = try workflow_options.nextCronFireMs(trimmed, now_ms);
+        wake.trigger.cron = trimmed;
     } else if (wake.trigger.barrier == null and wake.trigger.watch == null) {
         return error.MissingWakeTrigger;
     }
@@ -2598,6 +3202,9 @@ fn delegateError(allocator: Allocator, message: []const u8, type_error: bool) Al
 
 fn optionError(allocator: Allocator, method: []const u8, err: anyerror) Allocator.Error!DelegationCallResult {
     if (err == error.OutOfMemory) return error.OutOfMemory;
+    if (err == error.WorkerRecurringWakeForbidden) {
+        return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "delegate.{s}: Recurring wakes (everyMs/cron) can only be created from direct foreground user turns, not background workers", .{method}), .is_type_error = true } };
+    }
     return .{ .err = .{ .message = try std.fmt.allocPrint(allocator, "Invalid delegate.{s} options: {s}", .{ method, @errorName(err) }), .is_type_error = true } };
 }
 
@@ -2606,6 +3213,9 @@ fn workflowError(allocator: Allocator, method: []const u8, err: anyerror) Alloca
     const message = AssistantRunner.workerSelectionError(err) orelse switch (err) {
         error.StaleWorkTarget => "Only armed or overdue wakes support this action",
         error.WakeOwnerMismatch => "A worker can only control wakes it scheduled",
+        error.WorkerRecurringWakeForbidden => "Recurring wakes (everyMs/cron) can only be created from direct foreground user turns, not background workers",
+        error.RecurringWakeOverlap => "A prior child delegation for this recurring wake is still active or needs attention",
+        error.InvalidCronExpression => "Invalid 5-field cron expression",
         error.ContainerBaseUnavailable => "container isolation requires a Git repository with at least one commit",
         error.WorktreeBaseUnavailable => "worktree isolation requires a Git repository with at least one commit; omit isolation (or use 'shared') for non-Git directories, or pass place/cwd pointing to a Git repo",
         else => delegationErrorName(err),
@@ -2618,6 +3228,8 @@ fn unavailableBoundaryMessage(allocator: Allocator, spec: store_mod.isolation.Bo
 }
 
 test {
+    std.testing.refAllDecls(workflow_options);
+    std.testing.refAllDecls(acp_worker);
     std.testing.refAllDecls(control_socket_mod);
     std.testing.refAllDecls(daemon_hub_mod);
     std.testing.refAllDecls(worker_context);
@@ -6121,4 +6733,714 @@ test "worker delegate.question supports optional choices[] validation via codemo
     defer tr.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.needs_you, tr.state);
     try std.testing.expectEqual(@as(usize, 2), tr.question_choices.len);
+}
+
+test "foreground_system_prompt advertises gates, maxGateRetries, packet, attention, and top-N escalation norm" {
+    const start_pos = std.mem.indexOf(u8, foreground_system_prompt, "delegate.start(") orelse return error.TestExpectedEqual;
+    const start_end = std.mem.indexOfPos(u8, foreground_system_prompt, start_pos, ")") orelse return error.TestExpectedEqual;
+    const start_sig = foreground_system_prompt[start_pos .. start_end + 1];
+    try std.testing.expect(std.mem.indexOf(u8, start_sig, "gates") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_sig, "maxGateRetries") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_sig, "packet") != null);
+    try std.testing.expect(std.mem.indexOf(u8, start_sig, "attention") != null);
+
+    try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "gates: [{ name, cmd, timeoutMs?, onFail?, required? }]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "maxGateRetries") != null);
+    const packet_pos = std.mem.indexOf(u8, foreground_system_prompt, "packet: {") orelse return error.TestExpectedEqual;
+    const packet_end = std.mem.indexOfPos(u8, foreground_system_prompt, packet_pos, "}") orelse return error.TestExpectedEqual;
+    const packet_spec = foreground_system_prompt[packet_pos .. packet_end + 1];
+    try std.testing.expect(std.mem.indexOf(u8, packet_spec, "refs") != null);
+    try std.testing.expect(std.mem.indexOf(u8, packet_spec, "stopCondition") != null);
+    try std.testing.expect(std.mem.indexOf(u8, packet_spec, "stateFile") != null);
+
+    try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "attention: 'ambient' | 'interrupting'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "Top-N escalation norm") != null);
+    try std.testing.expect(std.mem.indexOf(u8, foreground_system_prompt, "decisions, blockers, or risks") != null);
+}
+
+test "foreground delegate.wake creates everyMs and cron wakes while background workers are rejected" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir });
+    defer runner.deinit();
+    runner.store.now_ms_override = 1_773_136_800_000;
+
+    try runWorkflowJs(runner.foregroundBridge(),
+        \\function reject(opts) {
+        \\  try { delegate.wake({goal: 'invalid', ...opts}); } catch (e) { if (e instanceof TypeError) return; throw e; }
+        \\  throw Error('accepted invalid recurring wake: ' + JSON.stringify(opts));
+        \\}
+        \\for (const opts of [
+        \\  {everyMs: 1000},
+        \\  {everyMs: 60000, inMs: 5000},
+        \\  {everyMs: 60000, cron: '* * * * *'},
+        \\  {cron: '0 0 31 2 *'},
+        \\  {cron: 'not a cron'},
+        \\  {everyMs: 60000, after: ['dlg_1']},
+        \\]) reject(opts);
+        \\const ev = delegate.wake({goal: 'Check queues', everyMs: 60000, missedPolicy: 'fire_once'});
+        \\if (ev.state !== 'scheduled' || ev.run_after_ms !== 1773136860000) throw Error('bad everyMs receipt: ' + JSON.stringify(ev));
+        \\const cr = delegate.wake({goal: 'Weekday digest', cron: '0 9 * * 1-5'});
+        \\if (cr.state !== 'scheduled' || !(cr.run_after_ms > 1773136800000)) throw Error('bad cron receipt: ' + JSON.stringify(cr));
+    );
+
+    const worker_ref = try runner.createForegroundJob(.{ .goal = "Background worker" });
+    defer worker_ref.deinit(allocator);
+    const snap = (try runner.store.claimNextQueued()).?;
+    defer snap.deinit(allocator);
+
+    var state = WorkerActionState.init(&runner, snap);
+    defer state.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+    const res = try codemode_mod.execute(allocator, io,
+        \\let everyRejected = false;
+        \\try { delegate.wake({goal: 'sneak every', everyMs: 60000}); } catch (e) { everyRejected = /foreground user turns/.test(e.message); }
+        \\if (!everyRejected) throw Error('worker everyMs was not rejected');
+        \\let cronRejected = false;
+        \\try { delegate.wake({goal: 'sneak cron', cron: '*/5 * * * *'}); } catch (e) { cronRejected = /foreground user turns/.test(e.message); }
+        \\if (!cronRejected) throw Error('worker cron was not rejected');
+        \\const ok = delegate.wake({goal: 'legit one-shot', inMs: 10000});
+        \\if (ok.state !== 'scheduled') throw Error('worker one-shot wake should still succeed');
+    , .{
+        .cancelled = &cancelled,
+        .delegation = state.bridge(),
+    });
+    defer res.deinit(allocator);
+    try std.testing.expect(!res.failed);
+}
+
+test "delegate.wake and delegate.handoff preserve place, recipient, and nextAction across journal replay" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "assistant");
+    var assistant_dir = try tmp.dir.openDir(io, "assistant", .{});
+    defer assistant_dir.close(io);
+    var asst_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const asst_path = asst_buf[0..try assistant_dir.realPath(io, &asst_buf)];
+    const ops_space = try places_mod.createSpace(allocator, io, asst_path, "ops", "Operations space");
+    defer ops_space.deinit(allocator);
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+
+    var wake_id: []u8 = &.{};
+    defer allocator.free(wake_id);
+    var handoff_id: []u8 = &.{};
+    defer allocator.free(handoff_id);
+    var target_id: []u8 = &.{};
+    defer allocator.free(target_id);
+
+    {
+        var runner = try AssistantRunner.init(allocator, io, assistant_dir, .{
+            .workspace = tmp.dir,
+            .default_cwd = root_path,
+            .assistant_dir = assistant_dir,
+        });
+        defer runner.deinit();
+        runner.store.now_ms_override = 10_000;
+
+        const cancelled = std.atomic.Value(bool).init(false);
+        const res = try codemode_mod.execute(allocator, io,
+            \\const target = delegate.start({ goal: 'Target collector', recipient: 'main_thread' });
+            \\const w = delegate.wake({
+            \\  goal: 'Check ops status',
+            \\  inMs: 5000,
+            \\  place: 'ops',
+            \\  recipient: 'user',
+            \\  nextAction: 'Approve ops rollout',
+            \\});
+            \\const h = delegate.handoff({
+            \\  goal: 'Continue ops rollout',
+            \\  place: 'ops',
+            \\  recipient: target.id,
+            \\  nextAction: 'Merge evidence into target collector',
+            \\  refs: ['ops/runbook.md'],
+            \\});
+            \\const badCases = [
+            \\  () => delegate.wake({ goal: 'x', inMs: 1000, place: 'ops', cwd: '.' }),
+            \\  () => delegate.handoff({ goal: 'x', place: 'ops', cwd: '.' }),
+            \\  () => delegate.wake({ goal: 'x', inMs: 1000, place: 'no-such-space' }),
+            \\  () => delegate.handoff({ goal: 'x', place: 'no-such-space' }),
+            \\  () => delegate.wake({ goal: 'x', inMs: 1000, recipient: 'dlg_999' }),
+            \\  () => delegate.handoff({ goal: 'x', recipient: 'job' }),
+            \\  () => delegate.wake({ goal: 'x', inMs: 1000, evidenceOnly: true }),
+            \\  () => delegate.wake({ goal: 'x', after: [target.id], evidenceOnly: true, fresh: false }),
+            \\];
+            \\for (const fn of badCases) {
+            \\  let threw = false;
+            \\  try { fn(); } catch (_) { threw = true; }
+            \\  if (!threw) throw new Error('expected invalid wake/handoff options to fail');
+            \\}
+            \\return { targetId: target.id, wakeId: w.id, handoffId: h.id };
+        , .{
+            .workspace = tmp.dir,
+            .cancelled = &cancelled,
+            .delegation = runner.foregroundBridge(),
+        });
+        defer res.deinit(allocator);
+        try std.testing.expect(!res.failed);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, res.value, .{});
+        defer parsed.deinit();
+        target_id = try allocator.dupe(u8, parsed.value.object.get("targetId").?.string);
+        wake_id = try allocator.dupe(u8, parsed.value.object.get("wakeId").?.string);
+        handoff_id = try allocator.dupe(u8, parsed.value.object.get("handoffId").?.string);
+    }
+
+    {
+        var replayed = try AssistantRunner.init(allocator, io, assistant_dir, .{
+            .workspace = tmp.dir,
+            .default_cwd = root_path,
+            .assistant_dir = assistant_dir,
+        });
+        defer replayed.deinit();
+
+        const wake_tr = (try replayed.store.snapshotTranscript(wake_id)).?;
+        defer wake_tr.deinit(allocator);
+        try std.testing.expectEqualStrings(ops_space.path, wake_tr.cwd.?);
+        try std.testing.expectEqualStrings("user", wake_tr.recipient);
+        try std.testing.expectEqualStrings("Approve ops rollout", wake_tr.next_action);
+
+        const handoff_tr = (try replayed.store.snapshotTranscript(handoff_id)).?;
+        defer handoff_tr.deinit(allocator);
+        try std.testing.expectEqualStrings(ops_space.path, handoff_tr.cwd.?);
+        try std.testing.expectEqualStrings(target_id, handoff_tr.recipient);
+        try std.testing.expectEqualStrings("Merge evidence into target collector", handoff_tr.next_action);
+        try std.testing.expect(handoff_tr.workflow.wake.?.trigger.fresh_context);
+    }
+}
+
+test "evidenceOnly barrier reviewer starts fresh, receives evidence refs without prose, cannot recall, and sees no recall in worker prompt" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const journal_mod = @import("../journal/event_log.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try journal_mod.SessionWriter.open(allocator, io, tmp.dir);
+    defer writer.close();
+    _ = try writer.append(.{ .user_request = .{ .text = "SECRET_JOURNAL_RECALL_NEEDLE_77" } });
+
+    const commit_sha = "1111111111111111111111111111111111111111";
+    const base_sha = "2222222222222222222222222222222222222222";
+    const patch_digest = "patch_evidence_999";
+    const artifact_digest = "artifact_evidence_888";
+
+    const review_code =
+        \\let recallErr = '';
+        \\try {
+        \\  await recall('SECRET_JOURNAL_RECALL_NEEDLE_77', 5);
+        \\  throw new Error('recall should have been disabled');
+        \\} catch (err) {
+        \\  recallErr = String(err);
+        \\}
+        \\delegate.finish('Independent verdict: recall blocked (' + recallErr + ')');
+    ;
+    const review_args = try std.json.Stringify.valueAlloc(allocator, .{ .code = review_code }, .{});
+    defer allocator.free(review_args);
+    const review_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "call_review_1",
+        .name = "codemode",
+        .arguments = review_args,
+    }};
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker", &.{
+        .{ .tool_calls = .{ .tool_calls = &review_calls } },
+    });
+    defer scripted.deinit();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+        .workspace = tmp.dir,
+    });
+    defer runner.deinit();
+    runner.store.now_ms_override = 1000;
+
+    const dep = try runner.store.createJob(.{ .title = "Author patch", .goal = "Implement feature" });
+    defer dep.deinit(allocator);
+    const dep_snap = (try runner.store.claimNextQueued()).?;
+    defer dep_snap.deinit(allocator);
+    const evidence = [_]store_mod.isolation.Evidence{
+        .{ .git_commit = commit_sha },
+        .{ .patch = .{ .baseCommit = base_sha, .digest = patch_digest } },
+        .{ .artifact = artifact_digest },
+    };
+    try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(dep.id, dep_snap.rev, .{
+        .finish_with_evidence = .{
+            .generation = dep_snap.boundary.generation,
+            .summary = "UPSTREAM_PROSE_SECRET_RATIONALE_99",
+            .evidence = &evidence,
+        },
+    }));
+
+    const cancelled = std.atomic.Value(bool).init(false);
+    const wake_js = try std.fmt.allocPrint(
+        allocator,
+        "return delegate.wake({{ goal: 'Review implementation independently', after: ['{s}'], evidenceOnly: true }});",
+        .{dep.id},
+    );
+    defer allocator.free(wake_js);
+    const wake_res = try codemode_mod.execute(allocator, io, wake_js, .{
+        .workspace = tmp.dir,
+        .cancelled = &cancelled,
+        .delegation = runner.foregroundBridge(),
+    });
+    defer wake_res.deinit(allocator);
+    try std.testing.expect(!wake_res.failed);
+    const parsed_wake = try std.json.parseFromSlice(std.json.Value, allocator, wake_res.value, .{});
+    defer parsed_wake.deinit();
+    const reviewer_id = parsed_wake.value.object.get("id").?.string;
+
+    runner.store.now_ms_override = 2000;
+    const tick = try runner.store.evaluateWakes();
+    try std.testing.expect(tick.changed);
+    try std.testing.expect(try runner.stepOnce());
+
+    try std.testing.expectEqual(@as(usize, 1), scripted.recorded_requests.items.len);
+    const system_prompt = scripted.recorded_requests.items[0][0].content;
+    const user_prompt = scripted.recorded_requests.items[0][1].content;
+
+    const lower_sys = try std.ascii.allocLowerString(allocator, system_prompt);
+    defer allocator.free(lower_sys);
+    try std.testing.expect(std.mem.indexOf(u8, lower_sys, "recall") == null);
+    try std.testing.expect(std.mem.indexOf(u8, workerSystemPrompt(false), "recall") != null);
+    try std.testing.expect(std.mem.indexOf(u8, workerSystemPrompt(true), "recall") == null);
+    try std.testing.expect(std.mem.indexOf(u8, tools_mod.worker_tools_no_recall[0].description, "recall") == null);
+
+    try std.testing.expect(std.mem.indexOf(u8, user_prompt, "Fresh context handoff") != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_prompt, "commit " ++ commit_sha) != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_prompt, "patch " ++ patch_digest) != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_prompt, "artifact " ++ artifact_digest) != null);
+    try std.testing.expect(std.mem.indexOf(u8, user_prompt, "UPSTREAM_PROSE_SECRET_RATIONALE_99") == null);
+
+    const reviewer_tr = (try runner.store.snapshotTranscript(reviewer_id)).?;
+    defer reviewer_tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, reviewer_tr.state);
+    try std.testing.expect(std.mem.indexOf(u8, reviewer_tr.outcome, "recall blocked") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reviewer_tr.outcome, "disabled") != null);
+    try std.testing.expect(std.mem.indexOf(u8, reviewer_tr.outcome, "SECRET_JOURNAL_RECALL_NEEDLE_77") == null);
+}
+
+test "delegate.steer records assistant actor and delegate.open dereferences handoff transcript cursors" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{});
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Cursor lookup", .goal = "Inspect transcript cursor" });
+    defer ref.deinit(allocator);
+    const other = try runner.store.createJob(.{ .title = "Other job", .goal = "Unrelated" });
+    defer other.deinit(allocator);
+
+    try std.testing.expect(try runner.store.appendEvent(ref.id, .progress, "Step 1: reading files"));
+    try std.testing.expect(try runner.store.appendEvent(ref.id, .progress, "Step 2: analyzing diff"));
+
+    const user_receipt = try runner.steerJobAs(ref.id, "Prefer minimal diff", .user);
+    defer user_receipt.deinit(allocator);
+
+    try std.testing.expect(try runner.store.appendEvent(ref.id, .progress, "Step 3: applying minimal diff"));
+
+    {
+        const steer_res = try runner.handleForegroundDelegateCall(allocator, "steer", &.{
+            .{ .string = ref.id },
+            .{ .string = "Also check formatting" },
+        });
+        defer switch (steer_res) {
+            .json => |b| allocator.free(b),
+            .err => |e| allocator.free(e.message),
+            .started => |s| {
+                allocator.free(s.json);
+                s.queued.deinit(allocator);
+            },
+        };
+        try std.testing.expect(steer_res == .json);
+    }
+
+    const work = (try runner.store.claimNextQueued()).?;
+    defer work.deinit(allocator);
+    try std.testing.expectEqual(
+        store_mod.StepApplyResult.applied,
+        try runner.store.applyStepOutcome(work.id, work.rev, .{ .finish = "Applied minimal diff." }),
+    );
+
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+
+    var saw_user = false;
+    var saw_assistant = false;
+    for (tr.events) |ev| {
+        if (ev.kind == .steer_sent and std.mem.eql(u8, ev.text, "Prefer minimal diff")) {
+            try std.testing.expectEqual(@as(?store_mod.SteerActor, .user), ev.actor);
+            saw_user = true;
+        }
+        if (ev.kind == .steer_sent and std.mem.eql(u8, ev.text, "Also check formatting")) {
+            try std.testing.expectEqual(@as(?store_mod.SteerActor, .assistant), ev.actor);
+            saw_assistant = true;
+        }
+    }
+    try std.testing.expect(saw_user);
+    try std.testing.expect(saw_assistant);
+
+    const handoff = (try runner.store.claimReadyHandoff(allocator, .{ .id = ref.id, .rev = tr.rev })).?;
+    defer {
+        allocator.free(handoff.evidence);
+        allocator.free(handoff.title);
+    }
+    const parsed_handoff = try std.json.parseFromSlice(std.json.Value, allocator, handoff.evidence, .{});
+    defer parsed_handoff.deinit();
+    const user_steers = parsed_handoff.value.object.get("user_steers").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), user_steers.len);
+    const cursor_val = user_steers[0].object.get("cursor").?;
+    const cursor_idx: usize = @intCast(cursor_val.object.get("event_index").?.integer);
+    const cursor_ref = cursor_val.object.get("ref").?.string;
+
+    {
+        var opts_map: std.json.ObjectMap = .empty;
+        defer opts_map.deinit(allocator);
+        try opts_map.put(allocator, "cursor", cursor_val);
+        try opts_map.put(allocator, "before", .{ .integer = 1 });
+        try opts_map.put(allocator, "after", .{ .integer = 1 });
+
+        const open_res = try runner.handleForegroundDelegateCall(allocator, "open", &.{
+            .{ .string = ref.id },
+            .{ .object = opts_map },
+        });
+        defer switch (open_res) {
+            .json => |b| allocator.free(b),
+            .err => |e| allocator.free(e.message),
+            .started => |s| {
+                allocator.free(s.json);
+                s.queued.deinit(allocator);
+            },
+        };
+        try std.testing.expect(open_res == .json);
+
+        const parsed_open = try std.json.parseFromSlice(std.json.Value, allocator, open_res.json, .{});
+        defer parsed_open.deinit();
+        const open_obj = parsed_open.value.object;
+        const win = open_obj.get("window").?.object;
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx)), win.get("cursorIndex").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx - 1)), win.get("startIndex").?.integer);
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx + 2)), win.get("endIndex").?.integer);
+        try std.testing.expect(win.get("hasBefore").?.bool);
+        try std.testing.expect(win.get("hasAfter").?.bool);
+
+        const events = open_obj.get("events").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), events.len);
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx - 1)), events[0].object.get("event_index").?.integer);
+        try std.testing.expect(events[0].object.get("actor") == null);
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx)), events[1].object.get("event_index").?.integer);
+        try std.testing.expectEqualStrings("user", events[1].object.get("actor").?.string);
+        try std.testing.expectEqualStrings("Prefer minimal diff", events[1].object.get("text").?.string);
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx + 1)), events[2].object.get("event_index").?.integer);
+    }
+
+    {
+        var opts_map: std.json.ObjectMap = .empty;
+        defer opts_map.deinit(allocator);
+        try opts_map.put(allocator, "cursor", .{ .string = cursor_ref });
+        try opts_map.put(allocator, "limit", .{ .integer = 3 });
+
+        const open_res = try runner.handleForegroundDelegateCall(allocator, "open", &.{
+            .{ .string = ref.id },
+            .{ .object = opts_map },
+        });
+        defer switch (open_res) {
+            .json => |b| allocator.free(b),
+            .err => |e| allocator.free(e.message),
+            .started => |s| {
+                allocator.free(s.json);
+                s.queued.deinit(allocator);
+            },
+        };
+        try std.testing.expect(open_res == .json);
+        const parsed_open = try std.json.parseFromSlice(std.json.Value, allocator, open_res.json, .{});
+        defer parsed_open.deinit();
+        const events = parsed_open.value.object.get("events").?.array.items;
+        try std.testing.expectEqual(@as(usize, 3), events.len);
+        try std.testing.expectEqual(@as(i64, @intCast(cursor_idx)), events[1].object.get("event_index").?.integer);
+        try std.testing.expectEqualStrings("Prefer minimal diff", events[1].object.get("text").?.string);
+    }
+
+    {
+        var mismatch_opts: std.json.ObjectMap = .empty;
+        defer mismatch_opts.deinit(allocator);
+        try mismatch_opts.put(allocator, "cursor", cursor_val);
+        const bad_res = try runner.handleForegroundDelegateCall(allocator, "open", &.{
+            .{ .string = other.id },
+            .{ .object = mismatch_opts },
+        });
+        defer switch (bad_res) {
+            .json => |b| allocator.free(b),
+            .err => |e| allocator.free(e.message),
+            .started => |s| {
+                allocator.free(s.json);
+                s.queued.deinit(allocator);
+            },
+        };
+        try std.testing.expect(bad_res == .err);
+    }
+    {
+        var oob_opts: std.json.ObjectMap = .empty;
+        defer oob_opts.deinit(allocator);
+        try oob_opts.put(allocator, "cursor", .{ .integer = 999 });
+        const oob_res = try runner.handleForegroundDelegateCall(allocator, "open", &.{
+            .{ .string = ref.id },
+            .{ .object = oob_opts },
+        });
+        defer switch (oob_res) {
+            .json => |b| allocator.free(b),
+            .err => |e| allocator.free(e.message),
+            .started => |s| {
+                allocator.free(s.json);
+                s.queued.deinit(allocator);
+            },
+        };
+        try std.testing.expect(oob_res == .err);
+    }
+}
+
+test "AssistantRunner review.cdp defaults to false with zero browser spawn and attaches VLM screenshot + diagnostics when enabled" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var disabled_runner = AssistantRunner.initInMemory(allocator, io, .{
+        .workspace = tmp.dir,
+    });
+    defer disabled_runner.deinit();
+    try std.testing.expect(!disabled_runner.reviewCdpConfig().cdp);
+    try std.testing.expectError(error.CdpDisabled, disabled_runner.openCdpReviewSession("http://127.0.0.1:3000", null));
+
+    var mock = try cdp_mod.MockCdpServer.start(allocator, io);
+    defer mock.stop();
+    const endpoint = try mock.httpEndpoint(allocator);
+    defer allocator.free(endpoint);
+
+    const ask_args = try std.json.Stringify.valueAlloc(allocator, .{
+        .code = "delegate.question('Please review the checkout UI');",
+    }, .{});
+    defer allocator.free(ask_args);
+    const ask_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "call_review_ask",
+        .name = "codemode",
+        .arguments = ask_args,
+    }};
+
+    const done_args = try std.json.Stringify.valueAlloc(allocator, .{
+        .code = "delegate.finish('Applied CDP review feedback');",
+    }, .{});
+    defer allocator.free(done_args);
+    const done_calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "call_review_done",
+        .name = "codemode",
+        .arguments = done_args,
+    }};
+
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "vlm-test", &.{
+        .{ .tool_calls = .{ .tool_calls = &ask_calls } },
+        .{ .tool_calls = .{ .tool_calls = &done_calls } },
+    });
+    defer scripted.deinit();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+        .workspace = tmp.dir,
+        .review_cdp = .{
+            .cdp = true,
+            .endpoint = endpoint,
+        },
+    });
+    defer runner.deinit();
+
+    const ref = try runner.createForegroundJob(.{
+        .title = "Review checkout page",
+        .goal = "Inspect and fix checkout layout",
+    });
+    defer ref.deinit(allocator);
+
+    try std.testing.expect(try runner.stepOnce());
+    const paused = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer paused.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.needs_you, paused.state);
+
+    var session = try runner.openCdpReviewSession("http://127.0.0.1:3000/checkout", null);
+    defer session.deinit();
+
+    try session.startScreencast(.{ .format = .png, .max_width = 800, .max_height = 600 });
+    _ = try session.pollEvents(500);
+    const capture = try session.inspectAtPoint(200, 260);
+    defer capture.deinit(allocator);
+    try std.testing.expect(!mock.saw_js_injection.load(.acquire));
+
+    const png_bytes = try session.captureScreenshot(.{});
+    defer allocator.free(png_bytes);
+
+    const anns = [_]cdp_mod.ElementAnnotation{.{
+        .capture = try capture.clone(allocator),
+        .note = try allocator.dupe(u8, "Increase button padding"),
+    }};
+    defer anns[0].deinit(allocator);
+
+    const receipt = try runner.submitCdpReviewFeedback(
+        ref.id,
+        paused.rev,
+        null,
+        "Please fix button padding and console error",
+        &anns,
+        session.consoleEntries(),
+        png_bytes,
+    );
+    defer receipt.deinit(allocator);
+    try std.testing.expect(receipt.snapshot_blob_path != null);
+    try std.testing.expect(journal.isValidBlobPath(receipt.snapshot_blob_path.?));
+
+    try std.testing.expect(try runner.stepOnce());
+    try std.testing.expectEqual(@as(usize, 2), scripted.recorded_requests.items.len);
+
+    const resumed_user_msg = scripted.recordedMessages(1)[1];
+    try std.testing.expect(std.mem.indexOf(u8, resumed_user_msg.content, "button#checkout-cta") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumed_user_msg.content, "Uncaught layout overflow 404") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resumed_user_msg.content, receipt.snapshot_blob_path.?) != null);
+    try std.testing.expectEqual(@as(usize, 1), resumed_user_msg.images.len);
+    try std.testing.expectEqual(image.Format.png, resumed_user_msg.images[0].format);
+    try std.testing.expectEqualSlices(u8, &cdp_mod.test_png_1x1, resumed_user_msg.images[0].bytes);
+}
+
+test "doneJob and cancelJob hooks safely clean up worktrees and periodic sweeper runs in background" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Dir = std.Io.Dir;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    try tmp.dir.createDirPath(io, "assistant/worktrees");
+    const assistant_dir = try tmp.dir.openDir(io, "assistant", .{});
+    defer assistant_dir.close(io);
+
+    const origin_dir = try std.fs.path.join(allocator, &.{ root, "origin.git" });
+    defer allocator.free(origin_dir);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root, "repo" });
+    defer allocator.free(repo_dir);
+    const worktrees_dir = try std.fs.path.join(allocator, &.{ root, "assistant", "worktrees" });
+    defer allocator.free(worktrees_dir);
+
+    const runGit = struct {
+        fn call(alloc: Allocator, io_arg: Io, argv: []const []const u8) ![]u8 {
+            const res = try std.process.run(alloc, io_arg, .{
+                .argv = argv,
+                .stdout_limit = .limited(64 * 1024),
+                .stderr_limit = .limited(64 * 1024),
+            });
+            defer alloc.free(res.stderr);
+            errdefer alloc.free(res.stdout);
+            if (res.term != .exited or res.term.exited != 0) return error.GitFailed;
+            return res.stdout;
+        }
+    }.call;
+
+    allocator.free(try runGit(allocator, io, &.{ "git", "init", "-q", "--bare", origin_dir }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "init", "-q", repo_dir }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "config", "user.email", "t@simplex.local" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "config", "user.name", "Test" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "remote", "add", "origin", origin_dir }));
+
+    const readme = try std.fs.path.join(allocator, &.{ repo_dir, "README.md" });
+    defer allocator.free(readme);
+    try Dir.cwd().writeFile(io, .{ .sub_path = readme, .data = "init\n" });
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "add", "README.md" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "commit", "-q", "-m", "init" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "branch", "-M", "main" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "push", "-q", "-u", "origin", "main" }));
+
+    const base_raw = try runGit(allocator, io, &.{ "git", "-C", repo_dir, "rev-parse", "HEAD" });
+    defer allocator.free(base_raw);
+    const base_sha = std.mem.trim(u8, base_raw, " \t\r\n");
+
+    var runner = try AssistantRunner.init(allocator, io, assistant_dir, .{
+        .worktree_gc_boot_delay_ms = 0,
+        .worktree_gc_interval_ms = 60 * 60 * 1000,
+    });
+    defer runner.deinit();
+
+    const wt_done = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_1" });
+    defer allocator.free(wt_done);
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_1", wt_done }));
+
+    const j_done = try runner.store.createJob(.{
+        .goal = "Pushed work",
+        .isolation = .worktree,
+        .target = .{ .repo = repo_dir, .baseCommit = base_sha },
+    });
+    defer j_done.deinit(allocator);
+    {
+        const work = (try runner.store.claimNextQueued()).?;
+        defer work.deinit(allocator);
+        const gen = try runner.store.beginBoundaryPrepare(j_done.id, work.rev);
+        try runner.store.setJobWorktree(j_done.id, gen, wt_done, "simplex/dlg_1");
+        try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(j_done.id, work.rev, .{ .finish = "Done" }));
+    }
+
+    const done_receipt = try runner.doneJob(j_done.id, null);
+    defer done_receipt.deinit(allocator);
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wt_done, .{ .follow_symlinks = false }));
+
+    const wt_dirty = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_2" });
+    defer allocator.free(wt_dirty);
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_2", wt_dirty }));
+    const dirty_file = try std.fs.path.join(allocator, &.{ wt_dirty, "wip.txt" });
+    defer allocator.free(dirty_file);
+    try Dir.cwd().writeFile(io, .{ .sub_path = dirty_file, .data = "unsaved\n" });
+
+    const j_dirty = try runner.store.createJob(.{
+        .goal = "Dirty work",
+        .isolation = .worktree,
+        .target = .{ .repo = repo_dir, .baseCommit = base_sha },
+    });
+    defer j_dirty.deinit(allocator);
+    {
+        const work = (try runner.store.claimNextQueued()).?;
+        defer work.deinit(allocator);
+        const gen = try runner.store.beginBoundaryPrepare(j_dirty.id, work.rev);
+        try runner.store.setJobWorktree(j_dirty.id, gen, wt_dirty, "simplex/dlg_2");
+    }
+    const cancelled_id = try runner.cancelJob(j_dirty.id);
+    defer allocator.free(cancelled_id);
+    _ = try Dir.cwd().statFile(io, wt_dirty, .{ .follow_symlinks = false });
+
+    const tr_dirty = (try runner.store.snapshotTranscript(j_dirty.id)).?;
+    defer tr_dirty.deinit(allocator);
+    var saw_retained = false;
+    for (tr_dirty.events) |ev| {
+        if (std.mem.indexOf(u8, ev.text, "Retained worktree") != null) saw_retained = true;
+    }
+    try std.testing.expect(saw_retained);
+
+    const wt_bg = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_stale_bg" });
+    defer allocator.free(wt_bg);
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_stale_bg", wt_bg }));
+
+    try runner.startWorkers();
+    const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
+    while (true) {
+        if (Dir.cwd().statFile(io, wt_bg, .{ .follow_symlinks = false })) |_| {} else |err| {
+            if (err == error.FileNotFound) break;
+        }
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
+        try io.sleep(.fromMilliseconds(20), .awake);
+    }
+    runner.stopWorkers();
+    _ = try Dir.cwd().statFile(io, wt_dirty, .{ .follow_symlinks = false });
 }

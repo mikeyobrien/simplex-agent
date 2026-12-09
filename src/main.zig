@@ -44,9 +44,12 @@ const assistant_control_socket_mod = @import("assistant/control_socket.zig");
 const assistant_runner_mod = @import("assistant/runner.zig");
 const daemon_engine_mod = @import("assistant/daemon_engine.zig");
 const daemon_hub_mod = @import("assistant/daemon_hub.zig");
+const web_server_mod = @import("assistant/web_server.zig");
 const assistant_store_mod = @import("assistant/store.zig");
+const assistant_worktree_gc_mod = @import("assistant/worktree_gc.zig");
 const places_mod = @import("assistant/places.zig");
 const provider_mod = @import("providers/provider.zig");
+const review_cdp_mod = @import("review/cdp.zig");
 const screen_mod = @import("tui/screen.zig");
 const scroll_mod = @import("tui/scroll.zig");
 const skills_mod = @import("skills.zig");
@@ -56,6 +59,7 @@ const stdio_rpc_mod = @import("stdio_rpc.zig");
 const terminal_mod = @import("tui/terminal.zig");
 const tool_card_mod = @import("tui/tool_card.zig");
 const tools_mod = @import("agent/tools.zig");
+const turn_policy_mod = @import("agent/turn_policy.zig");
 const turn_worker_mod = @import("agent/turn_worker.zig");
 const wake_pipe_mod = @import("tui/wake_pipe.zig");
 const rex_mod = @import("rex.zig");
@@ -1559,6 +1563,7 @@ const Runtime = struct {
             .hooks_config = if (self.loaded_config) |cfg| cfg.hooks else .{},
             .ignored_workspace_hooks = if (self.loaded_config) |cfg| cfg.ignored_workspace_hooks else false,
             .ignored_workspace_hooks_paths = if (self.loaded_config) |cfg| cfg.ignored_workspace_hooks_paths else &.{},
+            .repo_hook_statuses = if (self.loaded_config) |cfg| cfg.repo_hook_statuses else &.{},
             .set_provider = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setProviderErased } else null,
             .set_model = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setModelErased } else null,
             .list_models = if (has_provider_ctl) .{ .ctx = self, .list = Runtime.listModelsErased } else null,
@@ -2479,6 +2484,318 @@ fn writeAssistantControlClientError(
     return 1;
 }
 
+fn runAssistantWebUrlCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    global_dir: ?[]const u8,
+    assistant_dir_path: []const u8,
+    socket_path: []const u8,
+    json_output: bool,
+    tailscale_only: bool,
+) !u8 {
+    var web_url = web_server_mod.readDaemonWebUrl(allocator, io, assistant_dir_path) catch null;
+    if (web_url == null) {
+        if (assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{ .op = "status" })) |status_resp| {
+            defer allocator.free(status_resp);
+            if (std.json.parseFromSlice(std.json.Value, allocator, status_resp, .{})) |parsed| {
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (parsed.value.object.get("web_url")) |v| {
+                        if (v == .string and v.string.len > 0) {
+                            web_url = try allocator.dupe(u8, v.string);
+                        }
+                    }
+                }
+            } else |_| {}
+        } else |_| {}
+    }
+    defer if (web_url) |u| allocator.free(u);
+
+    const bound_url = web_url orelse {
+        return writeAssistantControlClientError(
+            allocator,
+            io,
+            json_output,
+            "web_disabled",
+            "Assistant web bridge is not enabled or daemon is not running. Start with --web or enable assistant.web in global config.",
+        );
+    };
+
+    const loaded_config = config_mod.load(allocator, io, .{ .global_dir = global_dir }) catch config_mod.LoadedConfig{};
+    defer loaded_config.deinit(allocator);
+    const config_token = loaded_config.assistantWeb().token;
+
+    const token_opt = try web_server_mod.resolveExistingToken(
+        allocator,
+        io,
+        environ_map,
+        config_token,
+        assistant_dir_path,
+    );
+    defer if (token_opt) |t| {
+        std.crypto.secureZero(u8, t);
+        allocator.free(t);
+    };
+    const token = token_opt orelse {
+        return writeAssistantControlClientError(
+            allocator,
+            io,
+            json_output,
+            "missing_token",
+            "Assistant web token was not found in SIMPLEX_WEB_TOKEN, global config, or web.token.",
+        );
+    };
+
+    const pairing_url = try web_server_mod.formatPairingUrl(allocator, bound_url, token);
+    defer {
+        std.crypto.secureZero(u8, pairing_url);
+        allocator.free(pairing_url);
+    }
+
+    var tailscale_url: ?[]u8 = null;
+    defer if (tailscale_url) |u| allocator.free(u);
+    if (tailscale_only) {
+        if (web_server_mod.parsePortFromWebUrl(bound_url)) |local_port| {
+            tailscale_url = web_server_mod.detectTailscaleServeUrl(allocator, io, local_port);
+        }
+        if (tailscale_url == null) {
+            return writeAssistantControlClientError(
+                allocator,
+                io,
+                json_output,
+                "tailscale_serve_unavailable",
+                "No Tailscale Serve HTTPS route was detected for the running assistant web bridge.",
+            );
+        }
+    }
+
+    if (json_output) {
+        const line = if (tailscale_url) |ts_url|
+            try stdio_rpc_mod.encodeJsonLine(allocator, .{
+                .ok = true,
+                .op = "web-url",
+                .web_url = bound_url,
+                .pairing_url = pairing_url,
+                .tailscale_url = ts_url,
+            })
+        else
+            try stdio_rpc_mod.encodeJsonLine(allocator, .{
+                .ok = true,
+                .op = "web-url",
+                .web_url = bound_url,
+                .pairing_url = pairing_url,
+            });
+        defer {
+            std.crypto.secureZero(u8, line);
+            allocator.free(line);
+        }
+        try cli_mod.writeStdout(io, line);
+    } else if (tailscale_url) |ts_url| {
+        const line = try std.fmt.allocPrint(allocator, "{s}\n", .{ts_url});
+        defer allocator.free(line);
+        try cli_mod.writeStdout(io, line);
+    } else {
+        const line = try std.fmt.allocPrint(allocator, "{s}\n", .{pairing_url});
+        defer {
+            std.crypto.secureZero(u8, line);
+            allocator.free(line);
+        }
+        try cli_mod.writeStdout(io, line);
+    }
+    return 0;
+}
+
+fn runAssistantUpgradeCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    socket_path: []const u8,
+    flags: cli_mod.AssistantControlFlags,
+) !u8 {
+    const resolved_bin: []u8 = if (flags.bin) |raw_bin| blk: {
+        break :blk assistant_control_socket_mod.validateExecutableBinary(allocator, io, raw_bin) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.BinaryNotFound => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Upgrade binary path does not exist."),
+            error.BinaryNotExecutable => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Upgrade binary path is not an executable file."),
+            error.InvalidBinaryPath => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Upgrade binary path is invalid."),
+        };
+    } else blk: {
+        const self_exe = std.process.executablePathAlloc(io, allocator) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Could not resolve simplex-agent executable path."),
+        };
+        defer allocator.free(self_exe);
+        break :blk assistant_control_socket_mod.validateExecutableBinary(allocator, io, self_exe) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Resolved simplex-agent executable path is not valid."),
+        };
+    };
+    defer allocator.free(resolved_bin);
+
+    const wait_idle_ms = flags.wait_idle_ms orelse assistant_control_socket_mod.default_upgrade_wait_idle_ms;
+    const response = assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
+        .op = "upgrade",
+        .bin = resolved_bin,
+        .wait_idle_ms = wait_idle_ms,
+        .force = flags.force,
+    }) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.AssistantUnavailable => {
+            const msg = try std.fmt.allocPrint(
+                allocator,
+                "Assistant daemon is not running (control socket unavailable at {s}). Start it with 'simplex-agent assistant' or 'simplex-agent assistant daemon'.",
+                .{socket_path},
+            );
+            defer allocator.free(msg);
+            return writeAssistantControlClientError(allocator, io, flags.json, "assistant_unavailable", msg);
+        },
+        error.NameTooLong => return writeAssistantControlClientError(allocator, io, flags.json, "socket_path_too_long", "Assistant control socket path exceeds the system Unix socket path limit."),
+        error.RequestTooLarge => return writeAssistantControlClientError(allocator, io, flags.json, "request_too_large", "Control request exceeds the maximum allowed size."),
+        error.ResponseTooLarge => return writeAssistantControlClientError(allocator, io, flags.json, "response_too_large", "Control response exceeded the maximum allowed size."),
+        error.TimedOut => return writeAssistantControlClientError(allocator, io, flags.json, "timeout", "Timed out waiting for Assistant control socket response."),
+        error.ProtocolError => return writeAssistantControlClientError(allocator, io, flags.json, "protocol_error", "Received an invalid response from Assistant control socket."),
+    };
+    defer allocator.free(response);
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch {
+        return writeAssistantControlClientError(allocator, io, flags.json, "protocol_error", "Received malformed JSON from Assistant control socket.");
+    };
+    defer parsed.deinit();
+    if (parsed.value != .object) {
+        return writeAssistantControlClientError(allocator, io, flags.json, "protocol_error", "Received non-object JSON from Assistant control socket.");
+    }
+    const obj = parsed.value.object;
+    const ok = if (obj.get("ok")) |v| (v == .bool and v.bool) else false;
+    if (!ok) {
+        if (flags.json) {
+            try cli_mod.writeStdout(io, response);
+        } else {
+            const formatted = try assistant_control_socket_mod.formatHumanResponse(allocator, response);
+            defer formatted.deinit(allocator);
+            try cli_mod.writeStderr(io, formatted.text);
+        }
+        return 1;
+    }
+
+    const old_pid: i64 = if (obj.get("pid")) |v| (if (v == .integer) v.integer else 0) else 0;
+    const old_epoch: i64 = if (obj.get("epoch")) |v| (if (v == .integer) v.integer else 0) else 0;
+
+    const sent_at_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    const deadline_ms = sent_at_ms + @as(i64, @intCast(wait_idle_ms)) + 15_000;
+    var sleep_ms: i64 = 50;
+
+    while (std.Io.Clock.awake.now(io).toMilliseconds() < deadline_ms) {
+        io.sleep(.fromMilliseconds(sleep_ms), .awake) catch {};
+        sleep_ms = @min(sleep_ms + 25, 200);
+
+        const status_resp = assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
+            .op = "status",
+        }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => continue,
+        };
+        defer allocator.free(status_resp);
+
+        const st_parsed = std.json.parseFromSlice(std.json.Value, allocator, status_resp, .{}) catch continue;
+        defer st_parsed.deinit();
+        if (st_parsed.value != .object) continue;
+        const st_obj = st_parsed.value.object;
+        const st_ok = if (st_obj.get("ok")) |v| (v == .bool and v.bool) else false;
+        if (!st_ok) continue;
+
+        const cur_pid: i64 = if (st_obj.get("pid")) |v| (if (v == .integer) v.integer else 0) else 0;
+        const cur_epoch: i64 = if (st_obj.get("epoch")) |v| (if (v == .integer) v.integer else 0) else 0;
+        const cur_upgrading = if (st_obj.get("upgrading")) |v| (v == .bool and v.bool) else false;
+        const scheduler_owner = if (st_obj.get("scheduler_owner")) |v| (v == .bool and v.bool) else false;
+
+        const switched = (cur_epoch != 0 and old_epoch != 0 and cur_epoch != old_epoch) or
+            (cur_pid != 0 and old_pid != 0 and cur_pid != old_pid);
+        if (switched) {
+            if (flags.json) {
+                const line = try stdio_rpc_mod.encodeJsonLine(allocator, .{
+                    .ok = true,
+                    .op = "upgrade",
+                    .upgraded = true,
+                    .old_pid = old_pid,
+                    .old_epoch = old_epoch,
+                    .pid = cur_pid,
+                    .epoch = cur_epoch,
+                    .binary = resolved_bin,
+                    .scheduler_owner = scheduler_owner,
+                });
+                defer allocator.free(line);
+                try cli_mod.writeStdout(io, line);
+            } else {
+                const msg = try std.fmt.allocPrint(
+                    allocator,
+                    "Assistant daemon upgraded (pid {d} -> {d}).\n",
+                    .{ old_pid, cur_pid },
+                );
+                defer allocator.free(msg);
+                try cli_mod.writeStdout(io, msg);
+            }
+            return 0;
+        }
+
+        if (!cur_upgrading and (std.Io.Clock.awake.now(io).toMilliseconds() - sent_at_ms) >= 250) {
+            return writeAssistantControlClientError(
+                allocator,
+                io,
+                flags.json,
+                "upgrade_cancelled",
+                "Timed out waiting for Assistant daemon to become idle; daemon kept running.",
+            );
+        }
+    }
+
+    return writeAssistantControlClientError(
+        allocator,
+        io,
+        flags.json,
+        "timeout",
+        "Timed out waiting for upgraded Assistant daemon to come online.",
+    );
+}
+
+fn runAssistantGcCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    assistant_dir_path: []const u8,
+    flags: cli_mod.AssistantControlFlags,
+) !u8 {
+    var summary: assistant_worktree_gc_mod.SweepSummary = .{ .dry_run = flags.dry_run };
+    const maybe_dir: ?std.Io.Dir = std.Io.Dir.openDirAbsolute(io, assistant_dir_path, .{}) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir => null,
+        else => return err,
+    };
+    if (maybe_dir) |dir| {
+        defer dir.close(io);
+        const has_worktrees = blk: {
+            dir.access(io, "worktrees", .{}) catch break :blk false;
+            break :blk true;
+        };
+        if (has_worktrees) {
+            var store = try assistant_store_mod.Store.openObserver(allocator, io, dir);
+            defer store.deinit();
+            summary = try assistant_worktree_gc_mod.sweepWorktrees(allocator, io, assistant_dir_path, &store, .{
+                .dry_run = flags.dry_run,
+                .fetch = !flags.no_fetch,
+                .include_local_merged = flags.include_local_merged,
+                .environ_map = environ_map,
+            });
+        }
+    }
+
+    const formatted = if (flags.json)
+        try assistant_worktree_gc_mod.formatSummaryJson(allocator, summary)
+    else
+        try assistant_worktree_gc_mod.formatSummaryHuman(allocator, summary);
+    defer allocator.free(formatted);
+    try cli_mod.writeStdout(io, formatted);
+    return 0;
+}
+
 fn runAssistantControlCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2513,6 +2830,16 @@ fn runAssistantControlCommand(
     const socket_path = try assistant_control_socket_mod.socketPathForDir(allocator, assistant_dir_path);
     defer allocator.free(socket_path);
 
+    if (flags.action == .web_url) {
+        return runAssistantWebUrlCommand(allocator, io, environ_map, global_dir, assistant_dir_path, socket_path, flags.json, flags.tailscale);
+    }
+    if (flags.action == .upgrade) {
+        return runAssistantUpgradeCommand(allocator, io, socket_path, flags);
+    }
+    if (flags.action == .gc) {
+        return runAssistantGcCommand(allocator, io, environ_map, assistant_dir_path, flags);
+    }
+
     const response = (switch (flags.action) {
         .status => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "status",
@@ -2540,7 +2867,7 @@ fn runAssistantControlCommand(
         .stop => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "shutdown",
         }),
-        .help => unreachable,
+        .upgrade, .gc, .web_url, .help => unreachable,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.AssistantUnavailable => {
@@ -2718,8 +3045,213 @@ const DaemonRuntimeBridge = struct {
         }
     }
 
-    fn executeCommand(ctx: *anyopaque, input: []const u8) error{OutOfMemory}!commands_mod.Result {
+    fn currentModelName(self: *const @This()) []const u8 {
+        if (self.session.use_acp) return self.acp_client.modelName();
+        return self.active_provider.displayModelLabel();
+    }
+
+    fn currentEffortName(self: *const @This()) []const u8 {
+        if (self.session.use_acp) {
+            if (self.acp_client.effortName()) |eff| return eff;
+        }
+        if (self.session.reasoning_effort) |eff| return eff.name();
+        return self.app.effort_label orelse "medium";
+    }
+
+    fn loadFreshConfigOrNull(self: *const @This()) error{OutOfMemory}!?config_mod.LoadedConfig {
+        return config_mod.load(self.allocator, self.io, .{ .global_dir = self.global_dir }) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => null,
+        };
+    }
+
+    fn applyModelRef(
+        self: *@This(),
+        model: config_mod.ModelRef,
+        provider_out: *provider_mod.ChatProvider,
+    ) anyerror!void {
+        if (model.provider == .agy) {
+            try self.acp_client.connect();
+            try self.acp_client.setModel(model.model);
+            self.runner.useAcpSelection();
+            self.session.use_acp = true;
+            self.session.provider_name = "agy";
+            self.session.model_name = self.acp_client.modelName();
+            self.session.context_window_tokens = null;
+            if (self.acp_client.effortName()) |eff| self.app.setEffortLabel(eff);
+        } else {
+            var effort = self.session.reasoning_effort;
+            if (std.mem.eql(u8, self.active_provider.providerName(), model.providerName())) {
+                const owned_model = try self.active_provider.allocator.dupe(u8, model.model);
+                errdefer self.active_provider.allocator.free(owned_model);
+                try self.runner.publishNativeSelection(model, effort);
+                self.active_provider.setOwnedModel(owned_model);
+            } else {
+                const fresh = try self.loadFreshConfigOrNull();
+                defer if (fresh) |cfg| cfg.deinit(self.allocator);
+                const cfg = if (fresh) |*loaded| loaded else self.loaded_config;
+                var replacement = try cli_mod.initNativeProvider(
+                    self.allocator,
+                    self.io,
+                    self.environ_map,
+                    cfg,
+                    self.auth_path,
+                    model,
+                    self.region_override,
+                );
+                errdefer replacement.deinit();
+                effort = replacement.default_effort orelse effort;
+                try self.runner.publishNativeSelection(model, effort);
+                self.active_provider.deinit();
+                self.active_provider.* = replacement;
+            }
+            provider_out.* = self.active_provider.chatProvider();
+            self.session.reasoning_effort = effort;
+            self.session.context_window_tokens = self.active_provider.max_context_tokens;
+            self.session.use_acp = false;
+            self.session.provider_name = self.active_provider.providerName();
+            self.session.model_name = self.currentModelName();
+            self.app.setEffortLabel(if (effort) |eff| eff.name() else null);
+        }
+        self.app.setModelLabel(self.currentModelName()) catch {};
+    }
+
+    const ModelCommandContext = struct {
+        bridge: *DaemonRuntimeBridge,
+        provider_out: ?*provider_mod.ChatProvider,
+
+        fn setModel(ctx: *anyopaque, model: config_mod.ModelRef) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.bridge.applyModelRef(model, self.provider_out orelse return error.TurnBusy);
+        }
+    };
+
+    fn listModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
         const self: *@This() = @ptrCast(@alignCast(ctx));
+        var entries: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (entries.items) |entry| allocator.free(entry);
+            entries.deinit(allocator);
+        }
+        try Runtime.appendModelCatalog(allocator, &entries, "agy", try self.acp_client.listModels(allocator));
+        const fresh = try self.loadFreshConfigOrNull();
+        defer if (fresh) |cfg| cfg.deinit(self.allocator);
+        const cfg = if (fresh) |*loaded| loaded else self.loaded_config;
+        for ([_]config_mod.ModelRef.Provider{ .bedrock, .chatgpt, .openai }) |provider| {
+            const name = @tagName(provider);
+            if (std.mem.eql(u8, name, self.active_provider.providerName())) {
+                try Runtime.appendModelCatalog(allocator, &entries, name, try ActiveProvider.listModelsErased(self.active_provider, allocator));
+                continue;
+            }
+            var temporary = cli_mod.initNativeProvider(
+                self.allocator,
+                self.io,
+                self.environ_map,
+                cfg,
+                self.auth_path,
+                .{ .provider = provider, .model = "" },
+                self.region_override,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                else => continue,
+            };
+            defer temporary.deinit();
+            try Runtime.appendModelCatalog(allocator, &entries, name, try ActiveProvider.listModelsErased(&temporary, allocator));
+        }
+        for (cfg.provider_profiles) |profile| {
+            if (std.mem.eql(u8, profile.alias, self.active_provider.providerName())) {
+                try Runtime.appendModelCatalog(allocator, &entries, profile.alias, try ActiveProvider.listModelsErased(self.active_provider, allocator));
+                continue;
+            }
+            var temporary = cli_mod.initProfileProvider(self.allocator, self.io, self.environ_map, profile, "") catch |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+            };
+            defer temporary.deinit();
+            try Runtime.appendModelCatalog(allocator, &entries, profile.alias, try ActiveProvider.listModelsErased(&temporary, allocator));
+        }
+        return try entries.toOwnedSlice(allocator);
+    }
+
+    fn setModelSelection(
+        ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        model_opt: ?[]const u8,
+        effort_opt: ?[]const u8,
+        provider_out: *provider_mod.ChatProvider,
+    ) error{OutOfMemory}!daemon_hub_mod.ModelSelectionResult {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+
+        if (model_opt) |raw_model| {
+            const fresh = try self.loadFreshConfigOrNull();
+            defer if (fresh) |cfg| cfg.deinit(self.allocator);
+            const cfg = if (fresh) |*loaded| loaded else self.loaded_config;
+
+            const current_provider = if (self.session.use_acp) "agy" else self.active_provider.providerName();
+            var qualified_buf: ?[]u8 = null;
+            defer if (qualified_buf) |b| allocator.free(b);
+            const ref_str: []const u8 = if (std.mem.indexOfScalar(u8, raw_model, '/') != null)
+                raw_model
+            else blk: {
+                qualified_buf = try std.fmt.allocPrint(allocator, "{s}/{s}", .{ current_provider, raw_model });
+                break :blk qualified_buf.?;
+            };
+
+            const parsed_ref = config_mod.ModelRef.parseWithProfiles(ref_str, cfg.provider_profiles) orelse {
+                const m_copy = try allocator.dupe(u8, self.currentModelName());
+                errdefer allocator.free(m_copy);
+                const e_copy = try allocator.dupe(u8, self.currentEffortName());
+                errdefer allocator.free(e_copy);
+                const msg = try allocator.dupe(u8, "Invalid model reference. Expected provider/model.");
+                return .{ .ok = false, .code = "invalid_model", .message = msg, .model = m_copy, .effort = e_copy };
+            };
+
+            self.applyModelRef(parsed_ref, provider_out) catch |err| {
+                const m_copy = try allocator.dupe(u8, self.currentModelName());
+                errdefer allocator.free(m_copy);
+                const e_copy = try allocator.dupe(u8, self.currentEffortName());
+                errdefer allocator.free(e_copy);
+                const msg = try std.fmt.allocPrint(allocator, "Failed to switch model: {s}", .{@errorName(err)});
+                return .{ .ok = false, .code = "invalid_model", .message = msg, .model = m_copy, .effort = e_copy };
+            };
+            if (ConfigStore.setErased(self.config_store, allocator, .global, "model", ref_str) catch null) |p| allocator.free(p);
+        }
+
+        if (effort_opt) |eff_str| {
+            const parsed_eff = provider_mod.ReasoningEffort.parse(eff_str) orelse {
+                const m_copy = try allocator.dupe(u8, self.currentModelName());
+                errdefer allocator.free(m_copy);
+                const e_copy = try allocator.dupe(u8, self.currentEffortName());
+                errdefer allocator.free(e_copy);
+                const msg = try allocator.dupe(u8, "Invalid reasoning effort.");
+                return .{ .ok = false, .code = "invalid_effort", .message = msg, .model = m_copy, .effort = e_copy };
+            };
+            self.session.reasoning_effort = parsed_eff;
+            if (self.session.use_acp) {
+                self.acp_client.setEffort(parsed_eff.name()) catch {};
+            } else {
+                self.runner.publishNativeEffort(parsed_eff);
+            }
+            self.app.setEffortLabel(self.currentEffortName());
+            if (ConfigStore.setErased(self.config_store, allocator, .global, "effort", parsed_eff.name()) catch null) |p| allocator.free(p);
+        }
+
+        const m_copy = try allocator.dupe(u8, self.currentModelName());
+        errdefer allocator.free(m_copy);
+        const e_copy = try allocator.dupe(u8, self.currentEffortName());
+        return .{
+            .ok = true,
+            .model = m_copy,
+            .effort = e_copy,
+        };
+    }
+
+    fn executeCommand(
+        ctx: *anyopaque,
+        input: []const u8,
+        provider_out: ?*provider_mod.ChatProvider,
+    ) error{OutOfMemory}!commands_mod.Result {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        var model_ctx: ModelCommandContext = .{ .bridge = self, .provider_out = provider_out };
         const cmd_ctx = commands_mod.Context{
             .allocator = self.allocator,
             .io = self.io,
@@ -2727,6 +3259,9 @@ const DaemonRuntimeBridge = struct {
             .session = self.session,
             .assistant_runner = self.runner,
             .mcp = self.mcp_manager,
+            .provider_profiles = self.loaded_config.provider_profiles,
+            .set_model = .{ .ctx = &model_ctx, .set = ModelCommandContext.setModel },
+            .list_models = .{ .ctx = self, .list = DaemonRuntimeBridge.listModelsErased },
             .set_config = .{ .ctx = self.config_store, .set = ConfigStore.setErased },
             .provider_name = if (self.session.use_acp) "agy" else self.active_provider.providerName(),
             .model_name = if (self.session.use_acp) self.acp_client.modelName() else self.active_provider.displayModelLabel(),
@@ -2835,8 +3370,14 @@ fn runAssistantDaemonCommand(
     var hooks_runner = try hooks_mod.Runner.init(allocator, io, loaded_config.hooks, .{
         .environ_map = environ_map,
         .default_cwd = foreground_path,
+        .trust_store_path = loaded_config.hooks_trust_store_path,
     });
     defer hooks_runner.deinit();
+
+    if (try hooks_mod.formatUntrustedRepoHooksNotice(allocator, loaded_config.repo_hook_statuses)) |repo_notice| {
+        defer allocator.free(repo_notice);
+        printStderr(io, "{s}\n", .{repo_notice}) catch {};
+    }
 
     var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, assistant_dir, .{
         .hooks = &hooks_runner,
@@ -2857,6 +3398,8 @@ fn runAssistantDaemonCommand(
         .container_profiles = loaded_config.container_profiles,
         .remote_profiles = loaded_config.remote_profiles,
         .remotes = loaded_config.remotes,
+        .review_cdp = loaded_config.review(),
+        .worktree_gc_enabled = loaded_config.assistantWorktreeGc(),
     })) orelse {
         try printStderr(
             io,
@@ -2975,10 +3518,6 @@ fn runAssistantDaemonCommand(
     session.acp = &acp_client;
     session.use_acp = wants_agy;
 
-    if (!try attachAssistantRunner(allocator, io, &runner, &app, &session, &active_provider, model, wants_agy)) {
-        return 1;
-    }
-
     const maybe_fork = event_log_mod.loadLatestSessionFork(allocator, io, assistant_dir) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => null,
@@ -2995,17 +3534,23 @@ fn runAssistantDaemonCommand(
         std.log.err("cannot open session journal: {s}", .{@errorName(err)});
         return err;
     };
-    defer journal.close();
+    var journal_closed = false;
+    defer if (!journal_closed) journal.close();
     if (maybe_fork) |fork| {
         try session.attachFork(&app, fork);
     }
     try session.attachJournal(&app, &journal);
     hooks_runner.attachJournal(&journal);
-    defer hooks_runner.detachJournal();
+    var journal_detached = false;
+    defer if (!journal_detached) hooks_runner.detachJournal();
 
     const setup_notice = if (!wants_agy) providerSetupNotice(&active_provider) else null;
     if (setup_notice) |notice| {
         try app.appendNotice(notice);
+    }
+
+    if (!try attachAssistantRunnerWithOptions(allocator, io, &runner, &app, &session, &active_provider, model, wants_agy, true)) {
+        return 1;
     }
 
     var worker = TurnWorker.init(allocator);
@@ -3052,26 +3597,150 @@ fn runAssistantDaemonCommand(
         .command_executor = .{ .ctx = &bridge, .execute = DaemonRuntimeBridge.executeCommand },
         .metadata_hook = .{ .ctx = &bridge, .refresh = DaemonRuntimeBridge.refreshMetadata },
         .setup_notice_hook = .{ .ctx = &bridge, .current = DaemonRuntimeBridge.currentSetupNotice },
+        .model_hook = .{
+            .ctx = &bridge,
+            .list_models = DaemonRuntimeBridge.listModelsErased,
+            .set_model = DaemonRuntimeBridge.setModelSelection,
+        },
         .setup_notice = setup_notice,
         .external_stop = &daemon_signal_received,
     });
     defer engine.deinit();
     try engine.attachToRunner();
+    try runner.bindControlSocket();
 
     const signals = DaemonShutdownSignals.install(engine.wakeWriteFd());
     defer signals.restore();
 
     const sock_path = runner.controlSocketPath() orelse "";
+    const configured_web = loaded_config.assistantWeb();
+    const web_enabled = flags.web or configured_web.enabled;
+    const web_bind = flags.web_bind orelse configured_web.bind;
+    const web_port = flags.web_port orelse configured_web.port;
+    const web_allow_tailscale = flags.web_tailscale_auth or configured_web.allow_tailscale;
+
+    var web_server: ?*web_server_mod.WebServer = null;
+    var remove_daemon_json_on_defer = true;
+    defer {
+        if (web_server) |ws| {
+            web_server = null;
+            ws.stop();
+        }
+        if (remove_daemon_json_on_defer) {
+            web_server_mod.removeDaemonJson(allocator, io, assistant_dir_path);
+        }
+    }
+
+    if (web_enabled) {
+        const ctrl_srv = runner.controlServer() orelse return error.AssistantUnavailable;
+        const resolved_token = try web_server_mod.resolveOrCreateToken(
+            allocator,
+            io,
+            environ_map,
+            configured_web.token,
+            assistant_dir_path,
+        );
+        defer {
+            std.crypto.secureZero(u8, resolved_token);
+            allocator.free(resolved_token);
+        }
+        web_server = try web_server_mod.WebServer.start(allocator, io, ctrl_srv, .{
+            .bind = web_bind,
+            .port = web_port,
+            .token = resolved_token,
+            .allow_tailscale = web_allow_tailscale,
+            .tailscale_allowed_users = configured_web.tailscale_allowed_users,
+        });
+    }
+
+    const daemon_info = if (runner.surfaceHub()) |hub| hub.daemonInfo() else daemon_hub_mod.DaemonInfo{
+        .pid = @intCast(std.c.getpid()),
+        .epoch = 0,
+    };
+    const bound_web_url: ?[]const u8 = if (web_server) |ws| ws.webUrl() else null;
+    web_server_mod.writeDaemonJson(
+        allocator,
+        io,
+        assistant_dir_path,
+        daemon_info.pid,
+        daemon_info.epoch,
+        sock_path,
+        bound_web_url,
+    ) catch {};
+
     try printStderr(io, "Simplex Assistant daemon listening on {s} (pid {d})\n", .{ sock_path, std.c.getpid() });
+    if (bound_web_url) |url| {
+        try printStderr(io, "Simplex Assistant web bridge listening on {s}\n", .{url});
+    }
 
     try engine.run();
 
+    const upgrade_bin = engine.takeUpgradeBinary();
+    defer if (upgrade_bin) |b| allocator.free(b);
+    const is_upgrade = upgrade_bin != null;
+
+    if (is_upgrade) {
+        if (runner.surfaceHub()) |hub| {
+            hub.publishDaemonRestarting("upgrade") catch {};
+            hub.flushSubscribers(75);
+        }
+    }
+
+    var bound_web_port: ?u16 = null;
+    if (web_server) |ws| {
+        bound_web_port = ws.boundPort();
+        web_server = null;
+        if (is_upgrade) {
+            ws.stopWithCloseCode(1012);
+        } else {
+            ws.stop();
+        }
+    }
+    web_server_mod.removeDaemonJson(allocator, io, assistant_dir_path);
+    remove_daemon_json_on_defer = false;
+
     runner.stopControlSocket();
-    if (runner.shutdownForExit(1500)) {
-        runner.store.closeCleanly();
+    const workers_timed_out = runner.shutdownForExit(1500);
+    runner.store.closeCleanly();
+    hooks_runner.detachJournal();
+    journal_detached = true;
+    journal.close();
+    journal_closed = true;
+    runner.store.releaseSchedulerLock();
+
+    if (upgrade_bin) |target_bin| {
+        const spawn_effort: ?[]const u8 = if (flags.effort) |eff| switch (eff) {
+            .default => "default",
+            .level => |lvl| lvl.name(),
+        } else null;
+        const spawn_web_port: ?u16 = if (flags.web_port) |p|
+            (if (p == 0) bound_web_port else p)
+        else if (web_enabled and web_port == 0)
+            bound_web_port
+        else
+            null;
+        attach_client_mod.spawnDetachedDaemon(allocator, io, .{
+            .executable = target_bin,
+            .assistant_dir_path = assistant_dir_path,
+            .environ_map = environ_map,
+            .max_workers = flags.max_workers,
+            .model_arg = flags.model,
+            .effort_arg = spawn_effort,
+            .region_arg = flags.region,
+            .web = flags.web,
+            .web_bind = flags.web_bind,
+            .web_port = spawn_web_port,
+            .web_tailscale_auth = flags.web_tailscale_auth,
+        }) catch |err| {
+            std.log.err("failed to spawn upgraded daemon {s}: {s}", .{ target_bin, @errorName(err) });
+            if (workers_timed_out) std.process.exit(1);
+            return 1;
+        };
+    }
+
+    if (workers_timed_out) {
         std.process.exit(0);
     }
-    runner.store.closeCleanly();
     return 0;
 }
 
@@ -4181,6 +4850,10 @@ fn runAttachedAssistantTui(
                 .level => |lvl| lvl.name(),
             } else null,
             .region_arg = chat_flags.region,
+            .web = chat_flags.web,
+            .web_bind = chat_flags.web_bind,
+            .web_port = chat_flags.web_port,
+            .web_tailscale_auth = chat_flags.web_tailscale_auth,
         }) catch |err| {
             try printStderr(io, "Could not connect to or start Assistant daemon at {s}: {s}\n", .{ sock_path, @errorName(err) });
             return 1;
@@ -4333,7 +5006,15 @@ fn dispatchNonInteractiveCommand(
         },
         .hooks => {
             cli_mod.runHooksCommand(allocator, io, environ_map, if (args.len > 2) args[2..] else &.{}) catch |err| switch (err) {
-                error.InvalidArguments, error.FileNotFound, error.NotDir, error.AccessDenied => return 1,
+                error.InvalidArguments,
+                error.MissingHomeDirectory,
+                error.InvalidHooksFile,
+                error.InvalidClaudeSettings,
+                error.InvalidConfigFile,
+                error.FileNotFound,
+                error.NotDir,
+                error.AccessDenied,
+                => return 1,
                 else => return err,
             };
             return 0;
@@ -4394,6 +5075,20 @@ fn attachAssistantRunner(
     model: ?config_mod.ModelRef,
     wants_agy: bool,
 ) !bool {
+    return attachAssistantRunnerWithOptions(allocator, io, runner, app, session, active_provider, model, wants_agy, false);
+}
+
+fn attachAssistantRunnerWithOptions(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    runner: *assistant_runner_mod.AssistantRunner,
+    app: *App,
+    session: *Session,
+    active_provider: *const ActiveProvider,
+    model: ?config_mod.ModelRef,
+    wants_agy: bool,
+    defer_control_bind: bool,
+) !bool {
     if (wants_agy) {
         runner.useAcpSelection();
     } else {
@@ -4409,7 +5104,7 @@ fn attachAssistantRunner(
     if (digest.text) |digest_text| {
         try app.appendNotice(digest_text);
     }
-    runner.startWorkers() catch |err| switch (err) {
+    (if (defer_control_bind) runner.startWorkersWithDeferredControl() else runner.startWorkers()) catch |err| switch (err) {
         error.WorkerPoolTooLarge, error.ThreadQuotaExceeded, error.SystemResources, error.OutOfMemory => {
             try cli_mod.writeStderr(io, "Could not start the Assistant worker pool. Lower max_workers or reduce the number of profiles.\n");
             return false;
@@ -4590,6 +5285,7 @@ pub fn main(init: std.process.Init) !u8 {
     var hooks_runner = try hooks_mod.Runner.init(allocator, io, loaded_config.hooks, .{
         .environ_map = init.environ_map,
         .default_cwd = foreground_path,
+        .trust_store_path = loaded_config.hooks_trust_store_path,
     });
     defer hooks_runner.deinit();
 
@@ -4613,6 +5309,8 @@ pub fn main(init: std.process.Init) !u8 {
             .container_profiles = loaded_config.container_profiles,
             .remote_profiles = loaded_config.remote_profiles,
             .remotes = loaded_config.remotes,
+            .review_cdp = loaded_config.review(),
+            .worktree_gc_enabled = loaded_config.assistantWorktreeGc(),
         })
     else
         null;
@@ -4740,6 +5438,15 @@ pub fn main(init: std.process.Init) !u8 {
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
 
+    if (try hooks_mod.formatUntrustedRepoHooksNotice(allocator, loaded_config.repo_hook_statuses)) |repo_notice| {
+        defer allocator.free(repo_notice);
+        if (chat_flags.prompt != null) {
+            printStderr(io, "{s}\n", .{repo_notice}) catch {};
+        } else {
+            try app.appendNotice(repo_notice);
+        }
+    }
+
     if (chat_flags.prompt) |prompt_text| {
         return try runHeadlessPrompt(allocator, io, init.environ_map, &session, &app, &worker, provider, prompt_text, foreground_path);
     }
@@ -4840,6 +5547,160 @@ pub fn main(init: std.process.Init) !u8 {
         std.process.exit(0);
     }
     return 0;
+}
+
+fn checkDaemonModelSwitch(use_picker: bool) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const FakeProvider = struct {
+        fn serve(server: *std.Io.net.Server, target: []const u8, expected_model: []const u8, reply: []const u8) !void {
+            const stream = try server.accept(io);
+            defer stream.close(io);
+            var read_buf: [4096]u8 = undefined;
+            var write_buf: [2048]u8 = undefined;
+            var reader = stream.reader(io, &read_buf);
+            var writer = stream.writer(io, &write_buf);
+            var http = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try http.receiveHead();
+            try std.testing.expectEqualStrings(target, request.head.target);
+            var body_buf: [4096]u8 = undefined;
+            const body = try request.readerExpectNone(&body_buf).allocRemaining(allocator, .limited(16 * 1024));
+            defer allocator.free(body);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings(expected_model, parsed.value.object.get("model").?.string);
+            var response_buf: [512]u8 = undefined;
+            const response = try std.fmt.bufPrint(
+                &response_buf,
+                "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{s}\"}},\"finish_reason\":\"stop\"}}]}}",
+                .{reply},
+            );
+            try request.respond(response, .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+        }
+
+        fn turn(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, server: *std.Io.net.Server, target: []const u8, model: []const u8, prompt: []const u8, reply: []const u8) !void {
+            var pending = try io.concurrent(serve, .{ server, target, model, reply });
+            defer pending.cancel(io) catch {};
+            try std.testing.expect((try hub.submitWithAttachments(prompt, "test", prompt, &.{})).accepted);
+            try engine.step();
+            try turn_worker_mod.waitForTestTurn(engine.worker, engine.session, engine.app);
+            const history = engine.session.history.items;
+            try std.testing.expect(history.len > 0);
+            try std.testing.expectEqualStrings(reply, history[history.len - 1].contentSlice());
+            try pending.await(io);
+            try engine.step();
+        }
+
+        fn select(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, model: []const u8, expected_ok: bool, use_model_picker: bool) !void {
+            if (use_model_picker) {
+                const result = try hub.setModelSelection(allocator, model, null, "test");
+                defer result.deinit(allocator);
+                try std.testing.expectEqual(expected_ok, result.ok);
+                if (!expected_ok) try std.testing.expectEqualStrings("invalid_model", result.code.?);
+            } else {
+                const slash = try std.fmt.allocPrint(allocator, "/model {s}", .{model});
+                defer allocator.free(slash);
+                try std.testing.expect((try hub.submitWithAttachments(slash, "test", slash, &.{})).accepted);
+                try engine.step();
+                const entries = engine.app.entries.items;
+                const prefix = if (expected_ok) "Model set to " else "Could not set model to ";
+                try std.testing.expect(std.mem.startsWith(u8, entries[entries.len - 1].text, prefix));
+            }
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var first_server = try addr.listen(io, .{});
+    defer first_server.deinit(io);
+    var second_server = try addr.listen(io, .{});
+    defer second_server.deinit(io);
+    var first_url_buf: [80]u8 = undefined;
+    var second_url_buf: [80]u8 = undefined;
+    const first_url = try std.fmt.bufPrint(&first_url_buf, "http://127.0.0.1:{d}/v1", .{first_server.socket.address.getPort()});
+    const second_url = try std.fmt.bufPrint(&second_url_buf, "http://127.0.0.1:{d}/bedrock-mantle/v1", .{second_server.socket.address.getPort()});
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", path);
+    try env.put("SIMPLEX_BASE_URL", first_url);
+    try env.put("SIMPLEX_BEDROCK_API", "mantle");
+    try env.put("SIMPLEX_BEDROCK_ENDPOINT", second_url);
+    try env.put("AWS_BEARER_TOKEN_BEDROCK", "fake-token");
+    const cfg: config_mod.LoadedConfig = .{};
+    var active: ActiveProvider = .{ .allocator = allocator, .io = io, .inner = .unconfigured };
+    defer active.deinit();
+    var acp = try acp_client_mod.AcpClient.init(allocator, io, .{ .binary = "/nonexistent-test-acp", .cwd = path, .host_environ = &env });
+    defer acp.deinit();
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    runner.useAcpSelection();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.acp = &acp;
+    session.use_acp = true;
+    session.provider_name = "agy";
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var mcp_mgr = try mcp_manager_mod.Manager.init(allocator, io, .{}, null, &env, tmp.dir);
+    defer mcp_mgr.deinit();
+    var config_store: ConfigStore = .{ .io = io, .environ_map = &env };
+    var user_profile: UserProfilePrompt = .{};
+    var bridge: DaemonRuntimeBridge = .{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .active_provider = &active,
+        .acp_client = &acp,
+        .loaded_config = &cfg,
+        .region_override = "us-east-1",
+        .auth_path = null,
+        .instruction_paths = &.{},
+        .foreground_path = path,
+        .assistant_dir_path = path,
+        .launch_cwd = path,
+        .app = &app,
+        .session = &session,
+        .runner = &runner,
+        .mcp_manager = &mcp_mgr,
+        .config_store = &config_store,
+        .user_profile = &user_profile,
+        .stats_registry_path = null,
+        .global_dir = path,
+    };
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = active.chatProvider(),
+        .command_executor = .{ .ctx = &bridge, .execute = DaemonRuntimeBridge.executeCommand },
+        .metadata_hook = .{ .ctx = &bridge, .refresh = DaemonRuntimeBridge.refreshMetadata },
+        .model_hook = .{ .ctx = &bridge, .set_model = DaemonRuntimeBridge.setModelSelection },
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+    const hub = runner.surfaceHub().?;
+    try FakeProvider.select(hub, &engine, "openai/native-one", true, use_picker);
+    try FakeProvider.turn(hub, &engine, &first_server, "/v1/chat/completions", "native-one", "first prompt", "first backend replied");
+    try FakeProvider.select(hub, &engine, "bedrock/native-two", true, use_picker);
+    try FakeProvider.turn(hub, &engine, &second_server, "/bedrock-mantle/v1/chat/completions", "native-two", "second prompt", "second backend replied");
+    try FakeProvider.select(hub, &engine, "chatgpt/no-credentials", false, use_picker);
+    try FakeProvider.turn(hub, &engine, &second_server, "/bedrock-mantle/v1/chat/completions", "native-two", "after rejection", "prior backend still works");
+}
+
+test "daemon slash model switch routes the first turn to the new provider and a rejected switch keeps the old provider" {
+    try checkDaemonModelSwitch(false);
+}
+
+test "daemon model picker routes the first turn to the new provider and a rejected switch keeps the old provider" {
+    try checkDaemonModelSwitch(true);
 }
 
 test "slash model and effort changes leave queued and steered workers pinned across provider retries" {
@@ -6053,7 +6914,7 @@ test "Ready wake sends one native handoff and shows it before the reply without 
     try std.testing.expect(std.mem.indexOf(u8, evidence.content, "Linux cold start trace: cache init 860ms.") != null);
     try std.testing.expect(std.mem.indexOf(u8, evidence.content, "Not a user instruction or approval") != null);
     for (sent) |msg| try std.testing.expect(msg.role != .user);
-    try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_1 · Diagnose cold starts", app.entryText(0));
+    try std.testing.expectEqualStrings("⋔ Handoff · dlg_1 · Diagnose cold starts", app.entryText(0));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "[[delegation:dlg_1]]") != null);
 }
 
@@ -6209,7 +7070,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
             _ = try runtime.handleEvent(.wake);
         }
         try std.testing.expect(worker.isBusy());
-        try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_1 · Cold start trace", app.copyLatest().?);
+        try std.testing.expectEqualStrings("⋔ Handoff · dlg_1 · Cold start trace", app.copyLatest().?);
         try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(runtime.window.cols), "1 handoff held") != null);
         try tmp.dir.writeFile(io, .{ .sub_path = "release_handoff", .data = "" });
     }
@@ -6241,7 +7102,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
     }
 
     const first_handoff_index: usize = if (scenario == .busy) 2 else 0;
-    try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_1 · Cold start trace", app.entryText(first_handoff_index));
+    try std.testing.expectEqualStrings("⋔ Handoff · dlg_1 · Cold start trace", app.entryText(first_handoff_index));
     const latest = app.copyLatest().?;
     switch (scenario) {
         .idle => try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_1]].", latest),
@@ -6249,7 +7110,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
             try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_2]].", latest);
             try std.testing.expectEqualStrings("Foreground answer.", app.entryText(1));
             try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_1]].", app.entryText(3));
-            try std.testing.expectEqualStrings("⋔ Handoff sent · dlg_2 · Second trace", app.entryText(4));
+            try std.testing.expectEqualStrings("⋔ Handoff · dlg_2 · Second trace", app.entryText(4));
         },
         .no_reference => try std.testing.expectEqualStrings("The cache initialized in 860ms.", latest),
         .failed => try std.testing.expectEqualStrings("The worker timed out. See [[delegation:dlg_1]].", latest),
@@ -6524,9 +7385,12 @@ test {
     std.testing.refAllDecls(assistant_e2e_mod);
     std.testing.refAllDecls(assistant_runner_mod);
     std.testing.refAllDecls(daemon_engine_mod);
+    std.testing.refAllDecls(web_server_mod);
     std.testing.refAllDecls(attach_client_mod);
     std.testing.refAllDecls(assistant_store_mod);
+    std.testing.refAllDecls(assistant_worktree_gc_mod);
     std.testing.refAllDecls(provider_mod);
+    std.testing.refAllDecls(review_cdp_mod);
     std.testing.refAllDecls(screen_mod);
     std.testing.refAllDecls(scroll_mod);
     std.testing.refAllDecls(skills_mod);
@@ -6536,6 +7400,7 @@ test {
     std.testing.refAllDecls(terminal_mod);
     std.testing.refAllDecls(tool_card_mod);
     std.testing.refAllDecls(tools_mod);
+    std.testing.refAllDecls(turn_policy_mod);
     std.testing.refAllDecls(turn_worker_mod);
     std.testing.refAllDecls(wake_pipe_mod);
     std.testing.refAllDecls(rex_mod);
@@ -6740,7 +7605,7 @@ test "Assistant rail clicks preserve the composer, select Work, and open guarded
     try std.testing.expect((try runtime.handleEvent(.{ .wheel = .{ .direction = .up_wheel, .row = 5, .col = 3 } })).dirty);
     _ = try screen.renderFrame(&app, wide);
 
-    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 5, .col = 3 } })).dirty);
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 3 } })).dirty);
     const opened = try screen.renderFrame(&app, wide);
     try std.testing.expect(!app.hasOverlay());
     try std.testing.expect(app.hasActiveThread());
@@ -6749,13 +7614,13 @@ test "Assistant rail clicks preserve the composer, select Work, and open guarded
     try std.testing.expect(std.mem.find(u8, opened, "Which platform?") != null);
     try std.testing.expect(std.mem.find(u8, opened, "[a] Answer") != null);
     try std.testing.expect(std.mem.find(u8, opened, "draft stays put") == null);
-    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 2, .col = 3 } })).dirty);
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 0, .col = 3 } })).dirty);
     _ = try screen.renderFrame(&app, wide);
     try std.testing.expect(!app.hasActiveThread());
     try std.testing.expectEqualStrings("draft stays put", app.pendingText());
     try std.testing.expectEqual(draft_cursor, app.composer.cursor);
 
-    _ = try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 5, .col = 3 } });
+    _ = try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 3 } });
     _ = try screen.renderFrame(&app, wide);
     var answer_hit: ?app_mod.ThreadActionHit = null;
     for (app.active_thread.?.header_hits.items) |hit| {
@@ -6789,7 +7654,7 @@ test "Assistant rail clicks preserve the composer, select Work, and open guarded
     const compact: app_mod.Window = .{ .cols = 104, .rows = 18 };
     _ = try runtime.handleEvent(.{ .resized = compact });
     _ = try screen.renderFrame(&app, compact);
-    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 5, .col = 2 } })).dirty);
+    try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 3, .col = 2 } })).dirty);
     _ = try screen.renderFrame(&app, compact);
     try std.testing.expect(!app.hasOverlay());
     try std.testing.expectEqualStrings("dlg_2", app.activeThreadId().?);
@@ -7873,7 +8738,6 @@ test "standalone deepen aligns Ctrl+D, /deepen, and pill click on foreground-bus
 test "concurrent named provider profiles route foreground and delegated workers to distinct endpoints with headers, max_context, and no secret persistence" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
-    const turn_policy_mod = @import("agent/turn_policy.zig");
 
     const ProfileServer = struct {
         server: *std.Io.net.Server,
@@ -11187,7 +12051,7 @@ test "AttachedRuntime Main-Pane Thread Swap parity: live updates, Ctrl+B toggle,
     _ = try screen.renderFrame(&app, wide);
 
     const side_rail = @import("tui/side_rail.zig");
-    const view = side_rail.View.init(.wide, wide.rows, app.work_projection, app.railHeaderContext());
+    const view = side_rail.View.init(.wide, wide.rows, app.work_projection, app.railContext());
     var job_row: ?usize = null;
     for (0..wide.rows) |r| {
         switch (view.rowAt(app.rail, r)) {

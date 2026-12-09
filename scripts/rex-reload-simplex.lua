@@ -1,11 +1,11 @@
--- rex do scripts/rex-reload-simplex.lua block=<id> bin=./zig-out/bin/simplex-agent
--- Optional: cwd=<dir> args="assistant" resume=true|false timeout_ms=15000
+-- rex do scripts/rex-reload-simplex.lua [block=<id>] [bin=./zig-out/bin/simplex-agent]
+-- Optional: mode=auto|daemon|surface|both assistant_dir=<dir> cwd=<dir> args="assistant" resume=true|false force=true|false timeout_ms=15000
 -- See docs/rex-reload.md for the init.lua action and safety requirements.
 local a = rex.args
 local block = tostring(a.block or rex.block_id or os.getenv("REX_BLOCK") or "")
 local function fail(message) error(message, 0) end
-if block == "" then fail("No target block; pass block=<id>") end
 local function terminal(method, fields)
+  if block == "" then fail("No target block; pass block=<id>") end
   fields = fields or {}
   fields.block_id = block
   return assert(rex.block.call("com.superlogical.terminal", method, fields))
@@ -36,7 +36,12 @@ if not executable(bin) or not assert(rex.exec{ "test", "-f", bin }).ok then
   fail("Not an executable file: " .. bin)
 end
 local args = single_line(a.args or "assistant", "args")
+local mode = single_line(a.mode or "auto", "mode")
+if mode ~= "auto" and mode ~= "daemon" and mode ~= "surface" and mode ~= "both" then
+  fail("mode must be auto, daemon, surface, or both")
+end
 if a.resume ~= nil and type(a.resume) ~= "boolean" then fail("resume must be true or false") end
+if a.force ~= nil and type(a.force) ~= "boolean" then fail("force must be true or false") end
 if a.resume == true then
   local help = assert(rex.exec({ bin, "--help" }, { timeout = 2 }))
   if not help.ok or not help.stdout:find("%-%-resume%f[%W]") then
@@ -46,6 +51,72 @@ if a.resume == true then
 end
 local timeout = tonumber(a.timeout_ms or 15000)
 if not timeout or timeout < 100 or timeout > 60000 then fail("timeout_ms must be 100–60000") end
+
+local function extract_assistant_dir(raw_args)
+  local quoted = raw_args:match("%-%-assistant%-dir%s+'([^']+)'")
+    or raw_args:match('%-%-assistant%-dir%s+"([^"]+)"')
+    or raw_args:match("%-%-assistant%-dir=([^%s]+)")
+    or raw_args:match("%-%-assistant%-dir%s+([^%s]+)")
+  return quoted
+end
+
+local assistant_dir = a.assistant_dir and absolute(single_line(a.assistant_dir, "assistant_dir")) or nil
+if not assistant_dir then
+  local from_args = extract_assistant_dir(args)
+  if from_args and from_args ~= "" then
+    assistant_dir = absolute(single_line(from_args, "assistant_dir"))
+  end
+end
+
+local function append_assistant_dir(cmd)
+  if assistant_dir then
+    cmd[#cmd + 1] = "--assistant-dir"
+    cmd[#cmd + 1] = assistant_dir
+  end
+  return cmd
+end
+
+local function probe_daemon()
+  local cmd = append_assistant_dir({ bin, "assistant", "status", "--json" })
+  local r = assert(rex.exec(cmd, { timeout = 5 }))
+  return r.ok and type(r.stdout) == "string" and r.stdout:find('"ok":true', 1, true) ~= nil
+end
+
+local function upgrade_daemon()
+  local cmd = { bin, "assistant", "upgrade", "--bin", bin, "--wait-idle-ms", tostring(math.floor(timeout)), "--json" }
+  if a.force == true then
+    cmd[#cmd + 1] = "--force"
+  end
+  append_assistant_dir(cmd)
+  local exec_timeout = math.ceil(timeout / 1000) + 20
+  local up = assert(rex.exec(cmd, { timeout = exec_timeout }))
+  if not up.ok then
+    local detail = (up.stderr and up.stderr ~= "" and up.stderr) or up.stdout or "upgrade failed"
+    fail("Daemon upgrade failed: " .. detail:gsub("%s+$", ""))
+  end
+  return up.stdout:gsub("%s+$", "")
+end
+
+local daemon_upgraded = false
+local daemon_upgrade_output = nil
+if mode == "daemon" or mode == "auto" or mode == "both" then
+  local daemon_running = probe_daemon()
+  if daemon_running or mode == "daemon" then
+    daemon_upgrade_output = upgrade_daemon()
+    daemon_upgraded = true
+    if mode == "auto" or mode == "daemon" then
+      return {
+        mode = "daemon",
+        upgraded = true,
+        bin = bin,
+        assistant_dir = assistant_dir,
+        result = daemon_upgrade_output,
+      }
+    end
+  end
+end
+
+if block == "" then fail("No target block; pass block=<id>") end
 
 local function pid_alive(pid)
   local r = assert(rex.exec{ "ps", "-p", tostring(pid), "-o", "pid=" })
@@ -130,7 +201,14 @@ for _ = 1, max_ticks do
       local settle_pid = settle.foreground and settle.foreground.pid
       if settle_pid == shell.pid and not pid_alive(old) then
         terminal("write", { data = command .. "\r" })
-        return { block_id = block, old_pid = old, launch_sent = true }
+        return {
+          mode = daemon_upgraded and "both" or "surface",
+          daemon_upgraded = daemon_upgraded,
+          daemon_result = daemon_upgrade_output,
+          block_id = block,
+          old_pid = old,
+          launch_sent = true,
+        }
       end
     end
   elseif pid == old then

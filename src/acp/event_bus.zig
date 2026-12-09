@@ -10,6 +10,7 @@ const ToolCard = tool_card_mod.ToolCard;
 const ToolState = tool_card_mod.ToolState;
 
 pub const worker_env_var_name = "SIMPLEX_ACP_WORKER_SOCKET";
+pub const worker_disable_recall_env_var_name = "SIMPLEX_ACP_WORKER_DISABLE_RECALL";
 
 pub const env_var_name = "SIMPLEX_EVENT_SOCKET";
 pub const delegate_env_var_name = "SIMPLEX_DELEGATE_SOCKET";

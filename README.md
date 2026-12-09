@@ -76,6 +76,7 @@ Type `/help` in a session for interactive commands, or run `simplex-agent --help
 ## Documentation
 
 - [Assistant Mode](docs/assistant-mode.md) — delegating, steering, and reviewing work.
+- [Assistant Daemon & Remote Web PWA](docs/assistant-daemon.md#3-web-pwa-connecting-to-a-remote-daemon-over-loopback) — running the background daemon and connecting to a remote Web PWA safely over loopback (SSH tunnel or Tailscale Serve).
 - [Isolation boundaries](docs/assistant-and-isolation.md) — choosing a workspace and understanding worker access.
 - [Wakes and completion checks](docs/wakes-and-loops.md) — scheduling follow-ups and requiring checks before a task finishes.
 - [MCP setup](docs/mcp.md) — connecting tool servers and using Simplex as an MCP server.
