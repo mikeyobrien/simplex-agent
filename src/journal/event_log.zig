@@ -204,6 +204,7 @@ pub const HandbackKey = struct { id: []const u8, rev: u64 };
 
 pub const Event = union(enum) {
     session_start: SessionStart,
+    external_trigger_goal: struct { text: []const u8 },
     handback_report: struct { text: []const u8, keys: []const HandbackKey },
     user_request: UserRequest,
     model_reply: struct {
@@ -909,6 +910,7 @@ pub const Log = struct {
 
     const RecoveryEvent = union(std.meta.Tag(Event)) {
         session_start: struct {},
+        external_trigger_goal: struct {},
         handback_report: struct {},
         user_request: struct {},
         model_reply: struct { request: ?Offset = null },
@@ -990,7 +992,7 @@ pub const Log = struct {
         const parent: struct { Offset, std.meta.Tag(Event), bool } = switch (record.event) {
             .session_start => unreachable,
             .user_request => return .{ .turn_id = offset },
-            .handback_report => return .{},
+            .handback_report, .external_trigger_goal => return .{},
             .model_reply => |r| if (r.request) |req_off| .{ req_off, .user_request, false } else return .{ .turn_id = record.turn_id },
             .execution => |e| .{ e.reply, .model_reply, false },
             .execution_result => |e| .{ e.execution, .execution, true },
@@ -1356,12 +1358,14 @@ pub const SessionWriter = struct {
         return self.pending_meta.forked_from;
     }
 
-    pub fn currentSessionId(self: *const SessionWriter) []const u8 {
+    pub fn currentSessionId(self: *SessionWriter) []const u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         if (self.log) |l| return l.session_id;
         return "";
     }
 
-    pub fn sessionFilePath(self: *const SessionWriter, allocator: Allocator) error{OutOfMemory}![]u8 {
+    pub fn sessionFilePath(self: *SessionWriter, allocator: Allocator) error{OutOfMemory}![]u8 {
         const sid = self.currentSessionId();
         if (sid.len == 0) return allocator.dupe(u8, "");
         return std.fmt.allocPrint(allocator, "{s}/{s}/{s}{s}", .{

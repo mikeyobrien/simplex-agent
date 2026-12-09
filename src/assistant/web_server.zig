@@ -3863,6 +3863,106 @@ test "web server uploads enforce auth, size cap, traversal rejection, 0600 stora
     }
 }
 
+test "web bridge observes one-shot trigger goals and results but does not accept trigger requests" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const app_mod = @import("../tui/app.zig");
+    const chat_mod = @import("../agent/chat.zig");
+    const daemon_engine_mod = @import("daemon_engine.zig");
+    const provider_mod = @import("../providers/provider.zig");
+    const turn_worker_mod = @import("../agent/turn_worker.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const event_log = @import("../journal/event_log.zig");
+    var journal = try event_log.SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{});
+    defer journal.close();
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const ctrl = runner.controlServer().?;
+    const hub = ctrl.surfaceHub();
+
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "fake/foreground", &.{});
+    defer provider.deinit();
+    var app = app_mod.App.init(allocator);
+    defer app.deinit();
+    var session = chat_mod.Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = turn_worker_mod.TurnWorker.init(allocator);
+    defer worker.deinit();
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = provider.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const token = "ws-trigger-token-0123456789abcdef";
+    const web = try WebServer.start(allocator, io, ctrl, .{ .bind = "127.0.0.1", .port = 0, .token = token });
+    defer web.stop();
+    var ws = try TestWsClient.connect(allocator, io, web.boundPort(), "Authorization: Bearer " ++ token ++ "\r\n");
+    defer ws.close();
+    allocator.free(try ws.readUntilEventType("snapshot", 4));
+
+    try ws.sendText("{\"op\":\"draft_update\",\"text\":\"Keep my draft\",\"cursor\":13,\"base_rev\":0}");
+    allocator.free(try ws.readUntilEventType("draft_update", 4));
+    try ws.sendText("{\"op\":\"trigger\",\"goal\":\"Must not run from the web socket\"}");
+    try ws.sendText("{\"op\":\"transcript_page\"}");
+    allocator.free(try ws.readUntilEventType("transcript_page", 8));
+    try std.testing.expect((try runner.store.claimNextQueued()) == null);
+
+    const trigger = try control_socket.sendRequest(allocator, io, runner.controlSocketPath().?, .{
+        .op = "trigger",
+        .source = "webhook",
+        .goal = "Inspect incoming alert",
+        .title = "Alert triage",
+        .payload = "Do not display this payload",
+    });
+    defer allocator.free(trigger);
+    const accepted = try std.json.parseFromSlice(std.json.Value, allocator, trigger, .{});
+    defer accepted.deinit();
+    try std.testing.expect(accepted.value.object.get("ok").?.bool);
+    const goal_event = try ws.readUntilEventType("entry_append", 6);
+    defer allocator.free(goal_event);
+    const goal_parsed = try std.json.parseFromSlice(std.json.Value, allocator, goal_event, .{});
+    defer goal_parsed.deinit();
+    const goal = goal_parsed.value.object.get("entry").?.object;
+    try std.testing.expectEqualStrings("user", goal.get("role").?.string);
+    try std.testing.expectEqualStrings("webhook: Inspect incoming alert", goal.get("text").?.string);
+
+    const work = (try runner.store.claimNextQueued()).?;
+    defer work.deinit(allocator);
+    try std.testing.expectEqualStrings("Inspect incoming alert", work.goal);
+    try std.testing.expectEqual(.advisory, work.workflow.authority);
+    try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(work.id, work.rev, .{ .finish = "Alert checked." }));
+    try engine.step();
+    const result_event = try ws.readUntilEventType("entry_append", 8);
+    defer allocator.free(result_event);
+    const result_parsed = try std.json.parseFromSlice(std.json.Value, allocator, result_event, .{});
+    defer result_parsed.deinit();
+    const result = result_parsed.value.object.get("entry").?.object;
+    const expected = "Work #1 · Alert triage · ready for review\nAlert checked.\nPress Ctrl+T to inspect.";
+    try std.testing.expectEqualStrings("notice", result.get("role").?.string);
+    try std.testing.expectEqualStrings(expected, result.get("text").?.string);
+    try std.testing.expect(result.get("id").?.integer > goal.get("id").?.integer);
+
+    try engine.step();
+    try std.testing.expect(!worker.isBusy());
+    try std.testing.expectEqual(@as(usize, 0), provider.recordedCount());
+    const snapshot_json = try hub.encodeSnapshotJson(allocator, "[]", true);
+    defer allocator.free(snapshot_json);
+    const snapshot = try std.json.parseFromSlice(std.json.Value, allocator, snapshot_json, .{});
+    defer snapshot.deinit();
+    const obj = snapshot.value.object;
+    try std.testing.expectEqual(@as(usize, 2), obj.get("entries").?.array.items.len);
+    try std.testing.expectEqualStrings("Keep my draft", obj.get("draft").?.object.get("text").?.string);
+}
+
 test "web server WS submit with attachments flows through SurfaceHub to DaemonEngine including empty-text submit" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;

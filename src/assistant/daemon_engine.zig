@@ -535,6 +535,7 @@ pub const DaemonEngine = struct {
     pub fn deinit(self: *DaemonEngine) void {
         self.closeModelQueue();
         self.runner.setDaemonCallbacks(.{});
+        if (self.runner.surfaceHub()) |hub| hub.setTranscriptJournal(null);
         self.deepen.deinit(self.allocator);
         self.cmd_mutex.lockUncancelable(self.io);
         for (self.pending_cmds.items) |cmd| cmd.deinit(self.allocator);
@@ -551,6 +552,7 @@ pub const DaemonEngine = struct {
     pub fn attachToRunner(self: *DaemonEngine) Allocator.Error!void {
         if (self.runner.surfaceHub()) |hub| {
             try self.mirror.markInitialEntriesSynced(self.app, hub);
+            hub.setTranscriptJournal(self.session.journal);
         }
         self.runner.setDaemonCallbacks(.{
             .ctx = self,
@@ -1447,6 +1449,77 @@ pub const DaemonEngine = struct {
         }
     }
 };
+
+test "daemon restart restores an attributed one-shot trigger goal without adding it to model history" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const control_socket = @import("control_socket.zig");
+    const goal = "engineering-lead: Check build logs\nReport the failure";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "fake/foreground", &.{});
+    defer provider.deinit();
+
+    for (0..2) |start| {
+        var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+        defer runner.deinit();
+        const fork = try event_log.loadLatestSessionFork(allocator, io, tmp.dir);
+        defer if (fork) |snapshot| snapshot.deinit(allocator);
+        var journal = try event_log.SessionWriter.openLazyAt(allocator, io, tmp.dir, tmp.dir, .{
+            .forked_from = if (fork) |snapshot| snapshot.parent_session_id else null,
+        });
+        defer journal.close();
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        if (fork) |snapshot| try session.attachFork(&app, snapshot);
+        try session.attachJournal(&app, &journal);
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+        try runner.startControlSocketDeferred();
+        var engine = DaemonEngine.init(allocator, io, .{
+            .runner = &runner,
+            .session = &session,
+            .worker = &worker,
+            .app = &app,
+            .provider = provider.chatProvider(),
+        });
+        defer engine.deinit();
+        defer runner.stopControlSocket();
+        try engine.attachToRunner();
+        try runner.bindControlSocket();
+
+        if (start == 0) {
+            try std.testing.expect(fork == null);
+            const reply = try control_socket.sendRequest(allocator, io, runner.controlSocketPath().?, .{
+                .op = "trigger",
+                .source = "engineering-lead",
+                .goal = "Check build logs\nReport the failure",
+                .payload = "private payload",
+            });
+            defer allocator.free(reply);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, reply, .{});
+            defer parsed.deinit();
+            try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), app.entryCount());
+            try std.testing.expectEqualStrings(goal, app.entryText(0));
+        }
+        try engine.step();
+        try std.testing.expect(!worker.isBusy());
+        try std.testing.expectEqual(@as(usize, 0), provider.recordedCount());
+        try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
+        const json = try runner.surfaceHub().?.encodeSnapshotJson(allocator, "[]", true);
+        defer allocator.free(json);
+        const snapshot = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+        defer snapshot.deinit();
+        const entries = snapshot.value.object.get("entries").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        try std.testing.expectEqualStrings("user", entries[0].object.get("role").?.string);
+        try std.testing.expectEqualStrings(goal, entries[0].object.get("text").?.string);
+    }
+}
 
 test "HubMirror skips already-published user entries preceded by unsynced reasoning or notice entries and clears skips on transcript reset" {
     const allocator = std.testing.allocator;

@@ -1527,7 +1527,7 @@ pub const AssistantRunner = struct {
         if (std.mem.trim(u8, opts.goal, " \t\r\n").len == 0) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start goal must not be empty"), .is_type_error = true } };
         }
-        const created = self.createJobWithOverrides(opts, overrides, &provider_cfg) catch |err| switch (err) {
+        const created = self.createJobWithOverrides(opts, overrides, &provider_cfg, null) catch |err| switch (err) {
             error.BoundaryUnavailable => return .{ .err = .{ .message = try unavailableBoundaryMessage(allocator, opts.boundary.?) } },
             error.InvalidRemoteProfile => return .{ .err = .{ .message = try allocator.dupe(u8, "remote isolation profile is invalid; check remotes.<name> in ~/.simplex/config.json") } },
             error.RemoteCwdRequired => return delegateStartTypeError(allocator, "remote isolation requires a remote cwd (configure cwd on the remote profile or pass cwd to delegate.start)"),
@@ -1565,7 +1565,7 @@ pub const AssistantRunner = struct {
             if (parse_error_detail) |msg| return delegateError(allocator, msg, true);
             return optionError(allocator, method, err);
         };
-        const created = (if (source) |parent| self.createWorkerWake(input.options, parent) else self.createJobWithOverrides(input.options, input.overrides, &provider_cfg)) catch |err| switch (err) {
+        const created = (if (source) |parent| self.createWorkerWake(input.options, parent) else self.createJobWithOverrides(input.options, input.overrides, &provider_cfg, null)) catch |err| switch (err) {
             error.MissingRecipientDelegationId => return delegateError(allocator, "recipient 'delegation' (alias 'job') requires recipientDelegationId", true),
             error.UnknownRecipientDelegation => return .{ .err = .{
                 .message = try std.fmt.allocPrint(allocator, "unknown recipient '{s}': use 'main_thread', 'user', or an existing delegation ID", .{input.options.recipient_job_id.?}),
@@ -2034,7 +2034,7 @@ pub const AssistantRunner = struct {
         expect: ?store_mod.isolation.DeliveryRequirement = null,
     };
 
-    pub fn createExternalTrigger(self: *AssistantRunner, options: ExternalTriggerOptions) !store_mod.AuthorizedRef {
+    pub fn createExternalTrigger(self: *AssistantRunner, options: ExternalTriggerOptions, hub: *daemon_hub_mod.SurfaceHub) !store_mod.AuthorizedRef {
         if (!self.isSchedulerOwner()) return error.AssistantReadOnly;
         if (options.isolation != .readonly and options.isolation != .worktree) {
             return error.UnsafeTriggerIsolation;
@@ -2068,14 +2068,15 @@ pub const AssistantRunner = struct {
             break :blk resolved_space_cwd.?;
         } else options.cwd;
 
-        const raw_source = options.source orelse "external";
-        const trimmed_source = std.mem.trim(u8, raw_source, " \t\r\n");
-        const delimited_payload = try worker_context.formatExternalTriggerPayload(
-            self.allocator,
-            if (trimmed_source.len > 0) trimmed_source else "external",
-            options.payload,
-        );
+        const clean_source = try store_mod.sanitizePublicText(self.allocator, options.source orelse "external");
+        defer self.allocator.free(clean_source);
+        std.mem.replaceScalar(u8, clean_source, '\n', ' ');
+        const trimmed_source = std.mem.trim(u8, clean_source, " ");
+        const source = if (trimmed_source.len > 0) trimmed_source else "external";
+        const delimited_payload = try worker_context.formatExternalTriggerPayload(self.allocator, source, options.payload);
         defer self.allocator.free(delimited_payload);
+        const display_text = try std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ source, trimmed_goal });
+        defer self.allocator.free(display_text);
 
         return self.createJobWithOverrides(.{
             .title = options.title,
@@ -2083,6 +2084,7 @@ pub const AssistantRunner = struct {
             .cwd = target_cwd,
             .isolation = options.isolation,
             .boundary = .{ .kind = options.isolation },
+            .recipient_kind = .user,
             .workflow = .{
                 .authority = .advisory,
                 .expect = options.expect,
@@ -2091,13 +2093,13 @@ pub const AssistantRunner = struct {
                     .context = delimited_payload,
                 },
             },
-        }, overrides, &provider_cfg);
+        }, overrides, &provider_cfg, .{ .hub = hub, .text = display_text });
     }
 
     pub fn createForegroundJob(self: *AssistantRunner, options: store_mod.CreateJobOptions) !store_mod.AuthorizedRef {
         const provider_cfg = try self.loadProviderConfig(self.allocator);
         defer provider_cfg.deinit(self.allocator);
-        return self.createJobWithOverrides(options, .{}, &provider_cfg);
+        return self.createJobWithOverrides(options, .{}, &provider_cfg, null);
     }
 
     pub fn workerSelectionError(err: anyerror) ?[]const u8 {
@@ -2139,7 +2141,18 @@ pub const AssistantRunner = struct {
         return try allocator.dupe(u8, found.path);
     }
 
-    fn createJobWithOverrides(self: *AssistantRunner, options: store_mod.CreateJobOptions, overrides: Overrides, provider_cfg: *const config_mod.LoadedConfig) !store_mod.AuthorizedRef {
+    const TriggerTranscriptEntry = struct {
+        hub: *daemon_hub_mod.SurfaceHub,
+        text: []const u8,
+    };
+
+    fn createJobWithOverrides(
+        self: *AssistantRunner,
+        options: store_mod.CreateJobOptions,
+        overrides: Overrides,
+        provider_cfg: *const config_mod.LoadedConfig,
+        trigger_entry: ?TriggerTranscriptEntry,
+    ) !store_mod.AuthorizedRef {
         if (!self.isSchedulerOwner()) return error.AssistantReadOnly;
         const boundary: store_mod.isolation.Boundary.Spec = options.boundary orelse .{ .kind = options.isolation };
         if (options.workflow.expect != null and (boundary.kind != .worktree or
@@ -2227,7 +2240,12 @@ pub const AssistantRunner = struct {
             }
         }
         opts.target = target;
+        if (trigger_entry != null) self.active_jobs_mutex.lockUncancelable(self.io);
+        defer if (trigger_entry != null) self.active_jobs_mutex.unlock(self.io);
         const created = try self.store.createJob(opts);
+        if (trigger_entry) |entry| entry.hub.appendExternalTriggerGoal(entry.text) catch |err| {
+            std.log.warn("Could not record transcript goal for {s}: {s}", .{ created.id, @errorName(err) });
+        };
         self.signalWake();
         return created;
     }
@@ -5075,26 +5093,30 @@ test "ACP worker rebuilds fresh sessions after answer and steer" {
     };
     {
         args[1] = "trigger-preflight";
+        var hub_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const hub_path = hub_path_buf[0..try assistant_dir.realPath(io, &hub_path_buf)];
+        const hub = try daemon_hub_mod.SurfaceHub.start(allocator, io, hub_path);
+        defer hub.stop();
         var runner = AssistantRunner.initInMemory(allocator, io, opts);
         defer runner.deinit();
         try std.testing.expectError(error.InvalidModel, runner.createExternalTrigger(.{
             .goal = "Reject an unknown ACP worker model",
             .model = "agy/unadvertised-model",
-        }));
+        }, hub));
         try std.testing.expectError(error.WorkerModelNotAdvertised, runner.createExternalTrigger(.{
             .goal = "Reject a default model missing from the advertised catalog",
             .model = "agy/wrong-default",
-        }));
+        }, hub));
         try std.testing.expectError(error.InvalidEffort, runner.createExternalTrigger(.{
             .goal = "Reject an unsupported thinking effort",
             .model = "agy/fixed-model",
             .thinking = "max",
-        }));
+        }, hub));
         const job = try runner.createExternalTrigger(.{
             .goal = "Pin an advertised ACP worker model",
             .model = "agy/fixed-model",
             .thinking = "low",
-        });
+        }, hub);
         defer job.deinit(allocator);
         const snap = try runner.store.summarySnapshot();
         defer snap.deinit(allocator);
