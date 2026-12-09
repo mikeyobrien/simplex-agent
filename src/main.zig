@@ -8476,6 +8476,7 @@ test "two-pane AttachedRuntime and DaemonEngine deepen via Ctrl+D, /deepen, /bet
 
             if (self.gate_blocking.load(.acquire)) {
                 self.entered_gate.store(true, .release);
+                defer self.entered_gate.store(false, .release);
                 while (!self.release_gate.load(.acquire)) {
                     test_io.sleep(.fromMilliseconds(5), .awake) catch return error.Cancelled;
                 }
@@ -8705,6 +8706,7 @@ test "two-pane AttachedRuntime and DaemonEngine deepen via Ctrl+D, /deepen, /bet
         }
     }.done);
 
+    defer fake.release_gate.store(true, .release);
     fake.gate_blocking.store(true, .release);
     fake.release_gate.store(false, .release);
     fake.entered_gate.store(false, .release);
@@ -8718,12 +8720,18 @@ test "two-pane AttachedRuntime and DaemonEngine deepen via Ctrl+D, /deepen, /bet
         }
     }.ready);
     _ = try runtime_a.handleEvent(.escape);
-    fake.release_gate.store(true, .release);
+    // Keep the response blocked until both panes receive the cancellation.
     try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
         fn done(ctx: BothApps) bool {
             return !ctx.a.isDeepening() and !ctx.b.isDeepening() and
                 std.mem.eql(u8, ctx.a.pendingText(), "tighten retries") and
                 std.mem.eql(u8, ctx.b.pendingText(), "tighten retries");
+        }
+    }.done);
+    fake.release_gate.store(true, .release);
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, &fake, struct {
+        fn done(provider: *FakeAttachedDeepenProvider) bool {
+            return !provider.entered_gate.load(.acquire);
         }
     }.done);
 
@@ -8740,12 +8748,18 @@ test "two-pane AttachedRuntime and DaemonEngine deepen via Ctrl+D, /deepen, /bet
     const cancel_out = try runtime_a.handleEvent(.ctrl_c);
     try std.testing.expect(!cancel_out.quit);
     try std.testing.expect(!app_a.isExitArmed());
-    fake.release_gate.store(true, .release);
+    // Keep the response blocked until both panes receive the cancellation.
     try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
         fn done(ctx: BothApps) bool {
             return !ctx.a.isDeepening() and !ctx.b.isDeepening() and
                 std.mem.eql(u8, ctx.a.pendingText(), "check slow query") and
                 std.mem.eql(u8, ctx.b.pendingText(), "check slow query");
+        }
+    }.done);
+    fake.release_gate.store(true, .release);
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, &fake, struct {
+        fn done(provider: *FakeAttachedDeepenProvider) bool {
+            return !provider.entered_gate.load(.acquire);
         }
     }.done);
 
