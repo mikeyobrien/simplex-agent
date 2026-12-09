@@ -287,6 +287,32 @@ test "LoopGuard nudges then aborts exact 1-cycle repeats with identical outcomes
     try std.testing.expect(saw_nudge);
 }
 
+test "LoopGuard.reset clears repeat and JS-error state so mid-turn steer does not trip a stale nudge" {
+    var guard: LoopGuard = .{};
+
+    try std.testing.expectEqual(GuardAction.none, guard.recordToolStep("codemode", "{\"code\":\"stuck()\"}", "same", false));
+    try std.testing.expectEqual(GuardAction.none, guard.recordToolStep("codemode", "{\"code\":\"stuck()\"}", "same", false));
+
+    try std.testing.expectEqual(GuardAction.none, guard.recordStep(.{
+        .call_hash = 1,
+        .outcome_hash = 1,
+    }, true));
+    try std.testing.expectEqual(GuardAction.none, guard.recordStep(.{
+        .call_hash = 2,
+        .outcome_hash = 2,
+    }, true));
+
+    guard.reset();
+    try std.testing.expectEqual(@as(usize, 0), guard.len);
+    try std.testing.expectEqual(@as(usize, 0), guard.consecutive_js_errors);
+
+    try std.testing.expectEqual(GuardAction.none, guard.recordToolStep("codemode", "{\"code\":\"stuck()\"}", "same", false));
+    try std.testing.expectEqual(GuardAction.none, guard.recordStep(.{
+        .call_hash = 3,
+        .outcome_hash = 3,
+    }, true));
+}
+
 fn isToolIdentChar(c: u8) bool {
     return std.ascii.isAlphanumeric(c) or c == '_' or c == '-' or c == '.' or c == ':';
 }
