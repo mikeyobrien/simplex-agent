@@ -5249,7 +5249,7 @@ pub fn main(init: std.process.Init) !u8 {
     session.acp = &acp_client;
     session.use_acp = wants_agy;
     if (maybe_assistant_runner) |*runner| {
-        if (!try attachAssistantRunner(allocator, io, runner, &app, &session, &active_provider, model, wants_agy)) {
+        if (!try attachAssistantRunnerWithOptions(allocator, io, runner, &app, &session, &active_provider, model, wants_agy, true)) {
             return 1;
         }
     }
@@ -5282,6 +5282,11 @@ pub fn main(init: std.process.Init) !u8 {
     try session.attachJournal(&app, &journal);
     hooks_runner.attachJournal(&journal);
     defer hooks_runner.detachJournal();
+    defer if (maybe_assistant_runner) |*runner| runner.stopControlSocket();
+    if (maybe_assistant_runner) |*runner| {
+        if (runner.surfaceHub()) |hub| hub.setTranscriptJournal(&journal);
+        try runner.bindControlSocket();
+    }
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();

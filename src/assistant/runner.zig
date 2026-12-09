@@ -2243,8 +2243,8 @@ pub const AssistantRunner = struct {
         if (trigger_entry != null) self.active_jobs_mutex.lockUncancelable(self.io);
         defer if (trigger_entry != null) self.active_jobs_mutex.unlock(self.io);
         const created = try self.store.createJob(opts);
-        if (trigger_entry) |entry| entry.hub.appendDisplayUserEntry(entry.text) catch {
-            std.log.warn("Could not publish transcript entry for {s}", .{created.id});
+        if (trigger_entry) |entry| entry.hub.appendExternalTriggerGoal(entry.text) catch |err| {
+            std.log.warn("Could not record transcript goal for {s}: {s}", .{ created.id, @errorName(err) });
         };
         self.signalWake();
         return created;

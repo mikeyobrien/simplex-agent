@@ -842,6 +842,7 @@ pub const SurfaceHub = struct {
     evicted_journalable_count: u64 = 0,
     next_journal_seq: u64 = 0,
     journal_anchor: ?JournalRecordAnchor = null,
+    transcript_journal: ?*event_log.SessionWriter = null,
     entries: std.ArrayList(TranscriptEntry) = .empty,
     turn_busy: bool = false,
     turn_phase: []u8,
@@ -1967,11 +1968,20 @@ pub const SurfaceHub = struct {
         text: []const u8,
         delegation_id: ?[]const u8,
     ) Allocator.Error!u64 {
-        return self.appendEntryInternal(role, text, delegation_id, isJournalableRole(role, delegation_id));
+        return self.appendEntryInternal(role, text, delegation_id, false) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable,
+        };
     }
 
-    pub fn appendDisplayUserEntry(self: *SurfaceHub, text: []const u8) Allocator.Error!void {
-        _ = try self.appendEntryInternal("user", text, null, false);
+    pub fn setTranscriptJournal(self: *SurfaceHub, journal: ?*event_log.SessionWriter) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.transcript_journal = journal;
+    }
+
+    pub fn appendExternalTriggerGoal(self: *SurfaceHub, text: []const u8) !void {
+        _ = try self.appendEntryInternal("user", text, null, true);
     }
 
     fn appendEntryInternal(
@@ -1979,8 +1989,8 @@ pub const SurfaceHub = struct {
         role: []const u8,
         text: []const u8,
         delegation_id: ?[]const u8,
-        journalable: bool,
-    ) Allocator.Error!u64 {
+        persist_trigger_goal: bool,
+    ) (Allocator.Error || event_log.WriteError || error{NoTranscriptJournal})!u64 {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
 
         self.mutex.lockUncancelable(self.io);
@@ -2009,7 +2019,11 @@ pub const SurfaceHub = struct {
             defer self.allocator.free(event_line);
 
             try self.entries.ensureUnusedCapacity(self.allocator, 1);
-            const entry_jseq: ?u64 = if (journalable) blk_jseq: {
+            if (persist_trigger_goal) {
+                const journal = self.transcript_journal orelse return error.NoTranscriptJournal;
+                _ = try journal.append(.{ .external_trigger_goal = .{ .text = text } });
+            }
+            const entry_jseq: ?u64 = if (isJournalableRole(role_copy, delegation_copy)) blk_jseq: {
                 const jseq = self.next_journal_seq;
                 self.next_journal_seq += 1;
                 break :blk_jseq jseq;
@@ -3810,6 +3824,17 @@ const JournalScan = struct {
         });
     }
 
+    fn appendUser(self: *JournalScan, offset: event_log.Offset, timestamp_ms: i64, text: []const u8) !void {
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return;
+        try self.items.append(self.allocator, .{
+            .session_id = self.session_id,
+            .record_offset = offset,
+            .role = "user",
+            .text = try self.allocator.dupe(u8, text),
+            .ts_ms = timestamp_ms,
+        });
+    }
+
     fn onRecord(self: *JournalScan, offset: event_log.Offset, rec: event_log.Record) anyerror!void {
         switch (rec.event) {
             .session_start => |meta| {
@@ -3826,17 +3851,9 @@ const JournalScan = struct {
                     try self.advisory_turns.put(self.allocator, offset, {});
                     return;
                 }
-                const trimmed = std.mem.trim(u8, req.text, " \t\r\n");
-                if (trimmed.len > 0) {
-                    try self.items.append(self.allocator, .{
-                        .session_id = self.session_id,
-                        .record_offset = offset,
-                        .role = "user",
-                        .text = try self.allocator.dupe(u8, req.text),
-                        .ts_ms = rec.timestamp_ms,
-                    });
-                }
+                try self.appendUser(offset, rec.timestamp_ms, req.text);
             },
+            .external_trigger_goal => |goal| try self.appendUser(offset, rec.timestamp_ms, goal.text),
             .model_reply => |reply| {
                 if (rec.turn_id orelse reply.request) |turn| {
                     if (self.advisory_turns.contains(turn)) return;
@@ -5033,7 +5050,7 @@ test "surface hub durable cursor for evicted entry returns only older history an
     }
 }
 
-test "display-only trigger rows do not shift the conversation journal seam" {
+test "durable trigger rows share the conversation journal seam" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -5048,7 +5065,8 @@ test "display-only trigger rows do not shift the conversation journal seam" {
     _ = try writer.appendUserRequest(allocator, "Earlier prompt", .prompt, &.{});
     _ = try writer.appendUserRequest(allocator, "Current prompt", .prompt, &.{});
     _ = try hub.appendEntry("user", "Current prompt");
-    try hub.appendDisplayUserEntry("bot: Inspect logs");
+    hub.setTranscriptJournal(&writer);
+    try hub.appendExternalTriggerGoal("bot: Inspect logs");
     _ = try writer.appendUserRequest(allocator, "Later prompt", .prompt, &.{});
     _ = try hub.appendEntry("user", "Later prompt");
 

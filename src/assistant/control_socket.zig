@@ -4,6 +4,7 @@ const places_mod = @import("places.zig");
 const runner_mod = @import("runner.zig");
 const store_mod = @import("store.zig");
 const provider_mod = @import("../providers/provider.zig");
+const event_log = @import("../journal/event_log.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
 const delegation_ui_mod = @import("../tui/delegation_ui.zig");
 const WakePipe = @import("../tui/wake_pipe.zig").WakePipe;
@@ -765,12 +766,6 @@ pub const Server = struct {
         if (std.mem.eql(u8, op, "draft_update")) {
             const resp = self.handleDraftUpdate(obj, default_client_id) catch return;
             self.allocator.free(resp);
-            return;
-        }
-        if (std.mem.eql(u8, op, "trigger")) {
-            const resp = self.handleTrigger(obj) catch return;
-            defer self.allocator.free(resp);
-            self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
         if (std.mem.eql(u8, op, "submit")) {
@@ -3114,7 +3109,11 @@ test "control socket trigger wakes target Space with advisory authority, delimit
         .question = "Approve production rollout?",
     }));
 
+    var journal = try event_log.SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{});
+    defer journal.close();
     try runner.startControlSocket();
+    defer runner.stopControlSocket();
+    runner.surfaceHub().?.setTranscriptJournal(&journal);
     const sock_path = runner.controlSocketPath().?;
 
     const emit_resp = try sendRequest(allocator, io, sock_path, .{ .op = "emit", .event = "loop.start" });
@@ -3749,7 +3748,11 @@ test "existing E3 status, trigger, approve, and cancel requests remain backward 
         }));
     }
 
+    var journal = try event_log.SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{});
+    defer journal.close();
     try runner.startControlSocket();
+    defer runner.stopControlSocket();
+    runner.surfaceHub().?.setTranscriptJournal(&journal);
     const sock_path = runner.controlSocketPath().?;
 
     var sub = try Subscription.connect(allocator, io, sock_path, "observer-1");
@@ -3758,6 +3761,13 @@ test "existing E3 status, trigger, approve, and cancel requests remain backward 
     const snap = try sub.nextEvent(2000);
     defer allocator.free(snap);
     try std.testing.expect(std.mem.indexOf(u8, snap, "\"type\":\"snapshot\"") != null);
+
+    try sub.sendCommand(.{ .op = "trigger", .goal = "Must not run from subscribe" });
+    try sub.sendCommand(.{ .op = "transcript_page" });
+    const page = try sub.nextEvent(2000);
+    defer allocator.free(page);
+    try std.testing.expect(std.mem.indexOf(u8, page, "\"type\":\"transcript_page\"") != null);
+    try std.testing.expect((try runner.store.claimNextQueued()) == null);
 
     const status_resp = try sendRequest(allocator, io, sock_path, .{ .op = "status" });
     defer allocator.free(status_resp);

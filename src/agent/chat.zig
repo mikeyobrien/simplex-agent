@@ -319,6 +319,7 @@ pub const Session = struct {
                     try self.appendHistory(.user, text);
                     try app.appendEntry(.user_prose, text);
                 },
+                .external_trigger_goal => |text| try app.appendEntry(.user_prose, text),
                 .user_with_images => |user| {
                     if (user.text.len != 0 or user.attachments.len != 0) {
                         try self.appendUserHistory(user.text, user.attachments);

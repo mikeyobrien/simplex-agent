@@ -38,7 +38,7 @@ All traffic on `control.sock` uses newline-delimited JSON (NDJSON, max 256 KiB p
 ### One-Shot RPC Operations
 
 - `{"op":"status"}` — returns a one-line `summary`, delegation counts, open jobs, the daemon’s default model, and scheduler ownership.
-- `{"op":"trigger","goal":"...", ...}` — wakes a target Space/path with strictly advisory authority and `readonly`/`worktree` isolation. Optional `model` (exact `provider/id`) and `thinking` pin the worker selection for that job; see [worker model overrides](assistant-and-isolation.md#5-worker-model-inheritance--overrides). On acceptance the live transcript shows a user-side `source: goal` row (default source: `external`), followed by the standard `Work #N` notice when the result is ready for review. The trigger does not submit a foreground prompt, clear the composer, or display the payload.
+- `{"op":"trigger","goal":"...", ...}` — wakes a target Space/path with strictly advisory authority and `readonly`/`worktree` isolation. Optional `model` (exact `provider/id`) and `thinking` pin the worker selection for that job; see [worker model overrides](assistant-and-isolation.md#5-worker-model-inheritance--overrides). On acceptance the conversation transcript records a user-side `source: goal` row (default source: `external`), followed by the standard `Work #N` notice when the result is ready for review. The trigger does not submit a foreground prompt, clear the composer, or display the payload. The goal row survives a daemon restart and is not added to foreground model history.
 - `{"op":"approve","id":"...","answer":"...","rev":N}` — answers a `needs_you` blocker with optimistic revision check.
 - `{"op":"cancel","id":"..."}` — cancels an active delegation.
 
@@ -110,7 +110,7 @@ Opens a persistent server-to-client NDJSON event stream for an attached surface:
 3. **Backpressure and slow-client isolation:**
    - All subscriber sockets are non-blocking (`O_NONBLOCK`, `SO_NOSIGPIPE` / `MSG_NOSIGNAL`) and serviced by a single dedicated poll-based pump thread in `SurfaceHub`.
    - Each subscriber has a bounded outbound queue (256 frames / 2 MiB max). If a slow or stalled client fills its queue or disconnects, the daemon evicts and closes only that subscriber—never blocking the daemon, worker pool, or healthy surfaces.
-   - Subscribers may send mutating operations (`draft_update`, `submit`, `cancel_turn`, and the deepen operations below) either over short-lived one-shot `control.sock` connections or inline over their open `subscribe` stream. `trigger` is also available inline (including over the authenticated web WebSocket bridge) and returns the same JSON reply as the one-shot request.
+   - Subscribers may send mutating operations (`draft_update`, `submit`, `cancel_turn`, and the deepen operations below) either over short-lived one-shot `control.sock` connections or inline over their open `subscribe` stream. Trigger requests are supported only on one-shot local control connections, not on the subscribe stream or web WebSocket.
 
 #### `draft_update` (Shared Live Composer Synchronization)
 

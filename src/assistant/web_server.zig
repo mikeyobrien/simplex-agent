@@ -3863,7 +3863,7 @@ test "web server uploads enforce auth, size cap, traversal rejection, 0600 stora
     }
 }
 
-test "web bridge trigger shows its attributed goal before the Work result without a foreground turn" {
+test "web bridge observes one-shot trigger goals and results but does not accept trigger requests" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const app_mod = @import("../tui/app.zig");
@@ -3874,6 +3874,9 @@ test "web bridge trigger shows its attributed goal before the Work result withou
 
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
+    const event_log = @import("../journal/event_log.zig");
+    var journal = try event_log.SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{});
+    defer journal.close();
     var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
     defer runner.deinit();
     try runner.startControlSocket();
@@ -3886,6 +3889,7 @@ test "web bridge trigger shows its attributed goal before the Work result withou
     defer app.deinit();
     var session = chat_mod.Session.init(allocator);
     defer session.deinit();
+    try session.attachJournal(&app, &journal);
     var worker = turn_worker_mod.TurnWorker.init(allocator);
     defer worker.deinit();
     var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
@@ -3907,7 +3911,22 @@ test "web bridge trigger shows its attributed goal before the Work result withou
 
     try ws.sendText("{\"op\":\"draft_update\",\"text\":\"Keep my draft\",\"cursor\":13,\"base_rev\":0}");
     allocator.free(try ws.readUntilEventType("draft_update", 4));
-    try ws.sendText("{\"op\":\"trigger\",\"source\":\"webhook\",\"goal\":\"Inspect incoming alert\",\"title\":\"Alert triage\",\"payload\":\"Do not display this payload\"}");
+    try ws.sendText("{\"op\":\"trigger\",\"goal\":\"Must not run from the web socket\"}");
+    try ws.sendText("{\"op\":\"transcript_page\"}");
+    allocator.free(try ws.readUntilEventType("transcript_page", 8));
+    try std.testing.expect((try runner.store.claimNextQueued()) == null);
+
+    const trigger = try control_socket.sendRequest(allocator, io, runner.controlSocketPath().?, .{
+        .op = "trigger",
+        .source = "webhook",
+        .goal = "Inspect incoming alert",
+        .title = "Alert triage",
+        .payload = "Do not display this payload",
+    });
+    defer allocator.free(trigger);
+    const accepted = try std.json.parseFromSlice(std.json.Value, allocator, trigger, .{});
+    defer accepted.deinit();
+    try std.testing.expect(accepted.value.object.get("ok").?.bool);
     const goal_event = try ws.readUntilEventType("entry_append", 6);
     defer allocator.free(goal_event);
     const goal_parsed = try std.json.parseFromSlice(std.json.Value, allocator, goal_event, .{});
