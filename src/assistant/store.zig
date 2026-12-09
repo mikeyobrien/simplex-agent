@@ -3689,7 +3689,7 @@ pub const Store = struct {
         if (!j.authorized or j.rev != event.rev or j.state != .ready or !j.announced or !routesReadyToMainThread(j)) return;
         if (fenced == (j.acp_prompt_fence_rev == event.rev)) return;
         try self.appendRecordLocked(.{
-            .schema = schema_version,
+            .schema = extended_work_schema,
             .record = "acp_handback_prompt_fence",
             .id = j.id,
             .rev = j.rev,
@@ -4409,7 +4409,7 @@ pub const Store = struct {
 
     fn workflowSchema(workflow: WorkflowSpec) u32 {
         const wake = workflow.wake orelse return schema_version;
-        if (wake.trigger.isRecurring()) return extended_work_schema;
+        if (workflow.report_to_main or wake.trigger.isRecurring()) return extended_work_schema;
         if (wake.trigger.barrier) |barrier| {
             if (barrier.evidence_only) return extended_work_schema;
         }
@@ -4721,6 +4721,7 @@ pub const Store = struct {
             if (getInt(obj, "rev") != @as(i64, @intCast(j.rev))) return error.CorruptDelegationStore;
             const fenced = getBool(obj, "fenced") orelse return error.CorruptDelegationStore;
             j.acp_prompt_fence_rev = if (fenced) j.rev else null;
+            self.needs_extended_work_schema = true;
             return;
         }
 
