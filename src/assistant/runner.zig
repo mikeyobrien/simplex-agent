@@ -125,9 +125,12 @@ const Selection = struct {
     effort: ?ReasoningEffort = null,
 };
 
+const trigger_acp_preflight_timeout_ms = 5_000;
+
 const Overrides = struct {
     model: ?ModelRef = null,
     effort: ?ReasoningEffort = null,
+    ingress: enum { foreground, trigger } = .foreground,
 
     fn useProfileDefault(self: *Overrides, cfg: *const config_mod.LoadedConfig) void {
         if (self.effort != null) return;
@@ -2047,6 +2050,7 @@ pub const AssistantRunner = struct {
             else
                 null,
             .effort = if (options.thinking) |thinking| ReasoningEffort.parse(thinking) orelse return error.InvalidWorkerEffort else null,
+            .ingress = .trigger,
         };
         overrides.useProfileDefault(&provider_cfg);
 
@@ -2206,7 +2210,9 @@ pub const AssistantRunner = struct {
         if (pinned_model) |model| {
             if (needs_worker_model and model.provider == .agy and (overrides.model != null or overrides.effort != null)) {
                 const effort = if (selection.effort) |value| value.name() else null;
-                acp_worker.preflight(self.opts.acp_workers.?, self.allocator, self.io, opts.cwd.?, self.opts.environ_map, model.model, effort, overrides.model != null) catch |err| {
+                var preflight_options: acp_worker.PreflightOptions = .{ .require_advertised_model = overrides.model != null };
+                if (overrides.ingress == .trigger) preflight_options.timeout_ms = trigger_acp_preflight_timeout_ms;
+                acp_worker.preflight(self.opts.acp_workers.?, self.allocator, self.io, opts.cwd.?, self.opts.environ_map, model.model, effort, preflight_options) catch |err| {
                     return if (err == error.Timeout) error.WorkerAcpSelectionTimeout else err;
                 };
             }

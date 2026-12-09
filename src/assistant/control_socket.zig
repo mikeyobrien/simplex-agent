@@ -1204,13 +1204,6 @@ pub const Server = struct {
         }
         const submission_id: ?[]const u8 = if (parsed_sid) |sid| (if (sid.len > 0) sid else null) else null;
 
-        if (obj.contains("goal") or hasValue(obj, "model") or hasValue(obj, "thinking")) {
-            return .{ .err = .{
-                .submission_id = submission_id,
-                .message = "For a job, use a socket trigger or POST /api/submit with a goal. Foreground submit does not accept job options.",
-            } };
-        }
-
         const attachments = switch (try self.parseSubmitAttachments(obj, submission_id)) {
             .ok => |atts| atts,
             .err => |failure| return .{ .err = .{
@@ -1339,12 +1332,6 @@ pub const Server = struct {
         obj: std.json.ObjectMap,
         default_client_id: []const u8,
     ) Allocator.Error![]u8 {
-        if (obj.contains("goal")) {
-            if (hasValue(obj, "text") or hasValue(obj, "attachments")) {
-                return encodeError(self.allocator, "invalid_request", "Submit either a job 'goal' or a foreground message, not both.");
-            }
-            return self.handleTrigger(obj);
-        }
         const req = switch (try self.parseSubmitRequest(obj, default_client_id)) {
             .ok => |parsed| parsed,
             .err => |failure| return encodeError(self.allocator, "invalid_request", failure.message),
@@ -2739,11 +2726,6 @@ fn getRequiredString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     return if (trimmed.len > 0) val.string else null;
 }
 
-fn hasValue(obj: std.json.ObjectMap, key: []const u8) bool {
-    const value = obj.get(key) orelse return false;
-    return value != .null;
-}
-
 fn parseOptionalString(obj: std.json.ObjectMap, key: []const u8) error{InvalidField}!?[]const u8 {
     const val = obj.get(key) orelse return null;
     if (val == .null) return null;
@@ -3961,4 +3943,144 @@ test "control socket steer op records user actor in delegation transcript" {
     try std.testing.expectEqual(@as(?store_mod.SteerActor, .user), tr.events[1].actor);
     try std.testing.expectEqual(@as(usize, 1), tr.events[1].event_index);
     try std.testing.expectEqualStrings("Focus on auth middleware", tr.events[1].text);
+}
+
+test "socket trigger pins catalog models per job without changing the foreground selection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const foreground_model = "reef/session-model";
+    const worker_model = "reef/vendor/job-model";
+
+    const Fixture = struct {
+        fn serveProvider(listener: *std.Io.net.Server) !void {
+            for (0..4) |i| {
+                const stream = try listener.accept(io);
+                defer stream.close(io);
+                var read_buf: [8192]u8 = undefined;
+                var write_buf: [1024]u8 = undefined;
+                var reader = stream.reader(io, &read_buf);
+                var writer = stream.writer(io, &write_buf);
+                var http = std.http.Server.init(&reader.interface, &writer.interface);
+                var request = try http.receiveHead();
+                if (i < 3) {
+                    try std.testing.expectEqual(.GET, request.head.method);
+                    try std.testing.expectEqualStrings("/v1/models", request.head.target);
+                    try request.respond("{\"data\":[{\"id\":\"vendor/job-model\"}]}", .{ .keep_alive = false });
+                } else {
+                    try std.testing.expectEqual(.POST, request.head.method);
+                    try std.testing.expectEqualStrings("/v1/chat/completions", request.head.target);
+                    var body_buf: [4096]u8 = undefined;
+                    const body = try request.readerExpectNone(&body_buf).allocRemaining(allocator, .limited(64 * 1024));
+                    defer allocator.free(body);
+                    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+                    defer parsed.deinit();
+                    try std.testing.expectEqualStrings("vendor/job-model", parsed.value.object.get("model").?.string);
+                    try std.testing.expectEqualStrings("high", parsed.value.object.get("reasoning_effort").?.string);
+                    try request.respond("{\"choices\":[{\"message\":{\"content\":\"Pinned worker replied\"},\"finish_reason\":\"stop\"}]}", .{ .keep_alive = false });
+                }
+            }
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var catalog = try addr.listen(io, .{});
+    defer catalog.deinit(io);
+    var provider_task = try io.concurrent(Fixture.serveProvider, .{&catalog});
+    defer provider_task.cancel(io) catch {};
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = cwd_buf[0..try tmp.dir.realPath(io, &cwd_buf)];
+    const config = try std.fmt.allocPrint(allocator, "{{\"providers\":{{\"reef\":{{\"base_url\":\"http://127.0.0.1:{d}/v1\",\"default_effort\":\"low\"}}}}}}", .{catalog.socket.address.getPort()});
+    defer allocator.free(config);
+    try tmp.dir.writeFile(io, .{ .sub_path = "config.json", .data = config });
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+        .default_cwd = cwd,
+        .native_workers = .{ .environ_map = &env, .global_dir = cwd },
+        .provider_request_timeout_ms = 3000,
+    })).?;
+    defer runner.deinit();
+    try runner.publishNativeSelection(.{ .provider = .profile, .profile_alias = "reef", .model = "session-model" }, .medium);
+    try runner.startControlSocket();
+    const sock = runner.controlSocketPath().?;
+
+    for ([_]struct { body: []const u8, code: []const u8 }{
+        .{ .body = "{\"op\":\"trigger\",\"goal\":\"Invalid type\",\"model\":42}", .code = "invalid_request" },
+        .{ .body = "{\"op\":\"trigger\",\"goal\":\"Invalid model syntax\",\"model\":\"job-model\"}", .code = "invalid_model" },
+        .{ .body = "{\"op\":\"trigger\",\"goal\":\"Not advertised\",\"model\":\"reef/vendor/unknown\"}", .code = "invalid_model" },
+        .{ .body = "{\"op\":\"trigger\",\"goal\":\"Invalid thinking\",\"thinking\":\"bogus\"}", .code = "invalid_thinking" },
+    }) |bad| {
+        const resp = try sendRawRequest(allocator, io, sock, bad.body, client_timeout_ms);
+        defer allocator.free(resp);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings(bad.code, parsed.value.object.get("error").?.string);
+    }
+
+    const socket_trigger = try sendRequest(allocator, io, sock, .{
+        .op = "trigger",
+        .goal = "Socket override",
+        .model = worker_model,
+        .thinking = "high",
+    });
+    defer allocator.free(socket_trigger);
+    const socket_parsed = try std.json.parseFromSlice(std.json.Value, allocator, socket_trigger, .{});
+    defer socket_parsed.deinit();
+    try std.testing.expect(socket_parsed.value.object.get("ok").?.bool);
+
+    const profile_default = try sendRequest(allocator, io, sock, .{
+        .op = "trigger",
+        .goal = "Use the overridden model's profile default effort",
+        .model = worker_model,
+    });
+    defer allocator.free(profile_default);
+    const profile_parsed = try std.json.parseFromSlice(std.json.Value, allocator, profile_default, .{});
+    defer profile_parsed.deinit();
+    try std.testing.expect(profile_parsed.value.object.get("ok").?.bool);
+
+    const inherited = try sendRequest(allocator, io, sock, .{ .op = "trigger", .goal = "Inherit foreground" });
+    defer allocator.free(inherited);
+    const inherited_parsed = try std.json.parseFromSlice(std.json.Value, allocator, inherited, .{});
+    defer inherited_parsed.deinit();
+    try std.testing.expect(inherited_parsed.value.object.get("ok").?.bool);
+
+    try runner.publishNativeSelection(.{ .provider = .profile, .profile_alias = "reef", .model = "later-model" }, .max);
+    const status = try sendRequest(allocator, io, sock, .{ .op = "status" });
+    defer allocator.free(status);
+    const status_parsed = try std.json.parseFromSlice(std.json.Value, allocator, status, .{});
+    defer status_parsed.deinit();
+    const jobs = status_parsed.value.object.get("jobs").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), jobs.len);
+
+    try std.testing.expect(try runner.stepOnce());
+    const completed = (try runner.store.snapshotTranscript(socket_parsed.value.object.get("id").?.string)).?;
+    defer completed.deinit(allocator);
+    try std.testing.expectEqualStrings("Pinned worker replied", completed.outcome);
+    try provider_task.await(io);
+
+    var reopened = try store_mod.Store.openObserver(allocator, io, tmp.dir);
+    defer reopened.deinit();
+    for ([_]struct { id: []const u8, model: []const u8, effort: []const u8 }{
+        .{ .id = socket_parsed.value.object.get("id").?.string, .model = worker_model, .effort = "high" },
+        .{ .id = profile_parsed.value.object.get("id").?.string, .model = worker_model, .effort = "low" },
+        .{ .id = inherited_parsed.value.object.get("id").?.string, .model = foreground_model, .effort = "medium" },
+    }) |expected| {
+        const actual = for (jobs) |job| {
+            if (std.mem.eql(u8, expected.id, job.object.get("id").?.string)) break job.object;
+        } else return error.TestExpectedEqual;
+        try std.testing.expectEqualStrings(expected.model, actual.get("model").?.string);
+        try std.testing.expectEqualStrings(expected.effort, actual.get("reasoning_effort").?.string);
+        try std.testing.expectEqualStrings("advisory", actual.get("authority").?.string);
+        try std.testing.expectEqualStrings("readonly", actual.get("isolation").?.string);
+        const tr = (try reopened.snapshotTranscript(expected.id)).?;
+        defer tr.deinit(allocator);
+        try std.testing.expectEqualStrings(expected.model, tr.model_name);
+        try std.testing.expectEqualStrings(expected.effort, tr.reasoning_effort);
+    }
 }
