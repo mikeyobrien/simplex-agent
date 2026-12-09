@@ -351,7 +351,7 @@ pub const BedrockProvider = struct {
         request: ChatRequest,
         max_tokens: u32,
     ) ChatProvider.Error!ChatResponse {
-        const body = try encodeConverseRequest(allocator, request, max_tokens);
+        const body = try encodeConverseRequest(allocator, self.config.model, request, max_tokens);
         defer allocator.free(body);
 
         const streaming = request.stream_sink != null;
@@ -1136,6 +1136,7 @@ fn signRequest(
 
 pub fn encodeConverseRequest(
     allocator: std.mem.Allocator,
+    model: []const u8,
     request: ChatRequest,
     max_tokens: u32,
 ) error{OutOfMemory}![]u8 {
@@ -1149,6 +1150,10 @@ pub fn encodeConverseRequest(
     jw.objectField("inferenceConfig") catch return error.OutOfMemory;
     jw.write(.{ .maxTokens = max_tokens }) catch return error.OutOfMemory;
     if (request.tools.len > 0) try writeConverseTools(&jw, request.tools);
+    if (std.mem.indexOf(u8, model, "anthropic.") != null) {
+        jw.objectField("additionalModelRequestFields") catch return error.OutOfMemory;
+        jw.write(.{ .anthropic_beta = .{"fine-grained-tool-streaming-2025-05-14"} }) catch return error.OutOfMemory;
+    }
     jw.endObject() catch return error.OutOfMemory;
     return try allocator.dupe(u8, out.written());
 }
@@ -1874,7 +1879,7 @@ test "encodeConverseRequest sets explicit maxTokens, system prompt, tools, and m
         .parameters_json = "{\"type\":\"object\",\"properties\":{\"code\":{\"type\":\"string\"}}}",
     }};
 
-    const body = try encodeConverseRequest(allocator, .{
+    const body = try encodeConverseRequest(allocator, "us.amazon.nova-pro-v1:0", .{
         .messages = &messages,
         .tools = &tools,
     }, 4096);
@@ -2749,7 +2754,7 @@ test "Bedrock Converse keeps user images alongside merged tool results with raw 
         .{ .role = .user, .content = "caption", .images = &.{.{ .format = .jpeg, .bytes = "\xff" }} },
         .{ .role = .user, .content = "", .images = &.{.{ .format = .webp, .bytes = "\x00\xff" }} },
     };
-    const body = try encodeConverseRequest(allocator, .{ .messages = &messages }, 1024);
+    const body = try encodeConverseRequest(allocator, "us.amazon.nova-pro-v1:0", .{ .messages = &messages }, 1024);
     defer allocator.free(body);
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
     defer parsed.deinit();
@@ -2782,7 +2787,7 @@ test "Converse keeps system boundaries between user runs and preserves raw tool 
         }} },
         .{ .role = .assistant, .content = "" },
     };
-    const body = try encodeConverseRequest(allocator, .{
+    const body = try encodeConverseRequest(allocator, "us.amazon.nova-pro-v1:0", .{
         .messages = &messages,
         .tools = &.{.{ .name = "tool", .description = "desc", .parameters_json = "{ \"type\": \"object\" }" }},
     }, 1024);
