@@ -2549,22 +2549,6 @@
     return kind || "Surface";
   }
 
-  function formatSurfacePresence(surfaces, selfClientId) {
-    const list = Array.isArray(surfaces) ? surfaces.filter(Boolean) : [];
-    if (list.length === 0) return "";
-    const labels = [];
-    const seenCounts = new Map();
-    for (const s of list) {
-      const name = surfaceDisplayName(s);
-      seenCounts.set(name, (seenCounts.get(name) || 0) + 1);
-    }
-    for (const [name, count] of seenCounts.entries()) {
-      labels.push(count > 1 ? (name + " ×" + count) : name);
-    }
-    const countLabel = list.length === 1 ? "1 surface" : (list.length + " surfaces");
-    return countLabel + " · " + labels.join(" + ");
-  }
-
   const SLASH_COMMANDS = [
     { name: "/help", args: "", description: "Show available commands" },
     { name: "/new", args: "", description: "Start a new model context in place" },
@@ -4187,7 +4171,6 @@
       railRecentList: $("railRecentList"),
       railStatusDot: $("railStatusDot"),
       railStatusLabel: $("railStatusLabel"),
-      railPresencePill: $("railPresencePill"),
       railAuthBadge: $("railAuthBadge"),
       railSignOutBtn: $("railSignOutBtn"),
       railToggleBtn: $("railToggleBtn"),
@@ -4195,7 +4178,6 @@
       backToAssistantBtn: $("backToAssistantBtn"),
       headerTitle: $("headerTitle"),
       headerStatePill: $("headerStatePill"),
-      headerPresenceChip: $("headerPresenceChip"),
       headerStatusWrap: $("headerStatusWrap"),
       headerStatusDot: $("headerStatusDot"),
       headerReviewBtn: $("headerReviewBtn"),
@@ -4221,7 +4203,6 @@
       composerDock: $("composerDock"),
       failedQueueDock: $("failedQueueDock"),
       draftConflictBar: $("draftConflictBar"),
-      draftConflictLabel: $("draftConflictLabel"),
       draftKeepLocalBtn: $("draftKeepLocalBtn"),
       draftUseRemoteBtn: $("draftUseRemoteBtn"),
       draftConflictPreview: $("draftConflictPreview"),
@@ -4400,25 +4381,12 @@
         const secs = Math.max(1, Math.ceil((reconnectNextAt - Date.now()) / 1000));
         els.reconnectBannerText.textContent = "Reconnecting in " + secs + "s…";
       } else if (store.connection === "reconnecting") {
-        els.reconnectBannerText.textContent = "Reconnecting to daemon…";
+        els.reconnectBannerText.textContent = "Reconnecting…";
       } else {
         els.reconnectBannerText.textContent = "Connection lost — offline";
       }
       if (els.reconnectBannerCta) {
         els.reconnectBannerCta.textContent = "Tap to reconnect";
-      }
-    }
-
-    function renderPresence() {
-      const summary = formatSurfacePresence(store.surfaces, store.clientId);
-      if (els.railPresencePill) {
-        els.railPresencePill.textContent = summary;
-        els.railPresencePill.classList.toggle("hidden", !summary || store.connection !== "connected");
-      }
-      if (els.headerPresenceChip) {
-        const showHeader = Boolean(summary && store.connection === "connected" && (store.surfaceCount >= 2 || (els.app && els.app.classList.contains("rail-collapsed"))));
-        els.headerPresenceChip.textContent = summary;
-        els.headerPresenceChip.classList.toggle("hidden", !showHeader);
       }
     }
 
@@ -4452,7 +4420,6 @@
           : (status === "reconnecting" ? "dot amber" : "dot");
       }
       updateReconnectBannerText();
-      renderPresence();
     }
 
     function showAuthGate(errorMsg, opts) {
@@ -4900,6 +4867,7 @@
     }
 
     function handleIncomingEvent(msg) {
+      const hadDraftConflict = store.draft.conflict;
       const res = applyServerEvent(store, msg, { isReconnect: currentSocketIsReconnect });
       const changed = res.changed || [];
 
@@ -4916,13 +4884,12 @@
           client_id: store.clientId
         });
       }
-      if (changed.includes("draft_conflict") || changed.includes("draft") || changed.includes("snapshot")) {
+      // A matching remote draft or acknowledgement can clear a conflict without changing the text.
+      if (hadDraftConflict !== store.draft.conflict || changed.includes("draft_conflict") ||
+          changed.includes("draft") || changed.includes("snapshot")) {
         renderDraftConflictBar();
       }
 
-      if (changed.includes("presence") || changed.includes("snapshot")) {
-        renderPresence();
-      }
       if (changed.includes("meta")) {
         renderComposerMeta();
         if (modelPickerOpen) renderModelPicker();
@@ -7347,9 +7314,6 @@
         server_text: store.draft.server_text || ""
       };
       const origin = info.origin_label || "another surface";
-      if (els.draftConflictLabel) {
-        els.draftConflictLabel.textContent = "Draft edited on " + origin + " — choose which version to keep";
-      }
       if (els.draftConflictPreview) {
         const preview = String(info.server_text || "").trim();
         els.draftConflictPreview.textContent = preview ? (origin + ": " + preview) : (origin + " cleared the draft.");
@@ -8591,7 +8555,6 @@
 
       els.app.classList.toggle("rail-collapsed", nextCollapsed);
       syncRailInertState();
-      renderPresence();
 
       const isOpenOnMobile = isMobile && !nextCollapsed;
       if (isOpenOnMobile) {
@@ -8716,7 +8679,6 @@
     function renderAll(opts) {
       renderHeader();
       renderRail();
-      renderPresence();
       renderNeedsYouStrip();
       renderWorkDashboard();
       renderDraftConflictBar();
@@ -9889,7 +9851,6 @@
       filterWorkDashboardJobs: filterWorkDashboardJobs,
       isFoldableCompletedToolEntry: isFoldableCompletedToolEntry,
       buildStreamSegments: buildStreamSegments,
-      formatSurfacePresence: formatSurfacePresence,
       matchSlashCommands: matchSlashCommands,
       prependTranscriptPage: prependTranscriptPage,
       compareJobsNewestFirst: compareJobsNewestFirst,

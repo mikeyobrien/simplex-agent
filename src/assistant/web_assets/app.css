@@ -3745,23 +3745,6 @@ input:focus-visible,
   display: none;
 }
 
-.header-presence-chip {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 8px;
-  border-radius: 999px;
-  border: 1px solid var(--border);
-  background: var(--bg-subtle);
-  color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 500;
-  white-space: nowrap;
-  max-width: 240px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-
 /* Sidebar primary Work entry, adaptive grouping & Space folders */
 .rail-work-glyph {
   font-size: 14px;
@@ -3909,14 +3892,6 @@ input:focus-visible,
   align-items: center;
   gap: 6px;
   flex-shrink: 0;
-}
-
-.rail-presence-pill {
-  font-size: 11px;
-  color: var(--text-muted);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* Distinct cancelled vs failed styling */
@@ -4947,10 +4922,6 @@ input:focus-visible,
 }
 
 @media (max-width: 767px) {
-  .header-presence-chip {
-    display: none;
-  }
-
   .needs-you-strip {
     padding: 6px 12px;
     gap: 8px;

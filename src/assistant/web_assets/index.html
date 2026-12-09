@@ -120,7 +120,6 @@
             <span class="status-dot" id="railStatusDot" aria-hidden="true"></span>
             <span id="railStatusLabel">Connecting…</span>
           </span>
-          <span class="rail-presence-pill hidden" id="railPresencePill" title="Connected surfaces"></span>
         </div>
         <div class="rail-footer-actions">
           <span class="rail-auth-badge hidden" id="railAuthBadge"></span>
@@ -153,7 +152,6 @@
         </div>
 
         <div class="header-right">
-          <span class="header-presence-chip hidden" id="headerPresenceChip" title="Connected surfaces"></span>
           <span class="status-dot-wrap is-connected" id="headerStatusWrap" data-tooltip="Connecting…" aria-label="Connecting…" tabindex="0">
             <span class="status-dot" id="headerStatusDot"></span>
           </span>
@@ -217,7 +215,7 @@
       <button type="button" class="reconnect-banner hidden" id="reconnectBanner" role="status" aria-live="polite">
         <span class="reconnect-banner-left">
           <span class="status-dot reconnecting" id="reconnectBannerDot" aria-hidden="true"></span>
-          <span id="reconnectBannerText">Reconnecting to daemon…</span>
+          <span id="reconnectBannerText">Reconnecting…</span>
         </span>
         <span class="reconnect-banner-cta" id="reconnectBannerCta">Tap to reconnect</span>
       </button>
@@ -271,7 +269,7 @@
           <!-- Persistent Inline Draft Conflict Bar (replaces 3s toast) -->
           <div class="draft-conflict-bar hidden" id="draftConflictBar" role="alert" aria-live="polite">
             <div class="draft-conflict-head">
-              <span class="draft-conflict-label" id="draftConflictLabel">Draft changed on another surface</span>
+              <span class="draft-conflict-label">Draft edited on another device</span>
               <div class="draft-conflict-actions">
                 <button type="button" class="quiet-inline-btn" id="draftKeepLocalBtn">Keep Local</button>
                 <button type="button" class="quiet-inline-btn draft-conflict-remote-btn" id="draftUseRemoteBtn">Use Remote</button>

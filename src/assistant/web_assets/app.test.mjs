@@ -8,6 +8,7 @@ const require = createRequire(import.meta.url);
 const pwa = require("./app.js");
 
 const ASSETS_DIR = path.dirname(new URL(import.meta.url).pathname);
+const SHELL_HTML = fs.readFileSync(path.join(ASSETS_DIR, "index.html"), "utf8");
 
 /* =========================================================================
  * 1. RENDERER FIXTURES ACROSS PLAIN, CALM, AND CODESHAPE
@@ -485,7 +486,7 @@ test("approval note drafts persist keyed by delegation ID + revision and warn on
  * 3. STATIC ASSET & ACCESSIBILITY / SERVICE WORKER CONTRACTS
  * ========================================================================= */
 test("HTML, CSS, and Service Worker enforce Option B layout menu, removed #phaseLabel, contrast, and scoped SW cache", () => {
-  const html = fs.readFileSync(path.join(ASSETS_DIR, "index.html"), "utf8");
+  const html = SHELL_HTML;
   const css = fs.readFileSync(path.join(ASSETS_DIR, "app.css"), "utf8");
   const sw = fs.readFileSync(path.join(ASSETS_DIR, "sw.js"), "utf8");
 
@@ -946,7 +947,7 @@ test("P2: semantic tokens handle -1, 10–15m, and skip ALL-CAPS OR AND NOT IF; 
  * 5. MULTI-SURFACE UX SUITE (D1 / D2 / D3 / D4 / PAGINATION / TRUST)
  * ========================================================================= */
 test("D1 & Area 06: no mobile bottom bar, sticky Needs-You strip, tappable reconnect banner, single connection cue, and WCAG AA dark --text-muted", () => {
-  const html = fs.readFileSync(path.join(ASSETS_DIR, "index.html"), "utf8");
+  const html = SHELL_HTML;
   const css = fs.readFileSync(path.join(ASSETS_DIR, "app.css"), "utf8");
 
   // D1: explicitly NO bottom navigation bar on mobile; drawer + sticky Needs-You strip below header
@@ -1121,7 +1122,8 @@ test("Transcript pagination, surface presence, metadata_update, remote resolutio
   assert.ok(snapRes.changed.includes("presence"));
   assert.equal(store.transcriptHasMore, true);
   assert.equal(store.transcriptOldestCursor, "51");
-  assert.equal(pwa.formatSurfacePresence(store.surfaces, store.clientId), "2 surfaces · Mac TUI + Phone");
+  assert.equal(store.surfaceCount, 2);
+  assert.deepEqual(store.surfaces.map((surface) => surface.client_id), ["tui-1", "web-phone-1"]);
 
   // Prepend earlier transcript page (deduplicating overlap on id 51)
   const pageRes = pwa.prependTranscriptPage(store, {
@@ -1514,8 +1516,9 @@ function createAppTestHarness(opts = {}) {
     return el;
   }
 
-  const root = makeEl("div", "app");
-  const ids = [
+  const root = opts.fullShell ? makeEl("body") : makeEl("div", "app");
+  if (opts.fullShell) root.innerHTML = SHELL_HTML.split("<body>")[1].split("</body>")[0];
+  const ids = opts.fullShell ? [] : [
     ["div", "mainPane"],
     ["div", "stream"],
     ["div", "streamInner"],
@@ -1568,7 +1571,7 @@ function createAppTestHarness(opts = {}) {
 
   const doc = {
     body: root,
-    documentElement: makeEl("html"),
+    documentElement: Object.assign(makeEl("html"), { style: { setProperty() {}, removeProperty() {} } }),
     get activeElement() { return activeElement; },
     getElementById(id) { return byId.get(id) || null; },
     createElement(tag) { return makeEl(tag); },
@@ -1579,8 +1582,9 @@ function createAppTestHarness(opts = {}) {
 
   const storage = new Map();
   const win = {
-    innerWidth: 1280,
+    innerWidth: opts.innerWidth || 1280,
     innerHeight: 800,
+    WebSocket: opts.WebSocket,
     location: { protocol: "https:", host: "example.test", pathname: "/", search: "", hash: "" },
     history: { replaceState() {} },
     localStorage: {
@@ -1597,11 +1601,15 @@ function createAppTestHarness(opts = {}) {
   };
 
   const app = pwa.createApp(win, doc);
-  app._setSocketForTest({
-    get readyState() { return wsConnected ? 1 : 3; },
-    send(raw) { sentOps.push(JSON.parse(raw)); }
-  });
-  app.bindEvents();
+  if (opts.WebSocket) {
+    app.boot();
+  } else {
+    app._setSocketForTest({
+      get readyState() { return wsConnected ? 1 : 3; },
+      send(raw) { sentOps.push(JSON.parse(raw)); }
+    });
+    app.bindEvents();
+  }
 
   return {
     app,
@@ -1703,6 +1711,95 @@ test("a wake remains accessible and moves out of Scheduled when a work update ma
       assert.equal(el("streamInner").querySelector('[data-action="wake-control"]'), null);
     }
   }
+});
+
+test("Remote clients joining or leaving do not show in the shell or trigger the tab's reconnect banner", async () => {
+  for (const innerWidth of [1280, 390]) {
+    const sockets = [];
+    class FakeWebSocket {
+      constructor() { sockets.push(this); }
+      receive(msg) { this.onmessage({ data: JSON.stringify(msg) }); }
+    }
+    const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth, WebSocket: FakeWebSocket });
+    await new Promise(setImmediate);
+    assert.equal(sockets.length, 1);
+    const socket = sockets[0];
+    socket.onopen();
+
+    const banner = doc.getElementById("reconnectBanner");
+    const diagnostic = doc.getElementById("menuConnMeta");
+    const railToggle = doc.getElementById("railToggleBtn");
+    const local = { client_id: app.store.clientId, kind: innerWidth < 768 ? "web_mobile" : "web_desktop", label: "This tab" };
+    const remote = { client_id: "remote-client", kind: "tui", label: "Remote client label" };
+    for (const [type, surfaces] of [
+      ["snapshot", [local, remote]],
+      ["presence_update", [local]],
+      ["presence_update", [local, remote]]
+    ]) {
+      socket.receive({ type, surface_count: surfaces.length, surfaces });
+      assert.equal(app.store.surfaceCount, surfaces.length);
+      assert.deepEqual(app.store.surfaces, surfaces);
+      assert.ok(banner.classList.contains("hidden"), "remote presence must not show the reconnect banner");
+      assert.equal(diagnostic.textContent, "Connected");
+      for (const expanded of [innerWidth >= 768, innerWidth < 768]) {
+        assert.equal(railToggle.getAttribute("aria-expanded"), String(expanded));
+        assert.ok(!/\b\d+ surfaces?\b|Remote client label/.test(doc.body.textContent), "the shell must not render presence summaries");
+        railToggle.dispatchEvent({ type: "click" });
+      }
+    }
+
+    socket.onclose({ code: 1006 });
+    assert.ok(!banner.classList.contains("hidden"), "this tab's socket closing must show the banner");
+    assert.equal(doc.getElementById("reconnectBannerText").textContent, "Reconnecting…");
+    banner.dispatchEvent({ type: "click" });
+    await new Promise(setImmediate);
+    assert.equal(sockets.length, 2, "tapping the banner should retry this tab's socket");
+    sockets[1].onopen();
+    assert.ok(banner.classList.contains("hidden"), "reopening this tab's socket must hide the banner");
+  }
+});
+
+test("Remote drafts sync quietly; divergent drafts offer inline Keep Local and Use Remote", () => {
+  const { app, doc, sentOps } = createAppTestHarness({ fullShell: true });
+  const composer = doc.getElementById("composerInput");
+  const conflictBar = doc.getElementById("draftConflictBar");
+  const inputDraft = (text) => {
+    composer.value = text;
+    composer.dispatchEvent({ type: "input" });
+  };
+  const remoteDraft = (text, rev) => app.handleIncomingEvent({
+    type: "draft_update", text, rev, cursor: text.length, origin_client_id: "tui-1", origin_label: "Mac TUI"
+  });
+
+  remoteDraft("synced draft", 1);
+  assert.equal(composer.value, "synced draft");
+  assert.ok(conflictBar.classList.contains("hidden"));
+  assert.deepEqual(sentOps, []);
+
+  inputDraft("mine");
+  remoteDraft("theirs", 2);
+  assert.ok(!conflictBar.classList.contains("hidden"));
+  assert.equal(conflictBar.querySelector(".draft-conflict-label").textContent, "Draft edited on another device");
+  assert.equal(composer.value, "mine");
+  doc.getElementById("draftKeepLocalBtn").dispatchEvent({ type: "click" });
+  assert.ok(conflictBar.classList.contains("hidden"));
+  assert.equal(composer.value, "mine");
+  assert.deepEqual(sentOps, [{ op: "draft_update", text: "mine", cursor: 4, base_rev: 2, client_id: app.store.clientId }]);
+
+  app.handleIncomingEvent({ op: "draft_update", accepted: true, rev: 3, text: "mine", cursor: 4 });
+  inputDraft("my next edit");
+  remoteDraft("another edit", 4);
+  assert.ok(!conflictBar.classList.contains("hidden"));
+  doc.getElementById("draftUseRemoteBtn").dispatchEvent({ type: "click" });
+  assert.ok(conflictBar.classList.contains("hidden"));
+  assert.equal(composer.value, "another edit");
+  assert.equal(sentOps.length, 1, "Use Remote should accept the synced text without sending immediately");
+
+  inputDraft("same text");
+  remoteDraft("conflicting text", 5);
+  assert.ok(!conflictBar.classList.contains("hidden"));
+  remoteDraft("same text", 6);
+  assert.ok(conflictBar.classList.contains("hidden"), "the bar must clear when drafts converge");
 });
 
 test("P1 #1: #failedQueueDock Retry sends failed text+attachments with reuseSubmissionId, preserves composer draft, and restores on disconnect", () => {
