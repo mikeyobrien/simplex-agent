@@ -2824,8 +2824,7 @@ pub const AssistantRunner = struct {
             }
             return err;
         };
-        if (!std.mem.eql(u8, reply.stop_reason, "end_turn")) return error.WorkerAcpIncomplete;
-        try self.applyPlainReply(snap, tools, reply.text, cancelled);
+        try self.finishAcpReply(snap, tools, reply, cancelled);
     }
 
     fn runAcpAttempt(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, model: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
@@ -2879,6 +2878,10 @@ pub const AssistantRunner = struct {
         }
         if (state.terminal_outcome) |outcome| return self.applyOwnedWorkerOutcome(snap, tools, outcome, cancelled);
         const reply = result catch |err| return if (err == error.Timeout) error.WorkerAcpTimeout else err;
+        try self.finishAcpReply(snap, tools, reply, cancelled);
+    }
+
+    fn finishAcpReply(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, reply: @import("../acp/client.zig").PromptOutcome, cancelled: *const std.atomic.Value(bool)) !void {
         if (!std.mem.eql(u8, reply.stop_reason, "end_turn")) return error.WorkerAcpIncomplete;
         const reply_text = std.mem.trim(u8, reply.text, " \t\r\n");
         if (reply_text.len == 0) {
