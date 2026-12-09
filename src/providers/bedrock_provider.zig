@@ -1768,7 +1768,21 @@ fn drainEventStream(
     }
 }
 
-fn buildTestEventFrame(
+pub fn testRequestAsksForFineGrainedToolStreaming(allocator: std.mem.Allocator, body: []const u8) bool {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return false;
+    defer parsed.deinit();
+    if (parsed.value != .object) return false;
+    const fields = parsed.value.object.get("additionalModelRequestFields") orelse return false;
+    if (fields != .object) return false;
+    const betas = fields.object.get("anthropic_beta") orelse return false;
+    if (betas != .array) return false;
+    for (betas.array.items) |beta| {
+        if (beta == .string and std.mem.eql(u8, beta.string, "fine-grained-tool-streaming-2025-05-14")) return true;
+    }
+    return false;
+}
+
+pub fn buildTestEventFrame(
     allocator: std.mem.Allocator,
     message_type: []const u8,
     event_or_exc_key: []const u8,
@@ -2394,6 +2408,7 @@ const ScriptedConverseServer = struct {
     io: std.Io,
     replies: []const Reply,
     max_tokens_seen: [8]?u32 = @splat(null),
+    fine_grained_seen: [8]bool = @splat(false),
     hits: usize = 0,
 
     fn listen(io: std.Io, replies: []const Reply) !ScriptedConverseServer {
@@ -2420,6 +2435,7 @@ const ScriptedConverseServer = struct {
             var body: [16 * 1024]u8 = undefined;
             const len = br.readSliceShort(&body) catch 0;
             self.max_tokens_seen[self.hits] = sentMaxTokens(body[0..len]);
+            self.fine_grained_seen[self.hits] = testRequestAsksForFineGrainedToolStreaming(std.testing.allocator, body[0..len]);
             self.hits += 1;
             req.respond(reply.body, .{
                 .status = reply.status,
@@ -2480,6 +2496,45 @@ test "Converse asks for the model's output ceiling and keeps 8192 for models Sim
 
     for (cases, 0..) |case, index| {
         try std.testing.expectEqual(@as(?u32, case.expected), srv.max_tokens_seen[index]);
+    }
+}
+
+test "Converse asks Anthropic models for fine-grained tool streaming and sends other model families no beta" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const cases = [_]struct { model: []const u8, fine_grained: bool }{
+        .{ .model = "global.anthropic.claude-opus-5-5", .fine_grained = true },
+        .{ .model = "us.anthropic.claude-haiku-4-5-20251001-v1:0", .fine_grained = true },
+        .{ .model = "arn:aws:bedrock:us-east-1::foundation-model/anthropic.claude-sonnet-4-6", .fine_grained = true },
+        .{ .model = "us.amazon.nova-pro-v1:0", .fine_grained = false },
+        .{ .model = "us.meta.llama3-3-70b-instruct-v1:0", .fine_grained = false },
+        .{ .model = "mistral.mistral-large-2407-v1:0", .fine_grained = false },
+    };
+    const replies: [cases.len]ScriptedConverseServer.Reply = @splat(converse_ok_reply);
+    var srv = try ScriptedConverseServer.listen(io, &replies);
+    defer srv.server.deinit(io);
+    const thread = try std.Thread.spawn(.{}, ScriptedConverseServer.serve, .{&srv});
+    const runtime_endpoint = try srv.endpoint(allocator);
+    defer allocator.free(runtime_endpoint);
+
+    const msgs = [_]Message{.{ .role = .user, .content = "hi" }};
+    for (cases) |case| {
+        var provider = BedrockProvider.init(allocator, .{
+            .region = "us-east-1",
+            .model = case.model,
+            .api_mode = .converse,
+            .runtime_endpoint = runtime_endpoint,
+            .auth = .{ .bearer_token = "tok", .allow_cli_credentials = false },
+        });
+        defer provider.deinit();
+        const resp = try provider.complete(allocator, io, .{ .messages = &msgs });
+        defer resp.deinit(allocator);
+        try std.testing.expectEqualStrings("ok", resp.text);
+    }
+    thread.join();
+
+    for (cases, 0..) |case, index| {
+        try std.testing.expectEqual(case.fine_grained, srv.fine_grained_seen[index]);
     }
 }
 

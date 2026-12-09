@@ -4582,6 +4582,120 @@ test "slow SSE with only partial-line bytes between deltas stays live past the i
     try serving.await(io);
 }
 
+const FakeBedrockToolStream = struct {
+    const bedrock = @import("../providers/bedrock_provider.zig");
+    const tool_input_pieces = [_][]const u8{ "{\"co", "de\":\"ret", "urn 'fg", "ts-' + ", "'ok'\"", "}" };
+
+    generation_ms: i64,
+
+    fn serve(self: *FakeBedrockToolStream, server: *Io.net.Server, io: Io) !void {
+        const allocator = std.testing.allocator;
+        while (true) {
+            const stream = try server.accept(io);
+            defer stream.close(io);
+            var read_buf: [16 * 1024]u8 = undefined;
+            var write_buf: [4096]u8 = undefined;
+            var reader = stream.reader(io, &read_buf);
+            var writer = stream.writer(io, &write_buf);
+            var http = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try http.receiveHead();
+            var body_buf: [4096]u8 = undefined;
+            const body = try request.readerExpectNone(&body_buf).allocRemaining(allocator, .unlimited);
+            defer allocator.free(body);
+            const w = &writer.interface;
+            w.writeAll("HTTP/1.1 200 OK\r\nContent-Type: application/vnd.amazon.eventstream\r\nTransfer-Encoding: chunked\r\n\r\n") catch continue;
+            self.respond(allocator, io, w, body) catch |err| switch (err) {
+                error.Canceled => return err,
+                else => continue,
+            };
+        }
+    }
+
+    fn respond(self: *FakeBedrockToolStream, allocator: Allocator, io: Io, w: *Io.Writer, body: []const u8) !void {
+        try sendEvent(allocator, w, "messageStart", "{\"role\":\"assistant\"}");
+        if (std.mem.indexOf(u8, body, "toolResult") != null) {
+            const reply = if (std.mem.indexOf(u8, body, "fgts-ok") != null) "Report written." else "The tool did not run.";
+            const text = try std.json.Stringify.valueAlloc(allocator, .{ .contentBlockIndex = 0, .delta = .{ .text = reply } }, .{});
+            defer allocator.free(text);
+            try sendEvent(allocator, w, "contentBlockDelta", text);
+            try sendEvent(allocator, w, "messageStop", "{\"stopReason\":\"end_turn\"}");
+            try w.writeAll("0\r\n\r\n");
+            try w.flush();
+            return;
+        }
+        try sendEvent(allocator, w, "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"reasoningContent\":{\"text\":\"plan the report\"}}}");
+        try sendEvent(allocator, w, "contentBlockStop", "{\"contentBlockIndex\":0}");
+        try sendEvent(allocator, w, "contentBlockStart", "{\"contentBlockIndex\":1,\"start\":{\"toolUse\":{\"toolUseId\":\"tooluse_report\",\"name\":\"codemode\"}}}");
+        const fine_grained = bedrock.testRequestAsksForFineGrainedToolStreaming(allocator, body);
+        if (!fine_grained) try io.sleep(.fromMilliseconds(self.generation_ms), .awake);
+        for (tool_input_pieces) |piece| {
+            if (fine_grained) try io.sleep(.fromMilliseconds(@divTrunc(self.generation_ms, tool_input_pieces.len)), .awake);
+            const delta = try std.json.Stringify.valueAlloc(allocator, .{ .contentBlockIndex = 1, .delta = .{ .toolUse = .{ .input = piece } } }, .{});
+            defer allocator.free(delta);
+            try sendEvent(allocator, w, "contentBlockDelta", delta);
+        }
+        try sendEvent(allocator, w, "contentBlockStop", "{\"contentBlockIndex\":1}");
+        try sendEvent(allocator, w, "messageStop", "{\"stopReason\":\"tool_use\"}");
+        try sendEvent(allocator, w, "metadata", "{\"usage\":{\"inputTokens\":200000,\"outputTokens\":9000}}");
+        try w.writeAll("0\r\n\r\n");
+        try w.flush();
+    }
+
+    fn sendEvent(allocator: Allocator, w: *Io.Writer, event_type: []const u8, payload: []const u8) !void {
+        const frame = try bedrock.buildTestEventFrame(allocator, "event", ":event-type", event_type, payload);
+        defer allocator.free(frame);
+        try w.print("{x}\r\n", .{frame.len});
+        try w.writeAll(frame);
+        try w.writeAll("\r\n");
+        try w.flush();
+    }
+};
+
+test "Bedrock Claude writing a tool input for longer than the idle limit keeps streaming and runs the tool" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    var backend = FakeBedrockToolStream{ .generation_ms = 900 };
+    var endpoint_buf: [64]u8 = undefined;
+    const endpoint = try std.fmt.bufPrint(&endpoint_buf, "http://127.0.0.1:{d}", .{server.socket.address.getPort()});
+    var provider = FakeBedrockToolStream.bedrock.BedrockProvider.init(allocator, .{
+        .region = "us-east-1",
+        .model = "global.anthropic.claude-opus-5-5",
+        .api_mode = .converse,
+        .runtime_endpoint = endpoint,
+        .auth = .{ .bearer_token = "tok", .allow_cli_credentials = false },
+    });
+    defer provider.deinit();
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = provider.chatProvider(),
+        .max_workers = 1,
+        .stale_contact_ms = 5000,
+        .provider_idle_timeout_ms = 300,
+        .provider_request_timeout_ms = 15_000,
+    });
+    defer runner.deinit();
+    var serving = try io.concurrent(FakeBedrockToolStream.serve, .{ &backend, &server, io });
+    defer serving.cancel(io) catch {};
+    const job = try runner.store.createJob(.{ .title = "Write report", .goal = "Write the report file" });
+    defer job.deinit(allocator);
+    try runner.startWorkers();
+
+    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 8000;
+    while (true) {
+        _ = try runner.sweepStaleJobs();
+        const tr = (try runner.store.snapshotTranscript(job.id)).?;
+        defer tr.deinit(allocator);
+        if (tr.state != .queued and tr.state != .running) {
+            try std.testing.expectEqualStrings("Report written.", tr.outcome);
+            try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+            break;
+        }
+        if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
 test "per-job cancelJob aborts an in-flight bash command promptly without hanging" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
