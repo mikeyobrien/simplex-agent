@@ -4,6 +4,7 @@ const image = @import("image.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const acp_client_mod = @import("acp/client.zig");
+const AcpBackend = acp_client_mod.Backend;
 const acp_event_bus_mod = @import("acp/event_bus.zig");
 const acp_protocol_mod = @import("acp/protocol.zig");
 const annotations_mod = @import("tui/annotations.zig");
@@ -597,6 +598,7 @@ const Runtime = struct {
     provider: provider_mod.ChatProvider,
     active_provider: ?*ActiveProvider = null,
     acp_client: ?*acp_client_mod.AcpClient = null,
+    optional_acp: ?*OptionalAcpClients = null,
     loaded_config: ?*const config_mod.LoadedConfig = null,
     region_override: ?[]const u8 = null,
     auth_path: ?[]const u8 = null,
@@ -1016,7 +1018,7 @@ const Runtime = struct {
         if (restore.had_effort) {
             self.session.reasoning_effort = restore.previous_effort;
             const target_label: ?[]const u8 = restore.previous_acp_effort orelse if (restore.previous_effort) |eff| eff.name() else null;
-            if (self.acp_client) |acp| {
+            if (self.session.acp) |acp| {
                 if (target_label) |label| {
                     acp.setEffort(label) catch {};
                 }
@@ -1025,7 +1027,7 @@ const Runtime = struct {
                 if (!self.session.use_acp) runner.publishNativeEffort(self.session.reasoning_effort);
             }
             if (self.session.use_acp) {
-                if (self.acp_client) |acp| {
+                if (self.session.acp) |acp| {
                     self.app.setEffortLabel(acp.effortName() orelse target_label);
                 } else {
                     self.app.setEffortLabel(target_label);
@@ -1064,7 +1066,7 @@ const Runtime = struct {
             self.session.model_name = model_label;
             try self.app.setModelLabel(model_label);
             if (self.session.use_acp) {
-                if (self.acp_client) |acp| self.app.setEffortLabel(acp.effortName());
+                if (self.session.acp) |acp| self.app.setEffortLabel(acp.effortName());
             }
             outcome.dirty = true;
         }
@@ -1680,14 +1682,14 @@ const Runtime = struct {
     }
 
     fn currentProviderName(self: *const Runtime) []const u8 {
-        if (self.session.use_acp) return "agy";
+        if (self.session.use_acp) return self.session.provider_name orelse "agy";
         if (self.active_provider) |p| return p.providerName();
         return "custom";
     }
 
     fn currentModelName(self: *const Runtime) []const u8 {
         if (self.session.use_acp) {
-            if (self.acp_client) |acp| return acp.modelName();
+            if (self.session.acp) |acp| return acp.modelName();
             return "agy";
         }
         if (self.active_provider) |p| return p.displayModelLabel();
@@ -1713,16 +1715,10 @@ const Runtime = struct {
 
     fn setModelErased(ctx: *anyopaque, model: config_mod.ModelRef) anyerror!void {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
-        if (model.provider == .agy) {
-            const acp = self.acp_client orelse return error.Unavailable;
-            try acp.connect();
-            try acp.setModel(model.model);
-            if (self.assistant_runner) |runner| runner.useAcpSelection();
-            self.session.use_acp = true;
-            self.session.provider_name = "agy";
-            self.session.model_name = acp.modelName();
-            self.session.context_window_tokens = null;
-            if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
+        if (model.provider.acpBackend()) |backend| {
+            const acp = selectAcpClient(backend, self.acp_client, self.optional_acp) orelse return error.Unavailable;
+            try selectForegroundAcp(acp, model.model);
+            try activateAcp(self.session, self.app, self.assistant_runner, acp);
         } else {
             const active = self.active_provider orelse return error.Unavailable;
             if (std.mem.eql(u8, active.providerName(), model.providerName())) {
@@ -1743,7 +1739,7 @@ const Runtime = struct {
             }
             self.session.context_window_tokens = active.max_context_tokens;
             if (self.assistant_runner) |runner| try runner.publishNativeSelection(model, self.session.reasoning_effort);
-            self.session.use_acp = false;
+            deactivateAcp(self.session, self.acp_client);
             self.session.provider_name = active.providerName();
             self.session.model_name = self.currentModelName();
             self.app.setEffortLabel(if (self.session.reasoning_effort) |eff| eff.name() else null);
@@ -1753,15 +1749,10 @@ const Runtime = struct {
 
     fn setProviderErased(ctx: *anyopaque, alias: []const u8) anyerror!void {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
-        if (std.ascii.eqlIgnoreCase(alias, "agy")) {
-            const acp = self.acp_client orelse return error.Unavailable;
-            try acp.connect();
-            if (self.assistant_runner) |runner| runner.useAcpSelection();
-            self.session.use_acp = true;
-            self.session.provider_name = "agy";
-            self.session.model_name = acp.modelName();
-            self.session.context_window_tokens = null;
-            if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
+        if ((config_mod.ModelRef.Provider.parse(alias) orelse config_mod.ModelRef.Provider.profile).acpBackend()) |backend| {
+            const acp = selectAcpClient(backend, self.acp_client, self.optional_acp) orelse return error.Unavailable;
+            try selectForegroundAcp(acp, "");
+            try activateAcp(self.session, self.app, self.assistant_runner, acp);
         } else {
             const active = self.active_provider orelse return error.Unavailable;
             const env = self.environ_map orelse return error.Unavailable;
@@ -1784,7 +1775,7 @@ const Runtime = struct {
             }
             self.session.context_window_tokens = active.max_context_tokens;
             if (self.assistant_runner) |runner| try runner.publishNativeSelection(active.modelRef(), self.session.reasoning_effort);
-            self.session.use_acp = false;
+            deactivateAcp(self.session, self.acp_client);
             self.session.provider_name = active.providerName();
             self.session.model_name = self.currentModelName();
             self.app.setEffortLabel(if (self.session.reasoning_effort) |eff| eff.name() else null);
@@ -1823,6 +1814,7 @@ const Runtime = struct {
                 try appendModelCatalog(allocator, &entries, "agy", try acp.listModels(allocator));
             }
         }
+        if (!self.worker.isBusy()) if (self.optional_acp) |clients| try clients.appendCatalog(allocator, &entries);
         const fresh = if (self.environ_map) |env| try self.loadFreshConfigOrNull(env) else null;
         defer if (fresh) |cfg| cfg.deinit(self.allocator);
         const empty: config_mod.LoadedConfig = .{};
@@ -1884,6 +1876,76 @@ const Runtime = struct {
     }
 };
 
+const OptionalAcpClients = struct {
+    claude: acp_client_mod.AcpClient,
+    codex: acp_client_mod.AcpClient,
+
+    fn init(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, env: *const std.process.Environ.Map) !OptionalAcpClients {
+        var claude = try acp_client_mod.AcpClient.initOptional(allocator, io, .claude_sdk, cwd, env, null);
+        errdefer claude.deinit();
+        return .{ .claude = claude, .codex = try acp_client_mod.AcpClient.initOptional(allocator, io, .codex_acp, cwd, env, null) };
+    }
+
+    fn deinit(self: *OptionalAcpClients) void {
+        self.claude.deinit();
+        self.codex.deinit();
+    }
+
+    fn client(self: *OptionalAcpClients, backend: AcpBackend) *acp_client_mod.AcpClient {
+        return switch (backend) {
+            .agy => unreachable,
+            .claude_sdk => &self.claude,
+            .codex_acp => &self.codex,
+        };
+    }
+
+    fn appendCatalog(self: *OptionalAcpClients, allocator: std.mem.Allocator, entries: *std.ArrayList([]u8)) std.mem.Allocator.Error!void {
+        try Runtime.appendModelCatalog(allocator, entries, self.claude.backend.name(), try self.claude.listModels(allocator));
+        try Runtime.appendModelCatalog(allocator, entries, self.codex.backend.name(), try self.codex.listModels(allocator));
+    }
+};
+
+fn selectAcpClient(backend: AcpBackend, agy: ?*acp_client_mod.AcpClient, optional: ?*OptionalAcpClients) ?*acp_client_mod.AcpClient {
+    if (backend == .agy) return agy;
+    return if (optional) |clients| clients.client(backend) else null;
+}
+
+fn activateAcp(session: *Session, app: *App, runner: ?*assistant_runner_mod.AssistantRunner, acp: *acp_client_mod.AcpClient) !void {
+    if (runner) |r| {
+        if (acp.backend == .agy) r.useAcpSelection() else try r.useOptionalAcpSelection(acp.backend, acp.modelName(), acp.effortName());
+    }
+    if (session.use_acp and session.acp != acp) if (session.acp) |old| {
+        if (old.backend != .agy) old.resetSession();
+    };
+    session.acp = acp;
+    session.use_acp = true;
+    session.provider_name = acp.backend.name();
+    session.model_name = acp.modelName();
+    session.context_window_tokens = null;
+    if (acp.backend != .agy or acp.effortName() != null) app.setEffortLabel(acp.effortName());
+}
+
+fn deactivateAcp(session: *Session, agy: ?*acp_client_mod.AcpClient) void {
+    if (session.use_acp) if (session.acp) |old| {
+        if (old.backend != .agy) old.resetSession();
+    };
+    session.use_acp = false;
+    session.acp = agy;
+}
+
+fn selectForegroundAcp(acp: *acp_client_mod.AcpClient, model: []const u8) !void {
+    acp.connect() catch |err| {
+        if (acp.backend != .agy) logAcpConnectError(acp, err);
+        return err;
+    };
+    if (model.len != 0 and !(acp.backend == .codex_acp and std.mem.eql(u8, model, "default"))) {
+        acp.setModel(model) catch |err| {
+            if (acp.backend != .agy) logAcpConnectError(acp, err);
+            return err;
+        };
+    }
+}
+
 fn applyStartupAgyModel(
     allocator: std.mem.Allocator,
     acp_client: *acp_client_mod.AcpClient,
@@ -1899,9 +1961,9 @@ fn applyStartupAgyModel(
 
 fn logAcpConnectError(acp_client: *const acp_client_mod.AcpClient, err: anyerror) void {
     if (acp_client.lastErrorMessage()) |detail| {
-        std.log.err("failed to connect to agy ACP ({s}): {s}", .{ @errorName(err), detail });
+        std.log.err("failed to connect to {s} ({s}): {s}", .{ acp_client.backend.name(), @errorName(err), detail });
     } else {
-        std.log.err("failed to connect to agy ACP: {s}", .{@errorName(err)});
+        std.log.err("failed to connect to {s}: {s}", .{ acp_client.backend.name(), @errorName(err) });
     }
 }
 
@@ -2894,6 +2956,7 @@ const DaemonRuntimeBridge = struct {
     active_provider: *ActiveProvider,
     acp_client: *acp_client_mod.AcpClient,
     worker: *TurnWorker,
+    optional_acp: ?*OptionalAcpClients = null,
     loaded_config: *const config_mod.LoadedConfig,
     region_override: ?[]const u8,
     auth_path: ?[]const u8,
@@ -2924,26 +2987,26 @@ const DaemonRuntimeBridge = struct {
     fn refreshMetadata(ctx: *anyopaque) error{OutOfMemory}!void {
         const self: *@This() = @ptrCast(@alignCast(ctx));
         const model_label: []const u8 = if (self.session.use_acp)
-            self.acp_client.modelName()
+            self.session.acp.?.modelName()
         else
             self.active_provider.displayModelLabel();
         self.session.model_name = model_label;
         try self.app.setModelLabel(model_label);
         if (self.session.use_acp) {
-            self.app.setEffortLabel(self.acp_client.effortName());
+            self.app.setEffortLabel(self.session.acp.?.effortName());
         } else if (self.session.reasoning_effort) |eff| {
             self.app.setEffortLabel(eff.name());
         }
     }
 
     fn currentModelName(self: *const @This()) []const u8 {
-        if (self.session.use_acp) return self.acp_client.modelName();
+        if (self.session.use_acp) return self.session.acp.?.modelName();
         return self.active_provider.displayModelLabel();
     }
 
     fn currentEffortName(self: *const @This()) []const u8 {
         if (self.session.use_acp) {
-            if (self.acp_client.effortName()) |eff| return eff;
+            if (self.session.acp.?.effortName()) |eff| return eff;
         }
         if (self.session.reasoning_effort) |eff| return eff.name();
         return self.app.effort_label orelse "medium";
@@ -2961,15 +3024,10 @@ const DaemonRuntimeBridge = struct {
         model: config_mod.ModelRef,
         provider_out: *provider_mod.ChatProvider,
     ) anyerror!void {
-        if (model.provider == .agy) {
-            try self.acp_client.connect();
-            try self.acp_client.setModel(model.model);
-            self.runner.useAcpSelection();
-            self.session.use_acp = true;
-            self.session.provider_name = "agy";
-            self.session.model_name = self.acp_client.modelName();
-            self.session.context_window_tokens = null;
-            if (self.acp_client.effortName()) |eff| self.app.setEffortLabel(eff);
+        if (model.provider.acpBackend()) |backend| {
+            const acp = selectAcpClient(backend, self.acp_client, self.optional_acp) orelse return error.Unavailable;
+            try selectForegroundAcp(acp, model.model);
+            try activateAcp(self.session, self.app, self.runner, acp);
         } else {
             var effort = self.session.reasoning_effort;
             if (std.mem.eql(u8, self.active_provider.providerName(), model.providerName())) {
@@ -2999,7 +3057,7 @@ const DaemonRuntimeBridge = struct {
             provider_out.* = self.active_provider.chatProvider();
             self.session.reasoning_effort = effort;
             self.session.context_window_tokens = self.active_provider.max_context_tokens;
-            self.session.use_acp = false;
+            deactivateAcp(self.session, self.acp_client);
             self.session.provider_name = self.active_provider.providerName();
             self.session.model_name = self.currentModelName();
             self.app.setEffortLabel(if (effort) |eff| eff.name() else null);
@@ -3026,6 +3084,7 @@ const DaemonRuntimeBridge = struct {
         }
         if (!self.session.use_acp or !self.worker.hasInFlightThreads()) {
             try Runtime.appendModelCatalog(allocator, &entries, "agy", try self.acp_client.listModels(allocator));
+            if (self.optional_acp) |clients| try clients.appendCatalog(allocator, &entries);
         }
         const fresh = try self.loadFreshConfigOrNull();
         defer if (fresh) |cfg| cfg.deinit(self.allocator);
@@ -3079,7 +3138,7 @@ const DaemonRuntimeBridge = struct {
             defer if (fresh) |cfg| cfg.deinit(self.allocator);
             const cfg = if (fresh) |*loaded| loaded else self.loaded_config;
 
-            const current_provider = if (self.session.use_acp) "agy" else self.active_provider.providerName();
+            const current_provider = if (self.session.use_acp) (self.session.provider_name orelse "agy") else self.active_provider.providerName();
             var qualified_buf: ?[]u8 = null;
             defer if (qualified_buf) |b| allocator.free(b);
             const ref_str: []const u8 = if (std.mem.indexOfScalar(u8, raw_model, '/') != null)
@@ -3120,7 +3179,7 @@ const DaemonRuntimeBridge = struct {
             };
             self.session.reasoning_effort = parsed_eff;
             if (self.session.use_acp) {
-                self.acp_client.setEffort(parsed_eff.name()) catch {};
+                self.session.acp.?.setEffort(parsed_eff.name()) catch {};
             } else {
                 self.runner.publishNativeEffort(parsed_eff);
             }
@@ -3156,8 +3215,8 @@ const DaemonRuntimeBridge = struct {
             .set_model = .{ .ctx = &model_ctx, .set = ModelCommandContext.setModel },
             .list_models = .{ .ctx = self, .list = DaemonRuntimeBridge.listModelsErased },
             .set_config = .{ .ctx = self.config_store, .set = ConfigStore.setErased },
-            .provider_name = if (self.session.use_acp) "agy" else self.active_provider.providerName(),
-            .model_name = if (self.session.use_acp) self.acp_client.modelName() else self.active_provider.displayModelLabel(),
+            .provider_name = if (self.session.use_acp) (self.session.provider_name orelse "agy") else self.active_provider.providerName(),
+            .model_name = if (self.session.use_acp) self.session.acp.?.modelName() else self.active_provider.displayModelLabel(),
             .config_paths = self.loaded_config.paths,
             .instruction_paths = self.instruction_paths,
             .foreground_path = self.foreground_path,
@@ -3208,7 +3267,8 @@ fn runAssistantDaemonCommand(
         try cli_mod.writeStderr(io, "SIMPLEX_MODEL must be a qualified provider/model reference.\n");
         return 1;
     };
-    const wants_agy = if (model) |ref| ref.provider == .agy else false;
+    const startup_backend = if (model) |ref| ref.provider.acpBackend() else null;
+    const wants_acp = startup_backend != null;
     var opts = cli_mod.resolveEffectiveOptions(chat_flags, environ_map, &loaded_config);
 
     const auth_path = chatgpt_oauth_mod.resolveAuthPath(allocator, environ_map) catch null;
@@ -3233,7 +3293,7 @@ fn runAssistantDaemonCommand(
     defer active_provider.deinit();
     const provider = active_provider.chatProvider();
 
-    if (!wants_agy and flags.effort == null and environ_map.get("SIMPLEX_EFFORT") == null and loaded_config.effort == null) {
+    if (!wants_acp and flags.effort == null and environ_map.get("SIMPLEX_EFFORT") == null and loaded_config.effort == null) {
         if (active_provider.default_effort) |profile_effort| {
             opts.effort = profile_effort;
         }
@@ -3380,15 +3440,25 @@ fn runAssistantDaemonCommand(
     defer acp_client.deinit();
     acp_client.setEffort(opts.effort.name()) catch {};
 
-    const agy_model_notice: ?[]u8 = if (wants_agy) blk: {
-        const explicit = flags.model != null or environ_map.get("SIMPLEX_MODEL") != null;
-        break :blk connectStartupAgy(allocator, &acp_client, model.?.model, explicit) catch return 1;
+    var optional_acp = try OptionalAcpClients.init(allocator, io, foreground_path, environ_map);
+    defer optional_acp.deinit();
+    const startup_acp = if (startup_backend) |backend| selectAcpClient(backend, &acp_client, &optional_acp) else null;
+    const agy_model_notice: ?[]u8 = if (startup_acp) |acp| blk: {
+        if (acp.backend == .agy) {
+            const explicit = flags.model != null or environ_map.get("SIMPLEX_MODEL") != null;
+            break :blk connectStartupAgy(allocator, acp, model.?.model, explicit) catch return 1;
+        }
+        selectForegroundAcp(acp, model.?.model) catch return 1;
+        if (acp.backend == .codex_acp and (flags.effort != null or environ_map.get("SIMPLEX_EFFORT") != null or loaded_config.effort != null)) {
+            try acp.setEffort(opts.effort.name());
+        }
+        break :blk null;
     } else null;
     defer if (agy_model_notice) |n| allocator.free(n);
 
-    const initial_provider_name: []const u8 = if (wants_agy) "agy" else active_provider.providerName();
-    const initial_model_name: []const u8 = if (wants_agy) acp_client.modelName() else active_provider.displayModelLabel();
-    const raw_initial_effort: []const u8 = if (wants_agy) (acp_client.effortName() orelse opts.effort.name()) else opts.effort.name();
+    const initial_provider_name: []const u8 = if (startup_acp) |acp| acp.backend.name() else active_provider.providerName();
+    const initial_model_name: []const u8 = if (startup_acp) |acp| acp.modelName() else active_provider.displayModelLabel();
+    const raw_initial_effort: []const u8 = if (startup_acp) |acp| (acp.effortName() orelse if (acp.backend == .agy) opts.effort.name() else "") else opts.effort.name();
     const initial_effort_name: []const u8 = if (provider_mod.ReasoningEffort.parse(raw_initial_effort)) |eff| eff.name() else raw_initial_effort;
 
     var app = App.init(allocator);
@@ -3401,15 +3471,15 @@ fn runAssistantDaemonCommand(
     session.system_prompt = user_profile.currentNative();
     session.provider_name = initial_provider_name;
     session.model_name = initial_model_name;
-    session.context_window_tokens = if (wants_agy) null else active_provider.max_context_tokens;
+    session.context_window_tokens = if (wants_acp) null else active_provider.max_context_tokens;
     session.reasoning_effort = opts.effort;
     session.max_steps = opts.max_steps;
     session.environ_map = environ_map;
     session.mcp = &mcp_mgr;
     session.delegation = runner.foregroundBridge();
     session.hooks = &hooks_runner;
-    session.acp = &acp_client;
-    session.use_acp = wants_agy;
+    session.acp = startup_acp orelse &acp_client;
+    session.use_acp = wants_acp;
 
     const maybe_fork = event_log_mod.loadLatestSessionFork(allocator, io, assistant_dir) catch |err| switch (err) {
         error.OutOfMemory => return err,
@@ -3436,12 +3506,12 @@ fn runAssistantDaemonCommand(
     var journal_detached = false;
     defer if (!journal_detached) hooks_runner.detachJournal();
 
-    const setup_notice = if (!wants_agy) providerSetupNotice(&active_provider) else null;
+    const setup_notice = if (!wants_acp) providerSetupNotice(&active_provider) else null;
     if (setup_notice) |notice| {
         try app.appendNotice(notice);
     }
 
-    if (!try attachAssistantRunnerWithOptions(allocator, io, &runner, &app, &session, &active_provider, model, wants_agy, true)) {
+    if (!try attachAssistantRunnerWithOptions(allocator, io, &runner, &app, &session, &active_provider, model, wants_acp, true)) {
         return 1;
     }
 
@@ -3462,6 +3532,7 @@ fn runAssistantDaemonCommand(
         .active_provider = &active_provider,
         .acp_client = &acp_client,
         .worker = &worker,
+        .optional_acp = &optional_acp,
         .loaded_config = &loaded_config,
         .region_override = flags.region,
         .auth_path = auth_path,
@@ -4943,9 +5014,9 @@ fn attachAssistantRunner(
     session: *Session,
     active_provider: *const ActiveProvider,
     model: ?config_mod.ModelRef,
-    wants_agy: bool,
+    wants_acp: bool,
 ) !bool {
-    return attachAssistantRunnerWithOptions(allocator, io, runner, app, session, active_provider, model, wants_agy, false);
+    return attachAssistantRunnerWithOptions(allocator, io, runner, app, session, active_provider, model, wants_acp, false);
 }
 
 fn attachAssistantRunnerWithOptions(
@@ -4956,11 +5027,12 @@ fn attachAssistantRunnerWithOptions(
     session: *Session,
     active_provider: *const ActiveProvider,
     model: ?config_mod.ModelRef,
-    wants_agy: bool,
+    wants_acp: bool,
     defer_control_bind: bool,
 ) !bool {
-    if (wants_agy) {
-        runner.useAcpSelection();
+    if (wants_acp) {
+        const acp = session.acp orelse return error.Unavailable;
+        if (acp.backend == .agy) runner.useAcpSelection() else try runner.useOptionalAcpSelection(acp.backend, acp.modelName(), acp.effortName());
     } else {
         const effective_model = model orelse active_provider.modelRef();
         try runner.publishNativeSelection(if (active_provider.isReady()) effective_model else null, session.reasoning_effort);
@@ -5056,7 +5128,8 @@ pub fn main(init: std.process.Init) !u8 {
         try cli_mod.writeStderr(io, "SIMPLEX_MODEL must be a qualified provider/model reference.\n");
         return 1;
     };
-    const wants_agy = if (model) |ref| ref.provider == .agy else false;
+    const startup_backend = if (model) |ref| ref.provider.acpBackend() else null;
+    const wants_acp = startup_backend != null;
 
     var active_provider = cli_mod.selectProviderWithOptions(
         allocator,
@@ -5075,7 +5148,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer active_provider.deinit();
     const provider = active_provider.chatProvider();
 
-    if (chat_flags.prompt != null and !wants_agy) {
+    if (chat_flags.prompt != null and !wants_acp) {
         if (providerSetupNotice(&active_provider)) |notice| {
             try writeStderrLine(io, notice);
             return 1;
@@ -5083,7 +5156,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     var opts = cli_mod.resolveEffectiveOptions(chat_flags, init.environ_map, &loaded_config);
-    if (!wants_agy and chat_flags.effort == null and init.environ_map.get("SIMPLEX_EFFORT") == null and loaded_config.effort == null) {
+    if (!wants_acp and chat_flags.effort == null and init.environ_map.get("SIMPLEX_EFFORT") == null and loaded_config.effort == null) {
         if (active_provider.default_effort) |profile_effort| {
             opts.effort = profile_effort;
         }
@@ -5241,15 +5314,25 @@ pub fn main(init: std.process.Init) !u8 {
     defer acp_client.deinit();
     acp_client.setEffort(opts.effort.name()) catch {};
 
-    const agy_model_notice: ?[]u8 = if (wants_agy) blk: {
-        const explicit = chat_flags.model != null or init.environ_map.get("SIMPLEX_MODEL") != null;
-        break :blk connectStartupAgy(allocator, &acp_client, model.?.model, explicit) catch return 1;
+    var optional_acp = try OptionalAcpClients.init(allocator, io, foreground_path, init.environ_map);
+    defer optional_acp.deinit();
+    const startup_acp = if (startup_backend) |backend| selectAcpClient(backend, &acp_client, &optional_acp) else null;
+    const agy_model_notice: ?[]u8 = if (startup_acp) |acp| blk: {
+        if (acp.backend == .agy) {
+            const explicit = chat_flags.model != null or init.environ_map.get("SIMPLEX_MODEL") != null;
+            break :blk connectStartupAgy(allocator, acp, model.?.model, explicit) catch return 1;
+        }
+        selectForegroundAcp(acp, model.?.model) catch return 1;
+        if (acp.backend == .codex_acp and (chat_flags.effort != null or init.environ_map.get("SIMPLEX_EFFORT") != null or loaded_config.effort != null)) {
+            try acp.setEffort(opts.effort.name());
+        }
+        break :blk null;
     } else null;
     defer if (agy_model_notice) |n| allocator.free(n);
 
-    const initial_provider_name: []const u8 = if (wants_agy) "agy" else active_provider.providerName();
-    const initial_model_name: []const u8 = if (wants_agy) acp_client.modelName() else active_provider.displayModelLabel();
-    const raw_initial_effort: []const u8 = if (wants_agy) (acp_client.effortName() orelse opts.effort.name()) else opts.effort.name();
+    const initial_provider_name: []const u8 = if (startup_acp) |acp| acp.backend.name() else active_provider.providerName();
+    const initial_model_name: []const u8 = if (startup_acp) |acp| acp.modelName() else active_provider.displayModelLabel();
+    const raw_initial_effort: []const u8 = if (startup_acp) |acp| (acp.effortName() orelse if (acp.backend == .agy) opts.effort.name() else "") else opts.effort.name();
     const initial_effort_name: []const u8 = if (provider_mod.ReasoningEffort.parse(raw_initial_effort)) |eff| eff.name() else raw_initial_effort;
 
     var app = App.init(allocator);
@@ -5262,17 +5345,17 @@ pub fn main(init: std.process.Init) !u8 {
     session.system_prompt = user_profile.currentNative();
     session.provider_name = initial_provider_name;
     session.model_name = initial_model_name;
-    session.context_window_tokens = if (wants_agy) null else active_provider.max_context_tokens;
+    session.context_window_tokens = if (wants_acp) null else active_provider.max_context_tokens;
     session.reasoning_effort = opts.effort;
     session.max_steps = opts.max_steps;
     session.environ_map = init.environ_map;
     session.mcp = &mcp_mgr;
     session.delegation = if (maybe_assistant_runner) |*runner| runner.foregroundBridge() else null;
     session.hooks = &hooks_runner;
-    session.acp = &acp_client;
-    session.use_acp = wants_agy;
+    session.acp = startup_acp orelse &acp_client;
+    session.use_acp = wants_acp;
     if (maybe_assistant_runner) |*runner| {
-        if (!try attachAssistantRunnerWithOptions(allocator, io, runner, &app, &session, &active_provider, model, wants_agy, true)) {
+        if (!try attachAssistantRunnerWithOptions(allocator, io, runner, &app, &session, &active_provider, model, wants_acp, true)) {
             return 1;
         }
     }
@@ -5327,7 +5410,7 @@ pub fn main(init: std.process.Init) !u8 {
         return try runHeadlessPrompt(allocator, io, init.environ_map, &session, &app, &worker, provider, prompt_text, foreground_path);
     }
 
-    if (!wants_agy) {
+    if (!wants_acp) {
         if (providerSetupNotice(&active_provider)) |notice| {
             try app.appendNotice(notice);
         }
@@ -5383,6 +5466,7 @@ pub fn main(init: std.process.Init) !u8 {
             .skill_refresher = &skill_refresher,
             .active_provider = &active_provider,
             .acp_client = &acp_client,
+            .optional_acp = &optional_acp,
             .loaded_config = &loaded_config,
             .region_override = chat_flags.region,
             .auth_path = auth_path,

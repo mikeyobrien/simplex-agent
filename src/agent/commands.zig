@@ -317,7 +317,7 @@ pub const command_registry = [_]CommandSpec{
     .{ .name = .config, .args = "[set|unset] [--project] <k> [v]", .description = "Show or edit .simplex/config.json" },
     .{ .name = .hooks, .description = "Show effective hooks and warn if workspace hooks were ignored" },
     .{ .name = .login, .description = "Sign in with ChatGPT OAuth and switch to chatgpt" },
-    .{ .name = .acp, .args = "reset", .description = "Restart the agy ACP subprocess and start a fresh ACP session" },
+    .{ .name = .acp, .args = "reset", .description = "Restart the ACP subprocess and start a fresh ACP session" },
     .{ .name = .provider, .args = "[alias]", .description = "List or switch provider profiles (built-in or configured alias)" },
     .{ .name = .model, .args = "[provider/model | slug]", .description = "Show or switch the active model" },
     .{ .name = .models, .args = "[filter]", .description = "List models across configured providers (optional provider prefix or model substring)" },
@@ -658,7 +658,7 @@ fn executeCommand(ctx: Context, command: Command, raw_input: []const u8) error{O
         .acp_reset => {
             if (ctx.session.acp) |acp| {
                 acp.resetSession();
-                try ctx.app.appendEntry(.literal, "Reset agy ACP session. Next turn will start a fresh session.");
+                try ctx.app.appendEntry(.literal, "Reset ACP session. Next turn will start a fresh session.");
             } else {
                 try ctx.app.appendEntry(.literal, "ACP client is unavailable.");
             }
@@ -872,6 +872,12 @@ fn executeModelsCommand(ctx: Context, maybe_filter: ?[]const u8) error{OutOfMemo
 }
 
 fn executeEffortCommand(ctx: Context, arg: EffortArg) error{OutOfMemory}!void {
+    if (ctx.session.use_acp) if (ctx.session.acp) |acp| {
+        if (acp.backend == .claude_sdk) {
+            try ctx.app.appendNotice("The Claude SDK bridge does not expose reasoning effort.");
+            return;
+        }
+    };
     switch (arg) {
         .show => {},
         .default => ctx.session.reasoning_effort = config_mod.default_effort,
@@ -886,7 +892,7 @@ fn executeEffortCommand(ctx: Context, arg: EffortArg) error{OutOfMemory}!void {
             const active = if (ReasoningEffort.parse(raw_active)) |parsed_eff| parsed_eff.name() else raw_active;
             ctx.app.setEffortLabel(active);
             if (arg != .show and !std.mem.eql(u8, active, label)) {
-                try appendFormatted(ctx, "Effort: {s} (agy ACP does not advertise \"{s}\")", .{ active, label });
+                try appendFormatted(ctx, "Effort: {s} (ACP agent does not advertise \"{s}\")", .{ active, label });
             } else {
                 try appendFormatted(ctx, "Effort: {s}", .{active});
             }
@@ -935,6 +941,19 @@ fn parseModelSelection(
     return null;
 }
 
+fn acpSelectionDetail(ctx: Context, provider: config_mod.ModelRef.Provider, err: anyerror) ?[]const u8 {
+    const backend = provider.acpBackend() orelse return null;
+    if (ctx.session.acp) |acp| if (acp.backend == backend) if (acp.lastErrorMessage()) |detail| return detail;
+    if (backend == .agy) return null;
+    return switch (err) {
+        error.SpawnFailed => backend.setup(),
+        error.WorkerCapabilityUnavailable => backend.capabilityError(),
+        error.RpcError => backend.authError(),
+        error.InvalidModel => "Select the backend first, then use /models to list advertised IDs.",
+        else => null,
+    };
+}
+
 fn executeProviderCommand(ctx: Context, maybe_alias: ?[]const u8) error{OutOfMemory}!void {
     const resolved = try resolveProviderProfiles(ctx);
     defer resolved.deinit(ctx.allocator);
@@ -942,7 +961,7 @@ fn executeProviderCommand(ctx: Context, maybe_alias: ?[]const u8) error{OutOfMem
     const alias_raw = maybe_alias orelse {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(ctx.allocator);
-        try out.print(ctx.allocator, "Active provider: {s}\nBuilt-in providers: agy, bedrock, chatgpt, openai", .{ctx.provider_name});
+        try out.print(ctx.allocator, "Active provider: {s}\nBuilt-in providers: agy, claude-sdk, codex-acp, bedrock, chatgpt, openai", .{ctx.provider_name});
         if (resolved.profiles.len > 0) {
             try out.appendSlice(ctx.allocator, "\nConfigured profiles:");
             for (resolved.profiles) |profile| {
@@ -969,7 +988,7 @@ fn executeProviderCommand(ctx: Context, maybe_alias: ?[]const u8) error{OutOfMem
     if (builtin == null and profile == null) {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(ctx.allocator);
-        try out.print(ctx.allocator, "Unknown provider \"{s}\". Use agy, bedrock, chatgpt, openai", .{alias});
+        try out.print(ctx.allocator, "Unknown provider \"{s}\". Use agy, claude-sdk, codex-acp, bedrock, chatgpt, openai", .{alias});
         for (resolved.profiles) |p| {
             try out.print(ctx.allocator, ", {s}", .{p.alias});
         }
@@ -1011,7 +1030,7 @@ fn executeProviderCommand(ctx: Context, maybe_alias: ?[]const u8) error{OutOfMem
         try ctx.app.appendEntry(.literal, "Provider switching is unavailable.");
         return;
     };
-    const canonical_name = if (builtin) |b| @tagName(b) else profile.?.alias;
+    const canonical_name = if (builtin) |b| b.name() else profile.?.alias;
     provider_setter.call(canonical_name) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
@@ -1019,7 +1038,7 @@ fn executeProviderCommand(ctx: Context, maybe_alias: ?[]const u8) error{OutOfMem
                 error.MissingRegion => "Set AWS_REGION, --region, or /config set region <region>.",
                 error.MissingBaseUrl => "Set OPENAI_API_KEY, SIMPLEX_BASE_URL, or /config set base_url <url>.",
                 error.NotLoggedIn => "Run /login first.",
-                else => if (builtin == .agy and ctx.session.acp != null) ctx.session.acp.?.lastErrorMessage() else null,
+                else => if (builtin) |p| acpSelectionDetail(ctx, p, err) else null,
             };
             if (detail) |message| {
                 try appendFormatted(ctx, "Could not switch to provider \"{s}\": {s} ({s})", .{ canonical_name, @errorName(err), message });
@@ -1029,8 +1048,8 @@ fn executeProviderCommand(ctx: Context, maybe_alias: ?[]const u8) error{OutOfMem
             return;
         },
     };
-    if (builtin == .agy) {
-        try appendFormatted(ctx, "Provider set to agy (model: agy/{s})", .{ctx.session.model_name orelse "default"});
+    if (builtin != null and builtin.?.acpBackend() != null) {
+        try appendFormatted(ctx, "Provider set to {s} (model: {s}/{s})", .{ canonical_name, canonical_name, ctx.session.model_name orelse "default" });
     } else {
         try appendFormatted(ctx, "Provider set to {s} (no model selected; run /models {s} then /model {s}/<model>)", .{ canonical_name, canonical_name, canonical_name });
     }
@@ -1046,7 +1065,7 @@ fn executeModelCommand(ctx: Context, maybe_model: ?[]const u8) error{OutOfMemory
         return;
     };
     const model = parseModelSelection(new_model, ctx.provider_name, resolved.profiles) orelse {
-        try ctx.app.appendEntry(.literal, "Use /model <provider/model> with agy, bedrock, chatgpt, openai, or a configured provider alias.");
+        try ctx.app.appendEntry(.literal, "Use /model <provider/model> with agy, claude-sdk, codex-acp, bedrock, chatgpt, openai, or a configured provider alias.");
         return;
     };
     const setter = ctx.set_model orelse {
@@ -1063,7 +1082,7 @@ fn executeModelCommand(ctx: Context, maybe_model: ?[]const u8) error{OutOfMemory
                 error.MissingBaseUrl => "Set OPENAI_API_KEY, SIMPLEX_BASE_URL, or /config set base_url <url>.",
                 error.NotLoggedIn => "Run /login first.",
                 error.UnknownProviderProfile => "Define this alias under \"providers\" in ~/.simplex/config.json.",
-                else => if (model.provider == .agy and ctx.session.acp != null) ctx.session.acp.?.lastErrorMessage() else null,
+                else => acpSelectionDetail(ctx, model.provider, err),
             };
             if (detail) |message| {
                 try appendFormatted(ctx, "Could not set model to \"{s}\": {s} ({s})", .{ qualified, @errorName(err), message });
@@ -1380,7 +1399,7 @@ fn applySkillInvocationOverrides(
                 const active = if (ReasoningEffort.parse(raw_active)) |parsed_eff| parsed_eff.name() else raw_active;
                 ctx.app.setEffortLabel(active);
                 if (!std.mem.eql(u8, active, label)) {
-                    try appendFormatted(ctx, "Skill \"{s}\" requested effort \"{s}\" (agy ACP uses \"{s}\").", .{ skill.name, label, active });
+                    try appendFormatted(ctx, "Skill \"{s}\" requested effort \"{s}\" (ACP agent uses \"{s}\").", .{ skill.name, label, active });
                 }
             } else {
                 ctx.app.setEffortLabel(label);

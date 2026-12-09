@@ -86,6 +86,7 @@ pub const SessionUpdate = union(enum) {
     tool_call: ToolEvent,
     tool_call_update: ToolEvent,
     config_options_update: SessionMeta,
+    current_mode_update: []u8,
     other,
 
     pub fn deinit(self: SessionUpdate, allocator: Allocator) void {
@@ -93,6 +94,7 @@ pub const SessionUpdate = union(enum) {
             .agent_message_chunk, .agent_thought_chunk => |t| allocator.free(t),
             .tool_call, .tool_call_update => |ev| ev.deinit(allocator),
             .config_options_update => |meta| meta.deinit(allocator),
+            .current_mode_update => |mode| allocator.free(mode),
             .other => {},
         }
     }
@@ -100,6 +102,7 @@ pub const SessionUpdate = union(enum) {
 
 pub const RpcError = struct {
     code: i64,
+    auth_error: bool = false,
     message: []u8,
 
     pub fn deinit(self: RpcError, allocator: Allocator) void {
@@ -180,7 +183,7 @@ pub fn buildUnsupportedClientRequest(allocator: Allocator, id_json: []const u8) 
     return stdio_rpc.encodeJsonLine(allocator, .{
         .jsonrpc = "2.0",
         .id = stdio_rpc.RawJson{ .raw = id_json },
-        .@"error" = .{ .code = @as(i32, -32601), .message = "Client method unavailable to ACP workers" },
+        .@"error" = .{ .code = @as(i32, -32601), .message = "Client method unavailable in this ACP session" },
     });
 }
 
@@ -488,6 +491,7 @@ pub fn parseIncomingLine(allocator: Allocator, line: []const u8) !IncomingMessag
             .id = maybe_id,
             .err = .{
                 .code = code,
+                .auth_error = code == -32000 or isAuthFailure(ev),
                 .message = try allocator.dupe(u8, msg),
             },
         } };
@@ -500,6 +504,39 @@ pub fn parseIncomingLine(allocator: Allocator, line: []const u8) !IncomingMessag
         .id = req_id,
         .result_json = res_json,
     } };
+}
+
+fn isAuthFailure(ev: std.json.Value) bool {
+    if (ev != .object) return false;
+    const data = ev.object.get("data") orelse return false;
+    if (data != .object) return false;
+    const detail = getStringField(data.object, "message") orelse return false;
+    return std.mem.indexOf(u8, detail, "401 Unauthorized") != null or
+        std.mem.indexOf(u8, detail, "Incorrect API key") != null;
+}
+
+pub fn parsePermissionDenied(allocator: Allocator, json: []const u8, session: []const u8) Allocator.Error!?ToolEvent {
+    const root = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer root.deinit();
+    if (root.value != .object) return null;
+    const params = root.value.object;
+    if (!std.mem.eql(u8, getStringField(params, "sessionId") orelse return null, session)) return null;
+    const call = params.get("toolCall") orelse return null;
+    if (call != .object or getStringField(call.object, "toolCallId") == null) return null;
+    var event = try parseToolEvent(allocator, call.object);
+    errdefer event.deinit(allocator);
+    const title = try allocator.dupe(u8, "Permission denied (optional ACP backend)");
+    errdefer allocator.free(title);
+    const output = try allocator.dupe(u8, "Simplex cannot request approval here and denied the adapter's permission request.");
+    allocator.free(event.title);
+    allocator.free(event.output);
+    event.title = title;
+    event.output = output;
+    event.status = .failed;
+    return event;
 }
 
 fn parseSessionUpdate(allocator: Allocator, val: std.json.Value) error{OutOfMemory}!SessionUpdate {
@@ -521,6 +558,9 @@ fn parseSessionUpdate(allocator: Allocator, val: std.json.Value) error{OutOfMemo
     }
     if (std.mem.eql(u8, kind_val.string, "tool_call_update")) {
         return .{ .tool_call_update = try parseToolEvent(allocator, obj) };
+    }
+    if (std.mem.eql(u8, kind_val.string, "current_mode_update")) {
+        if (getStringField(obj, "currentModeId")) |mode| return .{ .current_mode_update = try allocator.dupe(u8, mode) };
     }
     if (std.mem.eql(u8, kind_val.string, "config_option_update")) {
         return .{ .config_options_update = try parseSessionMeta(allocator, obj, "", "") };
@@ -792,7 +832,7 @@ fn parseSessionMeta(allocator: Allocator, obj: std.json.ObjectMap, sid_s: []cons
                 if (std.mem.eql(u8, id_s, "model")) {
                     if (cur_s) |c| current_model = c;
                     try collectSelectValues(allocator, opt.object, &models_list);
-                } else if (std.mem.eql(u8, id_s, "thought_level")) {
+                } else if (std.mem.eql(u8, id_s, "thought_level") or std.mem.eql(u8, id_s, "reasoning_effort")) {
                     current_effort = cur_s;
                     try collectSelectValues(allocator, opt.object, &efforts_list);
                 } else if (std.mem.eql(u8, id_s, "mode")) {

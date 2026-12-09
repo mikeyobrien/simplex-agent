@@ -562,7 +562,7 @@ pub const Session = struct {
                 if (self.acp) |acp| {
                     if (acp.lastErrorMessage()) |detail| {
                         if (detail.len > 0) {
-                            const formatted = try std.fmt.allocPrint(self.allocator, "[error: agy: {s}]", .{detail});
+                            const formatted = try std.fmt.allocPrint(self.allocator, "[error: {s}: {s}]", .{ acp.backend.name(), detail });
                             defer self.allocator.free(formatted);
                             try app.appendNotice(formatted);
                             return;

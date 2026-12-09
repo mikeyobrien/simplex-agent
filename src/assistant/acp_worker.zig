@@ -8,6 +8,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Flag = std.atomic.Value(bool);
 
+pub const AcpBackend = acp.Backend;
+
 pub const Backend = struct {
     executable: []const u8,
     binary: []const u8 = "agy",
@@ -20,6 +22,16 @@ pub fn checkBoundary(kind: Boundary.Kind) error{AcpWorkerBoundaryUnavailable}!vo
         .shared, .readonly, .worktree => {},
         .container, .remote => return error.AcpWorkerBoundaryUnavailable,
     }
+}
+
+pub fn checkOptional(backend: AcpBackend, kind: Boundary.Kind, env: ?*const std.process.Environ.Map, effort: bool) !void {
+    if (kind != .readonly) return error.OptionalAcpWorkerBoundaryUnavailable;
+    if (backend == .claude_sdk and effort) return error.OptionalAcpEffortUnavailable;
+    const host = env orelse return error.OptionalAcpNotConfigured;
+    var args: [1][]const u8 = undefined;
+    const launch = acp.backend_mod.launch(backend, host, &args);
+    const key_name = backend.apiKeyName();
+    if (!launch.configured() or std.mem.trim(u8, host.get(key_name) orelse "", " \t\r\n").len == 0) return error.OptionalAcpNotConfigured;
 }
 
 pub const PreflightOptions = struct {
@@ -60,6 +72,7 @@ fn rejectPreflightCall(_: *anyopaque, allocator: Allocator, _: []const u8, _: []
 
 pub const Attempt = struct {
     backend: Backend,
+    optional_backend: ?AcpBackend = null,
     io: Io,
     tools: *ToolContext,
     model: []const u8,
@@ -82,7 +95,15 @@ pub const Attempt = struct {
     };
 
     pub fn run(self: Attempt, allocator: Allocator) !acp.PromptOutcome {
-        try checkBoundary(self.tools.boundary.kind);
+        var detail: ?[]u8 = null;
+        defer if (detail) |msg| allocator.free(msg);
+        return self.runWithDetail(allocator, &detail);
+    }
+
+    pub fn runWithDetail(self: Attempt, allocator: Allocator, detail: *?[]u8) !acp.PromptOutcome {
+        if (self.optional_backend) |backend| {
+            try checkOptional(backend, self.tools.boundary.kind, self.tools.backend.environ_map, self.effort != null);
+        } else try checkBoundary(self.tools.boundary.kind);
         var directory_buf: [std.fs.max_path_bytes]u8 = undefined;
         const directory = self.tools.subdir orelse self.tools.checkout orelse self.tools.backend.workspace orelse Io.Dir.cwd();
         const path_len = try directory.realPath(self.io, &directory_buf);
@@ -93,7 +114,20 @@ pub const Attempt = struct {
             bridge.done.store(true, .release);
             watchdog.join();
         }
-        var client = try acp.AcpClient.init(allocator, self.io, .{
+        const worker: acp.Worker = .{
+            .bridge = .{ .ctx = &bridge, .onCall = Bridge.call },
+            .deadline_ms = self.deadline_ms,
+            .disable_recall = self.tools.disable_recall,
+            .allow_default_model = self.optional_backend == .codex_acp and std.mem.eql(u8, self.model, "default"),
+        };
+        var client = if (self.optional_backend) |backend| try acp.AcpClient.initOptional(
+            allocator,
+            self.io,
+            backend,
+            directory_buf[0..path_len],
+            self.tools.backend.environ_map.?,
+            worker,
+        ) else try acp.AcpClient.init(allocator, self.io, .{
             .binary = self.backend.binary,
             .extra_args = self.backend.args,
             .cwd = directory_buf[0..path_len],
@@ -101,20 +135,24 @@ pub const Attempt = struct {
             .mcp_recall_exe = self.backend.executable,
             .ensure_agent_profile = self.backend.ensure_profile,
             .system_prompt_append = self.system_prompt,
-            .worker = .{
-                .bridge = .{ .ctx = &bridge, .onCall = Bridge.call },
-                .deadline_ms = self.deadline_ms,
-                .disable_recall = self.tools.disable_recall,
-            },
+            .worker = worker,
         });
         defer client.deinit();
         defer bridge.cancelled.store(true, .release);
-        try client.pinWorkerSelection(self.model, self.effort);
+        if (!worker.allow_default_model) {
+            try client.pinWorkerSelection(self.model, self.effort);
+        } else if (self.effort) |effort| {
+            try client.setEffort(effort);
+        }
         if (!bridge.isActive()) return if (bridge.expired()) error.Timeout else error.Cancelled;
         const outcome = client.prompt(allocator, self.prompt, &bridge.cancelled, .{
             .ctx = &bridge,
-            .onPromptSent = Bridge.openTools,
+            .onPromptSent = if (self.optional_backend == null) Bridge.openTools else null,
+            .onToolUpdate = if (self.optional_backend != null) Bridge.reportExternalTool else null,
         }) catch |err| {
+            if (self.optional_backend != null) if (client.lastErrorMessage()) |message| {
+                detail.* = try allocator.dupe(u8, message);
+            };
             return if (bridge.expired()) error.Timeout else err;
         };
         return outcome;
@@ -129,6 +167,11 @@ const Bridge = struct {
     prompted: Flag = .init(false),
     accepting_actions: bool = false,
     calls: usize = 0,
+
+    fn reportExternalTool(raw: *anyopaque, _: bool, event: @import("../acp/protocol.zig").ToolEvent) void {
+        const self: *Bridge = @ptrCast(@alignCast(raw));
+        if (self.isActive() and event.status.isTerminal()) self.attempt.hooks.report_tool(self.attempt.hooks.ctx, event.title);
+    }
 
     fn openTools(raw: *anyopaque) void {
         const self: *Bridge = @ptrCast(@alignCast(raw));

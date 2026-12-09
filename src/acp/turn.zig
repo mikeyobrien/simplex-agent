@@ -49,6 +49,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
     var parking_nudges: usize = 0;
     var retried_unsent = false;
 
+    const replay_history = acp.backend == .agy;
     var synced_history_count: usize = turn.messages.len;
     var current_images: []const image.Attachment = &.{};
     var current_prompt = if (turn.has_initial_user) blk: {
@@ -56,7 +57,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
         const prior = turn.messages[0 .. turn.messages.len - 1];
         const text = turn.messages[prior.len].contentSlice();
         current_images = turn.messages[prior.len].images();
-        break :blk try buildAcpPromptText(turn.allocator, prior, acp.last_synced_history_len, text, true);
+        break :blk try buildAcpPromptText(turn.allocator, prior, if (replay_history) acp.last_synced_history_len else prior.len, text, true);
     } else blk: {
         const initial = (try turn.nextAcpInput()) orelse return error.Cancelled;
         defer initial.deinit(turn.allocator);
@@ -64,7 +65,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
             current_images = try turn.recordAcpUserMessage(initial.text, initial.images);
             synced_history_count += 1;
         }
-        break :blk try buildAcpPromptText(turn.allocator, turn.messages, acp.last_synced_history_len, initial.text, initial.is_user);
+        break :blk try buildAcpPromptText(turn.allocator, turn.messages, if (replay_history) acp.last_synced_history_len else turn.messages.len, initial.text, initial.is_user);
     };
     defer turn.allocator.free(current_prompt);
 

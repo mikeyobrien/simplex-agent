@@ -50,7 +50,7 @@ const cli_help_text =
     \\  simplex-agent --tool-cards <mode>          Set tool cards (compact, codeshape)
     \\  simplex-agent --tool-card-lines <n>        Max collapsed tool-card lines in codeshape mode (0 = unlimited)
     \\  simplex-agent --effort <level>             Set reasoning effort (none, minimal, low, medium, high, max)
-    \\  simplex-agent -m, --model <provider/model>  Select provider and model (agy, bedrock, chatgpt, openai)
+    \\  simplex-agent -m, --model <provider/model>  Select provider and model (agy, claude-sdk, codex-acp, bedrock, chatgpt, openai)
     \\  simplex-agent --region <region>            Set AWS region for Bedrock
     \\  simplex-agent -p, --prompt <text>          Run a single prompt headlessly and exit
     \\  simplex-agent --max-steps <n>              Max model steps per turn (0 = unlimited)
@@ -1147,7 +1147,7 @@ pub const NativeWorkers = struct {
 
     pub fn listModels(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, filter: ?[]const u8) error{OutOfMemory}![]ModelEntry {
         if (filter) |name| {
-            if (std.ascii.eqlIgnoreCase(name, "agy")) return &.{};
+            if ((ModelRef.Provider.parse(name) orelse ModelRef.Provider.profile).acpBackend() != null) return &.{};
         }
         var entries: std.ArrayList(ModelEntry) = .empty;
         errdefer {
@@ -1239,7 +1239,7 @@ pub fn initNativeProvider(
     region_override: ?[]const u8,
 ) !ActiveProvider {
     switch (selection.provider) {
-        .agy => return error.Unavailable,
+        .agy, .claude_sdk, .codex_acp => return error.Unavailable,
         .openai => {
             const base_url = resolveExplicitBaseUrl(environ_map, cfg) orelse return error.MissingBaseUrl;
             return initOpenAiProvider(allocator, io, environ_map, cfg, base_url, selection.model);
@@ -1339,7 +1339,7 @@ pub fn selectProviderWithOptions(
 ) !ActiveProvider {
     const selection = options.model orelse try resolveModel(.{}, environ_map, cfg);
     if (selection) |selected| {
-        if (selected.provider != .agy) {
+        if (selected.provider.acpBackend() == null) {
             return initNativeProvider(allocator, io, environ_map, cfg, auth_path, selected, options.region_override) catch |err| {
                 const message = switch (err) {
                     error.MissingRegion => "Bedrock requires a region. Set AWS_REGION (or --region / `simplex-agent config set region <region>`).\n",
