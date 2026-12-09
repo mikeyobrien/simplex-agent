@@ -47,6 +47,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
     var parking_lot = tools_mod.ParkingLot{};
     defer parking_lot.deinit(turn.allocator);
     var parking_nudges: usize = 0;
+    var retried_unsent = false;
 
     var synced_history_count: usize = turn.messages.len;
     var current_images: []const image.Attachment = &.{};
@@ -78,9 +79,13 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
         defer tracker.deinit();
 
         _ = turn.beginModelCall(model_calls);
+        turn.acp_report_segment_committed = false;
+        const fresh_handoff = turn.hasFreshOrdinaryHandoffSubmission();
 
         const outcome = acp.promptWithImages(turn.allocator, current_prompt, current_images, &turn.cancelled, .{
             .ctx = &tracker,
+            .beforePromptWrite = Tracker.beforePromptWrite,
+            .onPromptWriteProgress = Tracker.onPromptWriteProgress,
             .onPromptSent = Tracker.onPromptSent,
             .onReasoningDelta = Tracker.onReasoningDelta,
             .onMessageDelta = Tracker.onMessageDelta,
@@ -90,6 +95,23 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
             .onDelegationQueued = Tracker.onDelegationQueued,
             .pollSteerMessage = Tracker.pollSteerMessage,
         }) catch |err| {
+            if (tracker.fence_failed) return error.EventLogWriteFailed;
+            if (tracker.prompt_write_state == .not_entered or tracker.prompt_write_state == .zero_bytes) {
+                if (tracker.prompt_write_state == .zero_bytes) turn.setAcpPromptFence(false) catch return error.EventLogWriteFailed;
+                if (fresh_handoff and !retried_unsent and
+                    (err == error.SpawnFailed or err == error.ServerExited or err == error.Timeout or err == error.WriteFailed))
+                {
+                    retried_unsent = true;
+                    continue;
+                }
+                if (fresh_handoff and retried_unsent) {
+                    turn.last_error_detail.set("ACP handback prompt was not sent; the one automatic retry was exhausted. The result remains in Work.");
+                }
+            } else if (fresh_handoff and
+                (err == error.ServerExited or err == error.WriteFailed))
+            {
+                turn.last_error_detail.set("ACP may have received the handback prompt; it will not be sent again automatically. The result remains in Work.");
+            }
             return switch (err) {
                 error.Cancelled => error.Cancelled,
                 error.OutOfMemory => error.OutOfMemory,
@@ -105,7 +127,6 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
             tracker.segment_text.items
         else
             outcome.text;
-        try turn.noteReadyReports(display_text);
         const lot_non_empty = parking_lot.count() > 0;
         const next_input = while (true) {
             if (try turn.nextAcpInput()) |input| break input;
@@ -119,7 +140,8 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
             .reasoning = outcome.reasoning,
             .usage = outcome.usage orelse .{},
         };
-        const reply_off = try turn.recordReply(journal_response, outcome.elapsed_ms, outcome.ttft_ms, is_final);
+        const replay_text = if (turn.acp_report_segment_committed) display_text else null;
+        const reply_off = try turn.recordReplyWithDisplay(journal_response, display_text, replay_text, outcome.elapsed_ms, outcome.ttft_ms, is_final);
         if (tracker.tools.items.len > 0) {
             if (turn.journal) |writer| {
                 if (reply_off) |r_off| {
@@ -129,12 +151,13 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
         }
 
         if (is_final) {
+            try turn.noteReadyReports(display_text);
             acp.last_synced_history_len = synced_history_count + 1;
             return buildFinalAcpResponse(turn.allocator, outcome, display_text, tracker.had_tool_calls);
         }
 
         try turn.flushInterimReasoning(if (tracker.had_tool_calls) null else outcome.reasoning);
-        try turn.flushInterimProse(display_text);
+        try turn.flushCompletedInterimProse(display_text, false);
 
         if (std.mem.trim(u8, outcome.text, " \t\r\n").len > 0) {
             const assistant_content = try turn.allocator.dupe(u8, outcome.text);
@@ -160,6 +183,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
         acp.last_synced_history_len = synced_history_count;
         turn.allocator.free(current_prompt);
         current_prompt = next_prompt;
+        retried_unsent = false;
     }
 
     acp.last_synced_history_len = synced_history_count + 1;
@@ -199,6 +223,8 @@ fn AcpTurnTracker(comptime Turn: type) type {
         synced_history_count: *usize,
         segment_text: std.ArrayList(u8) = .empty,
         had_tool_calls: bool = false,
+        prompt_write_state: enum { not_entered, zero_bytes, possibly_sent } = .not_entered,
+        fence_failed: bool = false,
         flushed_any_prose: bool = false,
         tools: std.ArrayList(TrackedAcpTool) = .empty,
 
@@ -220,8 +246,23 @@ fn AcpTurnTracker(comptime Turn: type) type {
             return out_copy;
         }
 
+        fn beforePromptWrite(ctx: *anyopaque) error{ OutOfMemory, WriteFailed }!void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.turn.setAcpPromptFence(true) catch |err| {
+                self.fence_failed = true;
+                return if (err == error.OutOfMemory) error.OutOfMemory else error.WriteFailed;
+            };
+            self.prompt_write_state = .possibly_sent;
+        }
+
+        fn onPromptWriteProgress(ctx: *anyopaque, written: usize) void {
+            const self: *Self = @ptrCast(@alignCast(ctx));
+            self.prompt_write_state = if (written == 0) .zero_bytes else .possibly_sent;
+        }
+
         fn onPromptSent(ctx: *anyopaque) void {
             const self: *Self = @ptrCast(@alignCast(ctx));
+            self.turn.markHandoffsSubmitted();
             self.turn.publishHandoffNotices();
         }
 
@@ -288,12 +329,13 @@ fn AcpTurnTracker(comptime Turn: type) type {
             self.had_tool_calls = true;
             self.turn.flushInterimReasoning(null) catch {};
             if (std.mem.trim(u8, self.segment_text.items, " \t\r\n").len > 0) {
-                if (self.turn.flushInterimProse(self.segment_text.items)) |_| {
-                    self.turn.noteReadyReports(self.segment_text.items) catch {};
+                if (self.turn.flushCompletedInterimProse(self.segment_text.items, true)) |_| {
+                    self.flushed_any_prose = true;
+                    self.segment_text.clearRetainingCapacity();
                 } else |_| {}
-                self.flushed_any_prose = true;
+            } else {
+                self.segment_text.clearRetainingCapacity();
             }
-            self.segment_text.clearRetainingCapacity();
             self.turn.resetStreamBuffer();
 
             const id_copy = allocator.dupe(u8, ev.tool_call_id) catch return null;
@@ -721,4 +763,31 @@ test "ACP call_mcp_tool maps simplex codemode and recall to native tool cards an
         }
     }
     try std.testing.expect(saw_simplex_codemode);
+}
+
+test "ACP retains unflushed report prose for prompt finalization" {
+    const TestTurn = struct {
+        allocator: std.mem.Allocator,
+
+        fn flushInterimReasoning(_: *@This(), _: ?[]const u8) error{OutOfMemory}!void {}
+        fn flushCompletedInterimProse(_: *@This(), _: []const u8, _: bool) error{OutOfMemory}!void {
+            return error.OutOfMemory;
+        }
+        fn resetStreamBuffer(_: *@This()) void {}
+        fn pushUiUpdate(_: *@This(), update: @import("../agent/chat.zig").UiUpdate) bool {
+            update.deinit(std.testing.allocator);
+            return true;
+        }
+    };
+    var turn: TestTurn = .{ .allocator = std.testing.allocator };
+    var lot: tools_mod.ParkingLot = .{};
+    defer lot.deinit(turn.allocator);
+    var synced: usize = 0;
+    var tracker: AcpTurnTracker(TestTurn) = .{ .turn = &turn, .parking_lot = &lot, .synced_history_count = &synced };
+    defer tracker.deinit();
+    const report = "Checks passed [[delegation:dlg_1]].";
+    try tracker.segment_text.appendSlice(turn.allocator, report);
+    _ = tracker.registerToolCall(.{ .tool_call_id = @constCast("tool-1"), .title = @constCast("Test tool"), .name = &.{}, .kind = &.{}, .command = &.{}, .output = &.{}, .status = .completed }, 0);
+    try std.testing.expect(!tracker.flushed_any_prose);
+    try std.testing.expectEqualStrings(report, tracker.segment_text.items);
 }

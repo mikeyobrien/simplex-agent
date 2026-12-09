@@ -2998,6 +2998,8 @@ fn parseWakeOptions(self: *AssistantRunner, arena: Allocator, obj: std.json.Obje
         return error.MissingWakeTrigger;
     }
     opts.workflow.wake = wake;
+    opts.workflow.report_to_main = wake.target == .worker and !recurring and
+        opts.recipient_kind == .main_thread and obj.contains("recipient");
     if (wake.target == .main and opts.workflow.gates.len != 0) return error.InvalidMainWakeGates;
     if (source) |parent| {
         if (opts.cwd) |cwd| if (!std.mem.eql(u8, cwd, parent.cwd orelse "")) return error.WorkerWakeInheritsTarget;

@@ -1,3 +1,4 @@
+const builtin = @import("builtin");
 const bash_mod = @import("../agent/bash.zig");
 const bridges_mod = @import("../external/bridges.zig");
 const std = @import("std");
@@ -76,6 +77,7 @@ pub const AcpClient = struct {
     available_efforts: [][]u8 = &.{},
     last_error_msg: ?[]u8 = null,
     last_synced_history_len: usize = 0,
+    test_fail_next_prompt_write: if (builtin.is_test) ?usize else void = if (builtin.is_test) null else {},
     mutex: std.Io.Mutex = .init,
 
     pub fn init(allocator: Allocator, io: Io, cfg: Config) error{OutOfMemory}!AcpClient {
@@ -822,7 +824,27 @@ pub const AcpClient = struct {
         acc: *PromptAccumulator,
     ) ClientError![]u8 {
         if (cancelled.load(.acquire)) return error.Cancelled;
-        try self.writeLocked(payload, cancelled);
+        if (acc.observer) |obs| {
+            if (obs.beforePromptWrite) |before| try before(obs.ctx);
+        }
+        if (self.worker == null) {
+            var written: usize = 0;
+            {
+                defer if (acc.observer) |obs| {
+                    if (obs.onPromptWriteProgress) |progress| progress(obs.ctx, written);
+                };
+                if (builtin.is_test) {
+                    if (self.test_fail_next_prompt_write) |prefix| {
+                        self.test_fail_next_prompt_write = null;
+                        try self.stdio.writeAllTracked(self.io, payload[0..prefix], &written);
+                        var failed_transport: stdio_rpc.Transport = .{ .child = self.stdio.child };
+                        failed_transport.child.?.stdin = null;
+                        try failed_transport.writeAllTracked(self.io, payload, &written);
+                    }
+                }
+                try self.stdio.writeAllTracked(self.io, payload, &written);
+            }
+        } else try self.writeLocked(payload, cancelled);
         if (acc.observer) |obs| {
             if (obs.onPromptSent) |on_sent| on_sent(obs.ctx);
         }

@@ -2,6 +2,7 @@ const image = @import("../image.zig");
 const std = @import("std");
 const acp_client = @import("../acp/client.zig");
 const app_mod = @import("../tui/app.zig");
+const delegation_store = @import("../assistant/store.zig");
 const codemode_mod = @import("codemode.zig");
 const codeshape_mod = @import("../codeshape/codeshape.zig");
 const event_log = @import("../journal/event_log.zig");
@@ -227,6 +228,7 @@ pub const UiUpdate = union(enum) {
     nested_tool_finished: tools_mod.ToolCard,
     delegation_queued: codemode_mod.DelegationQueued,
     handoff_sent: struct { id: []u8, title: []u8 },
+    handoff_reported: struct { store: *delegation_store.Store, event: delegation_store.ReadyHandoff, transcript_committed: bool },
     pending_inputs: app_mod.PendingInputs,
     queued_user_dequeued: usize,
 
@@ -235,6 +237,7 @@ pub const UiUpdate = union(enum) {
             .reasoning_prefix, .finish_reasoning, .stream_prefix, .finish_stream => |text| allocator.free(text),
             .tool_started, .tool_finished, .nested_tool_started, .nested_tool_finished => |card| card.deinit(allocator),
             .delegation_queued => |queued| queued.deinit(allocator),
+            .handoff_reported => |handoff| handoff.event.deinit(allocator),
             .handoff_sent => |handoff| {
                 allocator.free(handoff.id);
                 allocator.free(handoff.title);
@@ -320,10 +323,36 @@ pub const Session = struct {
                     try self.appendHistory(.assistant, text);
                     try app.appendEntry(.assistant_prose, text);
                 },
+                .handback_report => |report| {
+                    try self.appendHistory(.assistant, report.text);
+                    try app.appendEntry(.assistant_prose, report.text);
+                },
                 .delegation_queued => |queued| try app.appendDelegationQueued(queued),
             }
         }
         app.scroll.pinAuto();
+    }
+
+    pub fn recoverAssistantReports(self: *Session, app: *App, io: std.Io, storage: std.Io.Dir, store: *delegation_store.Store, fork: ?event_log.ForkSnapshot) !void {
+        if (!store.is_scheduler_owner or store.file == null) return;
+        const receipts = event_log.loadHandbackReceipts(self.allocator, io, storage, store) catch |err| {
+            if (err == error.OutOfMemory) return err;
+            store.blockOrdinaryReportRecovery();
+            try app.appendNotice("Could not verify saved worker reports. Automatic handback reports are paused until Assistant restarts with its transcript accessible.");
+            return;
+        };
+        defer {
+            for (receipts) |receipt| receipt.deinit(self.allocator);
+            self.allocator.free(receipts);
+        }
+        for (receipts) |receipt| {
+            const visible = if (fork) |snapshot| for (snapshot.entries) |entry| {
+                if (entry == .handback_report and entry.handback_report.offset == receipt.offset and
+                    std.mem.eql(u8, entry.handback_report.session_id, receipt.session_id)) break true;
+            } else false else false;
+            if (!visible) try app.appendEntry(.assistant_prose, receipt.text);
+            for (receipt.keys) |key| try store.recoverReadyReport(key.id, key.rev);
+        }
     }
 
     pub fn deinit(self: *Session) void {
@@ -485,9 +514,16 @@ pub const Session = struct {
             },
             .delegation_queued => |queued| try app.appendDelegationQueued(queued),
             .handoff_sent => |handoff| try app.appendHandoffSent(handoff.id, handoff.title),
+            .handoff_reported => |handoff| try applyHandoffReport(app, handoff.store, handoff.event, handoff.transcript_committed),
             .pending_inputs => |counts| app.pending_inputs = counts,
             .queued_user_dequeued => |count| _ = app.markQueuedUsersProcessed(count),
         }
+    }
+
+    pub fn applyHandoffReport(app: *App, store: *delegation_store.Store, event: delegation_store.ReadyHandoff, transcript_committed: bool) error{OutOfMemory}!void {
+        _ = store.finishReadyReport(event, transcript_committed) catch {
+            try app.appendNotice("The worker report is visible, but its Work status could not be updated.");
+        };
     }
 
     pub fn applyResult(

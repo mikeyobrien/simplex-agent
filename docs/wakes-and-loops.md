@@ -309,7 +309,11 @@ When `simplex-agent assistant` exits and later restarts, `Store.reconcileOnStart
 | Tier | Default for | Healthy completion | Failure / Gate exhausted / Human input |
 |---|---|---|---|
 | `ambient` | Timers, watch probes, healthy soak rungs, idle sweeps, routine loops | Runs quietly in worker; lands in `Recent` (or parks a quiet `ReadyHandoff` if `recipient: "main_thread"`). Zero focus steal, zero terminal bell. | Automatically promotes to `interrupting`: moves to `Needs You`, shows concise notice in chat, rings attention cue. |
-| `interrupting` | Explicit user alerts, soak failures, `needs_you` escalations, overdue wakes | Escalates to `Needs You` with explicit summary + action hints. | Emits terminal attention cue (OSC 9 / BEL when terminal focus is absent or configurable) + optional Rex block notification when `$REX_BLOCK` and `$REX_SERVER` validate with `--autostart=false` (per [docs/rex-integration.md](rex-integration.md)). |
+| `interrupting` | Explicit user alerts, soak failures, `needs_you` escalations, overdue wakes | An ordinary handback addressed to `main_thread` wakes the assistant to report it, even with a packet. Implicit worker wakes retain their existing Work review behavior. | Emits terminal attention cue (OSC 9 / BEL when terminal focus is absent or configurable) + optional Rex block notification when `$REX_BLOCK` and `$REX_SERVER` validate with `--autostart=false` (per [docs/rex-integration.md](rex-integration.md)). |
+
+For a one-shot worker wake (including the default target of `delegate.handoff`), explicitly setting `recipient: "main_thread"` requests a result report even at the default ambient tier. Setting `recipient: "user"` requests Work review instead, with no assistant turn. This does not turn implicit or standing worker schedules into foreground turns, and `target: "main"` still uses the separate scheduled-wake path.
+
+Completed report prose and its job/revision receipt are written to the transcript before Work is marked reported. Reconnecting to a restarted daemon restores that prose without soliciting another report. An ACP handback can retry once if the prompt was definitely not written. If ACP might have received the prompt, the same job revision is not automatically resubmitted, including after restart; this avoids replaying potentially accepted work, not a guarantee of exactly-once ACP execution.
 
 ---
 

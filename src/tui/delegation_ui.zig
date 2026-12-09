@@ -584,11 +584,12 @@ pub fn preprocessAssistantProse(
                     if (store_mod.isValidDelegationId(candidate)) {
                         if (store) |s| {
                             if (try s.lookupAuthorized(candidate)) |auth| {
-                                defer auth.deinit(allocator);
+                                defer auth.deinit(s.allocator);
                                 const label = try formatLinkLabel(allocator, auth.numeric_id, auth.title, viewport_cols);
                                 defer allocator.free(label);
                                 const occ_idx = occurrences.items.len;
-                                try occurrences.append(allocator, .{
+                                try occurrences.ensureUnusedCapacity(allocator, 1);
+                                occurrences.appendAssumeCapacity(.{
                                     .occurrence_index = occ_idx,
                                     .delegation_id = try allocator.dupe(u8, auth.id),
                                 });
@@ -615,10 +616,9 @@ pub fn preprocessAssistantProse(
         pos = nl + 1;
     }
 
-    return .{
-        .text = try out.toOwnedSlice(allocator),
-        .occurrences = try occurrences.toOwnedSlice(allocator),
-    };
+    const text = try out.toOwnedSlice(allocator);
+    errdefer allocator.free(text);
+    return .{ .text = text, .occurrences = try occurrences.toOwnedSlice(allocator) };
 }
 
 pub fn styleLinkLabel(allocator: Allocator, text: []const u8, focused: bool) Allocator.Error![]u8 {

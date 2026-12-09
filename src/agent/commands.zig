@@ -2431,6 +2431,7 @@ fn recallKindLabel(kind: @TypeOf(@as(@import("../journal/event_log.zig").Entry, 
     return switch (kind) {
         .user_request => "prompt",
         .model_reply => "reply",
+        .handback_report => "worker report",
         .bash_call => "bash",
         .bash_result => "bash result",
         .execution_result => "result",

@@ -14,11 +14,16 @@ pub const ForkedEntry = union(enum) {
         attachments: []const image.Attachment = &.{},
     },
     assistant: []u8,
+    handback_report: struct { text: []u8, session_id: []u8, offset: event_log.Offset },
     delegation_queued: DelegationQueued,
 
     pub fn deinit(self: ForkedEntry, allocator: Allocator) void {
         switch (self) {
             .user, .assistant => |text| allocator.free(text),
+            .handback_report => |report| {
+                allocator.free(report.text);
+                allocator.free(report.session_id);
+            },
             .user_with_images => |user| {
                 allocator.free(user.text);
                 for (user.refs) |ref| allocator.free(ref.blob);
@@ -47,13 +52,17 @@ const max_fork_messages: usize = 40;
 const SessionTranscriptScan = struct {
     allocator: Allocator,
     forked_from: ?[]u8 = null,
+    session_id: []const u8,
     saw_user_request: bool = false,
+    handback_keys: std.ArrayList(event_log.HandbackKey) = .empty,
     advisory_turns: std.AutoHashMapUnmanaged(event_log.Offset, void) = .empty,
     entries: std.ArrayList(ForkedEntry) = .empty,
 
     fn deinit(self: *SessionTranscriptScan) void {
         if (self.forked_from) |f| self.allocator.free(f);
         self.advisory_turns.deinit(self.allocator);
+        for (self.handback_keys.items) |key| self.allocator.free(key.id);
+        self.handback_keys.deinit(self.allocator);
         for (self.entries.items) |entry| entry.deinit(self.allocator);
         self.entries.deinit(self.allocator);
     }
@@ -75,6 +84,29 @@ const SessionTranscriptScan = struct {
             count += 1;
         }
         return .{ .user_with_images = .{ .text = text, .refs = refs } };
+    }
+
+    fn appendAssistant(self: *SessionTranscriptScan, offset: event_log.Offset, text: []const u8, keys: []const event_log.HandbackKey) !void {
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return;
+        var new_receipt = keys.len == 0;
+        for (keys) |key| {
+            for (self.handback_keys.items) |prior| {
+                if (prior.rev == key.rev and std.mem.eql(u8, prior.id, key.id)) break;
+            } else {
+                try self.handback_keys.ensureUnusedCapacity(self.allocator, 1);
+                self.handback_keys.appendAssumeCapacity(.{ .id = try self.allocator.dupe(u8, key.id), .rev = key.rev });
+                new_receipt = true;
+            }
+        }
+        if (!new_receipt) return;
+        try self.entries.ensureUnusedCapacity(self.allocator, 1);
+        const copy = try self.allocator.dupe(u8, text);
+        errdefer self.allocator.free(copy);
+        self.entries.appendAssumeCapacity(if (keys.len == 0) .{ .assistant = copy } else .{ .handback_report = .{
+            .text = copy,
+            .session_id = try self.allocator.dupe(u8, self.session_id),
+            .offset = offset,
+        } });
     }
 
     fn onRecord(self: *SessionTranscriptScan, offset: event_log.Offset, rec: event_log.Record) anyerror!void {
@@ -102,14 +134,11 @@ const SessionTranscriptScan = struct {
             },
             .model_reply => |reply| {
                 if (rec.turn_id orelse reply.request) |turn| if (self.advisory_turns.contains(turn)) return;
-                if (reply.kind == .answer) {
-                    const trimmed = std.mem.trim(u8, reply.text, " \t\r\n");
-                    if (trimmed.len > 0) {
-                        try self.entries.ensureUnusedCapacity(self.allocator, 1);
-                        self.entries.appendAssumeCapacity(.{ .assistant = try self.allocator.dupe(u8, reply.text) });
-                    }
+                if (reply.kind == .answer or reply.handback_keys.len != 0) {
+                    try self.appendAssistant(offset, reply.fork_text orelse reply.text, reply.handback_keys);
                 }
             },
+            .handback_report => |report| try self.appendAssistant(offset, report.text, report.keys),
             .delegation_queued => |event| {
                 try self.entries.ensureUnusedCapacity(self.allocator, 1);
                 self.entries.appendAssumeCapacity(.{ .delegation_queued = try event.queued.clone(self.allocator) });
@@ -139,7 +168,7 @@ fn scanSessionTranscript(
     read_buf: *std.ArrayList(u8),
     line_arena: *std.heap.ArenaAllocator,
 ) !SessionTranscriptScan {
-    var scan = SessionTranscriptScan{ .allocator = allocator };
+    var scan = SessionTranscriptScan{ .allocator = allocator, .session_id = session_id };
     errdefer scan.deinit();
     try event_log.Log.scanSessionFile(
         allocator,
@@ -154,7 +183,7 @@ fn scanSessionTranscript(
     return scan;
 }
 
-fn findLatestUserSession(
+fn findLatestConversationSession(
     allocator: Allocator,
     io: Io,
     sessions_dir: Dir,
@@ -169,7 +198,7 @@ fn findLatestUserSession(
             error.OutOfMemory => return err,
             else => continue,
         };
-        if (scan.saw_user_request) {
+        if (scan.saw_user_request or scan.handback_keys.items.len != 0) {
             return .{ .session_id = ids[idx], .scan = scan };
         }
         scan.deinit();
@@ -345,7 +374,7 @@ pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?For
     var line_arena = std.heap.ArenaAllocator.init(allocator);
     defer line_arena.deinit();
 
-    var latest = (try findLatestUserSession(allocator, io, sessions_dir, ids, &read_buf, &line_arena)) orelse return null;
+    var latest = (try findLatestConversationSession(allocator, io, sessions_dir, ids, &read_buf, &line_arena)) orelse return null;
     defer latest.scan.deinit();
 
     var segments = try collectForkChainSegments(allocator, io, sessions_dir, &latest, &read_buf, &line_arena);

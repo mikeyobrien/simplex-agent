@@ -1,4 +1,6 @@
 const std = @import("std");
+const builtin = @import("builtin");
+const event_log = @import("../journal/event_log.zig");
 const acp_client_mod = @import("../acp/client.zig");
 const app_mod = @import("../tui/app.zig");
 const better_prompt_mod = @import("../agent/better_prompt.zig");
@@ -482,6 +484,7 @@ pub const DaemonEngine = struct {
     deepen: better_prompt_mod.DeepenWorker = .{},
     deepen_origin_rev: ?u64 = null,
     mirror: HubMirror,
+    test_stop_before_mirror: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     last_work_version: u64 = 0,
     attention_snapshot_version: ?u64 = null,
     shown_attention: std.AutoHashMapUnmanaged(u64, AttentionKey) = .empty,
@@ -652,6 +655,7 @@ pub const DaemonEngine = struct {
 
         self.foreground_busy.store(self.worker.isBusy() or self.deepen.isBusy(), .release);
 
+        if (builtin.is_test and self.test_stop_before_mirror) return error.TestInterruptedBeforeMirror;
         if (self.runner.surfaceHub()) |hub| {
             try self.mirror.sync(self.app, self.session, hub);
         }
@@ -1857,4 +1861,430 @@ test "DaemonEngine loads PNG upload as native image.Attachment and injects path 
     try std.testing.expect(std.mem.indexOf(u8, user_msg.content, png_path) != null);
     try std.testing.expect(std.mem.indexOf(u8, user_msg.content, log_path) != null);
     try std.testing.expect(std.mem.indexOf(u8, user_msg.content, "[Attached file: error.log") != null);
+}
+
+test "DaemonEngine reports an idle packet handback once without a user prompt or Work review" {
+    try testProactiveHandback(.idle);
+}
+
+test "DaemonEngine queues a busy packet handback once and reports it at the next provider boundary" {
+    try testProactiveHandback(.busy);
+}
+
+test "DaemonEngine reports an explicitly addressed default worker handoff and delivers user review without another assistant turn" {
+    try testProactiveHandback(.addressed);
+}
+
+test "DaemonEngine retries a transient pre-prose provider failure without duplicating the handoff or report" {
+    try testProactiveHandback(.retry);
+}
+
+test "DaemonEngine stops after one retry on a persistent handback provider failure" {
+    try testProactiveHandback(.retry_exhausted);
+}
+
+test "DaemonEngine retries a second fresh busy handback after the first submission used its retry" {
+    try testProactiveHandback(.two_submissions);
+}
+
+test "DaemonEngine retries the report after a tool-only response without executing the tool again" {
+    try testProactiveHandback(.tool_then_retry);
+}
+
+fn testProactiveHandback(scenario: enum { idle, busy, addressed, retry, retry_exhausted, two_submissions, tool_then_retry }) !void {
+    const busy = scenario == .busy;
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const outcome = "The packet-bearing worker finished its checks.";
+    const report = "Checks passed [[delegation:dlg_1]].";
+    const second_outcome = "The next worker finished.";
+    const second_report = "Checks passed [[delegation:dlg_2]].";
+    const two_submissions = scenario == .two_submissions;
+    const exhausted = scenario == .retry_exhausted;
+    const BlockingProvider = struct {
+        scripted: *provider_mod.ScriptedChatProvider,
+        hold_call: ?usize,
+        calls: usize = 0,
+        entered: std.atomic.Value(bool) = .init(false),
+        release_reply: std.atomic.Value(bool) = .init(false),
+
+        fn complete(ptr: *anyopaque, alloc: Allocator, test_io: Io, request: provider_mod.ChatRequest) ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.hold_call == self.calls) {
+                self.entered.store(true, .release);
+                while (!self.release_reply.load(.acquire)) {
+                    test_io.sleep(.fromMilliseconds(1), .awake) catch return error.Cancelled;
+                }
+            }
+            return self.scripted.chatProvider().complete(alloc, test_io, request);
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const hub = runner.surfaceHub().?;
+
+    const calls = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{ .id = "tool-once", .name = "codemode", .arguments = "{\"reasoning\":\"Check marker\",\"code\":\"return 'marker';\"}" }};
+    const steps: []const provider_mod.ScriptedChatProvider.Step = switch (scenario) {
+        .idle, .addressed => &.{.{ .reply = report }},
+        .busy => &.{ .{ .reply = "Initial reply, before the worker evidence." }, .{ .reply = report } },
+        .retry => &.{ .{ .err = error.Unavailable }, .{ .reply = report } },
+        .retry_exhausted => &.{ .{ .err = error.Unavailable }, .{ .err = error.Unavailable } },
+        .tool_then_retry => &.{ .{ .tool_calls = .{ .tool_calls = &calls } }, .{ .err = error.Unavailable }, .{ .reply = report } },
+        .two_submissions => &.{ .{ .err = error.Unavailable }, .{ .reply = report }, .{ .err = error.Unavailable }, .{ .reply = second_report } },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "fake/foreground", steps);
+    defer scripted.deinit();
+    var provider: BlockingProvider = .{ .scripted = &scripted, .hold_call = if (busy) 1 else if (two_submissions) 2 else null };
+    var app = App.init(allocator);
+    defer app.deinit();
+    var journal = try event_log.SessionWriter.openLazyAt(allocator, io, tmp.dir, tmp.dir, .{});
+    defer journal.close();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    defer provider.release_reply.store(true, .release);
+    var engine = DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = .{ .ptr = &provider, .vtable = &.{ .complete = BlockingProvider.complete } },
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    if (busy) {
+        const submitted = try hub.submitWithAttachments("Initial user request", "test", "busy-handback", &.{});
+        try std.testing.expect(submitted.accepted);
+        for (0..200) |_| {
+            try engine.step();
+            if (provider.entered.load(.acquire)) break;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try std.testing.expect(provider.entered.load(.acquire));
+    }
+
+    if (scenario == .addressed) {
+        const codemode = @import("../agent/codemode.zig");
+        const cancelled = std.atomic.Value(bool).init(false);
+        const res = try codemode.execute(allocator, io,
+            \\delegate.handoff({ goal: 'Run checks', recipient: 'main_thread' });
+            \\delegate.handoff({ goal: 'User review', recipient: 'user' });
+            \\delegate.handoff({ goal: 'Implicit ambient' });
+            \\delegate.wake({ goal: 'Routine timer', inMs: 0 });
+        , .{ .workspace = tmp.dir, .cancelled = &cancelled, .delegation = runner.foregroundBridge() });
+        defer res.deinit(allocator);
+        try std.testing.expect(!res.failed);
+        try std.testing.expect((try runner.store.evaluateWakes()).changed);
+    } else {
+        const created = try runner.store.createJob(.{
+            .title = "Packet-bearing worker",
+            .goal = "Run checks",
+            .recipient_kind = .main_thread,
+            .workflow = .{ .attention = .interrupting, .handoff_packet = if (scenario == .retry) null else .{ .goal = "Run checks" } },
+        });
+        created.deinit(allocator);
+    }
+    const job_id = "dlg_1";
+    const work = (try runner.store.claimNextQueued()).?;
+    defer work.deinit(allocator);
+    try std.testing.expectEqualStrings(job_id, work.id);
+    try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(work.id, work.rev, .{ .finish = outcome }));
+
+    if (scenario == .addressed) {
+        for ([_][]const u8{ "dlg_2", "dlg_3", "dlg_4" }) |expected_id| {
+            const other = (try runner.store.claimNextQueued()).?;
+            defer other.deinit(allocator);
+            try std.testing.expectEqualStrings(expected_id, other.id);
+            try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(other.id, other.rev, .{ .finish = "Other result" }));
+        }
+    }
+
+    var ready = try runner.store.workProjection();
+    defer ready.deinit();
+    try std.testing.expectEqual(@as(usize, if (scenario == .addressed) 1 else 0), ready.need_you);
+    try std.testing.expect(ready.find(job_id).?.obligation == null);
+    try std.testing.expect(ready.find(job_id).?.report_pending);
+
+    if (busy) {
+        for (0..5) |_| try engine.step();
+        try std.testing.expect(worker.isBusy());
+        try std.testing.expectEqual(@as(usize, 1), app.pending_inputs.handoffs);
+        try std.testing.expect(runner.store.isPendingReadyHandoff(.{ .id = work.id, .rev = work.rev }));
+        provider.release_reply.store(true, .release);
+    }
+    if (two_submissions) {
+        for (0..200) |_| {
+            try engine.step();
+            if (provider.entered.load(.acquire)) break;
+            try io.sleep(.fromMilliseconds(10), .awake);
+        }
+        try std.testing.expect(provider.entered.load(.acquire));
+        const second = try runner.store.createJob(.{ .goal = "Run next checks", .workflow = .{ .attention = .interrupting } });
+        defer second.deinit(allocator);
+        const next = (try runner.store.claimNextQueued()).?;
+        defer next.deinit(allocator);
+        try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(next.id, next.rev, .{ .finish = second_outcome }));
+        for (0..5) |_| try engine.step();
+        try std.testing.expectEqual(@as(usize, 1), app.pending_inputs.handoffs);
+        provider.release_reply.store(true, .release);
+    }
+    for (0..200) |_| {
+        try engine.step();
+        if (!worker.isBusy()) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(!worker.isBusy());
+    for (0..5) |_| try engine.step();
+    try std.testing.expect(!worker.isBusy());
+
+    try std.testing.expectEqual(@as(usize, steps.len), scripted.recordedCount());
+    var evidence_count: usize = 0;
+    var tool_results: usize = 0;
+    for (scripted.recordedMessages(steps.len - 1)) |msg| {
+        if (msg.role == .tool and std.mem.containsAtLeast(u8, msg.content, 1, "marker")) tool_results += 1;
+        if (msg.role != .tool or !std.mem.containsAtLeast(u8, msg.content, 1, outcome)) continue;
+        try std.testing.expect(std.mem.containsAtLeast(u8, msg.content, 1, "delegation_ready"));
+        evidence_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), evidence_count);
+    if (scenario == .tool_then_retry) try std.testing.expectEqual(@as(usize, 1), tool_results);
+
+    const transcript = (try runner.store.snapshotTranscript(job_id)).?;
+    defer transcript.deinit(allocator);
+    const expected_state: store_mod.JobState = if (exhausted) .ready else .handled;
+    try std.testing.expectEqual(expected_state, transcript.state);
+    try std.testing.expect((try runner.store.claimNextQueued()) == null);
+    if (two_submissions) {
+        const second = (try runner.store.snapshotTranscript("dlg_2")).?;
+        defer second.deinit(allocator);
+        try std.testing.expectEqual(.handled, second.state);
+        var second_reported: usize = 0;
+        for (second.events) |event| {
+            if (event.kind == .reported) second_reported += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), second_reported);
+    }
+    var reported_count: usize = 0;
+    for (transcript.events) |event| {
+        if (event.kind == .reported) reported_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, if (exhausted) 0 else 1), reported_count);
+
+    const json = try hub.encodeSnapshotJson(allocator, "[]", true);
+    defer allocator.free(json);
+    const snapshot = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer snapshot.deinit();
+    var user_count: usize = 0;
+    var handoff_count: usize = 0;
+    var report_count: usize = 0;
+    var review_count: usize = 0;
+    for (snapshot.value.object.get("entries").?.array.items) |entry| {
+        const role = entry.object.get("role").?.string;
+        const text = entry.object.get("text").?.string;
+        if (std.mem.eql(u8, role, "user")) user_count += 1;
+        if (std.mem.eql(u8, role, "handoff_sent")) handoff_count += 1;
+        if (std.mem.eql(u8, role, "assistant") and std.mem.containsAtLeast(u8, text, 1, "Checks passed")) report_count += 1;
+        if (std.mem.containsAtLeast(u8, text, 1, "ready for review")) {
+            try std.testing.expect(std.mem.containsAtLeast(u8, text, 1, "User review"));
+            review_count += 1;
+        }
+        try std.testing.expect(!std.mem.containsAtLeast(u8, text, 1, "wake fired"));
+    }
+    try std.testing.expectEqual(@as(usize, if (busy) 1 else 0), user_count);
+    try std.testing.expectEqual(@as(usize, if (two_submissions) 2 else 1), handoff_count);
+    try std.testing.expectEqual(@as(usize, if (two_submissions) 2 else if (exhausted) 0 else 1), report_count);
+    try std.testing.expectEqual(@as(usize, if (scenario == .addressed) 1 else 0), review_count);
+}
+
+test "daemon restart replays one idle handback after acknowledgment but before broadcast" {
+    try testHandbackCrashReplay(.after_ack);
+}
+
+test "daemon restart reconciles a durable handback before acknowledgment without regenerating it" {
+    try testHandbackCrashReplay(.before_ack);
+}
+
+test "daemon does not acknowledge an unjournaled report against persistent Work" {
+    try testHandbackCrashReplay(.no_journal);
+}
+
+test "daemon refuses to regenerate a committed report while receipt recovery is unavailable" {
+    try testHandbackCrashReplay(.unreadable);
+}
+
+test "daemon restart replays native report prose from a tool-call response once" {
+    try testHandbackCrashReplay(.with_tool);
+}
+
+test "daemon reconnect restores an acknowledged report outside the selected fork after a second stop" {
+    try testHandbackCrashReplay(.other_fork);
+}
+
+fn testHandbackCrashReplay(scenario: enum { after_ack, before_ack, no_journal, unreadable, with_tool, other_fork }) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const report = "Checks passed after the worker ran [[delegation:dlg_1]].";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const steps: []const provider_mod.ScriptedChatProvider.Step = if (scenario == .with_tool) &.{
+        .{ .tool_calls = .{ .text = report, .tool_calls = &.{.{ .id = "crash-check", .name = "codemode", .arguments = "{\"reasoning\":\"Checkpoint\",\"code\":\"return 1;\"}" }} } },
+        .{ .reply = "Post-tool reply." },
+    } else &.{.{ .reply = report }};
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "fake/foreground", steps);
+    defer provider.deinit();
+
+    {
+        var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+        defer runner.deinit();
+        try runner.startControlSocket();
+        const hub = runner.surfaceHub().?;
+        var journal = try event_log.SessionWriter.openLazyAt(allocator, io, tmp.dir, tmp.dir, .{});
+        defer journal.close();
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        if (scenario != .no_journal) try session.attachJournal(&app, &journal);
+        if (scenario == .with_tool) session.tools = @import("../agent/tools.zig").assistant_tools[0..];
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+        var engine = DaemonEngine.init(allocator, io, .{
+            .runner = &runner,
+            .session = &session,
+            .worker = &worker,
+            .app = &app,
+            .provider = provider.chatProvider(),
+        });
+        defer engine.deinit();
+        try engine.attachToRunner();
+        const ref = try runner.store.createJob(.{ .goal = "Check the handback", .workflow = .{ .attention = .interrupting, .handoff_packet = .{ .goal = "Check" } } });
+        defer ref.deinit(allocator);
+        const work = (try runner.store.claimNextQueued()).?;
+        defer work.deinit(allocator);
+        try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(work.id, work.rev, .{ .finish = "Checks passed." }));
+        try engine.step();
+        try worker.waitForCompletionWithoutApplyingForTest(io);
+        if (scenario == .after_ack or scenario == .no_journal) {
+            engine.test_stop_before_mirror = true;
+            try std.testing.expectError(error.TestInterruptedBeforeMirror, engine.step());
+        }
+        const checked = (try runner.store.snapshotTranscript(ref.id)).?;
+        defer checked.deinit(allocator);
+        try std.testing.expectEqual(if (scenario == .after_ack) store_mod.JobState.handled else .ready, checked.state);
+        const before = try hub.encodeSnapshotJson(allocator, "[]", true);
+        defer allocator.free(before);
+        try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, before, report));
+    }
+
+    if (scenario == .no_journal) {
+        try std.testing.expect((try event_log.loadLatestSessionFork(allocator, io, tmp.dir)) == null);
+        return;
+    }
+    if (scenario == .unreadable) {
+        const ids = try event_log.listSessionIds(allocator, io, tmp.dir);
+        defer event_log.freeSessionIds(allocator, ids);
+        try std.testing.expectEqual(@as(usize, 1), ids.len);
+        var sessions = try tmp.dir.openDir(io, ".simplex/sessions", .{});
+        defer sessions.close(io);
+        const file_name = try std.fmt.allocPrint(allocator, "{s}.jsonl", .{ids[0]});
+        defer allocator.free(file_name);
+        const file = try sessions.openFile(io, file_name, .{ .mode = .read_write });
+        defer file.close(io);
+        const saved_len = try file.length(io);
+        try file.writePositionalAll(io, "invalid-record\n", saved_len);
+        {
+            var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+            defer runner.deinit();
+            var app = App.init(allocator);
+            defer app.deinit();
+            var session = Session.init(allocator);
+            defer session.deinit();
+            try session.recoverAssistantReports(&app, io, tmp.dir, &runner.store, null);
+            var worker = TurnWorker.init(allocator);
+            defer worker.deinit();
+            var engine = DaemonEngine.init(allocator, io, .{
+                .runner = &runner,
+                .session = &session,
+                .worker = &worker,
+                .app = &app,
+                .provider = provider.chatProvider(),
+            });
+            defer engine.deinit();
+            try engine.attachToRunner();
+            for (0..5) |_| try engine.step();
+            try std.testing.expect(!worker.isBusy());
+            try std.testing.expectEqual(@as(usize, 1), provider.recordedCount());
+        }
+        try file.setLength(io, saved_len);
+    }
+    if (scenario == .other_fork) {
+        var unrelated = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .session_id = "ffffffff-ffff-7fff-bfff-ffffffffffff" });
+        defer unrelated.close();
+        _ = try unrelated.append(.{ .user_request = .{ .text = "An unrelated conversation." } });
+    }
+    for (0..if (scenario == .other_fork) @as(usize, 3) else 2) |reopen_index| {
+        var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+        defer runner.deinit();
+        try runner.startControlSocket();
+        const hub = runner.surfaceHub().?;
+        const fork = (try event_log.loadLatestSessionFork(allocator, io, tmp.dir)) orelse return error.MissingReportTranscript;
+        defer fork.deinit(allocator);
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        try session.attachFork(&app, fork);
+        if (scenario == .other_fork) {
+            try std.testing.expectEqual(@as(usize, 1), app.entryCount());
+            try std.testing.expectEqualStrings("An unrelated conversation.", app.entryText(0));
+        }
+        try session.recoverAssistantReports(&app, io, tmp.dir, &runner.store, fork);
+        if (scenario == .other_fork and reopen_index == 0) {
+            const checked = (try runner.store.snapshotTranscript("dlg_1")).?;
+            defer checked.deinit(allocator);
+            try std.testing.expectEqual(.handled, checked.state);
+            try std.testing.expectEqualStrings(report, app.entryText(1));
+            const before = try hub.encodeSnapshotJson(allocator, "[]", true);
+            defer allocator.free(before);
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, before, report));
+            continue;
+        }
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+        var engine = DaemonEngine.init(allocator, io, .{
+            .runner = &runner,
+            .session = &session,
+            .worker = &worker,
+            .app = &app,
+            .provider = provider.chatProvider(),
+        });
+        defer engine.deinit();
+        try engine.attachToRunner();
+        for (0..5) |_| try engine.step();
+        try std.testing.expect(!worker.isBusy());
+        try std.testing.expect((try runner.store.claimNextQueued()) == null);
+        try std.testing.expectEqual(steps.len, provider.recordedCount());
+        const checked = (try runner.store.snapshotTranscript("dlg_1")).?;
+        defer checked.deinit(allocator);
+        try std.testing.expectEqual(.handled, checked.state);
+        var dispositions: usize = 0;
+        for (checked.events) |evt| {
+            if (evt.kind == .reported) dispositions += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), dispositions);
+        const snapshot = try hub.encodeSnapshotJson(allocator, "[]", true);
+        defer allocator.free(snapshot);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, snapshot, report));
+        const page = try hub.encodeTranscriptPageJson(allocator, null, 40);
+        defer allocator.free(page);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, page, report));
+    }
 }
