@@ -1225,6 +1225,7 @@ pub fn parseConverseResponse(
     if (root.get("usage")) |u| {
         usage = parseBedrockUsage(u);
     }
+    const stop_reason = parseBedrockStopReason(root.get("stopReason"));
 
     const owned_model = try allocator.dupe(u8, model_id);
     errdefer allocator.free(owned_model);
@@ -1244,7 +1245,17 @@ pub fn parseConverseResponse(
         .reasoning = owned_reasoning,
         .tool_calls = try calls.toOwnedSlice(allocator),
         .usage = usage,
+        .stop_reason = stop_reason,
     };
+}
+
+fn parseBedrockStopReason(maybe_val: ?std.json.Value) ?provider_mod.StopReason {
+    const val = maybe_val orelse return null;
+    if (val != .string) return null;
+    if (std.mem.eql(u8, val.string, "end_turn")) return .end_turn;
+    if (std.mem.eql(u8, val.string, "tool_use")) return .tool_use;
+    if (std.mem.eql(u8, val.string, "max_tokens")) return .max_tokens;
+    return .other;
 }
 
 fn parseBedrockUsage(val: std.json.Value) Usage {
@@ -1345,6 +1356,7 @@ pub const ConverseStreamAccumulator = struct {
     reasoning: std.ArrayList(u8) = .empty,
     tools: std.ArrayList(PendingToolUse) = .empty,
     usage: Usage = .{},
+    stop_reason: ?provider_mod.StopReason = null,
 
     pub fn init(allocator: std.mem.Allocator) ConverseStreamAccumulator {
         return .{ .allocator = allocator };
@@ -1455,6 +1467,11 @@ pub const ConverseStreamAccumulator = struct {
             return;
         }
 
+        if (std.mem.eql(u8, ev_type, "messageStop")) {
+            self.stop_reason = parseBedrockStopReason(obj.get("stopReason"));
+            return;
+        }
+
         if (std.mem.eql(u8, ev_type, "metadata")) {
             if (obj.get("usage")) |u| {
                 self.usage = parseBedrockUsage(u);
@@ -1501,6 +1518,7 @@ pub const ConverseStreamAccumulator = struct {
             .reasoning = owned_reasoning,
             .tool_calls = try calls.toOwnedSlice(self.allocator),
             .usage = self.usage,
+            .stop_reason = self.stop_reason,
         };
     }
 };
@@ -1753,6 +1771,99 @@ test "ConverseStreamAccumulator decodes binary EventStream reasoning, text, chun
     const err_frame = try buildTestEventFrame(allocator, "exception", ":exception-type", "throttlingException", "{\"message\":\"slow down\"}");
     defer allocator.free(err_frame);
     try std.testing.expectError(error.RateLimited, acc.feedFrame(err_frame, text_sink, reason_sink));
+}
+
+test "ConverseStream ending in max_tokens mid tool-use reports truncated tool calls with output token count" {
+    const allocator = std.testing.allocator;
+    const NullSink = struct {
+        fn onDelta(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+    const sink = StreamSink{ .ctx = &dummy, .onDelta = NullSink.onDelta };
+
+    var acc = ConverseStreamAccumulator.init(allocator);
+    defer acc.deinit();
+
+    const start = try buildTestEventFrame(allocator, "event", ":event-type", "contentBlockStart", "{\"contentBlockIndex\":0,\"start\":{\"toolUse\":{\"toolUseId\":\"tu_big\",\"name\":\"codemode\"}}}");
+    defer allocator.free(start);
+    const partial = try buildTestEventFrame(allocator, "event", ":event-type", "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"toolUse\":{\"input\":\"{\\\"code\\\":\\\"writeFile(\"}}}");
+    defer allocator.free(partial);
+    const stop = try buildTestEventFrame(allocator, "event", ":event-type", "messageStop", "{\"stopReason\":\"max_tokens\"}");
+    defer allocator.free(stop);
+    const metadata = try buildTestEventFrame(allocator, "event", ":event-type", "metadata", "{\"usage\":{\"inputTokens\":900,\"outputTokens\":8192}}");
+    defer allocator.free(metadata);
+
+    try acc.feedFrame(start, sink, null);
+    try acc.feedFrame(partial, sink, null);
+    try acc.feedFrame(stop, sink, null);
+    try acc.feedFrame(metadata, sink, null);
+
+    const resp = try acc.finish("us.anthropic.claude-sonnet-4-6");
+    defer resp.deinit(allocator);
+
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .max_tokens), resp.stop_reason);
+    try std.testing.expect(resp.hasTruncatedToolCalls());
+    const tool_error = try provider_mod.formatTruncatedToolCallError(allocator, resp.usage);
+    defer allocator.free(tool_error);
+    try std.testing.expectEqualStrings(
+        "{\"error\":\"Your response was truncated at the output token limit (8192 tokens). Split the work into smaller tool calls.\"}",
+        tool_error,
+    );
+}
+
+test "ConverseStream ending in tool_use keeps complete tool calls executable" {
+    const allocator = std.testing.allocator;
+    const NullSink = struct {
+        fn onDelta(_: *anyopaque, _: []const u8) bool {
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+    const sink = StreamSink{ .ctx = &dummy, .onDelta = NullSink.onDelta };
+
+    var acc = ConverseStreamAccumulator.init(allocator);
+    defer acc.deinit();
+
+    const start = try buildTestEventFrame(allocator, "event", ":event-type", "contentBlockStart", "{\"contentBlockIndex\":0,\"start\":{\"toolUse\":{\"toolUseId\":\"tu_ok\",\"name\":\"codemode\"}}}");
+    defer allocator.free(start);
+    const input = try buildTestEventFrame(allocator, "event", ":event-type", "contentBlockDelta", "{\"contentBlockIndex\":0,\"delta\":{\"toolUse\":{\"input\":\"{\\\"code\\\":\\\"1+1\\\"}\"}}}");
+    defer allocator.free(input);
+    const stop = try buildTestEventFrame(allocator, "event", ":event-type", "messageStop", "{\"stopReason\":\"tool_use\"}");
+    defer allocator.free(stop);
+
+    try acc.feedFrame(start, sink, null);
+    try acc.feedFrame(input, sink, null);
+    try acc.feedFrame(stop, sink, null);
+
+    const resp = try acc.finish("us.anthropic.claude-sonnet-4-6");
+    defer resp.deinit(allocator);
+
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .tool_use), resp.stop_reason);
+    try std.testing.expect(!resp.hasTruncatedToolCalls());
+    try std.testing.expectEqualStrings("{\"code\":\"1+1\"}", resp.tool_calls[0].arguments);
+}
+
+test "parseConverseResponse surfaces max_tokens and end_turn stop reasons" {
+    const allocator = std.testing.allocator;
+
+    const truncated = try parseConverseResponse(allocator, "m",
+        \\{"output":{"message":{"role":"assistant","content":[{"toolUse":{"toolUseId":"tu_1","name":"codemode","input":{}}}]}},
+        \\ "stopReason":"max_tokens","usage":{"inputTokens":5,"outputTokens":4096}}
+    );
+    defer truncated.deinit(allocator);
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .max_tokens), truncated.stop_reason);
+    try std.testing.expect(truncated.hasTruncatedToolCalls());
+    try std.testing.expectEqual(@as(?u64, 4096), truncated.usage.completion_tokens);
+
+    const finished = try parseConverseResponse(allocator, "m",
+        \\{"output":{"message":{"role":"assistant","content":[{"text":"done"}]}},"stopReason":"end_turn"}
+    );
+    defer finished.deinit(allocator);
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .end_turn), finished.stop_reason);
+    try std.testing.expect(!finished.hasTruncatedToolCalls());
+    try std.testing.expectEqualStrings("done", finished.text);
 }
 
 test "BedrockProvider streams ConverseStream over HTTP with Bearer auth and lists inference profiles" {

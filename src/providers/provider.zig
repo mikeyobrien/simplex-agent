@@ -184,6 +184,13 @@ pub const Usage = struct {
     cached_tokens: ?u64 = null,
 };
 
+pub const StopReason = enum {
+    end_turn,
+    tool_use,
+    max_tokens,
+    other,
+};
+
 pub const ChatResponse = struct {
     model: []u8,
     text: []u8,
@@ -191,6 +198,11 @@ pub const ChatResponse = struct {
     tool_calls: []ToolCall = &.{},
     usage: Usage = .{},
     duration_ms: ?u64 = null,
+    stop_reason: ?StopReason = null,
+
+    pub fn hasTruncatedToolCalls(self: ChatResponse) bool {
+        return self.stop_reason == .max_tokens and self.tool_calls.len > 0;
+    }
 
     pub fn deinit(self: ChatResponse, allocator: std.mem.Allocator) void {
         allocator.free(self.model);
@@ -201,6 +213,15 @@ pub const ChatResponse = struct {
         freeToolCalls(allocator, self.tool_calls);
     }
 };
+
+pub fn formatTruncatedToolCallError(allocator: std.mem.Allocator, usage: Usage) error{OutOfMemory}![]u8 {
+    const message = if (usage.completion_tokens) |tokens|
+        try std.fmt.allocPrint(allocator, "Your response was truncated at the output token limit ({d} tokens). Split the work into smaller tool calls.", .{tokens})
+    else
+        try allocator.dupe(u8, "Your response was truncated at the output token limit. Split the work into smaller tool calls.");
+    defer allocator.free(message);
+    return std.json.Stringify.valueAlloc(allocator, .{ .@"error" = message }, .{});
+}
 
 pub const ChatProvider = struct {
     ptr: *anyopaque,
@@ -288,6 +309,8 @@ pub const ScriptedChatProvider = struct {
     pub const ToolCallReply = struct {
         text: []const u8 = "",
         tool_calls: []const ScriptedToolCall,
+        stop_reason: ?StopReason = null,
+        usage: Usage = .{},
     };
 
     pub const Step = union(enum) {
@@ -429,6 +452,8 @@ pub const ScriptedChatProvider = struct {
                     .model = owned_model,
                     .text = owned_text,
                     .tool_calls = owned_calls,
+                    .stop_reason = tc_reply.stop_reason,
+                    .usage = tc_reply.usage,
                 };
             },
             .detailed => |detail| blk: {

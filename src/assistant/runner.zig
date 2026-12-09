@@ -2401,6 +2401,19 @@ pub const AssistantRunner = struct {
             errdefer assistant_msg.deinit(self.allocator);
             try messages.append(self.allocator, assistant_msg);
 
+            if (resp.hasTruncatedToolCalls()) {
+                const err_json = try provider_mod.formatTruncatedToolCallError(self.allocator, resp.usage);
+                defer self.allocator.free(err_json);
+                for (resp.tool_calls) |tc| {
+                    const tool_msg = try turn_policy.makeToolResultMessage(self.allocator, tc, err_json, null);
+                    errdefer tool_msg.deinit(self.allocator);
+                    try messages.append(self.allocator, tool_msg);
+                }
+                _ = self.store.appendEvent(snap.id, .progress, "Response truncated at the output token limit; asked the model to split the work.") catch {};
+                self.signalWake();
+                continue;
+            }
+
             if (!try self.executeWorkerToolCalls(snap, prepared.kind, &tool_context, resp.tool_calls, job_cancel, &loop_guard, &tool_execution_started, &messages)) {
                 return;
             }
@@ -3614,6 +3627,54 @@ test "runner records live bash and reasoning progress events via HostObserver du
     }
     try std.testing.expect(saw_reason);
     try std.testing.expect(saw_bash);
+}
+
+test "worker answers a max_tokens-truncated tool call with a truncation error without running it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const truncated_call = [_]provider_mod.ScriptedChatProvider.ScriptedToolCall{.{
+        .id = "cut_1",
+        .name = "codemode",
+        .arguments = "{\"code\":\"await bash('printf x > touched');\"}",
+    }};
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{
+            .tool_calls = &truncated_call,
+            .stop_reason = .max_tokens,
+            .usage = .{ .completion_tokens = 4096 },
+        } },
+        .{ .reply = "Will split the work." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "worker-model", &steps);
+    defer scripted.deinit();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = scripted.chatProvider(),
+        .workspace = tmp.dir,
+    });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{ .title = "Big write", .goal = "Write a big file" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched", .{}));
+    try std.testing.expectEqual(@as(usize, 2), scripted.recordedCount());
+    const follow_up = scripted.recordedMessages(1);
+    const tool_result = follow_up[follow_up.len - 1];
+    try std.testing.expectEqual(provider_mod.Role.tool, tool_result.role);
+    try std.testing.expectEqualStrings("cut_1", tool_result.tool_call_id.?);
+    try std.testing.expectEqualStrings(
+        "{\"error\":\"Your response was truncated at the output token limit (4096 tokens). Split the work into smaller tool calls.\"}",
+        tool_result.content,
+    );
+
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expect(tr.state != store_mod.JobState.failed);
 }
 
 test "runner LoopGuard nudges at 3 repeats and aborts a stuck 6-repeat worker cleanly" {
