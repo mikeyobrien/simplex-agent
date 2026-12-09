@@ -91,4 +91,3 @@ src/mcp/
   - `/mcp refresh [server]` — connect, refresh `tools/list` into cache, disconnect if `lazy`.
   - `/mcp stop [server]` — stop running server process(es).
   - `/stats [session|project|global]` — show overall MCP reliability and per-server successes, failures, and unresolved calls for the lifetime, 30-day, and 7-day windows.
-  - `/hotspots` — show MCP errors recurring across sessions, grouped by server, operation, and failure kind. Citations identify the session, sequence, and result offset without rendering request arguments, resource URIs, or response payloads.

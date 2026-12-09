@@ -111,9 +111,30 @@ pub fn build(b: *std.Build) void {
         .check = true,
     });
 
-    const lint_check_step = b.step("lint-check", "Verify zero code comments and canonical Zig formatting");
+    const agent_text_lint_module = b.createModule(.{
+        .root_source_file = b.path("tools/agent_text_lint.zig"),
+        .target = b.graph.host,
+        .optimize = .Debug,
+    });
+    const agent_text_lint_exe = b.addExecutable(.{
+        .name = "agent-text-lint",
+        .root_module = agent_text_lint_module,
+    });
+    const agent_text_lint_run = b.addRunArtifact(agent_text_lint_exe);
+    agent_text_lint_run.has_side_effects = true;
+    const agent_text_lint_tests = b.addTest(.{
+        .name = "agent-text-lint-tests",
+        .root_module = agent_text_lint_module,
+    });
+    test_step.dependOn(&b.addRunArtifact(agent_text_lint_tests).step);
+
+    const agent_text_lint_step = b.step("agent-text-lint", "Lint AGENTS.md budget and TASKS.md structure");
+    agent_text_lint_step.dependOn(&agent_text_lint_run.step);
+
+    const lint_check_step = b.step("lint-check", "Verify zero code comments, formatting, and agent-text contracts");
     lint_check_step.dependOn(&check_comments_run.step);
     lint_check_step.dependOn(&fmt_check.step);
+    lint_check_step.dependOn(&agent_text_lint_run.step);
 }
 
 fn addQuickJs(b: *std.Build, module: *std.Build.Module, quickjs: *std.Build.Dependency) void {
