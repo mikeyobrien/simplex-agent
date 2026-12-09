@@ -27,7 +27,7 @@ const cli_help_text =
     \\  simplex-agent assistant --max-workers <n>  Override each Assistant worker budget (positive integer)
     \\  simplex-agent assistant --assistant-dir <path>  Override the Assistant state directory
     \\  simplex-agent assistant status [--assistant-dir <dir>] [--json]
-    \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--source <name>] [--payload <text>] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--source <name>] [--payload <text>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [--web] [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
@@ -457,7 +457,7 @@ pub fn parseAssistantDaemonFlags(args: []const [:0]const u8) ?AssistantDaemonFla
 pub const assistant_control_usage =
     \\Usage:
     \\  simplex-agent assistant status [--assistant-dir <dir>] [--json]
-    \\  simplex-agent assistant trigger --goal <text> [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--payload <text>] [--isolation <readonly|worktree>] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--payload <text>] [--isolation <readonly|worktree>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant gc [--dry-run] [--no-fetch] [--include-local-merged] [--assistant-dir <dir>] [--json]
@@ -477,6 +477,8 @@ pub const AssistantControlFlags = struct {
     source: ?[]const u8 = null,
     payload: ?[]const u8 = null,
     isolation: ?[]const u8 = null,
+    model: ?[]const u8 = null,
+    thinking: ?[]const u8 = null,
     id: ?[]const u8 = null,
     answer: ?[]const u8 = null,
     rev: ?u64 = null,
@@ -540,6 +542,12 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         } else if (consumeFlagValue(args, &i, "--isolation")) |iso| {
             if (flags.action != .trigger or flags.isolation != null or std.mem.trim(u8, iso, " \t\r\n").len == 0) return null;
             flags.isolation = iso;
+        } else if (consumeFlagValue(args, &i, "--model")) |model| {
+            if (flags.action != .trigger or flags.model != null or ModelRef.parseSyntax(model) == null) return null;
+            flags.model = model;
+        } else if (consumeFlagValue(args, &i, "--thinking")) |thinking| {
+            if (flags.action != .trigger or flags.thinking != null or provider_mod.ReasoningEffort.parse(thinking) == null) return null;
+            flags.thinking = thinking;
         } else if (consumeFlagValue(args, &i, "--rev")) |raw_rev| {
             if (flags.action != .approve or flags.rev != null) return null;
             flags.rev = std.fmt.parseInt(u64, std.mem.trim(u8, raw_rev, " \t\r\n"), 10) catch return null;
@@ -1070,28 +1078,42 @@ pub const NativeWorkers = struct {
         return initNativeProvider(allocator, io, self.environ_map, &cfg, self.auth_path, model, self.region_override);
     }
 
-    pub fn preflight(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef, explicit_model: bool, explicit_effort: bool) !void {
-        const needs_catalog = explicit_model or (explicit_effort and model.provider == .bedrock);
-        try self.checkSelection(allocator, io, model, needs_catalog, explicit_effort, null);
-    }
-
-    fn checkSelection(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef, needs_catalog: bool, needs_effort: bool, effort: ?provider_mod.ReasoningEffort) !void {
+    pub fn preflight(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, model: ModelRef, explicit_model: bool, effort: ?provider_mod.ReasoningEffort) !void {
+        const needs_catalog = explicit_model or (effort != null and model.provider == .bedrock);
         var active = try self.initProvider(allocator, io, model);
         defer active.deinit();
         if (!active.isReady()) return error.NoWorkerModel;
         if (!needs_catalog) return;
-        const ids = try ActiveProvider.listModelsErased(&active, allocator) orelse return error.WorkerCatalogUnavailable;
+        const ids = try preflightCatalog(&active, allocator) orelse return error.WorkerCatalogUnavailable;
         defer freeModelIds(allocator, ids);
         for (ids) |id| {
             if (!std.mem.eql(u8, model.model, id)) continue;
-            if (needs_effort) {
+            if (effort) |value| {
                 const supported = supportedEfforts(&active, model.model);
-                if (supported.len == 0) return error.WorkerEffortUnavailable;
-                if (effort) |value| if (std.mem.indexOfScalar(provider_mod.ReasoningEffort, supported, value) == null) return error.WorkerEffortUnavailable;
+                if (std.mem.indexOfScalar(provider_mod.ReasoningEffort, supported, value) == null) return error.WorkerEffortUnavailable;
             }
             return;
         }
         return error.WorkerModelNotAdvertised;
+    }
+
+    fn preflightCatalog(active: *ActiveProvider, allocator: std.mem.Allocator) !?[][]u8 {
+        const Result = union(enum) {
+            catalog: error{OutOfMemory}!?[][]u8,
+            deadline: std.Io.Cancelable!void,
+        };
+        var buffer: [2]Result = undefined;
+        var select = std.Io.Select(Result).init(active.io, &buffer);
+        defer while (select.cancel()) |result| switch (result) {
+            .catalog => |catalog| if (catalog catch null) |ids| freeModelIds(allocator, ids),
+            .deadline => {},
+        };
+        try select.concurrent(.deadline, std.Io.sleep, .{ active.io, .fromMilliseconds(5000), .awake });
+        try select.concurrent(.catalog, ActiveProvider.listModelsErased, .{ active, allocator });
+        return switch (try select.await()) {
+            .catalog => |catalog| catalog,
+            .deadline => error.WorkerCatalogTimeout,
+        };
     }
 
     pub fn listModels(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, filter: ?[]const u8) error{OutOfMemory}![]ModelEntry {
@@ -2614,6 +2636,17 @@ test "parseCliCommand and parseAssistantControlFlags route assistant control sub
 
     const missing_goal = [_][:0]const u8{ "trigger", "--space", "backend" };
     try std.testing.expect(parseAssistantControlFlags(&missing_goal) == null);
+}
+
+test "assistant trigger accepts model and thinking overrides only once and only on trigger" {
+    const flags = parseAssistantControlFlags(&.{ "trigger", "--goal", "Check docs", "--model=reef/vendor/model", "--thinking", "low" }).?;
+    try std.testing.expectEqualStrings("reef/vendor/model", flags.model.?);
+    try std.testing.expectEqualStrings("low", flags.thinking.?);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "trigger", "--goal", "Check docs", "--model", "unqualified" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "trigger", "--goal", "Check docs", "--model", "reef/model", "--model=reef/other" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "trigger", "--goal", "Check docs", "--thinking", "low", "--thinking=high" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "trigger", "--goal", "Check docs", "--thinking=bogus" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--model=reef/model" }) == null);
 }
 
 test "parses assistant daemon and stop subcommands cleanly" {

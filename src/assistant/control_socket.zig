@@ -1204,6 +1204,13 @@ pub const Server = struct {
         }
         const submission_id: ?[]const u8 = if (parsed_sid) |sid| (if (sid.len > 0) sid else null) else null;
 
+        if (obj.contains("goal") or hasValue(obj, "model") or hasValue(obj, "thinking")) {
+            return .{ .err = .{
+                .submission_id = submission_id,
+                .message = "For a job, use a socket trigger or POST /api/submit with a goal. Foreground submit does not accept job options.",
+            } };
+        }
+
         const attachments = switch (try self.parseSubmitAttachments(obj, submission_id)) {
             .ok => |atts| atts,
             .err => |failure| return .{ .err = .{
@@ -1332,6 +1339,12 @@ pub const Server = struct {
         obj: std.json.ObjectMap,
         default_client_id: []const u8,
     ) Allocator.Error![]u8 {
+        if (obj.contains("goal")) {
+            if (hasValue(obj, "text") or hasValue(obj, "attachments")) {
+                return encodeError(self.allocator, "invalid_request", "Submit either a job 'goal' or a foreground message, not both.");
+            }
+            return self.handleTrigger(obj);
+        }
         const req = switch (try self.parseSubmitRequest(obj, default_client_id)) {
             .ok => |parsed| parsed,
             .err => |failure| return encodeError(self.allocator, "invalid_request", failure.message),
@@ -1708,6 +1721,8 @@ pub const Server = struct {
             outcome_kind: ?[]const u8,
             isolation: []const u8,
             authority: []const u8,
+            model: []const u8,
+            reasoning_effort: []const u8,
             blocker: []const u8,
             question_choices: []const []const u8,
             progress: []const u8,
@@ -1753,6 +1768,8 @@ pub const Server = struct {
                 .outcome_kind = outcome_kind,
                 .isolation = if (entry) |e| @tagName(e.isolation) else "shared",
                 .authority = if (entry) |e| @tagName(e.workflow.authority) else "advisory",
+                .model = try store_mod.sanitizePublicText(aa, req.model_name),
+                .reasoning_effort = req.reasoning_effort,
                 .blocker = try store_mod.sanitizePublicText(aa, req.blocker_text),
                 .question_choices = if (entry) |e| e.question_choices else &.{},
                 .progress = try store_mod.sanitizePublicText(aa, raw_progress),
@@ -1832,6 +1849,13 @@ pub const Server = struct {
             return encodeError(self.allocator, "invalid_request", "trigger 'source' must be a string without NUL bytes.");
         };
 
+        const model = parseOptionalString(obj, "model") catch {
+            return encodeError(self.allocator, "invalid_request", "trigger 'model' must be a string without NUL bytes.");
+        };
+        const thinking = parseOptionalString(obj, "thinking") catch {
+            return encodeError(self.allocator, "invalid_request", "trigger 'thinking' must be a string without NUL bytes.");
+        };
+
         var target_count: usize = 0;
         if (space != null) target_count += 1;
         if (place != null) target_count += 1;
@@ -1884,12 +1908,18 @@ pub const Server = struct {
             .source = source,
             .payload = payload_slice,
             .isolation = isolation,
+            .model = model,
+            .thinking = thinking,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
             error.UnsafeTriggerIsolation => return encodeError(self.allocator, "unsafe_isolation", "External triggers only allow 'readonly' or 'worktree' isolation."),
             error.EmptyTriggerGoal => return encodeError(self.allocator, "invalid_request", "trigger 'goal' must not be empty."),
             error.ConflictingTriggerTarget => return encodeError(self.allocator, "invalid_request", "Specify at most one of 'space', 'place', or 'cwd'."),
+            error.InvalidWorkerModel => return encodeError(self.allocator, "invalid_model", "Model must be an exact provider/id from the model catalog."),
+            error.WorkerModelNotAdvertised, error.InvalidModel => return encodeError(self.allocator, "invalid_model", AssistantRunner.workerSelectionError(err).?),
+            error.InvalidWorkerEffort => return encodeError(self.allocator, "invalid_thinking", "Thinking must be none, minimal, low, medium, high, or max."),
+            error.WorkerEffortUnavailable, error.InvalidEffort => return encodeError(self.allocator, "invalid_thinking", AssistantRunner.workerSelectionError(err).?),
             error.UnknownSpace => return encodeError(self.allocator, "unknown_space", "Unknown space or place name."),
             error.DelegationTargetUnavailable, error.DelegationTargetUnresolved => return encodeError(self.allocator, "invalid_target", "Target directory is unavailable or cannot be resolved."),
             else => {
@@ -2707,6 +2737,11 @@ fn getRequiredString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     if (std.mem.indexOfScalar(u8, val.string, 0) != null) return null;
     const trimmed = std.mem.trim(u8, val.string, " \t\r\n");
     return if (trimmed.len > 0) val.string else null;
+}
+
+fn hasValue(obj: std.json.ObjectMap, key: []const u8) bool {
+    const value = obj.get(key) orelse return false;
+    return value != .null;
 }
 
 fn parseOptionalString(obj: std.json.ObjectMap, key: []const u8) error{InvalidField}!?[]const u8 {

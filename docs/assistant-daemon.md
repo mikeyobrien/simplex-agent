@@ -40,7 +40,7 @@ All traffic on `control.sock` uses newline-delimited JSON (NDJSON, max 256 KiB p
 Existing CLI callers remain 100% compatible without changes:
 
 - `{"op":"status"}` — returns delegation counts, active job list, and scheduler ownership.
-- `{"op":"trigger","goal":"...", ...}` — wakes a target Space/path with strictly advisory authority and `readonly`/`worktree` isolation.
+- `{"op":"trigger","goal":"...", ...}` — wakes a target Space/path with strictly advisory authority and `readonly`/`worktree` isolation. Optional `model` (exact `provider/id`) and `thinking` pin the worker selection for that job; see [worker model overrides](assistant-and-isolation.md#5-worker-model-inheritance--overrides).
 - `{"op":"approve","id":"...","answer":"...","rev":N}` — answers a `needs_you` blocker with optimistic revision check.
 - `{"op":"cancel","id":"..."}` — cancels an active delegation.
 

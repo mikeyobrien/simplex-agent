@@ -128,6 +128,13 @@ const Selection = struct {
 const Overrides = struct {
     model: ?ModelRef = null,
     effort: ?ReasoningEffort = null,
+
+    fn useProfileDefault(self: *Overrides, cfg: *const config_mod.LoadedConfig) void {
+        if (self.effort != null) return;
+        const model = self.model orelse return;
+        if (model.provider != .profile) return;
+        if (cfg.findProviderProfile(model.providerName())) |profile| self.effort = profile.default_effort;
+    }
 };
 
 const ActiveJobSlot = struct {
@@ -1464,15 +1471,7 @@ pub const AssistantRunner = struct {
                         return delegateStartTypeError(allocator, "thinking is a reasoning effort: use none, minimal, low, medium, high, or max (not a display toggle)");
                     }
                 }
-                if (overrides.effort == null) {
-                    if (overrides.model) |model_ref| {
-                        if (model_ref.provider == .profile) {
-                            if (provider_cfg.findProviderProfile(model_ref.providerName())) |profile| {
-                                overrides.effort = profile.default_effort;
-                            }
-                        }
-                    }
-                }
+                overrides.useProfileDefault(&provider_cfg);
                 if (obj.get("title")) |tv| {
                     if (tv == .string) opts.title = tv.string;
                 }
@@ -1520,7 +1519,7 @@ pub const AssistantRunner = struct {
         if (std.mem.trim(u8, opts.goal, " \t\r\n").len == 0) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start goal must not be empty"), .is_type_error = true } };
         }
-        const created = self.createJobWithOverrides(opts, overrides) catch |err| switch (err) {
+        const created = self.createJobWithOverrides(opts, overrides, &provider_cfg) catch |err| switch (err) {
             error.BoundaryUnavailable => return .{ .err = .{ .message = try unavailableBoundaryMessage(allocator, opts.boundary.?) } },
             error.InvalidRemoteProfile => return .{ .err = .{ .message = try allocator.dupe(u8, "remote isolation profile is invalid; check remotes.<name> in ~/.simplex/config.json") } },
             error.RemoteCwdRequired => return delegateStartTypeError(allocator, "remote isolation requires a remote cwd (configure cwd on the remote profile or pass cwd to delegate.start)"),
@@ -1558,7 +1557,7 @@ pub const AssistantRunner = struct {
             if (parse_error_detail) |msg| return delegateError(allocator, msg, true);
             return optionError(allocator, method, err);
         };
-        const created = (if (source) |parent| self.createWorkerWake(input.options, parent) else self.createJobWithOverrides(input.options, input.overrides)) catch |err| switch (err) {
+        const created = (if (source) |parent| self.createWorkerWake(input.options, parent) else self.createJobWithOverrides(input.options, input.overrides, &provider_cfg)) catch |err| switch (err) {
             error.MissingRecipientDelegationId => return delegateError(allocator, "recipient 'delegation' (alias 'job') requires recipientDelegationId", true),
             error.UnknownRecipientDelegation => return .{ .err = .{
                 .message = try std.fmt.allocPrint(allocator, "unknown recipient '{s}': use 'main_thread', 'user', or an existing delegation ID", .{input.options.recipient_job_id.?}),
@@ -2022,6 +2021,8 @@ pub const AssistantRunner = struct {
         source: ?[]const u8 = null,
         payload: ?[]const u8 = null,
         isolation: store_mod.IsolationMode = .readonly,
+        model: ?[]const u8 = null,
+        thinking: ?[]const u8 = null,
     };
 
     pub fn createExternalTrigger(self: *AssistantRunner, options: ExternalTriggerOptions) !store_mod.AuthorizedRef {
@@ -2037,6 +2038,17 @@ pub const AssistantRunner = struct {
         defer self.allocator.free(clean_goal);
         const trimmed_goal = std.mem.trim(u8, clean_goal, " \t\r\n");
         if (trimmed_goal.len == 0) return error.EmptyTriggerGoal;
+
+        const provider_cfg = try self.loadProviderConfig(self.allocator);
+        defer provider_cfg.deinit(self.allocator);
+        var overrides: Overrides = .{
+            .model = if (options.model) |model|
+                codemode_mod.parseDelegationModelWithProfiles(.{ .string = model }, provider_cfg.provider_profiles) orelse return error.InvalidWorkerModel
+            else
+                null,
+            .effort = if (options.thinking) |thinking| ReasoningEffort.parse(thinking) orelse return error.InvalidWorkerEffort else null,
+        };
+        overrides.useProfileDefault(&provider_cfg);
 
         var resolved_space_cwd: ?[]u8 = null;
         defer if (resolved_space_cwd) |p| self.allocator.free(p);
@@ -2068,11 +2080,13 @@ pub const AssistantRunner = struct {
                     .context = delimited_payload,
                 },
             },
-        }, .{});
+        }, overrides, &provider_cfg);
     }
 
     pub fn createForegroundJob(self: *AssistantRunner, options: store_mod.CreateJobOptions) !store_mod.AuthorizedRef {
-        return self.createJobWithOverrides(options, .{});
+        const provider_cfg = try self.loadProviderConfig(self.allocator);
+        defer provider_cfg.deinit(self.allocator);
+        return self.createJobWithOverrides(options, .{}, &provider_cfg);
     }
 
     pub fn workerSelectionError(err: anyerror) ?[]const u8 {
@@ -2083,8 +2097,10 @@ pub const AssistantRunner = struct {
             error.WorkerCapabilityUnavailable => "agy did not advertise the ACP capabilities required for delegation. Update agy or specify a native provider/model.",
             error.InvalidModel => "agy did not confirm the pinned worker model. Start a new delegation with a supported model.",
             error.InvalidEffort => "agy did not confirm the pinned worker effort. Start a new delegation with a supported thinking level.",
+            error.WorkerAcpSelectionTimeout => "Timed out verifying the model or thinking level with agy ACP.",
             error.WorkerAcpTimeout => "The agy ACP worker exceeded its deadline.",
             error.WorkerModelNotAdvertised => "The exact model ID is not advertised by this provider. Choose an ID from delegate.models({ provider }).",
+            error.WorkerCatalogTimeout => "Timed out verifying the model in the provider catalog. Check provider connectivity and retry.",
             error.WorkerCatalogUnavailable => "Could not verify the model in the provider catalog. Check credentials and connectivity, then try delegate.models({ provider }).",
             error.WorkerEffortUnavailable => "This worker backend does not expose reasoning effort overrides for this model. Omit thinking or pick a model with thinking options in delegate.models().",
             error.MissingRegion => "Bedrock requires a region. Set AWS_REGION or use /config set region <region>.",
@@ -2112,12 +2128,10 @@ pub const AssistantRunner = struct {
         return try allocator.dupe(u8, found.path);
     }
 
-    fn createJobWithOverrides(self: *AssistantRunner, options: store_mod.CreateJobOptions, overrides: Overrides) !store_mod.AuthorizedRef {
+    fn createJobWithOverrides(self: *AssistantRunner, options: store_mod.CreateJobOptions, overrides: Overrides, provider_cfg: *const config_mod.LoadedConfig) !store_mod.AuthorizedRef {
         if (!self.isSchedulerOwner()) return error.AssistantReadOnly;
         const boundary: store_mod.isolation.Boundary.Spec = options.boundary orelse .{ .kind = options.isolation };
         try self.toolBackend().checkAvailable(boundary);
-        const provider_cfg = try self.loadProviderConfig(self.allocator);
-        defer provider_cfg.deinit(self.allocator);
         const selection = try self.foregroundSelection(overrides);
         defer self.allocator.free(selection.model);
         const pinned_model = ModelRef.parseWithProfiles(selection.model, provider_cfg.provider_profiles);
@@ -2128,8 +2142,8 @@ pub const AssistantRunner = struct {
                 try acp_worker.checkBoundary(boundary.kind);
             } else if (self.opts.native_workers) |native| {
                 const model = pinned_model orelse return error.NoWorkerModel;
-                try native.preflight(self.allocator, self.io, model, overrides.model != null, overrides.effort != null);
-            } else if (overrides.model != null) {
+                try native.preflight(self.allocator, self.io, model, overrides.model != null, overrides.effort);
+            } else if (overrides.model != null or overrides.effort != null) {
                 return error.WorkerCatalogUnavailable;
             }
         }
@@ -2188,6 +2202,14 @@ pub const AssistantRunner = struct {
             }
             if (boundary.kind == .container and target.baseCommit == null) return error.ContainerBaseUnavailable;
             if (boundary.kind == .worktree and target.baseCommit == null) return error.WorktreeBaseUnavailable;
+        }
+        if (pinned_model) |model| {
+            if (needs_worker_model and model.provider == .agy and (overrides.model != null or overrides.effort != null)) {
+                const effort = if (selection.effort) |value| value.name() else null;
+                acp_worker.preflight(self.opts.acp_workers.?, self.allocator, self.io, opts.cwd.?, self.opts.environ_map, model.model, effort, overrides.model != null) catch |err| {
+                    return if (err == error.Timeout) error.WorkerAcpSelectionTimeout else err;
+                };
+            }
         }
         opts.target = target;
         const created = try self.store.createJob(opts);
@@ -4960,7 +4982,11 @@ test "ACP worker rebuilds fresh sessions after answer and steer" {
         \\def result(mid, value):
         \\    print(json.dumps(dict(jsonrpc='2.0', id=mid, result=value)), flush=True)
         \\def config():
-        \\    return [dict(id='model', currentValue=model), dict(id='thought_level', currentValue=effort)]
+        \\    options = [dict(id='model', currentValue=model), dict(id='thought_level', currentValue=effort)]
+        \\    if phase == 'trigger-preflight':
+        \\        options[0]['options'] = [dict(value='fixed-model')]
+        \\        options[1]['options'] = [dict(value='low'), dict(value='high')]
+        \\    return options
         \\for line in sys.stdin:
         \\    msg = json.loads(line)
         \\    mid = msg.get('id')
@@ -4970,7 +4996,7 @@ test "ACP worker rebuilds fresh sessions after answer and steer" {
         \\        result(mid, dict(protocolVersion=1, agentCapabilities=dict(_meta=dict(antigravity=dict(systemPrompt=dict(append=True))))))
         \\    elif method == 'session/new':
         \\        assert params['cwd'] == os.getcwd()
-        \\        preflight = phase == 'hat' and not params.get('_meta')
+        \\        preflight = phase == 'trigger-preflight'
         \\        if not preflight:
         \\            assert 'job instructions' in params['_meta']['antigravity']['systemPrompt']['append']
         \\            with socket.socket(socket.AF_UNIX) as bridge:
@@ -5019,6 +5045,36 @@ test "ACP worker rebuilds fresh sessions after answer and steer" {
         .environ_map = &env,
         .provider_request_timeout_ms = 5_000,
     };
+    {
+        args[1] = "trigger-preflight";
+        var runner = AssistantRunner.initInMemory(allocator, io, opts);
+        defer runner.deinit();
+        try std.testing.expectError(error.InvalidModel, runner.createExternalTrigger(.{
+            .goal = "Reject an unknown ACP worker model",
+            .model = "agy/unadvertised-model",
+        }));
+        try std.testing.expectError(error.WorkerModelNotAdvertised, runner.createExternalTrigger(.{
+            .goal = "Reject a default model missing from the advertised catalog",
+            .model = "agy/wrong-default",
+        }));
+        try std.testing.expectError(error.InvalidEffort, runner.createExternalTrigger(.{
+            .goal = "Reject an unsupported thinking effort",
+            .model = "agy/fixed-model",
+            .thinking = "max",
+        }));
+        const job = try runner.createExternalTrigger(.{
+            .goal = "Pin an advertised ACP worker model",
+            .model = "agy/fixed-model",
+            .thinking = "low",
+        });
+        defer job.deinit(allocator);
+        const snap = try runner.store.summarySnapshot();
+        defer snap.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), snap.requests.len);
+        try std.testing.expectEqualStrings("agy/fixed-model", snap.requests[0].model_name);
+        try std.testing.expectEqualStrings("low", snap.requests[0].reasoning_effort);
+    }
+    args[1] = "ask";
     {
         var runner = try AssistantRunner.init(allocator, io, assistant_dir, opts);
         defer runner.deinit();
