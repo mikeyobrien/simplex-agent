@@ -2775,6 +2775,15 @@ fn runAssistantGcCommand(
             break :blk true;
         };
         if (has_worktrees) {
+            const lock = if (flags.dry_run) null else try dir.createFile(io, assistant_store_mod.scheduler_lock_file_name, .{
+                .read = true,
+                .truncate = false,
+                .permissions = .fromMode(0o600),
+            });
+            defer if (lock) |file| file.close(io);
+            if (lock) |file| if (!try file.tryLock(io, .exclusive)) {
+                return writeAssistantControlClientError(allocator, io, flags.json, "scheduler_busy", "Cannot run destructive worktree GC while an Assistant scheduler owns this state directory. Use --dry-run to inspect; automatic GC remains available.");
+            };
             var store = try assistant_store_mod.Store.openObserver(allocator, io, dir);
             defer store.deinit();
             summary = try assistant_worktree_gc_mod.sweepWorktrees(allocator, io, assistant_dir_path, &store, .{

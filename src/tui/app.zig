@@ -6342,7 +6342,7 @@ pub const App = struct {
             }
             const receipt = (if (answering) store.answerDecision(target, guard, wl.input_buf.items) else store.steerAtRevisionAs(target, guard, wl.input_buf.items, .user)) catch |err| {
                 wl.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
-                try wl.setStatusBanner(allocator, if (wl.stale_input) "Target changed. Nothing sent. Esc to reread." else "Not sent. Draft kept.");
+                try wl.setStatusBanner(allocator, if (wl.stale_input) "Target changed. Nothing sent. Esc to reread." else if (err == error.WorktreeReworkUnsafe) assistant_store_mod.Store.worktree_rework_refusal else "Not sent. Draft kept.");
                 return self.workDirty(false);
             };
             defer receipt.deinit(allocator);
@@ -8135,7 +8135,7 @@ pub const App = struct {
                 else
                     store.steerAtRevisionAs(thread.delegation_id, guard, text, .user)) catch |err| {
                     thread.stale_input = err == error.StaleWorkTarget or err == error.DelegationUnavailable;
-                    try thread.setStatusBanner(self.allocator, if (thread.stale_input) "Target changed. Nothing sent. Esc to cancel." else "Not sent. Draft kept.");
+                    try thread.setStatusBanner(self.allocator, if (thread.stale_input) "Target changed. Nothing sent. Esc to cancel." else if (err == error.WorktreeReworkUnsafe) assistant_store_mod.Store.worktree_rework_refusal else "Not sent. Draft kept.");
                     return .{ .dirty = true };
                 };
                 defer receipt.deinit(self.allocator);

@@ -1,3 +1,4 @@
+const ToolContext = @import("tool_context.zig");
 const std = @import("std");
 const instructions = @import("../instructions.zig");
 const record_codec = @import("../journal/record_codec.zig");
@@ -1148,9 +1149,7 @@ pub const Store = struct {
             if (!self.is_scheduler_owner and mode == .scheduler_only) return error.SchedulerBusy;
         }
 
-        if (!self.is_scheduler_owner) {
-            self.store_dir = dir.openDir(io, ".", .{}) catch null;
-        }
+        self.store_dir = try dir.openDir(io, ".", .{});
         const file = try dir.createFile(io, store_file_name, .{
             .read = true,
             .truncate = false,
@@ -3221,7 +3220,36 @@ pub const Store = struct {
             return error.AlreadyDeliveredToParent;
         }
 
+        if ((j.state == .ready or j.state == .failed) and j.boundary.kind == .worktree and j.boundary.status == .prepared) {
+            try self.ensureJobWorktreeLocked(j, null, true);
+        }
         return self.applyWorkInstructionLocked(j, .steer_sent, actor, trimmed);
+    }
+
+    pub const worktree_rework_refusal = "Cannot safely reopen the saved worktree. Saved work was not changed. Check the original repository, branch, and recorded commit before retrying.";
+
+    pub fn ensurePreparedWorktree(self: *Store, id: []const u8, rev: u64, env: ?*const std.process.Environ.Map) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const idx = self.findJobIndexLocked(id) orelse return error.DelegationUnavailable;
+        const job = &self.jobs.items[idx];
+        if (!self.is_scheduler_owner or job.rev != rev or !canPrepareBoundary(job) or job.boundary.status != .prepared) return error.StaleWorkTarget;
+        try self.ensureJobWorktreeLocked(job, env, false);
+    }
+
+    fn ensureJobWorktreeLocked(self: *Store, job: *const JobRecord, env: ?*const std.process.Environ.Map, rework: bool) !void {
+        const backend: ToolContext.Backend = .{
+            .allocator = self.allocator,
+            .io = self.io,
+            .state_dir = self.store_dir,
+            .workspace = null,
+            .environ_map = env,
+            .mcp = null,
+        };
+        backend.ensurePreparedWorktree(job.id, job.target, job.boundary, job.result, rework) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => return error.WorktreeReworkUnsafe,
+        };
     }
 
     pub fn answer(self: *Store, id_or_handle: []const u8, raw_answer: []const u8) !SteerReceipt {
