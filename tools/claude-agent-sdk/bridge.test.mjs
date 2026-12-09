@@ -329,7 +329,7 @@ test('early cancellation or nonresponsive interruption closes the query instead 
     await s.receives.get();
     if (started) { s.out.put(assistant(tblock('Starting'))); await c.updates.get(); }
     c.notify('session/cancel', { sessionId });
-    assert.equal((await p).result.stopReason, 'cancelled');
+    assert.deepEqual((await p).result, { stopReason: 'cancelled', _meta: { simplexSessionClosed: true } });
     assert.equal(s.interrupts, Number(started));
     assert.equal(s.closes, 1);
     assert.ok(s.options.abortController.signal.aborted);

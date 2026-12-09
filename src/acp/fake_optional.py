@@ -16,10 +16,12 @@ if codex:
     assert "shell_environment_policy.inherit='none'" in sys.argv
 name, version = ('codex-acp', '0.16.0') if codex else ('simplex-claude-sdk', '0.3.337')
 sid = f'fixture-{os.getpid()}'
-model = 'fixture-default' if codex else 'default'
+default_model = 'fixture-default' if codex else 'default'
+model = default_model
 effort = 'medium'
 mode = 'read-only' if flavor != 'bad-mode' else 'auto'
 locked = False
+closed = False
 turns = 0
 pending = None
 
@@ -33,7 +35,7 @@ def result(mid, **values):
 
 
 def options():
-    opts = [dict(id='model', currentValue=model, options=[dict(value=v) for v in [model, 'fixture-selected']])]
+    opts = [dict(id='model', currentValue=model, options=[dict(value=v) for v in [default_model, 'fixture-selected']])]
     if codex:
         opts += [dict(id='mode', currentValue=mode, options=[dict(value='read-only')]),
                  dict(id='reasoning_effort', currentValue=effort, options=[dict(value='medium'), dict(value='low')])]
@@ -61,6 +63,8 @@ for line in sys.stdin:
             assert Path(p['cwd']) == Path.cwd()
         if flavor == 'auth-failure':
             send(id=mid, error=dict(code=-32000, message='raw secret DO NOT SHOW' if codex else 'Set ANTHROPIC_API_KEY for this fixture.'))
+        elif flavor == 'missing-sdk' and not codex:
+            send(id=mid, error=dict(code=-32001, message='Install or repair @anthropic-ai/claude-agent-sdk@0.3.337 (including native optional dependencies) next to the bridge.'))
         else:
             result(mid, sessionId=sid, configOptions=options())
     elif method == 'session/set_config_option':
@@ -72,7 +76,8 @@ for line in sys.stdin:
             if flavor == 'bad-lock':
                 mode = 'auto'
         elif option == 'model':
-            model = value
+            if flavor != 'ignore-model':
+                model = value
         else:
             assert codex and option == 'reasoning_effort'
             effort = value
@@ -80,10 +85,18 @@ for line in sys.stdin:
     elif method == 'session/prompt':
         assert p['sessionId'] == sid and (locked or not codex)
         text = p['prompt'][0]['text']
-        assert not text.startswith('/') or not codex
-        if text == 'cancel me' or 'hang fixture' in text:
+        if closed:
+            send(id=mid, error=dict(code=-32602, message='No live session with that ID. Start a new ACP session.'))
+            continue
+        if text.lstrip().startswith('/'):
+            assert not codex, text
+            send(id=mid, error=dict(code=-32602, message='Slash commands are disabled.'))
+            continue
+        if text in ('cancel me', 'cancel early') or 'hang fixture' in text:
             pending = mid
-            update('agent_message_chunk', content=dict(type='text', text='begun'))
+            closed = text == 'cancel early' and not codex
+            if text != 'cancel early':
+                update('agent_message_chunk', content=dict(type='text', text='begun'))
             continue
         turns += 1
         if flavor == 'mode-drift':
@@ -109,6 +122,9 @@ for line in sys.stdin:
         result(mid, stopReason='end_turn')
     elif method == 'session/cancel':
         assert p['sessionId'] == sid and pending is not None
-        result(pending, stopReason='cancelled')
+        if closed:
+            result(pending, stopReason='cancelled', _meta=dict(simplexSessionClosed=True))
+        else:
+            result(pending, stopReason='cancelled')
     else:
         raise AssertionError(method)

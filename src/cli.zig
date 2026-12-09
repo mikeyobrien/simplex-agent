@@ -1339,6 +1339,9 @@ pub fn selectProviderWithOptions(
 ) !ActiveProvider {
     const selection = options.model orelse try resolveModel(.{}, environ_map, cfg);
     if (selection) |selected| {
+        if (selected.provider == .claude_sdk or selected.provider == .codex_acp) {
+            return .{ .allocator = allocator, .io = io, .inner = .unconfigured };
+        }
         if (selected.provider.acpBackend() == null) {
             return initNativeProvider(allocator, io, environ_map, cfg, auth_path, selected, options.region_override) catch |err| {
                 const message = switch (err) {
@@ -2941,6 +2944,23 @@ test "parses --tool-cards, --thinking, --layout, and legacy alias CLI flags for 
     const parsed_bedrock = parseChatFlags(bedrock_args[1..]).?;
     try std.testing.expectEqualStrings("us-east-1", parsed_bedrock.region.?);
     try std.testing.expectEqualStrings("bedrock/us.anthropic.claude-sonnet-4-6", parsed_bedrock.model.?);
+}
+
+test "selectProviderWithOptions leaves no native provider behind an optional ACP model even when native credentials exist" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("OPENAI_API_KEY", "sk-test-123");
+    try env.put("AWS_REGION", "us-west-2");
+    try env.put("AWS_BEARER_TOKEN_BEDROCK", "tok-123");
+    const cfg = config_mod.LoadedConfig{};
+    for ([_][]const u8{ "codex-acp/default", "claude-sdk/default" }) |model| {
+        var provider = try selectProviderWithOptions(allocator, io, &env, &cfg, null, .{ .model = ModelRef.parse(model).? });
+        defer provider.deinit();
+        try std.testing.expect(!provider.isConfiguredProvider());
+        try std.testing.expectEqualStrings("none", provider.providerName());
+    }
 }
 
 test "selectProviderWithOptions returns unconfigured when no provider or model is configured and selects Bedrock cleanly" {

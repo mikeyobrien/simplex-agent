@@ -14,6 +14,8 @@ Supply a valid `ANTHROPIC_API_KEY` through the bridge process environment (not
 in ACP params, command arguments, shell history, or repo config). This bridge
 uses API-key auth; it does not log in, read a personal Claude login, inherit
 provider/endpoint overrides, or pass the parent environment through wholesale.
+It forwards proxy and CA settings (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and
+their lowercase forms, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`) to the SDK.
 It can incur Anthropic API charges when real prompts are submitted.
 
 ## ACP contract
@@ -43,7 +45,9 @@ It can incur Anthropic API charges when real prompts are submitted.
   result and interrupt acknowledgement before accepting another prompt. If
   cancellation occurs before the SDK has started responding, or interruption
   fails, times out, or leaves queued input, the query is closed and the client
-  must start a new session. EOF and SIGINT/SIGTERM/SIGHUP close the query.
+  must start a new session; the `cancelled` result then carries
+  `_meta.simplexSessionClosed: true`. EOF and SIGINT/SIGTERM/SIGHUP close the
+  query.
 
 ## Why these SDK options
 

@@ -76,6 +76,7 @@ pub const AcpClient = struct {
     session_id: ?[]u8 = null,
     prompt_images_supported: bool = false,
     current_model: []u8,
+    session_default_model: ?[]u8 = null,
     desired_model: ?[]u8 = null,
     available_models: [][]u8 = &.{},
     current_effort: ?[]u8 = null,
@@ -149,6 +150,7 @@ pub const AcpClient = struct {
         self.stdio.deinit(self.allocator, self.io);
         if (self.session_id) |s| self.allocator.free(s);
         self.allocator.free(self.current_model);
+        if (self.session_default_model) |m| self.allocator.free(m);
         if (self.desired_model) |m| self.allocator.free(m);
         for (self.available_models) |m| self.allocator.free(m);
         if (self.available_models.len > 0) self.allocator.free(self.available_models);
@@ -221,19 +223,21 @@ pub const AcpClient = struct {
 
         self.clearLastErrorLocked();
 
-        const desired = try self.allocator.dupe(u8, new_model);
-        errdefer self.allocator.free(desired);
+        const adapter_default = self.backend == .codex_acp and std.mem.eql(u8, new_model, "default");
+        const desired: ?[]u8 = if (adapter_default) null else try self.allocator.dupe(u8, new_model);
+        errdefer if (desired) |value| self.allocator.free(value);
         if (self.stdio.isOpen() and self.session_id != null) {
-            if (!self.isAdvertisedModelLocked(new_model)) {
+            const target = if (adapter_default) self.session_default_model orelse new_model else new_model;
+            if (!self.isAdvertisedModelLocked(target)) {
                 self.setLastErrorLocked("Model is not advertised by the selected ACP agent. Run /models after selecting the backend.");
                 return error.InvalidModel;
             }
             var never_cancel = std.atomic.Value(bool).init(false);
-            if (!std.mem.eql(u8, new_model, self.current_model) or self.backend == .agy) {
+            if (!std.mem.eql(u8, target, self.current_model) or self.backend == .agy) {
                 errdefer if (self.backend != .agy) self.closeProcessLocked();
-                try self.applyConfigOptionLocked("model", new_model, &never_cancel);
+                try self.applyConfigOptionLocked("model", target, &never_cancel);
             }
-            if (!std.mem.eql(u8, new_model, self.current_model)) {
+            if (!std.mem.eql(u8, target, self.current_model)) {
                 self.setLastErrorLocked("The ACP agent did not confirm the requested model.");
                 if (self.backend != .agy) self.closeProcessLocked();
                 return error.InvalidModel;
@@ -411,8 +415,13 @@ pub const AcpClient = struct {
 
         self.clearLastErrorLocked();
 
-        errdefer if (self.backend != .agy) self.closeProcessLocked();
-        const started = std.Io.Clock.awake.now(self.io);
+        var acc: PromptAccumulator = .{
+            .allocator = allocator,
+            .started = std.Io.Clock.awake.now(self.io),
+            .observer = observer,
+        };
+        defer acc.deinit();
+        errdefer if (self.backend != .agy and !acc.session_survived_cancel) self.closeProcessLocked();
         try self.ensureSessionLocked(cancelled);
         const sid = self.session_id orelse return error.InvalidResponse;
         if (self.worker != null) try self.verifyWorkerSelectionLocked();
@@ -422,20 +431,13 @@ pub const AcpClient = struct {
         }
 
         const req_id = self.allocId();
-        const literal = if (self.backend == .codex_acp and std.mem.startsWith(u8, prompt_text, "/"))
+        const literal = if (self.backend != .agy and std.mem.startsWith(u8, std.mem.trimStart(u8, prompt_text, &std.ascii.whitespace), "/"))
             try std.fmt.allocPrint(self.allocator, "User message:\n{s}", .{prompt_text})
         else
             null;
         defer if (literal) |text| self.allocator.free(text);
         const req = try protocol.buildSessionPromptRequestWithImages(self.allocator, req_id, sid, literal orelse prompt_text, images);
         defer self.allocator.free(req);
-
-        var acc: PromptAccumulator = .{
-            .allocator = allocator,
-            .started = started,
-            .observer = observer,
-        };
-        defer acc.deinit();
 
         const result_json = self.exchangePromptLocked(req, req_id, sid, cancelled, &acc) catch |err| {
             if (self.backend == .agy and self.worker == null and (err == error.ServerExited or err == error.WriteFailed)) self.closeProcessLocked();
@@ -545,6 +547,9 @@ pub const AcpClient = struct {
         const new_model = try self.allocator.dupe(u8, meta.current_model);
         self.allocator.free(self.current_model);
         self.current_model = new_model;
+        const default_model = try self.allocator.dupe(u8, meta.current_model);
+        if (self.session_default_model) |old| self.allocator.free(old);
+        self.session_default_model = default_model;
 
         try replaceStringList(self.allocator, &self.available_models, meta.available_models);
 
@@ -637,7 +642,10 @@ pub const AcpClient = struct {
         var env = std.process.Environ.Map.init(self.allocator);
         errdefer env.deinit();
         try env.put(key_name, key);
-        for ([_][]const u8{ "PATH", "LANG", "LC_ALL" }) |name| {
+        for ([_][]const u8{
+            "PATH",        "LANG",       "LC_ALL",   "HTTPS_PROXY",   "HTTP_PROXY",          "NO_PROXY",
+            "https_proxy", "http_proxy", "no_proxy", "SSL_CERT_FILE", "NODE_EXTRA_CA_CERTS",
+        }) |name| {
             if (host.get(name)) |value| try env.put(name, value);
         }
         var nonce: [16]u8 = undefined;
@@ -754,12 +762,18 @@ pub const AcpClient = struct {
         defer meta.deinit(self.allocator);
         try self.checkModeLocked(meta, self.backend == .codex_acp);
         if (self.worker) |worker| {
-            if (self.desired_model) |dm| {
-                if ((self.backend == .agy or !std.mem.eql(u8, config_id, "mode")) and !std.mem.eql(u8, meta.current_model, dm)) return error.InvalidModel;
-            } else if (!worker.allow_default_model) {
+            const model_confirmed = if (self.desired_model) |dm|
+                (self.backend != .agy and std.mem.eql(u8, config_id, "mode")) or std.mem.eql(u8, meta.current_model, dm)
+            else
+                worker.allow_default_model;
+            if (!model_confirmed) {
+                self.setLastErrorLocked("The ACP adapter did not confirm the pinned worker model. Start a new delegation with a model it advertises.");
                 return error.InvalidModel;
             }
-            if (std.mem.eql(u8, config_id, self.effortConfigId()) and meta.current_effort == null) return error.InvalidEffort;
+            if (std.mem.eql(u8, config_id, self.effortConfigId()) and meta.current_effort == null) {
+                self.setLastErrorLocked("The ACP adapter did not confirm the pinned worker thinking level. Start a new delegation with a level it supports.");
+                return error.InvalidEffort;
+            }
         }
         try self.applyConfigMetaLocked(meta);
     }
@@ -1012,11 +1026,14 @@ pub const AcpClient = struct {
         cancelled: *const std.atomic.Value(bool),
         acc: *PromptAccumulator,
     ) ClientError![]u8 {
-        if (cancelled.load(.acquire)) return error.Cancelled;
+        if (cancelled.load(.acquire)) {
+            acc.session_survived_cancel = true;
+            return error.Cancelled;
+        }
         if (acc.observer) |obs| {
             if (obs.beforePromptWrite) |before| try before(obs.ctx);
         }
-        if (self.worker == null) {
+        if (self.backend == .agy and self.worker == null) {
             var written: usize = 0;
             {
                 defer if (acc.observer) |obs| {
@@ -1101,7 +1118,11 @@ pub const AcpClient = struct {
             .response => |r| {
                 if (r.id == active_id) {
                     if (cancelling) {
-                        self.allocator.free(r.result_json);
+                        defer self.allocator.free(r.result_json);
+                        if (protocol.parsePromptResult(self.allocator, r.result_json)) |parsed| {
+                            defer parsed.deinit(self.allocator);
+                            acc.session_survived_cancel = !parsed.session_closed;
+                        } else |_| {}
                         return error.Cancelled;
                     }
                     self.bridges.drainNestedEvents(acc.observer);
@@ -1196,6 +1217,7 @@ const PromptAccumulator = struct {
     thought: std.ArrayList(u8) = .empty,
     ttft_ms: ?u64 = null,
     permission_cancel_fallback: bool = false,
+    session_survived_cancel: bool = false,
 
     fn deinit(self: *PromptAccumulator) void {
         self.text.deinit(self.allocator);
@@ -2224,6 +2246,7 @@ test {
 }
 
 pub const fake_optional_acp = @embedFile("fake_optional.py");
+const fake_claude_sdk = @embedFile("fake_claude_sdk.mjs");
 
 pub fn writeFakeOptional(dir: Io.Dir, io: Io) !void {
     try dir.writeFile(io, .{ .sub_path = "fixture.txt", .data = "fixture only" });
@@ -2256,9 +2279,15 @@ pub fn configureFakeOptional(env: *std.process.Environ.Map, backend: Backend, sc
 
 const OptionalTestObserver = struct {
     flag: ?*std.atomic.Value(bool) = null,
+    cancel_on_send: bool = false,
     chunks: usize = 0,
     tools: usize = 0,
     denied: usize = 0,
+
+    fn onSent(raw: *anyopaque) void {
+        const self: *OptionalTestObserver = @ptrCast(@alignCast(raw));
+        if (self.cancel_on_send) if (self.flag) |flag| flag.store(true, .release);
+    }
 
     fn onMessage(raw: *anyopaque, text: []const u8) void {
         const self: *OptionalTestObserver = @ptrCast(@alignCast(raw));
@@ -2273,11 +2302,11 @@ const OptionalTestObserver = struct {
     }
 
     fn observer(self: *OptionalTestObserver) PromptObserver {
-        return .{ .ctx = self, .onMessageDelta = onMessage, .onToolUpdate = onTool };
+        return .{ .ctx = self, .onPromptSent = onSent, .onMessageDelta = onMessage, .onToolUpdate = onTool };
     }
 };
 
-test "optional adapters negotiate, stream, deny permissions, retain context and cancel without resume" {
+test "optional adapters negotiate, stream, deny permissions, retain context and send slash-leading prompts as literal text" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -2308,8 +2337,8 @@ test "optional adapters negotiate, stream, deny permissions, retain context and 
         defer allocator.free(home);
         var flag = std.atomic.Value(bool).init(false);
         var observer = OptionalTestObserver{ .flag = &flag };
-        for ([_][]const u8{ "fixture turn 1", "fixture turn 2" }) |expected| {
-            const reply = client.prompt(allocator, "/logout", &flag, observer.observer()) catch |err| {
+        for ([_][]const u8{ "/logout", " \t/help" }, [_][]const u8{ "fixture turn 1", "fixture turn 2" }) |text, expected| {
+            const reply = client.prompt(allocator, text, &flag, observer.observer()) catch |err| {
                 std.debug.print("fixture {s}: {s}\n", .{ backend.name(), client.stderrTail() });
                 return err;
             };
@@ -2320,14 +2349,123 @@ test "optional adapters negotiate, stream, deny permissions, retain context and 
         try std.testing.expectEqual(@as(usize, 4), observer.chunks);
         try std.testing.expectEqual(@as(usize, if (backend == .codex_acp) 2 else 0), observer.denied);
         try std.testing.expectEqual(@as(usize, 2) + observer.denied, observer.tools);
-        try std.testing.expectError(error.Cancelled, client.prompt(allocator, "cancel me", &flag, observer.observer()));
-        try std.testing.expect(!client.stdio.isOpen() and client.sessionId() == null);
+        client.resetSession();
         try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io, home, .{}));
-        flag.store(false, .release);
         const reply = try client.prompt(allocator, "start fresh", &flag, null);
         defer reply.deinit(allocator);
         try std.testing.expectEqualStrings("fixture turn 1", reply.text);
         try std.testing.expectEqualStrings("fixture-selected", reply.model);
+    }
+}
+
+test "a clean user cancel keeps the optional adapter process and its context, but a session the bridge closed restarts fresh" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFakeOptional(tmp.dir, io);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "adapter.py" });
+    defer allocator.free(script);
+    for ([_]Backend{ .claude_sdk, .codex_acp }) |backend| {
+        var env = std.process.Environ.Map.init(allocator);
+        defer env.deinit();
+        try configureFakeOptional(&env, backend, script, "good");
+        var client = try AcpClient.initOptional(allocator, io, backend, cwd, &env, null);
+        defer client.deinit();
+        var flag = std.atomic.Value(bool).init(false);
+        var observer = OptionalTestObserver{ .flag = &flag };
+
+        const first = try client.prompt(allocator, "run fixture command", &flag, null);
+        defer first.deinit(allocator);
+        try std.testing.expectEqualStrings("fixture turn 1", first.text);
+        const session = try allocator.dupe(u8, client.sessionId().?);
+        defer allocator.free(session);
+
+        try std.testing.expectError(error.Cancelled, client.prompt(allocator, "cancel me", &flag, observer.observer()));
+        try std.testing.expectEqualStrings(session, client.sessionId() orelse "");
+        flag.store(false, .release);
+        const third = try client.prompt(allocator, "run fixture command", &flag, null);
+        defer third.deinit(allocator);
+        try std.testing.expectEqualStrings("fixture turn 2", third.text);
+        try std.testing.expectEqualStrings(session, client.sessionId() orelse "");
+
+        observer.cancel_on_send = true;
+        try std.testing.expectError(error.Cancelled, client.prompt(allocator, "cancel early", &flag, observer.observer()));
+        flag.store(false, .release);
+        const after_early = try client.prompt(allocator, "run fixture command", &flag, null);
+        defer after_early.deinit(allocator);
+        switch (backend) {
+            .claude_sdk => {
+                try std.testing.expectEqualStrings("fixture turn 1", after_early.text);
+                try std.testing.expect(!std.mem.eql(u8, session, client.sessionId() orelse session));
+            },
+            .codex_acp => {
+                try std.testing.expectEqualStrings("fixture turn 3", after_early.text);
+                try std.testing.expectEqualStrings(session, client.sessionId() orelse "");
+            },
+            .agy => unreachable,
+        }
+    }
+}
+
+test "the real Claude bridge receives slash-leading prompts as literal text, keeps one SDK query across turns, and forwards proxy settings" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var host = try std.testing.environ.createMap(allocator);
+    defer host.deinit();
+    const node = node: {
+        var dirs = std.mem.tokenizeScalar(u8, host.get("PATH") orelse "", ':');
+        while (dirs.next()) |dir| {
+            if (!std.fs.path.isAbsolute(dir)) continue;
+            const candidate = try std.fs.path.join(allocator, &.{ dir, "node" });
+            if (Io.Dir.cwd().access(io, candidate, .{})) |_| break :node candidate else |_| allocator.free(candidate);
+        }
+        return error.SkipZigTest;
+    };
+    defer allocator.free(node);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const bridge_source = try Io.Dir.cwd().readFileAlloc(io, "tools/claude-agent-sdk/bridge.mjs", allocator, .limited(1 << 20));
+    defer allocator.free(bridge_source);
+    try tmp.dir.writeFile(io, .{ .sub_path = "bridge.mjs", .data = bridge_source });
+    try tmp.dir.createDirPath(io, "node_modules/@anthropic-ai/claude-agent-sdk");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "node_modules/@anthropic-ai/claude-agent-sdk/package.json",
+        .data = "{\"name\":\"@anthropic-ai/claude-agent-sdk\",\"version\":\"0.3.337\",\"main\":\"sdk.mjs\"}",
+    });
+    try tmp.dir.writeFile(io, .{ .sub_path = "node_modules/@anthropic-ai/claude-agent-sdk/sdk.mjs", .data = fake_claude_sdk });
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    const bridge = try std.fs.path.join(allocator, &.{ cwd, "bridge.mjs" });
+    defer allocator.free(bridge);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_CLAUDE_SDK_NODE", node);
+    try env.put("SIMPLEX_CLAUDE_SDK_BRIDGE", bridge);
+    try env.put("ANTHROPIC_API_KEY", "fixture-key");
+    try env.put("HTTPS_PROXY", "http://proxy.invalid:3128");
+    try env.put("NODE_EXTRA_CA_CERTS", bridge);
+    var client = try AcpClient.initOptional(allocator, io, .claude_sdk, cwd, &env, null);
+    defer client.deinit();
+    var never_cancel = std.atomic.Value(bool).init(false);
+
+    const cases = [_][2][]const u8{
+        .{ "/tmp/report.md needs a summary", "claude turn 1: User message:\n/tmp/report.md needs a summary" },
+        .{ " \t/help", "claude turn 2: User message:\n \t/help" },
+        .{ "report proxy env", "HTTPS_PROXY,NODE_EXTRA_CA_CERTS" },
+    };
+    for (cases) |case| {
+        const reply = client.prompt(allocator, case[0], &never_cancel, null) catch |err| {
+            std.debug.print("bridge: {s}\n", .{client.lastErrorMessage() orelse client.stderrTail()});
+            return err;
+        };
+        defer reply.deinit(allocator);
+        try std.testing.expectEqualStrings("end_turn", reply.stop_reason);
+        try std.testing.expectEqualStrings(case[1], reply.text);
     }
 }
 

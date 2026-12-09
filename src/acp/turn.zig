@@ -76,6 +76,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
             .turn = turn,
             .parking_lot = &parking_lot,
             .synced_history_count = &synced_history_count,
+            .collect_prose = turn.collect_acp_prose and acp.backend != .agy,
         };
         defer tracker.deinit();
 
@@ -154,6 +155,10 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
         if (is_final) {
             try turn.noteReadyReports(display_text);
             acp.last_synced_history_len = synced_history_count + 1;
+            if (tracker.collect_prose and tracker.flushed_any_prose) {
+                try tracker.collectSegment();
+                return buildFinalAcpResponse(turn.allocator, outcome, tracker.collected_prose.items, tracker.had_tool_calls);
+            }
             return buildFinalAcpResponse(turn.allocator, outcome, display_text, tracker.had_tool_calls);
         }
 
@@ -223,6 +228,8 @@ fn AcpTurnTracker(comptime Turn: type) type {
         parking_lot: *tools_mod.ParkingLot,
         synced_history_count: *usize,
         segment_text: std.ArrayList(u8) = .empty,
+        collect_prose: bool,
+        collected_prose: std.ArrayList(u8) = .empty,
         had_tool_calls: bool = false,
         prompt_write_state: enum { not_entered, zero_bytes, possibly_sent } = .not_entered,
         fence_failed: bool = false,
@@ -231,6 +238,7 @@ fn AcpTurnTracker(comptime Turn: type) type {
 
         fn deinit(self: *Self) void {
             self.segment_text.deinit(self.turn.allocator);
+            self.collected_prose.deinit(self.turn.allocator);
             for (self.tools.items) |t| t.deinit(self.turn.allocator);
             self.tools.deinit(self.turn.allocator);
         }
@@ -318,6 +326,13 @@ fn AcpTurnTracker(comptime Turn: type) type {
             }
         }
 
+        fn collectSegment(self: *Self) error{OutOfMemory}!void {
+            const segment = std.mem.trim(u8, self.segment_text.items, " \t\r\n");
+            if (segment.len == 0) return;
+            if (self.collected_prose.items.len > 0) try self.collected_prose.appendSlice(self.turn.allocator, "\n\n");
+            try self.collected_prose.appendSlice(self.turn.allocator, segment);
+        }
+
         fn findToolIndex(self: *const Self, tool_call_id: []const u8) ?usize {
             for (self.tools.items, 0..) |item, i| {
                 if (std.mem.eql(u8, item.id, tool_call_id)) return i;
@@ -330,6 +345,7 @@ fn AcpTurnTracker(comptime Turn: type) type {
             self.had_tool_calls = true;
             self.turn.flushInterimReasoning(null) catch {};
             if (std.mem.trim(u8, self.segment_text.items, " \t\r\n").len > 0) {
+                if (self.collect_prose) self.collectSegment() catch {};
                 if (self.turn.flushCompletedInterimProse(self.segment_text.items, true)) |_| {
                     self.flushed_any_prose = true;
                     self.segment_text.clearRetainingCapacity();

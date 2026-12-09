@@ -169,7 +169,7 @@ export function startBridge({ input, output, loadSdk, environment, cwd = process
     s.mailbox?.close();
     try { s.query?.close(); } catch { /* abort is the fallback */ }
     s.abort?.abort();
-    complete(s, s.turn?.cancelled ? { stopReason: 'cancelled' } : null, s.turn?.cancelled ? null : error);
+    complete(s, s.turn?.cancelled ? { stopReason: 'cancelled', _meta: { simplexSessionClosed: true } } : null, s.turn?.cancelled ? null : error);
   }
 
   function close() {
@@ -444,7 +444,8 @@ function run() {
     if (!process.env.ANTHROPIC_API_KEY?.trim()) throw authError();
     configDir ??= mkdtempSync(join(tmpdir(), 'simplex-claude-sdk-'));
     const env = {};
-    for (const key of ['PATH', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL']) {
+    for (const key of ['PATH', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL',
+      'HTTPS_PROXY', 'HTTP_PROXY', 'NO_PROXY', 'https_proxy', 'http_proxy', 'no_proxy', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS']) {
       if (process.env[key] !== undefined) env[key] = process.env[key];
     }
     return {

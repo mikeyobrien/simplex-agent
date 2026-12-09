@@ -145,6 +145,7 @@ pub const IncomingMessage = union(enum) {
 pub const PromptResponse = struct {
     stop_reason: []u8,
     usage: ?provider_mod.Usage = null,
+    session_closed: bool = false,
 
     pub fn deinit(self: PromptResponse, allocator: Allocator) void {
         allocator.free(self.stop_reason);
@@ -957,10 +958,15 @@ pub fn parsePromptResult(allocator: Allocator, result_json: []const u8) !PromptR
             }
         }
     }
+    const session_closed = if (obj.get("_meta")) |meta|
+        meta == .object and if (meta.object.get("simplexSessionClosed")) |flag| flag == .bool and flag.bool else false
+    else
+        false;
 
     return .{
         .stop_reason = try allocator.dupe(u8, stop_s),
         .usage = usage,
+        .session_closed = session_closed,
     };
 }
 

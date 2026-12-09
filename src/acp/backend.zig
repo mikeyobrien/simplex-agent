@@ -37,6 +37,14 @@ pub const Backend = enum {
         };
     }
 
+    pub fn assistantError(self: Backend) []const u8 {
+        return switch (self) {
+            .agy => unreachable,
+            .claude_sdk => "claude-sdk cannot run the Assistant foreground or daemon because it cannot receive the Assistant prompt or call delegate tools. Use it for read-only Assistant workers with delegate.start({ model: 'claude-sdk/default', isolation: 'read-only' }), in normal chat (simplex-agent -m claude-sdk/default), or headless with -p.",
+            .codex_acp => "codex-acp cannot run the Assistant foreground or daemon because it cannot receive the Assistant prompt or call delegate tools. Use it for read-only Assistant workers with delegate.start({ model: 'codex-acp/default', isolation: 'read-only' }), in normal chat (simplex-agent -m codex-acp/default), or headless with -p.",
+        };
+    }
+
     pub fn capabilityError(self: Backend) []const u8 {
         return switch (self) {
             .agy => "agy did not advertise the required ACP worker capabilities.",

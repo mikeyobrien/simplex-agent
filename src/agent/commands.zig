@@ -1,4 +1,6 @@
 const std = @import("std");
+const AcpBackend = @import("../acp/backend.zig").Backend;
+const AcpClient = @import("../acp/client.zig").AcpClient;
 const app_mod = @import("../tui/app.zig");
 const chat_mod = @import("chat.zig");
 const config_mod = @import("../config.zig");
@@ -173,6 +175,15 @@ pub const ModelLister = struct {
     }
 };
 
+pub const AcpClientLookup = struct {
+    ctx: *anyopaque,
+    find: *const fn (ctx: *anyopaque, backend: AcpBackend) ?*const AcpClient,
+
+    pub fn call(self: AcpClientLookup, backend: AcpBackend) ?*const AcpClient {
+        return self.find(self.ctx, backend);
+    }
+};
+
 pub const ConfigSetter = struct {
     ctx: *anyopaque,
     set: *const fn (
@@ -237,6 +248,7 @@ pub const Context = struct {
     set_provider: ?ProviderSetter = null,
     set_model: ?ModelSetter = null,
     list_models: ?ModelLister = null,
+    acp_clients: ?AcpClientLookup = null,
     set_config: ?ConfigSetter = null,
     run_login: ?LoginRunner = null,
     stats_registry_path: ?[]const u8 = null,
@@ -943,7 +955,9 @@ fn parseModelSelection(
 
 fn acpSelectionDetail(ctx: Context, provider: config_mod.ModelRef.Provider, err: anyerror) ?[]const u8 {
     const backend = provider.acpBackend() orelse return null;
-    if (ctx.session.acp) |acp| if (acp.backend == backend) if (acp.lastErrorMessage()) |detail| return detail;
+    if (err == error.AssistantForegroundUnsupported) return backend.assistantError();
+    const target: ?*const AcpClient = if (ctx.acp_clients) |clients| clients.call(backend) else ctx.session.acp;
+    if (target) |acp| if (acp.backend == backend) if (acp.lastErrorMessage()) |detail| return detail;
     if (backend == .agy) return null;
     return switch (err) {
         error.SpawnFailed => backend.setup(),
