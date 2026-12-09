@@ -98,6 +98,7 @@
       case "ready": return "ready";
       case "cancelled": return "cancelled";
       case "failed": return "failed";
+      case "delivery_blocked": return "delivery blocked";
       case "handled": return "handled";
       default: return eff || "";
     }
@@ -2462,7 +2463,7 @@
       const handled = [];
       for (const j of recent) {
         if (isJobCancelled(j)) cancelled.push(j);
-        else if (j.state === "failed") failed.push(j);
+        else if (j.state === "failed" || j.state === "delivery_blocked") failed.push(j);
         else if (j.state === "ready") ready.push(j);
         else handled.push(j);
       }
@@ -5199,8 +5200,8 @@
           if (cancelled) {
             tagEl.textContent = "cancelled";
             tagEl.className = "rail-state-tag state-cancelled";
-          } else if (job.state === "failed") {
-            tagEl.textContent = "failed";
+          } else if (job.state === "failed" || job.state === "delivery_blocked") {
+            tagEl.textContent = stateLabel(job.state, job);
             tagEl.className = "rail-state-tag state-failed";
           } else {
             tagEl.textContent = "";

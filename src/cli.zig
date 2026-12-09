@@ -457,7 +457,7 @@ pub fn parseAssistantDaemonFlags(args: []const [:0]const u8) ?AssistantDaemonFla
 pub const assistant_control_usage =
     \\Usage:
     \\  simplex-agent assistant status [--assistant-dir <dir>] [--json]
-    \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--payload <text>] [--isolation <readonly|worktree>] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--payload <text>] [--isolation <readonly|worktree>] [--expect <push|pr>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant gc [--dry-run] [--no-fetch] [--include-local-merged] [--assistant-dir <dir>] [--json]
@@ -479,6 +479,7 @@ pub const AssistantControlFlags = struct {
     isolation: ?[]const u8 = null,
     model: ?[]const u8 = null,
     thinking: ?[]const u8 = null,
+    expect: ?[]const u8 = null,
     id: ?[]const u8 = null,
     answer: ?[]const u8 = null,
     rev: ?u64 = null,
@@ -548,6 +549,10 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         } else if (consumeFlagValue(args, &i, "--thinking")) |thinking| {
             if (flags.action != .trigger or flags.thinking != null or provider_mod.ReasoningEffort.parse(thinking) == null) return null;
             flags.thinking = thinking;
+        } else if (consumeFlagValue(args, &i, "--expect")) |expect| {
+            if (flags.action != .trigger or flags.expect != null or
+                (!std.mem.eql(u8, expect, "push") and !std.mem.eql(u8, expect, "pr"))) return null;
+            flags.expect = expect;
         } else if (consumeFlagValue(args, &i, "--rev")) |raw_rev| {
             if (flags.action != .approve or flags.rev != null) return null;
             flags.rev = std.fmt.parseInt(u64, std.mem.trim(u8, raw_rev, " \t\r\n"), 10) catch return null;
@@ -2596,7 +2601,7 @@ test "parseCliCommand and parseAssistantControlFlags route assistant control sub
         "CI Failure",    "--space",                   "backend",
         "--source",      "github",                    "--payload",
         "exit 1",        "--isolation",               "worktree",
-        "--json",
+        "--expect",      "pr",                        "--json",
     };
     try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&trigger_args));
     const trigger_flags = parseAssistantControlFlags(trigger_args[2..]).?;
@@ -2607,6 +2612,9 @@ test "parseCliCommand and parseAssistantControlFlags route assistant control sub
     try std.testing.expectEqualStrings("github", trigger_flags.source.?);
     try std.testing.expectEqualStrings("exit 1", trigger_flags.payload.?);
     try std.testing.expectEqualStrings("worktree", trigger_flags.isolation.?);
+    try std.testing.expectEqualStrings("pr", trigger_flags.expect.?);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "trigger", "--goal", "g", "--expect", "invalid" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--expect", "pr" }) == null);
     try std.testing.expect(trigger_flags.json);
 
     const approve_args = [_][:0]const u8{ "simplex-agent", "assistant", "approve", "dlg_4", "Proceed with deploy", "--rev", "3" };
