@@ -5637,7 +5637,7 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const FakeProvider = struct {
-        fn serve(server: *std.Io.net.Server, target: []const u8, expected_model: []const u8, reply: []const u8, expected: []const [2][]const u8) !void {
+        fn serve(server: *std.Io.net.Server, target: []const u8, expected_model: []const u8, reply: []const u8, expected: []const [2][]const u8, reply_gate: *std.Io.Event) !void {
             const stream = try server.accept(io);
             defer stream.close(io);
             var read_buf: [4096]u8 = undefined;
@@ -5670,19 +5670,25 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
                 "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{s}\"}},\"finish_reason\":\"stop\"}}]}}",
                 .{reply},
             );
+            reply_gate.waitUncancelable(io);
             try request.respond(response, .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
         }
 
         fn turn(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, server: *std.Io.net.Server, target: []const u8, model: []const u8, reply: []const u8, expected: []const [2][]const u8, busy_check: bool) !void {
             const prompt = expected[expected.len - 1][1];
-            var pending = try io.concurrent(serve, .{ server, target, model, reply, expected });
-            defer pending.cancel(io) catch {};
+            var reply_gate: std.Io.Event = .unset;
+            var pending = try io.concurrent(serve, .{ server, target, model, reply, expected, &reply_gate });
+            defer {
+                reply_gate.set(io);
+                pending.cancel(io) catch {};
+            }
             try std.testing.expect((try hub.submitWithAttachments(prompt, "test", prompt, &.{})).accepted);
             try engine.step();
             if (busy_check) {
                 try std.testing.expect(engine.worker.isBusy());
                 try submitDaemonModelCommands(hub, engine, "openai/native-one", "bedrock/must-not-apply");
             }
+            reply_gate.set(io);
             try turn_worker_mod.waitForTestTurn(engine.worker, engine.session, engine.app);
             const history = engine.session.history.items;
             try std.testing.expect(history.len > 0);
