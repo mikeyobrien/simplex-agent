@@ -396,3 +396,51 @@ pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?For
         .entries = try combined.toOwnedSlice(allocator),
     };
 }
+
+pub fn checkStableRollback(allocator: Allocator, io: Io, workspace: Dir) !?ForkSnapshot {
+    const ids = try event_log.listSessionIds(allocator, io, workspace);
+    defer event_log.freeSessionIds(allocator, ids);
+    if (ids.len == 0) return null;
+    const sessions = try event_log.Log.openSessionsDirReadOnly(io, workspace);
+    defer sessions.close(io);
+    const Check = struct {
+        ids: []const []u8,
+        started: bool = false,
+
+        fn onRecord(self: *@This(), offset: event_log.Offset, record: event_log.Record) !void {
+            if (!self.started and record.event != .session_start) return error.ForegroundHistoryUnverified;
+            switch (record.event) {
+                .session_start => |start| {
+                    if (offset != 0 or (start.forked_from != null and !containsSessionId(self.ids, start.forked_from.?)))
+                        return error.ForegroundHistoryUnverified;
+                    self.started = true;
+                },
+                .hook_event => |event| {
+                    if (event.trigger == .before_turn or event.trigger == .before_turn_end or event.outcome == .capped)
+                        return error.IncompatibleForegroundHistory;
+                },
+                .handback_report => return error.IncompatibleForegroundHistory,
+                .model_reply => |reply| {
+                    if (reply.handback_keys.len != 0 or reply.fork_text != null) return error.IncompatibleForegroundHistory;
+                },
+                else => {},
+            }
+        }
+    };
+    var buffer: std.ArrayList(u8) = .empty;
+    defer buffer.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    for (ids) |id| {
+        var check = Check{ .ids = ids };
+        try event_log.Log.scanSessionFile(allocator, io, sessions, id, &buffer, &arena, &check, Check.onRecord);
+        if (!check.started or buffer.items.len != 0) return error.ForegroundHistoryUnverified;
+    }
+    const maybe_fork = try loadLatestSessionFork(allocator, io, workspace);
+    errdefer if (maybe_fork) |fork| fork.deinit(allocator);
+    if (maybe_fork) |fork| for (fork.entries) |entry| {
+        if (entry == .user_with_images and entry.user_with_images.refs.len != entry.user_with_images.attachments.len)
+            return error.ForegroundHistoryUnverified;
+    };
+    return maybe_fork;
+}

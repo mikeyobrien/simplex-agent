@@ -2653,6 +2653,33 @@ fn runAssistantGcCommand(
     return 0;
 }
 
+fn runAssistantRollbackCheck(allocator: std.mem.Allocator, io: std.Io, flags: cli_mod.AssistantControlFlags) !u8 {
+    const dir = std.Io.Dir.cwd().openDir(io, flags.assistant_dir.?, .{ .follow_symlinks = false }) catch {
+        return writeAssistantControlClientError(allocator, io, flags.json, "snapshot_unavailable", "Could not open the explicit Assistant state directory. Do not stop the owner.");
+    };
+    defer dir.close(io);
+    assistant_store_mod.Store.checkStableRollback(allocator, io, dir) catch |err| {
+        const message = switch (err) {
+            error.PreparedCheckoutUnavailable => "A retained prepared worktree checkout is missing or cannot be verified. Stable cannot reopen a GC-reclaimed checkout. Do not stop the owner.",
+            error.IncompatibleWorkJournal => "Saved Work needs the newer journal and routing semantics. Do not stop the owner.",
+            else => "Saved Work could not be verified. Do not stop the owner.",
+        };
+        return writeAssistantControlClientError(allocator, io, flags.json, @errorName(err), message);
+    };
+    const fork = @import("journal/fork.zig").checkStableRollback(allocator, io, dir) catch |err| {
+        return writeAssistantControlClientError(allocator, io, flags.json, @errorName(err), "Stable cannot be trusted to preserve the expected foreground history. Do not stop the owner.");
+    };
+    defer if (fork) |value| value.deinit(allocator);
+    const parent = if (fork) |value| value.parent_session_id else null;
+    const line = if (flags.json)
+        try stdio_rpc_mod.encodeJsonLine(allocator, .{ .ok = true, .stable_replay_required = true, .expected_fork = parent })
+    else
+        try std.fmt.allocPrint(allocator, "No known rollback blocker in this snapshot. Before stop, verify Stable selects foreground fork {s} and restores its expected history (as well as expected Work).\n", .{parent orelse "(none)"});
+    defer allocator.free(line);
+    try cli_mod.writeStdout(io, line);
+    return 0;
+}
+
 fn runAssistantControlCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2663,6 +2690,8 @@ fn runAssistantControlCommand(
         try cli_mod.writeStdout(io, cli_mod.assistant_control_usage);
         return 0;
     }
+
+    if (flags.action == .rollback_check) return runAssistantRollbackCheck(allocator, io, flags);
 
     const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
     defer if (global_dir) |path| allocator.free(path);
@@ -2724,7 +2753,7 @@ fn runAssistantControlCommand(
         .stop => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "shutdown",
         }),
-        .upgrade, .gc, .web_url, .help => unreachable,
+        .upgrade, .gc, .web_url, .rollback_check, .help => unreachable,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.AssistantUnavailable => {

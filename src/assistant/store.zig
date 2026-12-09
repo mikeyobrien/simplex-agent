@@ -1127,6 +1127,28 @@ pub const Store = struct {
         return openWithMode(allocator, io, dir, null, .observer_only);
     }
 
+    pub fn checkStableRollback(allocator: Allocator, io: Io, dir: Dir) !void {
+        var store = initInMemory(allocator, io);
+        defer store.deinit();
+        store.is_scheduler_owner = false;
+        store.file = dir.openFile(io, store_file_name, .{ .mode = .read_only, .follow_symlinks = false }) catch |err| switch (err) {
+            error.FileNotFound => null,
+            else => return err,
+        };
+        try store.replayAndTruncatePartialTail();
+        if (store.replayed_length != store.observed_file_size) return error.IncompleteWorkJournal;
+        if (store.has_extended_work_schema or store.needs_extended_work_schema) return error.IncompatibleWorkJournal;
+        for (store.jobs.items) |*job| {
+            if (job.state.isTerminalOrClosed() or job.boundary.kind != .worktree or job.boundary.status != .prepared) continue;
+            const path = job.boundary.worktreePath();
+            if (path.len == 0) return error.PreparedCheckoutUnavailable;
+            var checkout = Dir.openDirAbsolute(io, path, .{ .follow_symlinks = false }) catch return error.PreparedCheckoutUnavailable;
+            defer checkout.close(io);
+            const marker = checkout.statFile(io, ".git", .{ .follow_symlinks = false }) catch return error.PreparedCheckoutUnavailable;
+            if (marker.kind != .file) return error.PreparedCheckoutUnavailable;
+        }
+    }
+
     pub fn openWithClock(allocator: Allocator, io: Io, dir: Dir, now_ms: ?i64) !Store {
         return openWithMode(allocator, io, dir, now_ms, .allow_observer);
     }
@@ -2462,7 +2484,7 @@ pub const Store = struct {
         try job.events.ensureUnusedCapacity(self.allocator, 1);
         const offset = if (persist) switch (event) {
             inline else => |payload, tag| try self.appendOffsetRecordLocked(.{
-                .schema = workflowSchema(job.workflow),
+                .schema = jobSchema(job),
                 .record = @tagName(tag),
                 .id = job.id,
                 .timestamp_ms = now_ms,
@@ -4407,8 +4429,14 @@ pub const Store = struct {
         created_at_ms: i64,
     };
 
-    fn workflowSchema(workflow: WorkflowSpec) u32 {
-        const wake = workflow.wake orelse return schema_version;
+    fn jobSchema(j: *const JobRecord) u32 {
+        const workflow = j.workflow;
+        if (j.recipient_kind == .user and j.isWorkflow() and workflow.attention == .ambient and
+            (workflow.wake == null or workflow.wake.?.target == .worker)) return extended_work_schema;
+        const wake = workflow.wake orelse return if (workflow.handoff_packet != null and routesReadyToMainThread(j))
+            extended_work_schema
+        else
+            schema_version;
         if (workflow.report_to_main or wake.trigger.isRecurring()) return extended_work_schema;
         if (wake.trigger.barrier) |barrier| {
             if (barrier.evidence_only) return extended_work_schema;
@@ -4418,7 +4446,7 @@ pub const Store = struct {
 
     fn createdRecord(j: *const JobRecord) CreatedRecord {
         return .{
-            .schema = workflowSchema(j.workflow),
+            .schema = jobSchema(j),
             .record = if (j.state == .scheduled) "wake_scheduled" else "job_created",
             .id = j.id,
             .numeric_id = j.numeric_id,
@@ -4860,7 +4888,6 @@ pub const Store = struct {
         defer if (parsed_workflow) |workflow| workflow.deinit();
         const workflow = if (parsed_workflow) |parsed_spec| parsed_spec.value else WorkflowSpec{};
         if (scheduled != (workflow.wake != null)) return error.CorruptDelegationStore;
-        if (workflowSchema(workflow) == extended_work_schema) self.needs_extended_work_schema = true;
         const legacy_parent = if (version == 2 and parent_id != null)
             if (self.findJobIndexLocked(parent_id.?)) |idx| &self.jobs.items[idx] else null
         else
@@ -4908,6 +4935,7 @@ pub const Store = struct {
         rec.workflow = try workflow.clone(self.allocator);
         rec.reschedules = reschedules;
         rec.iterations = iterations;
+        if (jobSchema(&rec) == extended_work_schema) self.needs_extended_work_schema = true;
         rec.target = if (target.value) |value| try value.clone(self.allocator) else null;
         rec.boundary = try isolation.Boundary.init(boundary.value, self.allocator);
         try rec.events.ensureUnusedCapacity(self.allocator, if (scheduled) 2 else 1);

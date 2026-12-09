@@ -24,9 +24,10 @@ def frame(**row):
 
 
 def job(num, title, **fields):
-    return dict(schema=3, id=f"dlg_{num}", numeric_id=num, title=title,
-                goal="Synthetic fixture", recipient_kind="main_thread", location="local",
-                target=None, boundary={"kind": "readonly", "profile": None}, **fields)
+    row = dict(schema=3, id=f"dlg_{num}", numeric_id=num, title=title,
+               goal="Synthetic fixture", recipient_kind="main_thread", location="local",
+               target=None, boundary={"kind": "readonly", "profile": None})
+    return row | fields
 
 
 def wake(num, title, due, every=None, missed="ask"):
@@ -66,6 +67,16 @@ class Fixture:
             client.sendall(json.dumps({"op": op, **fields}).encode() + bytes([10]))
             with client.makefile("rb") as wire:
                 return json.loads(wire.readline())
+
+    def rollback_check(self, binary, expected_error=None):
+        result = subprocess.run(self.args(binary, "rollback-check", "--json"), cwd=self.root,
+                                env=self.env, capture_output=True, timeout=8)
+        reply = json.loads(result.stdout)
+        if expected_error is not None:
+            assert result.returncode == 1 and reply["error"] == expected_error, (reply, result.stderr)
+        else:
+            assert result.returncode == 0 and reply["stable_replay_required"], (reply, result.stderr)
+        return reply
 
     def ready(self, proc):
         deadline = time.monotonic() + 8
@@ -129,16 +140,156 @@ def check_work(status, num, title, state):
     assert entry["title"] == title and entry.get("own_state", entry["state"]) == state, entry
 
 
-def check_web(url):
-    request = urllib.request.Request(url + "/api/status",
+def web_json(url, path):
+    request = urllib.request.Request(url + path,
                                      headers={"Authorization": "Bearer disposable-token"})
     with urllib.request.urlopen(request, timeout=4) as response:
-        assert response.status == 200 and isinstance(json.load(response), dict)
+        assert response.status == 200
+        return json.load(response)
+
+
+def check_web(url):
+    assert isinstance(web_json(url, "/api/status"), dict)
+
+
+def session_file(f, sid, text, parent=None, hook=False):
+    directory = f.state / ".simplex" / "sessions"
+    directory.mkdir(parents=True, exist_ok=True)
+    start = frame(session=0, session_id=sid, seq=0,
+                  event={"session_start": {"session_id": sid, "forked_from": parent}})
+    request_offset = len(start)
+    request = frame(session=0, session_id=sid, seq=1, turn_id=request_offset,
+                    event={"user_request": {"text": text}})
+    answer = frame(session=0, session_id=sid, seq=2, turn_id=request_offset,
+                   event={"model_reply": {"model": "compat-fixture", "kind": "answer",
+                                          "text": text + " reply", "request": request_offset}})
+    event = frame(session=0, session_id=sid, seq=3, turn_id=request_offset,
+                  event={"hook_event": {"trigger": "before_turn_end", "outcome": "allowed"}}) if hook else b""
+    (directory / (sid + ".jsonl")).write_bytes(start + request + answer + event)
+
+
+def copy_replay_inputs(source, dest):
+    import shutil
+    dest.journal.write_bytes(source.journal.read_bytes())
+    if (source.state / ".simplex").exists():
+        shutil.copytree(source.state / ".simplex", dest.state / ".simplex")
+
+
+def foreground_entries(f):
+    snapshot = f.request("subscribe", client_id="compat-fixture")
+    assert snapshot["type"] == "snapshot", snapshot
+    return [(entry["role"], entry["text"]) for entry in snapshot["entries"]
+            if entry["role"] in ("user", "assistant")]
+
+
+def replay_parent(f):
+    original = set((f.state / ".simplex" / "sessions").glob("*.jsonl"))
+    assert f.request("submit", text="Check selected fork")["ok"]
+
+    def selected():
+        for file in set((f.state / ".simplex" / "sessions").glob("*.jsonl")) - original:
+            rows = file.read_bytes().splitlines(keepends=True)
+            if rows and rows[0].endswith(b"\n"):
+                return (json.loads(rows[0])["event"]["session_start"].get("forked_from"),)
+        return None
+
+    return wait_for(selected)[0]
+
+
+def assert_precheck_keeps_owner(f, proc, candidate, error=None):
+    status = f.request("status")
+    inode = f.sock.stat().st_ino
+    files = {p: p.read_bytes() for p in f.state.rglob("*") if p.is_file()}
+    f.rollback_check(candidate, error)
+    assert proc.poll() is None and f.sock.stat().st_ino == inode and f.lock_held()
+    assert f.request("status") == status
+    assert {p: p.read_bytes() for p in f.state.rglob("*") if p.is_file()} == files
+
+
+def foreground_history(f, stable, candidate, older):
+    flags = ("--max-workers", "1", "--model", "openai/compat-fixture")
+    due = time.time_ns() // 1_000_000 + 3_600_000
+    f.journal.write_bytes(wake(1, "History control wake", due))
+    if older:
+        session_file(f, "a-older", "Earlier retained turn")
+    session_file(f, "b-latest", "Expected latest turn", "a-older" if older else None, hook=True)
+    owner = f.start(candidate, *flags)
+    f.ready(owner)
+    expected_history = foreground_entries(f)
+    assert expected_history[-2:] == [("user", "Expected latest turn"), ("assistant", "Expected latest turn reply")]
+    assert_precheck_keeps_owner(f, owner, candidate, "IncompatibleForegroundHistory")
+    with tempfile.TemporaryDirectory(prefix="sx-history-") as scratch:
+        copy = Fixture(Path(scratch).resolve())
+        copy_replay_inputs(f, copy)
+        try:
+            with scheduling_provider(copy):
+                replay = copy.start(stable, *flags)
+                check_work(copy.ready(replay), 1, "History control wake", "scheduled")
+                observed = foreground_entries(copy)
+                assert observed == ([("user", "Earlier retained turn"), ("assistant", "Earlier retained turn reply")] if older else [])
+                assert observed != expected_history
+                assert replay_parent(copy) == ("a-older" if older else None)
+                copy.stop(replay)
+        finally:
+            copy.close()
+    assert_precheck_keeps_owner(f, owner, candidate, "IncompatibleForegroundHistory")
+    f.stop(owner)
+    recovered = f.start(candidate, *flags)
+    f.ready(recovered)
+    assert foreground_entries(f) == expected_history
+    assert replay_parent(f) == "b-latest"
+    f.stop(recovered)
+    print(f"PASS Stable precheck refuses {'older' if older else 'empty'} foreground fallback; Candidate retains the expected fork and history")
+
+
+def reclaimed_checkout(f, stable, candidate):
+    def git(*args):
+        return subprocess.check_output(["git", *args], env=f.env, cwd=f.root).decode().strip()
+
+    repo = f.root / "repo"
+    checkout = f.state / "worktrees" / "dlg_1"
+    git("init", "-q", str(repo))
+    git("-C", str(repo), "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+        "commit", "-qm", "Fixture", "--allow-empty")
+    commit = git("-C", str(repo), "rev-parse", "HEAD")
+    git("-C", str(repo), "worktree", "add", "-qb", "simplex/dlg_1", str(checkout))
+    runtime = {"handle": {"worktree": {"path": str(checkout), "branch": "simplex/dlg_1"}},
+               "capabilities": {"exec": True, "read_files": True, "write_files": True, "reattach": True},
+               "enforcement": "checkout_only"}
+    f.journal.write_bytes(frame(**job(1, "Prepared retained Work", record="job_created",
+                                      recipient_kind="user", target={"repo": str(repo), "baseCommit": commit},
+                                      boundary={"kind": "worktree"}))
+                          + frame(schema=3, record="job_state", id="dlg_1", state="running", rev=0, authorized=True)
+                          + frame(schema=3, record="boundary_prepare_intent", id="dlg_1", generation=1, runtime=None)
+                          + frame(schema=3, record="boundary_prepared", id="dlg_1", generation=1, runtime=runtime)
+                          + frame(schema=3, record="job_result", id="dlg_1", timestamp_ms=1,
+                                  result={"rev": 0, "generation": 1, "summary": "Fixture", "evidence": [{"git_commit": commit}]}))
+    assert f.rollback_check(candidate).get("expected_fork") is None
+    # Model GC's final on-disk state without changing GC policy or needing a remote.
+    git("-C", str(repo), "worktree", "remove", str(checkout))
+    assert not checkout.exists() and git("-C", str(repo), "rev-parse", "simplex/dlg_1") == commit
+    owner = f.start(candidate, "--max-workers", "1")
+    check_work(f.ready(owner), 1, "Prepared retained Work", "ready")
+    with tempfile.TemporaryDirectory(prefix="sx-worktree-") as scratch:
+        copy = Fixture(Path(scratch).resolve())
+        copy_replay_inputs(f, copy)
+        try:
+            replay = copy.start(stable, "--max-workers", "1")
+            check_work(copy.ready(replay), 1, "Prepared retained Work", "ready")
+            copy.stop(replay)
+        finally:
+            copy.close()
+    assert_precheck_keeps_owner(f, owner, candidate, "PreparedCheckoutUnavailable")
+    assert not checkout.exists() and git("-C", str(repo), "rev-parse", "simplex/dlg_1") == commit
+    f.stop(owner)
+    print("PASS Stable precheck refuses GC-reclaimed prepared checkout despite healthy Stable Work replay")
 
 
 def roundtrip(f, stable, candidate):
     due = time.time_ns() // 1_000_000 + 3_600_000
     f.journal.write_bytes(wake(1, "Stable wake", due))
+    session_file(f, "a-older", "Earlier compatible turn")
+    session_file(f, "b-latest", "Latest compatible turn", "a-older")
     flags = ("--max-workers", "1", "--model", "openai/compat-fixture",
              "--effort", "low", "--region", "us-east-1")
     old = f.start(stable, *flags)
@@ -167,6 +318,26 @@ def roundtrip(f, stable, candidate):
     assert f.request("status")["pid"] == new.pid and f.lock_held()
     check_web(url)
     assert f.journal.read_bytes().startswith(snapshot)
+    # Establish the expected selected fork and live history against a disposable
+    # published Stable replay before stopping the Candidate owner.
+    assert f.rollback_check(candidate)["expected_fork"] == "b-latest"
+    with tempfile.TemporaryDirectory(prefix="sx-snooze-") as scratch:
+        copy = Fixture(Path(scratch).resolve())
+        copy_replay_inputs(f, copy)
+        try:
+            with scheduling_provider(copy):
+                replay = copy.start(stable, *flags)
+                check_work(copy.ready(replay), 1, "Stable wake", "scheduled")
+                assert copy.request("status")["jobs"][0]["rev"] == 1
+                assert foreground_entries(copy) == [("user", "Earlier compatible turn"),
+                                                     ("assistant", "Earlier compatible turn reply"),
+                                                     ("user", "Latest compatible turn"),
+                                                     ("assistant", "Latest compatible turn reply")]
+                assert replay_parent(copy) == "b-latest"
+                copy.stop(replay)
+        finally:
+            copy.close()
+    assert_precheck_keeps_owner(f, new, candidate, None)
     f.stop(new)
 
     preserved = f.journal.read_bytes()
@@ -302,6 +473,13 @@ def stable_preflight_refuses(f, owner, cli, stable, expected=b"UnsupportedDelega
     return snapshot
 
 
+ROUTE_COMMANDS = {
+    "User wake": "return delegate.wake({title:'User wake', goal:'Fixture', inMs:3600000, target:'worker', recipient:'user', isolation:'readonly'});",
+    "User handoff": "return delegate.handoff({title:'User handoff', goal:'Fixture', target:'worker', recipient:'user', isolation:'readonly'});",
+    "Main packet": "return delegate.start({title:'Main packet', goal:'Fixture', attention:'interrupting', packet:{refs:['fixture.md']}, recipient:'main_thread', isolation:'readonly'});",
+}
+
+
 @contextlib.contextmanager
 def scheduling_provider(f):
     class Handler(BaseHTTPRequestHandler):
@@ -312,7 +490,13 @@ def scheduling_provider(f):
             assert self.path == "/v1/chat/completions"
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             last = request["messages"][-1]
-            if last["role"] == "user" and last["content"] == "Schedule fixture":
+            if last["role"] == "user" and last["content"] in ROUTE_COMMANDS:
+                code = ROUTE_COMMANDS[last["content"]]
+                delta = {"tool_calls": [{"index": 0, "id": "fixture", "type": "function",
+                                        "function": {"name": "codemode",
+                                                     "arguments": json.dumps({"code": code})}}]}
+                reason = "tool_calls"
+            elif last["role"] == "user" and last["content"] == "Schedule fixture":
                 code = ('return delegate.wake({title: "Directed worker wake", goal: "Fixture",'
                         ' inMs: 3600000, target: "worker", recipient: "main_thread",'
                         ' isolation: "readonly"});')
@@ -320,6 +504,9 @@ def scheduling_provider(f):
                                         "function": {"name": "codemode",
                                                      "arguments": json.dumps({"code": code})}}]}
                 reason = "tool_calls"
+            elif any("delegate.finish" in m.get("content", "") for m in request["messages"] if m["role"] == "system") and last["role"] == "user" and "Fixture" in last["content"] and not last["content"].startswith("Check selected"):
+                tool = {"name": "codemode", "arguments": json.dumps({"code": "return delegate.finish('Fixture result');"})}
+                delta, reason = {"tool_calls": [{"index": 0, "id": "fixture-done", "type": "function", "function": tool}]}, "tool_calls"
             elif last["role"] == "tool" and "[[delegation:dlg_1]]" in last["content"]:
                 delta, reason = {"content": "Fixture report [[delegation:dlg_1]]."}, "stop"
             else:
@@ -374,6 +561,50 @@ def directed_worker(f, stable, candidate, legacy=None):
         dispositions = [r for r in records(f) if r["record"] == "work_disposition"]
         assert [(r["id"], r["kind"], r["state"]) for r in dispositions] == [("dlg_1", "reported", "handled")], dispositions
     print("PASS earlier schema-3 directed worker wake adopted intact, fenced, and reported on completion")
+
+
+def route_fence(f, stable, candidate, route, legacy=None):
+    flags = ("--max-workers", "1", "--model", "openai/compat-fixture", "--web", "--web-bind", "127.0.0.1", "--web-port", "0")
+    with scheduling_provider(f):
+        owner = f.start(legacy or candidate, *flags)
+        status = f.ready(owner)
+        assert f.request("submit", text=route)["ok"]
+        try:
+            row = wait_for(lambda: next((r for r in records(f) if r["record"] in ("wake_scheduled", "job_created")), None))
+        except AssertionError:
+            raise AssertionError((route, f.log.read_text(), foreground_entries(f))) from None
+        assert row["schema"] == (3 if legacy else 4), row
+        assert row["recipient_kind"] == ("main_thread" if route == "Main packet" else "user"), row
+        assert (row["workflow"]["wake"] is None) == (route == "Main packet"), row
+        if route == "Main packet":
+            wait_for(lambda: any(r["record"] == "work_disposition" and r["kind"] == "reported" for r in records(f)))
+        if route == "User handoff":
+            wait_for(lambda: any(r["record"] == "job_result" for r in records(f)))
+        wait_for(lambda: not f.request("subscribe", client_id="compat-idle")["turn"]["busy"])
+        if legacy:
+            assert_precheck_keeps_owner(f, owner, candidate, "IncompatibleWorkJournal")
+            f.stop(owner)
+            saved = f.journal.read_bytes()
+            owner = f.start(candidate, *flags)
+            status = f.ready(owner)
+            assert f.journal.read_bytes().startswith(saved + frame(schema=4, record="extended_work"))
+        if route == "Main packet":
+            # The legacy may already have delivered it; replay must not redeliver.
+            wait_for(lambda: any(r["record"] == "work_disposition" and r["kind"] == "reported" for r in records(f)))
+        if route != "User wake":
+            wait_for(lambda: any(r["record"] == "job_result" for r in records(f)))
+        stable_preflight_refuses(f, owner, candidate, stable)
+        if route != "Main packet":
+            if route == "User wake":
+                assert f.request("wake_control", id="dlg_1", action="run_now")["ok"]
+            wait_for(lambda: any(r["id"] == "dlg_1" and r["own_state"] == "ready"
+                                 for r in f.request("status")["jobs"]))
+            item = web_json(status["web_url"], "/api/delegations/dlg_1")
+            assert item["question"]["obligation"] == "review" and item["actions"]["steer"] and item["actions"]["handle"], item
+        f.stop(owner)
+        dispositions = [r for r in records(f) if r["record"] == "work_disposition" and r["kind"] == "reported"]
+        assert len(dispositions) == (1 if route == "Main packet" else 0), dispositions
+    print(f"PASS {'older schema-3 adoption' if legacy else 'new schema-4 creation'}: {route} preserves same-version delivery")
 
 
 ACP_FIXTURE = '''
@@ -443,18 +674,24 @@ def main():
     parser.add_argument("candidate", type=Path)
     parser.add_argument("--original-candidate", type=Path)
     parser.add_argument("--unfenced-integration", type=Path, help="d96787e binary for legacy handback writers")
+    parser.add_argument("--older-routes", type=Path, help="25d3171 binary for legacy direct-user and packet routes")
     args = parser.parse_args()
     stable = args.stable.resolve(strict=True)
     candidate = args.candidate.resolve(strict=True)
     cases = [(roundtrip, (stable, candidate)), (recurring, (stable, candidate, None)),
              (legacy_future, (stable, candidate)), (directed_worker, (stable, candidate)),
-             (acp_prompt_fence, (stable, candidate))]
+             (acp_prompt_fence, (stable, candidate)), (reclaimed_checkout, (stable, candidate)),
+             (foreground_history, (stable, candidate, True)), (foreground_history, (stable, candidate, False))]
+    cases.extend((route_fence, (stable, candidate, route)) for route in ROUTE_COMMANDS)
     if args.original_candidate:
         original = args.original_candidate.resolve(strict=True)
         cases.extend([(recurring, (stable, candidate, original)), (old_client, (original, candidate))])
     if args.unfenced_integration:
         legacy = args.unfenced_integration.resolve(strict=True)
         cases.extend((test, (stable, candidate, legacy)) for test in (directed_worker, acp_prompt_fence))
+    if args.older_routes:
+        older_routes = args.older_routes.resolve(strict=True)
+        cases.extend((route_fence, (stable, candidate, route, older_routes)) for route in ROUTE_COMMANDS)
     for test, binaries in cases:
         with tempfile.TemporaryDirectory(prefix="sx-compat-") as scratch:
             fixture = Fixture(Path(scratch).resolve())
