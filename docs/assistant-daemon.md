@@ -44,6 +44,29 @@ Existing CLI callers remain 100% compatible without changes:
 - `{"op":"approve","id":"...","answer":"...","rev":N}` — answers a `needs_you` blocker with optimistic revision check.
 - `{"op":"cancel","id":"..."}` — cancels an active delegation.
 
+### Status Counts (`simplex-agent assistant status --json`)
+
+The `counts` object in `status --json` (and the same counts pushed in
+`subscribe` snapshots and `work_update` frames) tallies delegation jobs by
+state. Only **authorized, top-level** jobs are counted: unauthorized jobs are
+skipped, jobs already **handled** (closed and acknowledged) never appear in
+any count, and child delegations contribute only to `scheduled` (when armed
+to run later) — their parents summarize them via `children_total`,
+`children_done`, and `children_needs_you` on each job entry.
+
+| Count | Meaning |
+| --- | --- |
+| `outstanding` | Total of every other count below: `needs_you + ready + failed + contact_lost + paused + running + waiting + queued + scheduled`. It is the number of jobs still open in the Assistant, not the number of jobs doing active work. |
+| `scheduled` | Jobs armed to run later (wake-based), including child delegations parked for a future wake. |
+| `queued` | Authorized jobs waiting for a worker slot; not yet executing. |
+| `running` | Jobs whose worker is actively executing right now. A top-level job waiting on children counts as `running` while at least one child is running. |
+| `waiting` | Jobs parked on a known external condition (for example a dependency or a wake time), not on you. |
+| `needs_you` | Jobs blocked on a user decision or approval — the only count where you can unblock something directly. A top-level job counts here when any child is `needs_you`, even if the parent itself is still running. |
+| `ready` | **Finished work awaiting your review, not active work.** The worker is done and its outcome is recorded; the job sits idle until you review and acknowledge it (it becomes `handled`) or send it back for rework. A `ready` job is not running anything. |
+| `paused` | Jobs cleanly stopped mid-work and resumable later (for example after a confirmed container stop). |
+| `contact_lost` | Jobs whose worker stopped reporting; progress and liveness unknown. |
+| `failed` | Jobs that ended in a terminal failure. |
+
 ### Multi-Surface Operations
 
 #### `subscribe` (Long-Lived Event Stream)
