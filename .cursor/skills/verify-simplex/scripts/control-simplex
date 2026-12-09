@@ -1506,6 +1506,59 @@ def cmd_web(args: argparse.Namespace) -> int:
 
 
 # ---------------------------------------------------------------------------
+# Subcommand: web-browser (real headless Chrome/Chromium CDP verification)
+# ---------------------------------------------------------------------------
+
+
+def cmd_web_browser(args: argparse.Namespace) -> int:
+    run_id = resolve_run_id(args.run_id)
+    state_path = run_dir_for(run_id) / "state.json"
+    if not state_path.is_file():
+        raise SystemExit(
+            f"State file not found for run {run_id}: {state_path}. Run `control-simplex launch --run-id {run_id}` first."
+        )
+
+    node_bin = shutil.which("node")
+    if not node_bin:
+        err = {
+            "ok": False,
+            "error": "node_not_found",
+            "hint": "Node.js >= 22 is required for `control-simplex web-browser`. Install Node.js and ensure `node` is in PATH.",
+        }
+        print(json.dumps(err, indent=2))
+        sys.stderr.write(err["hint"] + "\n")
+        return 2
+
+    driver = Path(__file__).resolve().parent / "verify-pwa-browser.mjs"
+    if not driver.is_file():
+        raise SystemExit(f"Headless browser driver not found: {driver}")
+
+    cmd = [
+        node_bin,
+        str(driver),
+        "--state",
+        str(state_path),
+        "--suite",
+        args.suite,
+        "--timeout",
+        str(args.timeout),
+    ]
+    if args.browser:
+        cmd.extend(["--browser", args.browser])
+    if args.screenshots_dir:
+        cmd.extend(["--screenshots-dir", args.screenshots_dir])
+    if args.desktop_screenshot:
+        cmd.extend(["--desktop-screenshot", args.desktop_screenshot])
+    if args.mobile_screenshot:
+        cmd.extend(["--mobile-screenshot", args.mobile_screenshot])
+    if args.evidence:
+        cmd.extend(["--evidence", args.evidence])
+
+    proc = subprocess.run(cmd)
+    return proc.returncode
+
+
+# ---------------------------------------------------------------------------
 # Subcommand: mcp (stdio JSON-RPC 2.0)
 # ---------------------------------------------------------------------------
 
@@ -1741,6 +1794,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_web.add_argument("--send", action="append", help="WebSocket JSON text frames to send in ws-smoke.")
     p_web.add_argument("--evidence", help="Evidence artifact basename.")
     p_web.set_defaults(func=cmd_web)
+
+    p_wb = sub.add_parser(
+        "web-browser",
+        help="Drive the live Web PWA in a real headless Chrome/Chromium browser over CDP.",
+    )
+    p_wb.add_argument("--run-id", help="Run identifier.")
+    p_wb.add_argument(
+        "--suite",
+        default="all",
+        help="all (default) or comma-separated subset of: auth,boot,interactive,sync,viewports,pwa.",
+    )
+    p_wb.add_argument("--browser", help="Explicit Chrome/Chromium binary path (or set SIMPLEX_VERIFY_BROWSER).")
+    p_wb.add_argument("--screenshots-dir", help="Directory for viewport PNG screenshots (defaults to <evidence_dir>/screenshots).")
+    p_wb.add_argument("--desktop-screenshot", help="Optional path to copy the verified desktop (1440x900) PNG screenshot.")
+    p_wb.add_argument("--mobile-screenshot", help="Optional path to copy the verified mobile (390x844) PNG screenshot.")
+    p_wb.add_argument("--timeout", type=float, default=15.0, help="Per-assertion wait timeout in seconds.")
+    p_wb.add_argument("--evidence", help="Evidence artifact basename under /tmp/simplex-verify-evidence-<run_id>/.")
+    p_wb.set_defaults(func=cmd_web_browser)
 
     p_mcp = sub.add_parser("mcp", help="Drive `simplex-agent mcp serve` over stdio JSON-RPC 2.0.")
     p_mcp.add_argument("--run-id", help="Run identifier.")
