@@ -179,29 +179,70 @@ pub const HostOptions = struct {
     hooks: ?*hooks_mod.Runner = null,
 };
 
-pub fn extractCodemodeCode(allocator: std.mem.Allocator, arguments_json: []const u8) error{OutOfMemory}!?[]u8 {
+pub const ArgumentsProblem = enum {
+    invalid_json,
+    not_an_object,
+    unknown_key,
+    missing_code,
+    code_not_string,
+    blank_code,
+    reasoning_not_string,
+
+    pub fn describe(self: ArgumentsProblem) []const u8 {
+        return switch (self) {
+            .invalid_json => "the arguments are not valid JSON",
+            .not_an_object => "the arguments are not a JSON object",
+            .unknown_key => "the arguments have a key other than \"code\" and \"reasoning\"",
+            .missing_code => "the arguments have no \"code\" field",
+            .code_not_string => "\"code\" is not a string",
+            .blank_code => "\"code\" is blank",
+            .reasoning_not_string => "\"reasoning\" is not a string",
+        };
+    }
+
+    pub fn hint(self: ArgumentsProblem) []const u8 {
+        return switch (self) {
+            .invalid_json => "A call that carries a large file or script is often cut off or badly escaped; write the content in smaller pieces across several calls.",
+            .not_an_object, .missing_code, .code_not_string, .blank_code => "Send the JavaScript as a non-blank string in \"code\".",
+            .unknown_key, .reasoning_not_string => "Send only \"code\", optionally with a \"reasoning\" string, and put everything else inside the code.",
+        };
+    }
+};
+
+pub const ParsedArguments = union(enum) {
+    code: []u8,
+    problem: ArgumentsProblem,
+};
+
+pub fn parseCodemodeArguments(allocator: std.mem.Allocator, arguments_json: []const u8) error{OutOfMemory}!ParsedArguments {
     const parsed = std.json.parseFromSlice(std.json.Value, allocator, arguments_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
+        else => return .{ .problem = .invalid_json },
     };
     defer parsed.deinit();
 
-    if (parsed.value != .object) return null;
+    if (parsed.value != .object) return .{ .problem = .not_an_object };
     const obj = parsed.value.object;
-    if (obj.count() == 0 or obj.count() > 2) return null;
     var it = obj.iterator();
     while (it.next()) |entry| {
         if (!std.mem.eql(u8, entry.key_ptr.*, "code") and !std.mem.eql(u8, entry.key_ptr.*, "reasoning")) {
-            return null;
+            return .{ .problem = .unknown_key };
         }
     }
     if (obj.get("reasoning")) |reason_val| {
-        if (reason_val != .string) return null;
+        if (reason_val != .string) return .{ .problem = .reasoning_not_string };
     }
-    const code_val = obj.get("code") orelse return null;
-    if (code_val != .string) return null;
-    if (std.mem.trim(u8, code_val.string, " \t\r\n").len == 0) return null;
-    return try allocator.dupe(u8, code_val.string);
+    const code_val = obj.get("code") orelse return .{ .problem = .missing_code };
+    if (code_val != .string) return .{ .problem = .code_not_string };
+    if (std.mem.trim(u8, code_val.string, " \t\r\n").len == 0) return .{ .problem = .blank_code };
+    return .{ .code = try allocator.dupe(u8, code_val.string) };
+}
+
+pub fn extractCodemodeCode(allocator: std.mem.Allocator, arguments_json: []const u8) error{OutOfMemory}!?[]u8 {
+    return switch (try parseCodemodeArguments(allocator, arguments_json)) {
+        .code => |code| code,
+        .problem => null,
+    };
 }
 
 fn stringArg(args: []const std.json.Value, index: usize) ?[]const u8 {
@@ -2318,6 +2359,33 @@ test "injected Bash call-record failure aborts codemode script before touching t
     const fixture = try tmp.dir.readFileAlloc(io, "fixture.txt", allocator, .limited(64));
     defer allocator.free(fixture);
     try std.testing.expectEqualStrings("untouched\n", fixture);
+}
+
+test "parseCodemodeArguments names why each rejected argument shape cannot run" {
+    const allocator = std.testing.allocator;
+    const cases = [_]struct { arguments: []const u8, problem: ArgumentsProblem }{
+        .{ .arguments = "{\"code\":\"await writeFile('report.md', 'first half of a long rep", .problem = .invalid_json },
+        .{ .arguments = "[\"return 1;\"]", .problem = .not_an_object },
+        .{ .arguments = "{\"code\":\"return 1;\",\"path\":\"out.md\"}", .problem = .unknown_key },
+        .{ .arguments = "{\"reasoning\":\"write the report\"}", .problem = .missing_code },
+        .{ .arguments = "{}", .problem = .missing_code },
+        .{ .arguments = "{\"code\":[\"return 1;\"]}", .problem = .code_not_string },
+        .{ .arguments = "{\"code\":\" \\n \"}", .problem = .blank_code },
+        .{ .arguments = "{\"code\":\"return 1;\",\"reasoning\":7}", .problem = .reasoning_not_string },
+    };
+    for (cases) |case| {
+        switch (try parseCodemodeArguments(allocator, case.arguments)) {
+            .code => |code| {
+                allocator.free(code);
+                return error.TestUnexpectedResult;
+            },
+            .problem => |problem| try std.testing.expectEqual(case.problem, problem),
+        }
+    }
+
+    const valid = try parseCodemodeArguments(allocator, "{\"code\":\"return 42;\",\"reasoning\":\"check\"}");
+    defer allocator.free(valid.code);
+    try std.testing.expectEqualStrings("return 42;", valid.code);
 }
 
 test "codemode enforces sandbox isolation, supports recall(), validates arguments, and cancels infinite JS loops" {

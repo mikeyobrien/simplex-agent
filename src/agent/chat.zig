@@ -71,14 +71,21 @@ pub fn codemodeValidationError(
             .tool = call.name,
         }, .{});
     }
-    const maybe_code = try codemode_mod.extractCodemodeCode(allocator, call.arguments);
-    if (maybe_code) |code| {
-        allocator.free(code);
-        return null;
+    switch (try codemode_mod.parseCodemodeArguments(allocator, call.arguments)) {
+        .code => |code| {
+            allocator.free(code);
+            return null;
+        },
+        .problem => |problem| {
+            const message = try std.fmt.allocPrint(
+                allocator,
+                "invalid codemode arguments: {s} ({d} bytes); expected {{\"code\":\"<non-blank string>\"}}. {s}",
+                .{ problem.describe(), call.arguments.len, problem.hint() },
+            );
+            defer allocator.free(message);
+            return try std.json.Stringify.valueAlloc(allocator, .{ .@"error" = message }, .{});
+        },
     }
-    return try std.json.Stringify.valueAlloc(allocator, .{
-        .@"error" = "invalid codemode arguments; expected {\"code\":\"<non-blank string>\"}",
-    }, .{});
 }
 
 pub fn formatCodemodeToolOutput(allocator: std.mem.Allocator, exec_res: codemode_mod.ExecutionResult) error{OutOfMemory}![]u8 {

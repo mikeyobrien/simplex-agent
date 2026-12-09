@@ -2520,6 +2520,40 @@ pub const Store = struct {
         return true;
     }
 
+    pub const ModelReply = struct {
+        model: []const u8,
+        stop_reason: ?[]const u8,
+        prompt_tokens: ?u64,
+        completion_tokens: ?u64,
+        reasoning_tokens: ?u64,
+        text_bytes: usize,
+        reasoning_bytes: usize,
+        tool_calls: usize,
+        duration_ms: ?u64,
+    };
+
+    pub fn recordModelReply(self: *Store, id_or_handle: []const u8, reply: ModelReply) !bool {
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        const idx = self.findJobIndexLocked(id_or_handle) orelse return false;
+        const j = &self.jobs.items[idx];
+        const now_ms = self.nowMs();
+        j.last_contact_ms = now_ms;
+        j.updated_at_ms = now_ms;
+        try self.appendRecordLocked(.{
+            .schema = schema_version,
+            .record = "job_heartbeat",
+            .id = j.id,
+            .timestamp_ms = now_ms,
+            .rev = j.rev,
+            .reply = reply,
+        });
+        self.bumpVersion();
+        return true;
+    }
+
     fn canPrepareBoundary(job: *const JobRecord) bool {
         if (job.state == .running) return true;
         return job.state == .scheduled and job.workflow.wake != null and job.workflow.wake.?.trigger.watch != null;
@@ -5324,6 +5358,47 @@ test "heartbeat persists lightweight delta records and ticker strips inline mark
     defer tr.deinit(allocator);
     try std.testing.expectEqual(@as(i64, 2500), tr.last_contact_ms);
     try std.testing.expectEqualStrings("## **Ready** running `zig build test`", tr.last_progress);
+}
+
+test "model reply records persist stop reason and usage and replay as contact without touching progress" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    {
+        var store = try Store.open(allocator, io, tmp.dir);
+        defer store.deinit();
+        store.now_ms_override = 1000;
+        const ref = try store.createJob(.{ .title = "Compare post", .goal = "Write a report" });
+        defer ref.deinit(allocator);
+        const claimed = (try store.claimNextQueued()).?;
+        defer claimed.deinit(allocator);
+        try std.testing.expect(try store.heartbeat(ref.id, "Thinking…"));
+        store.now_ms_override = 99_000;
+        try std.testing.expect(try store.recordModelReply(ref.id, .{
+            .model = "us.anthropic.claude-fable-5-2",
+            .stop_reason = "max_tokens",
+            .prompt_tokens = 150000,
+            .completion_tokens = 8192,
+            .reasoning_tokens = null,
+            .text_bytes = 0,
+            .reasoning_bytes = 0,
+            .tool_calls = 0,
+            .duration_ms = 98_375,
+        }));
+    }
+
+    const log_bytes = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
+    defer allocator.free(log_bytes);
+    try std.testing.expect(std.mem.indexOf(u8, log_bytes, "\"record\":\"job_heartbeat\",\"id\":\"dlg_1\",\"timestamp_ms\":99000,\"rev\":0,\"reply\":{\"model\":\"us.anthropic.claude-fable-5-2\",\"stop_reason\":\"max_tokens\",\"prompt_tokens\":150000,\"completion_tokens\":8192,") != null);
+
+    var reloaded = try Store.open(allocator, io, tmp.dir);
+    defer reloaded.deinit();
+    const tr = (try reloaded.snapshotTranscript("dlg_1")).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(@as(i64, 99_000), tr.last_contact_ms);
+    try std.testing.expectEqualStrings("Thinking…", tr.last_progress);
 }
 
 test "stale-contact watchdog marks hung running jobs contact_lost and failed main-thread jobs produce handoffs" {

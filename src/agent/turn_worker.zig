@@ -913,12 +913,16 @@ const ActiveTurn = struct {
         self: *ActiveTurn,
         working: *std.ArrayList(OwnedMessage),
         response: ChatResponse,
-    ) TurnError!void {
+        loop_guard: *LoopGuard,
+    ) TurnError!turn_policy.TruncationAction {
+        const action = loop_guard.recordTruncatedReply();
         const err_json = try provider_mod.formatTruncatedToolCallError(self.allocator, response.usage);
         defer self.allocator.free(err_json);
-        for (response.tool_calls) |call| {
-            try self.appendToolResultMessage(working, call, err_json, null);
+        for (response.tool_calls, 0..) |call, index| {
+            const nudge = if (index == 0 and action == .reject_with_nudge) turn_policy.truncation_nudge_text else null;
+            try self.appendToolResultMessage(working, call, err_json, nudge);
         }
+        return action;
     }
 
     fn dispatchToolReply(
@@ -932,7 +936,7 @@ const ActiveTurn = struct {
         const first_call = calls[0];
         if (try codemodeValidationError(self.allocator, calls)) |err_json| {
             defer self.allocator.free(err_json);
-            const action = loop_guard.recordToolStep(first_call.name, first_call.arguments, err_json, true);
+            const action = loop_guard.recordInvalidCall(first_call.name, first_call.arguments, err_json);
             try self.appendToolResultMessage(working, first_call, err_json, action.nudgeText());
             for (calls[1..]) |call| {
                 try self.appendToolResultMessage(working, call, err_json, null);
@@ -944,6 +948,7 @@ const ActiveTurn = struct {
             return self.executeCodemodeCall(working, first_call, reply, loop_guard);
         }
 
+        loop_guard.consecutive_truncations = 0;
         try self.executeParkCall(working, parking_lot, first_call, reply);
         return .none;
     }
@@ -1191,7 +1196,11 @@ const ActiveTurn = struct {
                 try self.appendAssistantReply(&working, response);
             }
             if (kind == .tool_calls and response.hasTruncatedToolCalls()) {
-                try self.rejectTruncatedToolCalls(&working, response);
+                if (try self.rejectTruncatedToolCalls(&working, response, &loop_guard) == .stop) {
+                    const message = try turn_policy.formatTruncationStopMessage(self.allocator, response.usage);
+                    defer self.allocator.free(message);
+                    return self.makeNoticeResponse(response.model, message);
+                }
                 continue;
             }
             if (kind == .tool_calls) {
@@ -2479,6 +2488,138 @@ test "native tool call truncated at max_tokens is answered with a truncation err
         "{\"error\":\"Your response was truncated at the output token limit (8192 tokens). Split the work into smaller tool calls.\"}",
         tool_result.content,
     );
+}
+
+test "four cut-off replies in a row stop the turn with the count and token limit and never run a tool" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const write_code = "{\"code\":\"bash('printf x > touched')\"}";
+    const usage: provider_mod.Usage = .{ .completion_tokens = 8192 };
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "cut_1", .name = "codemode", .arguments = write_code }}, .stop_reason = .max_tokens, .usage = usage } },
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "cut_2", .name = "codemode", .arguments = write_code }}, .stop_reason = .max_tokens, .usage = usage } },
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "cut_3", .name = "codemode", .arguments = write_code }}, .stop_reason = .max_tokens, .usage = usage } },
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "cut_4", .name = "codemode", .arguments = write_code }}, .stop_reason = .max_tokens, .usage = usage } },
+        .{ .reply = "A fifth request should never be sent." },
+    };
+
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "write a big file");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    try waitForTestTurn(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 4), fake.recordedCount());
+    try std.testing.expectEqualStrings(
+        "Stopped after 4 replies in a row were cut off at the output token limit (8192 tokens) before their tool calls were complete; none of those calls ran. Ask for the output in smaller pieces, or raise the output token limit (SIMPLEX_BEDROCK_MAX_TOKENS on Bedrock).",
+        app.copyLatest().?,
+    );
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched", .{}));
+
+    const after_first = fake.recordedMessages(1);
+    try std.testing.expect(std.mem.indexOf(u8, after_first[after_first.len - 1].content, "[loop-guard]") == null);
+    const after_second = fake.recordedMessages(2);
+    try std.testing.expectEqualStrings("cut_2", after_second[after_second.len - 1].tool_call_id.?);
+    try std.testing.expect(std.mem.indexOf(u8, after_second[after_second.len - 1].content, turn_policy.truncation_nudge_text) != null);
+}
+
+test "cut-off replies separated by park calls that arrive whole are not counted as consecutive and do not stop the turn" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const write_code = "{\"code\":\"bash('printf x > touched')\"}";
+    const list_parked = "{\"reasoning\":\"Check parked items\",\"action\":\"list\"}";
+    const usage: provider_mod.Usage = .{ .completion_tokens = 8192 };
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "cut_1", .name = "codemode", .arguments = write_code }}, .stop_reason = .max_tokens, .usage = usage } },
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "park_1", .name = "park", .arguments = list_parked }} } },
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "cut_2", .name = "codemode", .arguments = write_code }}, .stop_reason = .max_tokens, .usage = usage } },
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "park_2", .name = "park", .arguments = list_parked }} } },
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "cut_3", .name = "codemode", .arguments = write_code }}, .stop_reason = .max_tokens, .usage = usage } },
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "park_3", .name = "park", .arguments = list_parked }} } },
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "cut_4", .name = "codemode", .arguments = write_code }}, .stop_reason = .max_tokens, .usage = usage } },
+        .{ .reply = "Will write it in pieces." },
+    };
+
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "write a big file");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    try waitForTestTurn(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 8), fake.recordedCount());
+    try std.testing.expectEqualStrings("Will write it in pieces.", app.copyLatest().?);
+    const after_fourth_cut = fake.recordedMessages(7);
+    const fourth_rejection = after_fourth_cut[after_fourth_cut.len - 1];
+    try std.testing.expectEqualStrings("cut_4", fourth_rejection.tool_call_id.?);
+    try std.testing.expect(std.mem.indexOf(u8, fourth_rejection.content, "[loop-guard]") == null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched", .{}));
+}
+
+test "rejected codemode calls say why they were rejected and hint from the second rejection" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "bad_1", .name = "codemode", .arguments = "{\"code\":\"writeFile('report.md', 'part one" }} } },
+        .{ .tool_calls = .{ .tool_calls = &.{.{ .id = "bad_2", .name = "codemode", .arguments = "{\"code\":\"writeFile('report.md', 'part two" }} } },
+        .{ .reply = "Will write it in pieces." },
+    };
+
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "scripted", &steps);
+    defer fake.deinit();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "write the report");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+    try waitForTestTurn(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 3), fake.recordedCount());
+    const first_rejection = fake.recordedMessages(1);
+    const first_content = first_rejection[first_rejection.len - 1].content;
+    try std.testing.expect(std.mem.indexOf(u8, first_content, "the arguments are not valid JSON (41 bytes)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_content, "write the content in smaller pieces across several calls") != null);
+    try std.testing.expect(std.mem.indexOf(u8, first_content, "[loop-guard]") == null);
+    const second_rejection = fake.recordedMessages(2);
+    try std.testing.expect(std.mem.indexOf(u8, second_rejection[second_rejection.len - 1].content, "[loop-guard] Your last tool calls were rejected before running") != null);
 }
 
 test "malformed, unknown, batched, and reused codemode calls never start a script" {

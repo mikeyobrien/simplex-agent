@@ -11,6 +11,13 @@ pub const max_overflow_compactions: usize = 4;
 pub const max_empty_reply_retries: usize = 3;
 pub const empty_reply_nudge_text =
     "Your previous response was empty. Continue working on the task and either invoke a tool or provide your final answer.";
+pub const empty_max_tokens_nudge_text =
+    "Your previous response reached the output token limit before it produced any text or tool call, so nothing was returned. Do not redo your earlier reasoning: keep your thinking short and reply now with a concise final answer or your next tool call.";
+pub const max_cut_off_report_retries: usize = 2;
+pub const cut_off_report_nudge_text =
+    "Your previous reply was cut off at the output token limit, so the report above is incomplete. Do not continue it. Write the whole final report again, short enough to finish well within the limit: keep the conclusions and the evidence that supports them, and leave out the rest.";
+pub const cut_off_report_marker =
+    "[INCOMPLETE REPORT: cut off at the output token limit. Retrying did not produce a complete report. The text below stops mid-report.]";
 pub const max_leaked_tool_call_retries: usize = 2;
 pub const leaked_tool_call_nudge_text =
     "Your previous reply emitted a raw tool-call tag as plain text instead of a structured tool call, so nothing was executed. Only structured `codemode` tool calls execute (`readFile`, `writeFile`, `bash`, `recall`, and `mcp` are JavaScript helpers inside `codemode`'s `code` argument, not standalone tools). Invoke `codemode` via a structured tool call to perform the action, or reply directly with your final answer.";
@@ -82,6 +89,27 @@ pub const oscillation_abort_message =
     "Stopped after oscillating between the same two tool calls 4 full cycles with identical results.";
 pub const js_error_abort_message =
     "Stopped after 8 consecutive codemode JavaScript/validation errors without progress.";
+pub const invalid_call_nudge_text: []const u8 = std.fmt.comptimePrint(
+    "[loop-guard] Your last tool calls were rejected before running, so none of them did anything. Resending the same kind of call will be rejected again: fix what the error above describes, and if the call carried a large file or script, write it in smaller pieces across several calls. {d} rejected or failing calls in a row stop the run.",
+    .{LoopGuard.js_error_abort_threshold},
+);
+pub const truncation_nudge_text: []const u8 = std.fmt.comptimePrint(
+    "[loop-guard] Several replies in a row were cut off at the output token limit before the tool call was complete, so nothing ran. Write the output in smaller chunks: create the file with the first part, then append the rest in later calls. {d} cut-off replies in a row stop the run.",
+    .{LoopGuard.truncation_stop_threshold},
+);
+
+pub fn formatTruncationStopMessage(allocator: std.mem.Allocator, usage: provider_mod.Usage) error{OutOfMemory}![]u8 {
+    const limit = if (usage.completion_tokens) |tokens|
+        try std.fmt.allocPrint(allocator, " ({d} tokens)", .{tokens})
+    else
+        try allocator.dupe(u8, "");
+    defer allocator.free(limit);
+    return std.fmt.allocPrint(
+        allocator,
+        "Stopped after {d} replies in a row were cut off at the output token limit{s} before their tool calls were complete; none of those calls ran. Ask for the output in smaller pieces, or raise the output token limit (SIMPLEX_BEDROCK_MAX_TOKENS on Bedrock).",
+        .{ LoopGuard.truncation_stop_threshold, limit },
+    );
+}
 
 pub const BlockStreamBuffer = struct {
     bytes: std.ArrayList(u8) = .empty,
@@ -127,12 +155,14 @@ pub const GuardAction = enum {
     abort_oscillation,
     nudge_js_error,
     abort_js_error,
+    nudge_invalid_call,
 
     pub fn nudgeText(self: GuardAction) ?[]const u8 {
         return switch (self) {
             .nudge_repeat => repeat_nudge_text,
             .nudge_oscillation => oscillation_nudge_text,
             .nudge_js_error => js_error_nudge_text,
+            .nudge_invalid_call => invalid_call_nudge_text,
             .none, .abort_repeat, .abort_oscillation, .abort_js_error => null,
         };
     }
@@ -142,9 +172,15 @@ pub const GuardAction = enum {
             .abort_repeat => repeat_abort_message,
             .abort_oscillation => oscillation_abort_message,
             .abort_js_error => js_error_abort_message,
-            .none, .nudge_repeat, .nudge_oscillation, .nudge_js_error => null,
+            .none, .nudge_repeat, .nudge_oscillation, .nudge_js_error, .nudge_invalid_call => null,
         };
     }
+};
+
+pub const TruncationAction = enum {
+    reject,
+    reject_with_nudge,
+    stop,
 };
 
 pub const LoopGuard = struct {
@@ -155,14 +191,21 @@ pub const LoopGuard = struct {
     pub const oscillation_abort_len: usize = 8;
     pub const js_error_nudge_step: usize = 3;
     pub const js_error_abort_threshold: usize = 8;
+    pub const invalid_call_nudge_threshold: usize = 2;
+    pub const truncation_nudge_threshold: usize = 2;
+    pub const truncation_stop_threshold: usize = 4;
 
     ring: [window_size]StepSig = undefined,
     len: usize = 0,
     consecutive_js_errors: usize = 0,
+    consecutive_invalid_calls: usize = 0,
+    consecutive_truncations: usize = 0,
 
     pub fn reset(self: *LoopGuard) void {
         self.len = 0;
         self.consecutive_js_errors = 0;
+        self.consecutive_invalid_calls = 0;
+        self.consecutive_truncations = 0;
     }
 
     pub fn hashCall(tool_name: []const u8, arguments: []const u8) u64 {
@@ -223,6 +266,35 @@ pub const LoopGuard = struct {
     }
 
     pub fn recordStep(self: *LoopGuard, sig: StepSig, is_js_error: bool) GuardAction {
+        self.consecutive_invalid_calls = 0;
+        return self.recordWholeCall(sig, is_js_error);
+    }
+
+    pub fn recordInvalidCall(
+        self: *LoopGuard,
+        tool_name: []const u8,
+        call_input: []const u8,
+        error_output: []const u8,
+    ) GuardAction {
+        self.consecutive_invalid_calls += 1;
+        const action = self.recordWholeCall(.{
+            .call_hash = hashCall(tool_name, call_input),
+            .outcome_hash = hashOutcome(true, error_output),
+        }, true);
+        if (action.abortMessage() != null) return action;
+        if (self.consecutive_invalid_calls >= invalid_call_nudge_threshold) return .nudge_invalid_call;
+        return action;
+    }
+
+    pub fn recordTruncatedReply(self: *LoopGuard) TruncationAction {
+        self.consecutive_truncations += 1;
+        if (self.consecutive_truncations >= truncation_stop_threshold) return .stop;
+        if (self.consecutive_truncations >= truncation_nudge_threshold) return .reject_with_nudge;
+        return .reject;
+    }
+
+    fn recordWholeCall(self: *LoopGuard, sig: StepSig, is_js_error: bool) GuardAction {
+        self.consecutive_truncations = 0;
         if (is_js_error) {
             self.consecutive_js_errors += 1;
             if (self.consecutive_js_errors >= js_error_abort_threshold) return .abort_js_error;
@@ -800,6 +872,63 @@ test "proactiveCompactBytes derives threshold from model context window with fal
     try std.testing.expectEqual(@as(usize, 3_000_000), proactiveCompactBytesForModel("gemini-4-neon"));
     try std.testing.expectEqual(@as(usize, 600_000), proactiveCompactBytesForModel("custom/unknown-model"));
     try std.testing.expectEqual(min_proactive_compact_bytes, proactiveCompactBytes(1024));
+}
+
+test "LoopGuard hints from the second consecutive invalid call and still stops at the eighth" {
+    var guard: LoopGuard = .{};
+    var arguments_buf: [32]u8 = undefined;
+    for (1..9) |index| {
+        const arguments = try std.fmt.bufPrint(&arguments_buf, "{{\"code\":\"part {d}", .{index});
+        const action = guard.recordInvalidCall("codemode", arguments, "{\"error\":\"invalid codemode arguments\"}");
+        const expected: GuardAction = switch (index) {
+            1 => .none,
+            8 => .abort_js_error,
+            else => .nudge_invalid_call,
+        };
+        try std.testing.expectEqual(expected, action);
+    }
+    try std.testing.expect(std.mem.startsWith(u8, GuardAction.nudge_invalid_call.nudgeText().?, "[loop-guard] Your last tool calls were rejected"));
+
+    guard.reset();
+    _ = guard.recordInvalidCall("codemode", "{", "{\"error\":\"bad\"}");
+    try std.testing.expectEqual(GuardAction.none, guard.recordToolStep("codemode", "return 1;", "1", false));
+    try std.testing.expectEqual(GuardAction.none, guard.recordInvalidCall("codemode", "{\"code\"", "{\"error\":\"bad\"}"));
+}
+
+test "LoopGuard stops on the fourth cut-off reply in a row, separately from invalid calls" {
+    var guard: LoopGuard = .{};
+    try std.testing.expectEqual(TruncationAction.reject, guard.recordTruncatedReply());
+    try std.testing.expectEqual(TruncationAction.reject_with_nudge, guard.recordTruncatedReply());
+    try std.testing.expectEqual(GuardAction.none, guard.recordToolStep("codemode", "return 1;", "1", false));
+    try std.testing.expectEqual(TruncationAction.reject, guard.recordTruncatedReply());
+    try std.testing.expectEqual(TruncationAction.reject_with_nudge, guard.recordTruncatedReply());
+    try std.testing.expectEqual(TruncationAction.reject_with_nudge, guard.recordTruncatedReply());
+    try std.testing.expectEqual(TruncationAction.stop, guard.recordTruncatedReply());
+
+    guard.reset();
+    try std.testing.expectEqual(TruncationAction.reject, guard.recordTruncatedReply());
+
+    guard.reset();
+    var arguments_buf: [32]u8 = undefined;
+    for (1..8) |index| {
+        const arguments = try std.fmt.bufPrint(&arguments_buf, "{{\"code\":\"part {d}", .{index});
+        try std.testing.expect(guard.recordInvalidCall("codemode", arguments, "{\"error\":\"bad\"}").abortMessage() == null);
+    }
+    for (0..3) |_| try std.testing.expect(guard.recordTruncatedReply() != .stop);
+    try std.testing.expectEqual(GuardAction.abort_js_error, guard.recordInvalidCall("codemode", "{\"code\":\"part 8", "{\"error\":\"bad\"}"));
+}
+
+test "truncation stop message gives the count and the token limit when the provider reports it" {
+    const allocator = std.testing.allocator;
+    const with_limit = try formatTruncationStopMessage(allocator, .{ .completion_tokens = 8192 });
+    defer allocator.free(with_limit);
+    try std.testing.expectEqualStrings(
+        "Stopped after 4 replies in a row were cut off at the output token limit (8192 tokens) before their tool calls were complete; none of those calls ran. Ask for the output in smaller pieces, or raise the output token limit (SIMPLEX_BEDROCK_MAX_TOKENS on Bedrock).",
+        with_limit,
+    );
+    const without_limit = try formatTruncationStopMessage(allocator, .{});
+    defer allocator.free(without_limit);
+    try std.testing.expect(std.mem.indexOf(u8, without_limit, "cut off at the output token limit before their tool calls") != null);
 }
 
 test "containsLeakedToolCall detects raw leaked tool-call envelopes and ignores Markdown examples" {
