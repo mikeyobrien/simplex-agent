@@ -10,6 +10,8 @@ const hooks_mod = @import("hooks.zig");
 const instructions_mod = @import("instructions.zig");
 const openai_compat_mod = @import("providers/openai_compat.zig");
 const provider_mod = @import("providers/provider.zig");
+const recall_mod = @import("journal/recall.zig");
+const stats_mod = @import("journal/stats.zig");
 const tool_card_mod = @import("tui/tool_card.zig");
 
 const BedrockProvider = bedrock_provider_mod.BedrockProvider;
@@ -52,6 +54,9 @@ const cli_help_text =
     \\  simplex-agent --region <region>            Set AWS region for Bedrock
     \\  simplex-agent -p, --prompt <text>          Run a single prompt headlessly and exit
     \\  simplex-agent --max-steps <n>              Max model steps per turn (0 = unlimited)
+    \\  simplex-agent recall [query...] [opts]     Search past session logs (workspace, --assistant, --all, --dir)
+    \\  simplex-agent recall event <sid> <offset>  Read a specific journal event by session ID and offset
+    \\  simplex-agent recall turn <sid> <turn_id>  Read all journal events belonging to a turn
     \\  simplex-agent mcp serve                    Run Simplex stdio MCP server (codemode, recall, proxied MCPs)
     \\  simplex-agent config [set|unset] [...]     Show or edit .simplex/config.json
     \\  simplex-agent hooks list [--json]          Show effective hooks and repo-hook trust status
@@ -256,8 +261,10 @@ pub const CliCommand = enum {
     space,
     invalid_assistant_args,
     invalid_max_workers,
+    invalid_args,
     config,
     hooks,
+    recall,
     mcp_serve,
     login,
     login_no_browser,
@@ -331,9 +338,11 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
     }
     if (std.mem.eql(u8, first, "config")) return .config;
     if (std.mem.eql(u8, first, "hooks")) return .hooks;
+    if (std.mem.eql(u8, first, "recall")) return .recall;
     if (std.mem.eql(u8, first, "mcp")) {
         if (args.len == 3 and std.mem.eql(u8, args[2], "serve")) return .mcp_serve;
-        return .help;
+        if (args.len == 3 and (std.mem.eql(u8, args[2], "--help") or std.mem.eql(u8, args[2], "-h") or std.mem.eql(u8, args[2], "help"))) return .help;
+        return .invalid_args;
     }
     if (parseAuthSubcommand(first, args[2..])) |auth_cmd| return auth_cmd;
     if (std.mem.eql(u8, first, "version") or std.mem.eql(u8, first, "--version") or std.mem.eql(u8, first, "-V")) {
@@ -348,7 +357,22 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
     if (parseChatFlags(args[1..])) |flags| {
         if (flags.assistant_dir == null and !flags.web and flags.web_bind == null and flags.web_port == null and !flags.web_tailscale_auth) return .chat;
     }
-    return if (hasInvalidMaxWorkersFlag(args[1..])) .invalid_max_workers else .help;
+    return if (hasInvalidMaxWorkersFlag(args[1..])) .invalid_max_workers else .invalid_args;
+}
+
+pub fn formatInvalidArgsError(allocator: std.mem.Allocator, args: []const [:0]const u8) error{OutOfMemory}![]u8 {
+    if (args.len <= 1) return allocator.dupe(u8, "Invalid arguments. Run simplex-agent --help.\n");
+    const first = args[1];
+    if (std.mem.eql(u8, first, "mcp")) {
+        return allocator.dupe(u8, "Invalid mcp subcommand. Expected: simplex-agent mcp serve\n");
+    }
+    if (std.mem.eql(u8, first, "auth")) {
+        return allocator.dupe(u8, "Invalid auth subcommand. Expected: simplex-agent auth <login|logout|status>\n");
+    }
+    if (std.mem.startsWith(u8, first, "-")) {
+        return std.fmt.allocPrint(allocator, "Unknown or invalid option \"{s}\". Run simplex-agent --help.\n", .{first});
+    }
+    return std.fmt.allocPrint(allocator, "Unknown command \"{s}\". Run simplex-agent --help.\n", .{first});
 }
 
 fn hasInvalidMaxWorkersFlag(args: []const [:0]const u8) bool {
@@ -2128,6 +2152,641 @@ pub fn runHooksCommand(
     try writeStdout(io, output);
 }
 
+pub const recall_usage =
+    \\Usage:
+    \\  simplex-agent recall [search] [query...] [scope] [--limit <n>] [--kind <kind>] [--branch <name>] [--session <id>] [--lineage <id>] [--json]
+    \\  simplex-agent recall event <session_id> <offset> [scope] [--json]
+    \\  simplex-agent recall turn <session_id> <turn_id> [scope] [--json]
+    \\
+    \\Scope options (default: current workspace):
+    \\  --assistant                 Search Assistant sessions (~/.simplex/assistant or $SIMPLEX_ASSISTANT_DIR)
+    \\  --assistant-dir <dir>       Search a specific Assistant state directory
+    \\  --dir <path>                Search a specific workspace or state directory
+    \\  --all                       Search current workspace, Assistant, and registered workspaces
+    \\
+    \\Event kinds:
+    \\  user_request, model_reply, bash_call, bash_result, mcp_call, mcp_result, execution_result, park_event
+    \\
+;
+
+pub const RecallScope = union(enum) {
+    workspace,
+    assistant: ?[]const u8,
+    dir: []const u8,
+    all,
+};
+
+pub const RecallAction = union(enum) {
+    help,
+    search: struct {
+        query: []u8,
+        scope: RecallScope = .workspace,
+        limit: usize = 10,
+        kind: ?std.meta.Tag(event_log_mod.Event) = null,
+        git_branch: ?[]const u8 = null,
+        session_id: ?[]const u8 = null,
+        lineage_root_id: ?[]const u8 = null,
+        json: bool = false,
+    },
+    read_event: struct {
+        session_id: []const u8,
+        offset: event_log_mod.Offset,
+        scope: RecallScope = .workspace,
+        json: bool = false,
+    },
+    read_turn: struct {
+        session_id: []const u8,
+        turn_id: event_log_mod.Offset,
+        scope: RecallScope = .workspace,
+        json: bool = false,
+    },
+
+    pub fn deinit(self: RecallAction, allocator: std.mem.Allocator) void {
+        switch (self) {
+            .search => |s| allocator.free(s.query),
+            .help, .read_event, .read_turn => {},
+        }
+    }
+};
+
+const RecallScopeBuilder = struct {
+    has_assistant: bool = false,
+    assistant_dir: ?[]const u8 = null,
+    dir: ?[]const u8 = null,
+    has_all: bool = false,
+
+    const Match = enum {
+        not_matched,
+        matched,
+        invalid,
+    };
+
+    fn tryConsume(self: *RecallScopeBuilder, args: []const [:0]const u8, index: *usize) Match {
+        const arg = args[index.*];
+        if (std.mem.eql(u8, arg, "--assistant")) {
+            if (self.has_assistant or self.has_all or self.dir != null) return .invalid;
+            self.has_assistant = true;
+            return .matched;
+        }
+        if (std.mem.eql(u8, arg, "--all")) {
+            if (self.has_all or self.has_assistant or self.assistant_dir != null or self.dir != null) return .invalid;
+            self.has_all = true;
+            return .matched;
+        }
+        if (consumeFlagValue(args, index, "--assistant-dir")) |val| {
+            if (self.assistant_dir != null or self.has_all or self.dir != null or !validDirectoryFlag(val)) return .invalid;
+            self.assistant_dir = val;
+            return .matched;
+        }
+        if (consumeFlagValue(args, index, "--dir")) |val| {
+            if (self.dir != null or self.has_all or self.has_assistant or self.assistant_dir != null or !validDirectoryFlag(val)) return .invalid;
+            self.dir = val;
+            return .matched;
+        }
+        if (std.mem.eql(u8, arg, "--assistant-dir") or std.mem.eql(u8, arg, "--dir")) {
+            return .invalid;
+        }
+        return .not_matched;
+    }
+
+    fn build(self: RecallScopeBuilder) RecallScope {
+        if (self.has_all) return .all;
+        if (self.dir) |path| return .{ .dir = path };
+        if (self.has_assistant or self.assistant_dir != null) return .{ .assistant = self.assistant_dir };
+        return .workspace;
+    }
+};
+
+fn parseRecallTargetAction(sub_args: []const [:0]const u8, is_turn: bool) ?RecallAction {
+    var scope_builder: RecallScopeBuilder = .{};
+    var json = false;
+    var session_id: ?[]const u8 = null;
+    var numeric_arg: ?event_log_mod.Offset = null;
+
+    var i: usize = 1;
+    while (i < sub_args.len) : (i += 1) {
+        const arg = sub_args[i];
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return .help;
+        }
+        if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+            continue;
+        }
+        switch (scope_builder.tryConsume(sub_args, &i)) {
+            .matched => continue,
+            .invalid => return null,
+            .not_matched => {},
+        }
+        if (std.mem.startsWith(u8, arg, "-")) return null;
+        if (session_id == null) {
+            if (arg.len == 0) return null;
+            session_id = arg;
+        } else if (numeric_arg == null) {
+            numeric_arg = std.fmt.parseInt(event_log_mod.Offset, std.mem.trim(u8, arg, " \t\r\n"), 10) catch return null;
+        } else {
+            return null;
+        }
+    }
+
+    const sid = session_id orelse return null;
+    const val = numeric_arg orelse return null;
+    const scope = scope_builder.build();
+    return if (is_turn)
+        .{ .read_turn = .{ .session_id = sid, .turn_id = val, .scope = scope, .json = json } }
+    else
+        .{ .read_event = .{ .session_id = sid, .offset = val, .scope = scope, .json = json } };
+}
+
+pub fn parseRecallFlags(allocator: std.mem.Allocator, sub_args: []const [:0]const u8) error{OutOfMemory}!?RecallAction {
+    if (sub_args.len == 0) {
+        return .{ .search = .{ .query = try allocator.dupe(u8, "") } };
+    }
+    const first = sub_args[0];
+    if (std.mem.eql(u8, first, "--help") or std.mem.eql(u8, first, "-h") or std.mem.eql(u8, first, "help")) {
+        return .help;
+    }
+    if (std.mem.eql(u8, first, "event")) {
+        return parseRecallTargetAction(sub_args, false);
+    }
+    if (std.mem.eql(u8, first, "turn")) {
+        return parseRecallTargetAction(sub_args, true);
+    }
+
+    var scope_builder: RecallScopeBuilder = .{};
+    var limit: usize = 10;
+    var kind: ?std.meta.Tag(event_log_mod.Event) = null;
+    var git_branch: ?[]const u8 = null;
+    var session_id: ?[]const u8 = null;
+    var lineage_root_id: ?[]const u8 = null;
+    var json = false;
+    var end_of_flags = false;
+
+    var query_terms: std.ArrayList([]const u8) = .empty;
+    defer query_terms.deinit(allocator);
+
+    var i: usize = if (std.mem.eql(u8, first, "search")) 1 else 0;
+    while (i < sub_args.len) : (i += 1) {
+        const arg = sub_args[i];
+        if (end_of_flags) {
+            try query_terms.append(allocator, arg);
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--")) {
+            end_of_flags = true;
+            continue;
+        }
+        if (std.mem.eql(u8, arg, "--help") or std.mem.eql(u8, arg, "-h")) {
+            return .help;
+        }
+        if (std.mem.eql(u8, arg, "--json")) {
+            json = true;
+            continue;
+        }
+        switch (scope_builder.tryConsume(sub_args, &i)) {
+            .matched => continue,
+            .invalid => return null,
+            .not_matched => {},
+        }
+        if (consumeFlagValue(sub_args, &i, "--limit") orelse consumeFlagValue(sub_args, &i, "-n")) |raw| {
+            const parsed = parseTrimmedUsize(raw) orelse return null;
+            if (parsed == 0) return null;
+            limit = parsed;
+            continue;
+        }
+        if (consumeFlagValue(sub_args, &i, "--kind")) |raw| {
+            const parsed_kind = std.meta.stringToEnum(std.meta.Tag(event_log_mod.Event), raw) orelse return null;
+            if (!recall_mod.isIndexableKind(parsed_kind)) return null;
+            kind = parsed_kind;
+            continue;
+        }
+        if (consumeFlagValue(sub_args, &i, "--branch") orelse consumeFlagValue(sub_args, &i, "--git-branch")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) return null;
+            git_branch = trimmed;
+            continue;
+        }
+        if (consumeFlagValue(sub_args, &i, "--session") orelse consumeFlagValue(sub_args, &i, "--session-id")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) return null;
+            session_id = trimmed;
+            continue;
+        }
+        if (consumeFlagValue(sub_args, &i, "--lineage") orelse consumeFlagValue(sub_args, &i, "--lineage-root-id")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) return null;
+            lineage_root_id = trimmed;
+            continue;
+        }
+        if (std.mem.startsWith(u8, arg, "-")) return null;
+        try query_terms.append(allocator, arg);
+    }
+
+    const query = try std.mem.join(allocator, " ", query_terms.items);
+    return .{ .search = .{
+        .query = query,
+        .scope = scope_builder.build(),
+        .limit = limit,
+        .kind = kind,
+        .git_branch = git_branch,
+        .session_id = session_id,
+        .lineage_root_id = lineage_root_id,
+        .json = json,
+    } };
+}
+
+const ResolvedRecallRoot = struct {
+    path: []u8,
+    dir: std.Io.Dir,
+
+    fn deinit(self: ResolvedRecallRoot, allocator: std.mem.Allocator, io: std.Io) void {
+        self.dir.close(io);
+        allocator.free(self.path);
+    }
+};
+
+fn openDirFlexible(io: std.Io, path: []const u8) !std.Io.Dir {
+    return if (std.fs.path.isAbsolute(path))
+        std.Io.Dir.openDirAbsolute(io, path, .{ .iterate = true })
+    else
+        std.Io.Dir.cwd().openDir(io, path, .{ .iterate = true });
+}
+
+fn appendUniqueRecallRoot(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    roots: *std.ArrayList(ResolvedRecallRoot),
+    dir_path: []const u8,
+    strict: bool,
+) !void {
+    const dir = openDirFlexible(io, dir_path) catch |err| switch (err) {
+        error.FileNotFound, error.NotDir, error.AccessDenied => if (strict) return err else return,
+        else => return err,
+    };
+    errdefer dir.close(io);
+
+    var real_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const real_path = if (dir.realPath(io, &real_buf)) |len|
+        try allocator.dupe(u8, real_buf[0..len])
+    else |_|
+        try allocator.dupe(u8, dir_path);
+    errdefer allocator.free(real_path);
+
+    for (roots.items) |existing| {
+        if (std.mem.eql(u8, existing.path, real_path)) {
+            dir.close(io);
+            allocator.free(real_path);
+            return;
+        }
+    }
+    try roots.append(allocator, .{ .path = real_path, .dir = dir });
+}
+
+fn resolveAssistantRecallDirPath(
+    allocator: std.mem.Allocator,
+    environ_map: *const std.process.Environ.Map,
+    explicit_override: ?[]const u8,
+) error{ OutOfMemory, MissingHomeDirectory }![]u8 {
+    if (explicit_override) |path| {
+        if (path.len > 0) return allocator.dupe(u8, path);
+    }
+    if (environ_map.get("SIMPLEX_ASSISTANT_DIR")) |env_dir| {
+        if (env_dir.len > 0) return allocator.dupe(u8, env_dir);
+    }
+    const global_dir = (try instructions_mod.resolveGlobalDir(allocator, environ_map)) orelse return error.MissingHomeDirectory;
+    defer allocator.free(global_dir);
+    return std.fs.path.join(allocator, &.{ global_dir, "assistant" });
+}
+
+fn resolveRecallRoots(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    scope: RecallScope,
+) ![]ResolvedRecallRoot {
+    var roots: std.ArrayList(ResolvedRecallRoot) = .empty;
+    errdefer {
+        for (roots.items) |root| root.deinit(allocator, io);
+        roots.deinit(allocator);
+    }
+
+    switch (scope) {
+        .workspace => {
+            try appendUniqueRecallRoot(allocator, io, &roots, ".", true);
+        },
+        .dir => |dir_path| {
+            try appendUniqueRecallRoot(allocator, io, &roots, dir_path, true);
+        },
+        .assistant => |explicit_override| {
+            const assistant_path = try resolveAssistantRecallDirPath(allocator, environ_map, explicit_override);
+            defer allocator.free(assistant_path);
+            try appendUniqueRecallRoot(allocator, io, &roots, assistant_path, explicit_override != null);
+        },
+        .all => {
+            try appendUniqueRecallRoot(allocator, io, &roots, ".", false);
+            if (resolveAssistantRecallDirPath(allocator, environ_map, null)) |assistant_path| {
+                defer allocator.free(assistant_path);
+                try appendUniqueRecallRoot(allocator, io, &roots, assistant_path, false);
+            } else |err| switch (err) {
+                error.OutOfMemory => return error.OutOfMemory,
+                error.MissingHomeDirectory => {},
+            }
+            if (try stats_mod.resolveRegistryPath(allocator, environ_map)) |reg_path| {
+                defer allocator.free(reg_path);
+                const registered = stats_mod.loadRegisteredWorkspaces(allocator, io, reg_path) catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => try allocator.alloc([]u8, 0),
+                };
+                defer {
+                    for (registered) |ws| allocator.free(ws);
+                    allocator.free(registered);
+                }
+                for (registered) |ws_path| {
+                    try appendUniqueRecallRoot(allocator, io, &roots, ws_path, false);
+                }
+            }
+        },
+    }
+
+    return roots.toOwnedSlice(allocator);
+}
+
+fn freeRecallRoots(allocator: std.mem.Allocator, io: std.Io, roots: []ResolvedRecallRoot) void {
+    for (roots) |root| root.deinit(allocator, io);
+    allocator.free(roots);
+}
+
+fn formatRecallSearchOutput(
+    allocator: std.mem.Allocator,
+    hits: []const recall_mod.Hit,
+    query: []const u8,
+    show_source: bool,
+    json: bool,
+) error{OutOfMemory}![]u8 {
+    if (json) {
+        const HitJson = struct {
+            session_id: []const u8,
+            offset: u64,
+            seq: u64,
+            turn_id: ?u64,
+            timestamp_ms: i64,
+            kind: []const u8,
+            git_branch: ?[]const u8,
+            score: f64,
+            snippet: []const u8,
+            stdout_blob: ?[]const u8,
+            stderr_blob: ?[]const u8,
+            source: ?[]const u8,
+        };
+        const rows = try allocator.alloc(HitJson, hits.len);
+        defer allocator.free(rows);
+        for (hits, 0..) |h, i| {
+            rows[i] = .{
+                .session_id = h.session_id,
+                .offset = h.offset,
+                .seq = h.seq,
+                .turn_id = h.turn_id,
+                .timestamp_ms = h.timestamp_ms,
+                .kind = @tagName(h.kind),
+                .git_branch = h.git_branch,
+                .score = h.score,
+                .snippet = h.snippet,
+                .stdout_blob = h.stdout_blob,
+                .stderr_blob = h.stderr_blob,
+                .source = h.source,
+            };
+        }
+        const raw = try std.json.Stringify.valueAlloc(allocator, rows, .{});
+        defer allocator.free(raw);
+        return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
+    }
+
+    if (hits.len == 0) {
+        const trimmed = std.mem.trim(u8, query, " \t\r\n");
+        if (trimmed.len == 0) {
+            return allocator.dupe(u8, "No recorded events found.\n");
+        }
+        return std.fmt.allocPrint(allocator, "No recall matches for \"{s}\".\n", .{trimmed});
+    }
+
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(allocator);
+    const has_query = std.mem.trim(u8, query, " \t\r\n").len > 0;
+    for (hits, 0..) |h, idx| {
+        if (idx > 0) try out.append(allocator, '\n');
+        try out.print(allocator, "{d}. [{s}] session={s} offset={d} seq={d}", .{
+            idx + 1,
+            @tagName(h.kind),
+            h.session_id,
+            h.offset,
+            h.seq,
+        });
+        if (h.turn_id) |tid| try out.print(allocator, " turn={d}", .{tid});
+        if (h.git_branch) |b| try out.print(allocator, " branch={s}", .{b});
+        if (has_query) try out.print(allocator, " score={d:.2}", .{h.score});
+        try out.append(allocator, '\n');
+        if (show_source) {
+            if (h.source) |src| try out.print(allocator, "   source: {s}\n", .{src});
+        }
+        try out.print(allocator, "   {s}\n", .{h.snippet});
+        if (h.stdout_blob) |blob| try out.print(allocator, "   stdout_blob: {s}\n", .{blob});
+        if (h.stderr_blob) |blob| try out.print(allocator, "   stderr_blob: {s}\n", .{blob});
+    }
+    return out.toOwnedSlice(allocator);
+}
+
+fn appendEventRecordText(
+    allocator: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    session_id: []const u8,
+    offset: event_log_mod.Offset,
+    rec: event_log_mod.Record,
+    source: ?[]const u8,
+) error{OutOfMemory}!void {
+    const kind = std.meta.activeTag(rec.event);
+    try out.print(allocator, "[{s}] session={s} offset={d} seq={d}", .{
+        @tagName(kind),
+        session_id,
+        offset,
+        rec.seq,
+    });
+    if (rec.turn_id) |tid| try out.print(allocator, " turn={d}", .{tid});
+    try out.append(allocator, '\n');
+    if (source) |src| try out.print(allocator, "source: {s}\n", .{src});
+
+    const text = try recall_mod.extractEventText(allocator, rec.event);
+    defer allocator.free(text);
+    if (text.len > 0) {
+        try out.appendSlice(allocator, text);
+        if (!std.mem.endsWith(u8, text, "\n")) try out.append(allocator, '\n');
+    }
+    if (rec.event == .bash_result) {
+        if (rec.event.bash_result.stdout_blob) |blob| try out.print(allocator, "stdout_blob: {s}\n", .{blob});
+        if (rec.event.bash_result.stderr_blob) |blob| try out.print(allocator, "stderr_blob: {s}\n", .{blob});
+    }
+}
+
+pub fn executeRecallCommandAlloc(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    sub_args: []const [:0]const u8,
+) ![]u8 {
+    const action = (try parseRecallFlags(allocator, sub_args)) orelse return error.InvalidArguments;
+    defer action.deinit(allocator);
+
+    switch (action) {
+        .help => return allocator.dupe(u8, recall_usage),
+        .search => |opts| {
+            const roots = try resolveRecallRoots(allocator, io, environ_map, opts.scope);
+            defer freeRecallRoots(allocator, io, roots);
+
+            const search_roots = try allocator.alloc(recall_mod.SearchRoot, roots.len);
+            defer allocator.free(search_roots);
+            for (roots, 0..) |root, i| {
+                search_roots[i] = .{ .dir = root.dir, .label = root.path };
+            }
+
+            const hits = try recall_mod.searchRoots(allocator, io, search_roots, .{
+                .query = opts.query,
+                .limit = opts.limit,
+                .kind = opts.kind,
+                .git_branch = opts.git_branch,
+                .session_id = opts.session_id,
+                .lineage_root_id = opts.lineage_root_id,
+            });
+            defer {
+                for (hits) |h| h.deinit(allocator);
+                allocator.free(hits);
+            }
+
+            return formatRecallSearchOutput(allocator, hits, opts.query, opts.scope == .all or roots.len > 1, opts.json);
+        },
+        .read_event => |opts| {
+            const roots = try resolveRecallRoots(allocator, io, environ_map, opts.scope);
+            defer freeRecallRoots(allocator, io, roots);
+
+            for (roots) |root| {
+                const loaded = recall_mod.readEvent(allocator, io, root.dir, opts.session_id, opts.offset) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir => continue,
+                    else => return err,
+                };
+                defer loaded.deinit(allocator);
+
+                if (opts.json) {
+                    const raw = try std.json.Stringify.valueAlloc(allocator, loaded.parsed.value, .{});
+                    defer allocator.free(raw);
+                    return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
+                }
+
+                var out: std.ArrayList(u8) = .empty;
+                errdefer out.deinit(allocator);
+                try appendEventRecordText(
+                    allocator,
+                    &out,
+                    loaded.session_id,
+                    loaded.offset,
+                    loaded.parsed.value,
+                    if (opts.scope == .all or roots.len > 1) root.path else null,
+                );
+                return out.toOwnedSlice(allocator);
+            }
+            return error.SessionNotFound;
+        },
+        .read_turn => |opts| {
+            const roots = try resolveRecallRoots(allocator, io, environ_map, opts.scope);
+            defer freeRecallRoots(allocator, io, roots);
+
+            for (roots) |root| {
+                const events = recall_mod.readTurn(allocator, io, root.dir, opts.session_id, opts.turn_id) catch |err| switch (err) {
+                    error.FileNotFound, error.NotDir => continue,
+                    else => return err,
+                };
+                defer {
+                    for (events) |ev| ev.deinit(allocator);
+                    allocator.free(events);
+                }
+
+                if (events.len == 0) return error.TurnNotFound;
+
+                if (opts.json) {
+                    const records = try allocator.alloc(event_log_mod.Record, events.len);
+                    defer allocator.free(records);
+                    for (events, 0..) |ev, i| records[i] = ev.parsed.value;
+                    const raw = try std.json.Stringify.valueAlloc(allocator, records, .{});
+                    defer allocator.free(raw);
+                    return std.fmt.allocPrint(allocator, "{s}\n", .{raw});
+                }
+
+                var out: std.ArrayList(u8) = .empty;
+                errdefer out.deinit(allocator);
+                for (events, 0..) |ev, i| {
+                    if (i > 0) try out.append(allocator, '\n');
+                    try appendEventRecordText(
+                        allocator,
+                        &out,
+                        ev.session_id,
+                        ev.offset,
+                        ev.parsed.value,
+                        if (i == 0 and (opts.scope == .all or roots.len > 1)) root.path else null,
+                    );
+                }
+                return out.toOwnedSlice(allocator);
+            }
+            return error.SessionNotFound;
+        },
+    }
+}
+
+pub fn runRecallCommand(
+    allocator: std.mem.Allocator,
+    io: std.Io,
+    environ_map: *const std.process.Environ.Map,
+    sub_args: []const [:0]const u8,
+) !void {
+    const output = executeRecallCommandAlloc(allocator, io, environ_map, sub_args) catch |err| switch (err) {
+        error.InvalidArguments => {
+            try writeStderr(io, recall_usage);
+            return error.InvalidArguments;
+        },
+        error.MissingHomeDirectory => {
+            try writeStderr(io, "Could not resolve global Simplex home directory (HOME / SIMPLEX_HOME is unset).\n");
+            return error.MissingHomeDirectory;
+        },
+        error.FileNotFound, error.NotDir => {
+            try writeStderr(io, "Target recall directory not found.\n");
+            return err;
+        },
+        error.AccessDenied => {
+            try writeStderr(io, "Permission denied opening target recall directory.\n");
+            return error.AccessDenied;
+        },
+        error.InvalidSessionId => {
+            try writeStderr(io, "Invalid session ID.\n");
+            return error.InvalidSessionId;
+        },
+        error.SessionNotFound => {
+            try writeStderr(io, "Session not found in the selected recall scope.\n");
+            return error.SessionNotFound;
+        },
+        error.UnknownOffset => {
+            try writeStderr(io, "Event offset not found in session.\n");
+            return error.UnknownOffset;
+        },
+        error.TurnNotFound => {
+            try writeStderr(io, "Turn not found in session.\n");
+            return error.TurnNotFound;
+        },
+        error.CorruptLog => {
+            try writeStderr(io, "Session log is corrupt or unreadable.\n");
+            return error.CorruptLog;
+        },
+        else => return err,
+    };
+    defer allocator.free(output);
+    try writeStdout(io, output);
+}
+
 pub const ConfigStore = struct {
     io: std.Io,
     environ_map: *const std.process.Environ.Map,
@@ -2225,7 +2884,7 @@ pub fn runAuthCommand(
                 try writeStdout(io, "ChatGPT OAuth: not signed in. Run `simplex-agent login`.\n");
             }
         },
-        .chat, .assistant, .assistant_daemon, .assistant_control, .wake, .space, .invalid_assistant_args, .invalid_max_workers, .config, .hooks, .mcp_serve, .version, .help => unreachable,
+        .chat, .assistant, .assistant_daemon, .assistant_control, .wake, .space, .invalid_assistant_args, .invalid_max_workers, .invalid_args, .config, .hooks, .recall, .mcp_serve, .version, .help => unreachable,
     }
 }
 
@@ -2253,14 +2912,14 @@ test "parses --tool-cards, --thinking, --layout, and legacy alias CLI flags for 
     try std.testing.expectEqual(provider_mod.ReasoningEffort.max, parsed_alias.effort.?.level);
 
     const bad_args = [_][:0]const u8{ "simplex-agent", "--tool-reasoning", "invalid" };
-    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&bad_args));
+    try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&bad_args));
 
     const effort_args = [_][:0]const u8{ "simplex-agent", "--effort", "high" };
     try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&effort_args));
     try std.testing.expectEqual(provider_mod.ReasoningEffort.high, parseChatFlags(effort_args[1..]).?.effort.?.level);
 
     const provider_args = [_][:0]const u8{ "simplex-agent", "--provider", "agy" };
-    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&provider_args));
+    try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&provider_args));
     try std.testing.expect(parseChatFlags(&.{ "--model", "gpt-5" }) == null);
 
     const mcp_serve_args = [_][:0]const u8{ "simplex-agent", "mcp", "serve" };
@@ -2416,10 +3075,10 @@ test "Assistant is selected only by the subcommand and accepts chat flags" {
     try std.testing.expectEqual(CliCommand.assistant, parseCliCommand(&.{ "simplex-agent", "assistant" }));
     try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", "assistant", "--help" }));
     try std.testing.expectEqual(CliCommand.chat, parseCliCommand(&.{ "simplex-agent", "--model", "openai/gpt-5" }));
-    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", "--assistant-dir", "./state" }));
+    try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&.{ "simplex-agent", "--assistant-dir", "./state" }));
     const legacy_name = "orches" ++ "trator";
     for ([_][:0]const u8{ legacy_name, "+" ++ legacy_name, "--" ++ legacy_name, "--no-" ++ legacy_name }) |legacy| {
-        try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", legacy }));
+        try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&.{ "simplex-agent", legacy }));
         try std.testing.expectEqual(CliCommand.invalid_assistant_args, parseCliCommand(&.{ "simplex-agent", "assistant", legacy }));
     }
 }
@@ -2875,7 +3534,7 @@ test "assistant web flags parse on assistant and daemon commands and assistant w
     try std.testing.expectEqualStrings("/tmp/a", ctrl_flags.assistant_dir.?);
 
     const plain_web = [_][:0]const u8{ "simplex-agent", "--web" };
-    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&plain_web));
+    try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&plain_web));
 
     const ts_asst = [_][:0]const u8{ "simplex-agent", "assistant", "--web", "--web-tailscale-auth" };
     try std.testing.expectEqual(CliCommand.assistant, parseCliCommand(&ts_asst));
@@ -2890,7 +3549,7 @@ test "assistant web flags parse on assistant and daemon commands and assistant w
     try std.testing.expect(parseAssistantControlFlags(ts_url[2..]).?.tailscale);
 
     const plain_ts = [_][:0]const u8{ "simplex-agent", "--web-tailscale-auth" };
-    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&plain_ts));
+    try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&plain_ts));
 }
 
 test "assistant upgrade, reload, and restart flags parse and reject invalid bounds" {
@@ -3247,4 +3906,170 @@ test "hooks CLI trust, untrust, list, and import-claude subcommands work end-to-
     defer loaded.deinit(allocator);
     try std.testing.expectEqualStrings("openai/gpt-5", loaded.model.?);
     try std.testing.expectEqual(@as(usize, 1), loaded.hooks.before_bash.len);
+}
+
+test "unknown CLI subcommands and options return invalid_args while valid commands and help remain intact" {
+    const allocator = std.testing.allocator;
+
+    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", "--help" }));
+    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", "-h" }));
+    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", "help" }));
+    try std.testing.expectEqual(CliCommand.help, parseCliCommand(&.{ "simplex-agent", "mcp", "--help" }));
+    try std.testing.expectEqual(CliCommand.recall, parseCliCommand(&.{ "simplex-agent", "recall", "--help" }));
+    try std.testing.expectEqual(CliCommand.mcp_serve, parseCliCommand(&.{ "simplex-agent", "mcp", "serve" }));
+    try std.testing.expectEqual(CliCommand.config, parseCliCommand(&.{ "simplex-agent", "config" }));
+    try std.testing.expectEqual(CliCommand.hooks, parseCliCommand(&.{ "simplex-agent", "hooks", "list" }));
+    try std.testing.expectEqual(CliCommand.space, parseCliCommand(&.{ "simplex-agent", "space", "list" }));
+    try std.testing.expectEqual(CliCommand.wake, parseCliCommand(&.{ "simplex-agent", "wake", "--due" }));
+    try std.testing.expectEqual(CliCommand.version, parseCliCommand(&.{ "simplex-agent", "--version" }));
+
+    try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&.{ "simplex-agent", "bogus-subcommand" }));
+    try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&.{ "simplex-agent", "--nonexistent-flag" }));
+    try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&.{ "simplex-agent", "mcp" }));
+    try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&.{ "simplex-agent", "mcp", "bogus" }));
+    try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&.{ "simplex-agent", "auth" }));
+    try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&.{ "simplex-agent", "auth", "bogus" }));
+
+    const unknown_msg = try formatInvalidArgsError(allocator, &.{ "simplex-agent", "bogus-subcommand" });
+    defer allocator.free(unknown_msg);
+    try std.testing.expect(std.mem.indexOf(u8, unknown_msg, "Unknown command \"bogus-subcommand\"") != null);
+
+    const opt_msg = try formatInvalidArgsError(allocator, &.{ "simplex-agent", "--nonexistent-flag" });
+    defer allocator.free(opt_msg);
+    try std.testing.expect(std.mem.indexOf(u8, opt_msg, "Unknown or invalid option \"--nonexistent-flag\"") != null);
+
+    const mcp_msg = try formatInvalidArgsError(allocator, &.{ "simplex-agent", "mcp", "bogus" });
+    defer allocator.free(mcp_msg);
+    try std.testing.expect(std.mem.indexOf(u8, mcp_msg, "simplex-agent mcp serve") != null);
+}
+
+test "recall CLI supports help, search, event, turn, and workspace/assistant/dir/all scopes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    try std.testing.expectEqual(CliCommand.recall, parseCliCommand(&.{ "simplex-agent", "recall", "v0.4.0" }));
+
+    try std.testing.expect((try parseRecallFlags(allocator, &.{ "--assistant", "--all" })) == null);
+    try std.testing.expect((try parseRecallFlags(allocator, &.{ "--dir", "/tmp", "--assistant" })) == null);
+    try std.testing.expect((try parseRecallFlags(allocator, &.{ "--limit", "0" })) == null);
+    try std.testing.expect((try parseRecallFlags(allocator, &.{ "--kind", "session_start" })) == null);
+    try std.testing.expect((try parseRecallFlags(allocator, &.{"event"})) == null);
+    try std.testing.expect((try parseRecallFlags(allocator, &.{ "turn", "sid-only" })) == null);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_path = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root_path, "simplex_home" });
+    defer allocator.free(global_dir);
+    const assistant_dir_path = try std.fs.path.join(allocator, &.{ global_dir, "assistant" });
+    defer allocator.free(assistant_dir_path);
+    const ws_a_path = try std.fs.path.join(allocator, &.{ root_path, "ws_a" });
+    defer allocator.free(ws_a_path);
+    const ws_a_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{ws_a_path}, 0);
+    defer allocator.free(ws_a_z);
+
+    try tmp.dir.createDirPath(io, "simplex_home/assistant");
+    try tmp.dir.createDirPath(io, "ws_a");
+
+    var assistant_dir = try tmp.dir.openDir(io, "simplex_home/assistant", .{ .iterate = true });
+    defer assistant_dir.close(io);
+    var ws_a_dir = try tmp.dir.openDir(io, "ws_a", .{ .iterate = true });
+    defer ws_a_dir.close(io);
+
+    var assistant_writer = try event_log_mod.SessionWriter.openWithMeta(allocator, io, assistant_dir, .{
+        .model = "gemini-4-neon",
+        .git_branch = "assistant-main",
+    });
+    defer assistant_writer.close();
+    const assistant_sid = try allocator.dupe(u8, assistant_writer.currentSessionId());
+    defer allocator.free(assistant_sid);
+    const assistant_sid_z = try std.fmt.allocPrintSentinel(allocator, "{s}", .{assistant_sid}, 0);
+    defer allocator.free(assistant_sid_z);
+
+    const asst_req_off = try assistant_writer.append(.{ .user_request = .{ .text = "Audit v0.4.0 assistant recall timeline" } });
+    const asst_reply_off = try assistant_writer.append(.{ .model_reply = .{
+        .model = "gemini-4-neon",
+        .kind = .answer,
+        .text = "Assistant v0.4.0 recall audit complete.",
+        .request = asst_req_off,
+        .final = true,
+    } });
+    const asst_req_off_z = try std.fmt.allocPrintSentinel(allocator, "{d}", .{asst_req_off}, 0);
+    defer allocator.free(asst_req_off_z);
+    const asst_reply_off_z = try std.fmt.allocPrintSentinel(allocator, "{d}", .{asst_reply_off}, 0);
+    defer allocator.free(asst_reply_off_z);
+
+    var ws_a_writer = try event_log_mod.SessionWriter.openWithMeta(allocator, io, ws_a_dir, .{
+        .model = "gemini-4-neon",
+        .git_branch = "feat-cli",
+    });
+    defer ws_a_writer.close();
+    _ = try ws_a_writer.append(.{ .user_request = .{ .text = "Workspace alpha v0.4.0 release verification" } });
+    _ = try ws_a_writer.append(.{ .user_request = .{ .text = "exit 0 after 4 retries and 0 errors" } });
+
+    const reg_path = try std.fs.path.join(allocator, &.{ global_dir, "workspaces.json" });
+    defer allocator.free(reg_path);
+    try stats_mod.registerWorkspace(allocator, io, reg_path, ws_a_path);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", global_dir);
+
+    {
+        const help_out = try executeRecallCommandAlloc(allocator, io, &env, &.{"--help"});
+        defer allocator.free(help_out);
+        try std.testing.expect(std.mem.indexOf(u8, help_out, "simplex-agent recall") != null);
+        try std.testing.expect(std.mem.indexOf(u8, help_out, "--assistant") != null);
+        try std.testing.expect(std.mem.indexOf(u8, help_out, "--all") != null);
+    }
+
+    {
+        const asst_out = try executeRecallCommandAlloc(allocator, io, &env, &.{ "--assistant", "0.4.0" });
+        defer allocator.free(asst_out);
+        try std.testing.expect(std.mem.indexOf(u8, asst_out, assistant_sid) != null);
+        try std.testing.expect(std.mem.indexOf(u8, asst_out, "assistant recall timeline") != null);
+        try std.testing.expect(std.mem.indexOf(u8, asst_out, "Workspace alpha") == null);
+    }
+
+    {
+        const dir_out = try executeRecallCommandAlloc(allocator, io, &env, &.{ "search", "v0.4.0", "--dir", ws_a_z, "--branch", "feat-cli", "--json" });
+        defer allocator.free(dir_out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, dir_out, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
+        try std.testing.expect(std.mem.indexOf(u8, parsed.value.array.items[0].object.get("snippet").?.string, "Workspace alpha") != null);
+    }
+
+    {
+        const all_out = try executeRecallCommandAlloc(allocator, io, &env, &.{ "--all", "0.4.0", "--kind", "user_request", "--json" });
+        defer allocator.free(all_out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, all_out, .{});
+        defer parsed.deinit();
+        var saw_assistant = false;
+        var saw_ws_a = false;
+        for (parsed.value.array.items) |row| {
+            const snippet = row.object.get("snippet").?.string;
+            if (std.mem.indexOf(u8, snippet, "assistant recall timeline") != null) saw_assistant = true;
+            if (std.mem.indexOf(u8, snippet, "Workspace alpha") != null) saw_ws_a = true;
+            try std.testing.expect(std.mem.indexOf(u8, snippet, "exit 0 after 4 retries") == null);
+        }
+        try std.testing.expect(saw_assistant and saw_ws_a);
+    }
+
+    {
+        const ev_out = try executeRecallCommandAlloc(allocator, io, &env, &.{ "event", assistant_sid_z, asst_reply_off_z, "--assistant" });
+        defer allocator.free(ev_out);
+        try std.testing.expect(std.mem.indexOf(u8, ev_out, "[model_reply]") != null);
+        try std.testing.expect(std.mem.indexOf(u8, ev_out, "Assistant v0.4.0 recall audit complete.") != null);
+    }
+
+    {
+        const turn_out = try executeRecallCommandAlloc(allocator, io, &env, &.{ "turn", assistant_sid_z, asst_req_off_z, "--all", "--json" });
+        defer allocator.free(turn_out);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, turn_out, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
+    }
 }

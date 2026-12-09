@@ -4866,12 +4866,35 @@ fn dispatchNonInteractiveCommand(
             };
             return 0;
         },
+        .recall => {
+            cli_mod.runRecallCommand(allocator, io, environ_map, if (args.len > 2) args[2..] else &.{}) catch |err| switch (err) {
+                error.InvalidArguments,
+                error.MissingHomeDirectory,
+                error.FileNotFound,
+                error.NotDir,
+                error.AccessDenied,
+                error.InvalidSessionId,
+                error.SessionNotFound,
+                error.UnknownOffset,
+                error.TurnNotFound,
+                error.CorruptLog,
+                => return 1,
+                else => return err,
+            };
+            return 0;
+        },
         .invalid_max_workers => {
             try cli_mod.writeStderr(io, "--max-workers requires a positive integer.\n");
             return 1;
         },
         .invalid_assistant_args => {
             try cli_mod.writeStderr(io, "Invalid Assistant arguments. Run simplex-agent assistant --help.\n");
+            return 1;
+        },
+        .invalid_args => {
+            const msg = try cli_mod.formatInvalidArgsError(allocator, args);
+            defer allocator.free(msg);
+            try cli_mod.writeStderr(io, msg);
             return 1;
         },
         else => {
