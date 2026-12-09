@@ -82,38 +82,8 @@ local function probe_daemon()
   return r.ok and type(r.stdout) == "string" and r.stdout:find('"ok":true', 1, true) ~= nil
 end
 
-local function upgrade_daemon()
-  local cmd = { bin, "assistant", "upgrade", "--bin", bin, "--wait-idle-ms", tostring(math.floor(timeout)), "--json" }
-  if a.force == true then
-    cmd[#cmd + 1] = "--force"
-  end
-  append_assistant_dir(cmd)
-  local exec_timeout = math.ceil(timeout / 1000) + 20
-  local up = assert(rex.exec(cmd, { timeout = exec_timeout }))
-  if not up.ok then
-    local detail = (up.stderr and up.stderr ~= "" and up.stderr) or up.stdout or "upgrade failed"
-    fail("Daemon upgrade failed: " .. detail:gsub("%s+$", ""))
-  end
-  return up.stdout:gsub("%s+$", "")
-end
-
-local daemon_upgraded = false
-local daemon_upgrade_output = nil
-if mode == "daemon" or mode == "auto" or mode == "both" then
-  local daemon_running = probe_daemon()
-  if daemon_running or mode == "daemon" then
-    daemon_upgrade_output = upgrade_daemon()
-    daemon_upgraded = true
-    if mode == "auto" or mode == "daemon" then
-      return {
-        mode = "daemon",
-        upgraded = true,
-        bin = bin,
-        assistant_dir = assistant_dir,
-        result = daemon_upgrade_output,
-      }
-    end
-  end
+if mode == "daemon" or mode == "both" or (mode == "auto" and probe_daemon()) then
+  fail("Live daemon replacement is disabled. See docs/assistant-daemon.md for the offline procedure; use mode=surface to reload only the attached pane.")
 end
 
 if block == "" then fail("No target block; pass block=<id>") end
@@ -202,9 +172,8 @@ for _ = 1, max_ticks do
       if settle_pid == shell.pid and not pid_alive(old) then
         terminal("write", { data = command .. "\r" })
         return {
-          mode = daemon_upgraded and "both" or "surface",
-          daemon_upgraded = daemon_upgraded,
-          daemon_result = daemon_upgrade_output,
+          mode = "surface",
+          daemon_upgraded = false,
           block_id = block,
           old_pid = old,
           launch_sent = true,

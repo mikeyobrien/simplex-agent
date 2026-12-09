@@ -2605,157 +2605,6 @@ fn runAssistantWebUrlCommand(
     return 0;
 }
 
-fn runAssistantUpgradeCommand(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    socket_path: []const u8,
-    flags: cli_mod.AssistantControlFlags,
-) !u8 {
-    const resolved_bin: []u8 = if (flags.bin) |raw_bin| blk: {
-        break :blk assistant_control_socket_mod.validateExecutableBinary(allocator, io, raw_bin) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.BinaryNotFound => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Upgrade binary path does not exist."),
-            error.BinaryNotExecutable => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Upgrade binary path is not an executable file."),
-            error.InvalidBinaryPath => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Upgrade binary path is invalid."),
-        };
-    } else blk: {
-        const self_exe = std.process.executablePathAlloc(io, allocator) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Could not resolve simplex-agent executable path."),
-        };
-        defer allocator.free(self_exe);
-        break :blk assistant_control_socket_mod.validateExecutableBinary(allocator, io, self_exe) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Resolved simplex-agent executable path is not valid."),
-        };
-    };
-    defer allocator.free(resolved_bin);
-
-    const wait_idle_ms = flags.wait_idle_ms orelse assistant_control_socket_mod.default_upgrade_wait_idle_ms;
-    const response = assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
-        .op = "upgrade",
-        .bin = resolved_bin,
-        .wait_idle_ms = wait_idle_ms,
-        .force = flags.force,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.AssistantUnavailable => {
-            const msg = try std.fmt.allocPrint(
-                allocator,
-                "Assistant daemon is not running (control socket unavailable at {s}). Start it with 'simplex-agent assistant' or 'simplex-agent assistant daemon'.",
-                .{socket_path},
-            );
-            defer allocator.free(msg);
-            return writeAssistantControlClientError(allocator, io, flags.json, "assistant_unavailable", msg);
-        },
-        error.NameTooLong => return writeAssistantControlClientError(allocator, io, flags.json, "socket_path_too_long", "Assistant control socket path exceeds the system Unix socket path limit."),
-        error.RequestTooLarge => return writeAssistantControlClientError(allocator, io, flags.json, "request_too_large", "Control request exceeds the maximum allowed size."),
-        error.ResponseTooLarge => return writeAssistantControlClientError(allocator, io, flags.json, "response_too_large", "Control response exceeded the maximum allowed size."),
-        error.TimedOut => return writeAssistantControlClientError(allocator, io, flags.json, "timeout", "Timed out waiting for Assistant control socket response."),
-        error.ProtocolError => return writeAssistantControlClientError(allocator, io, flags.json, "protocol_error", "Received an invalid response from Assistant control socket."),
-    };
-    defer allocator.free(response);
-
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch {
-        return writeAssistantControlClientError(allocator, io, flags.json, "protocol_error", "Received malformed JSON from Assistant control socket.");
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) {
-        return writeAssistantControlClientError(allocator, io, flags.json, "protocol_error", "Received non-object JSON from Assistant control socket.");
-    }
-    const obj = parsed.value.object;
-    const ok = if (obj.get("ok")) |v| (v == .bool and v.bool) else false;
-    if (!ok) {
-        if (flags.json) {
-            try cli_mod.writeStdout(io, response);
-        } else {
-            const formatted = try assistant_control_socket_mod.formatHumanResponse(allocator, response);
-            defer formatted.deinit(allocator);
-            try cli_mod.writeStderr(io, formatted.text);
-        }
-        return 1;
-    }
-
-    const old_pid: i64 = if (obj.get("pid")) |v| (if (v == .integer) v.integer else 0) else 0;
-    const old_epoch: i64 = if (obj.get("epoch")) |v| (if (v == .integer) v.integer else 0) else 0;
-
-    const sent_at_ms = std.Io.Clock.awake.now(io).toMilliseconds();
-    const deadline_ms = sent_at_ms + @as(i64, @intCast(wait_idle_ms)) + 15_000;
-    var sleep_ms: i64 = 50;
-
-    while (std.Io.Clock.awake.now(io).toMilliseconds() < deadline_ms) {
-        io.sleep(.fromMilliseconds(sleep_ms), .awake) catch {};
-        sleep_ms = @min(sleep_ms + 25, 200);
-
-        const status_resp = assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
-            .op = "status",
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
-        defer allocator.free(status_resp);
-
-        const st_parsed = std.json.parseFromSlice(std.json.Value, allocator, status_resp, .{}) catch continue;
-        defer st_parsed.deinit();
-        if (st_parsed.value != .object) continue;
-        const st_obj = st_parsed.value.object;
-        const st_ok = if (st_obj.get("ok")) |v| (v == .bool and v.bool) else false;
-        if (!st_ok) continue;
-
-        const cur_pid: i64 = if (st_obj.get("pid")) |v| (if (v == .integer) v.integer else 0) else 0;
-        const cur_epoch: i64 = if (st_obj.get("epoch")) |v| (if (v == .integer) v.integer else 0) else 0;
-        const cur_upgrading = if (st_obj.get("upgrading")) |v| (v == .bool and v.bool) else false;
-        const scheduler_owner = if (st_obj.get("scheduler_owner")) |v| (v == .bool and v.bool) else false;
-
-        const switched = (cur_epoch != 0 and old_epoch != 0 and cur_epoch != old_epoch) or
-            (cur_pid != 0 and old_pid != 0 and cur_pid != old_pid);
-        if (switched) {
-            if (flags.json) {
-                const line = try stdio_rpc_mod.encodeJsonLine(allocator, .{
-                    .ok = true,
-                    .op = "upgrade",
-                    .upgraded = true,
-                    .old_pid = old_pid,
-                    .old_epoch = old_epoch,
-                    .pid = cur_pid,
-                    .epoch = cur_epoch,
-                    .binary = resolved_bin,
-                    .scheduler_owner = scheduler_owner,
-                });
-                defer allocator.free(line);
-                try cli_mod.writeStdout(io, line);
-            } else {
-                const msg = try std.fmt.allocPrint(
-                    allocator,
-                    "Assistant daemon upgraded (pid {d} -> {d}).\n",
-                    .{ old_pid, cur_pid },
-                );
-                defer allocator.free(msg);
-                try cli_mod.writeStdout(io, msg);
-            }
-            return 0;
-        }
-
-        if (!cur_upgrading and (std.Io.Clock.awake.now(io).toMilliseconds() - sent_at_ms) >= 250) {
-            return writeAssistantControlClientError(
-                allocator,
-                io,
-                flags.json,
-                "upgrade_cancelled",
-                "Timed out waiting for Assistant daemon to become idle; daemon kept running.",
-            );
-        }
-    }
-
-    return writeAssistantControlClientError(
-        allocator,
-        io,
-        flags.json,
-        "timeout",
-        "Timed out waiting for upgraded Assistant daemon to come online.",
-    );
-}
-
 fn runAssistantGcCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2842,7 +2691,7 @@ fn runAssistantControlCommand(
         return runAssistantWebUrlCommand(allocator, io, environ_map, global_dir, assistant_dir_path, socket_path, flags.json, flags.tailscale);
     }
     if (flags.action == .upgrade) {
-        return runAssistantUpgradeCommand(allocator, io, socket_path, flags);
+        return writeAssistantControlClientError(allocator, io, flags.json, "offline_required", assistant_control_socket_mod.offline_upgrade_message);
     }
     if (flags.action == .gc) {
         return runAssistantGcCommand(allocator, io, environ_map, assistant_dir_path, flags);
@@ -3687,26 +3536,9 @@ fn runAssistantDaemonCommand(
 
     try engine.run();
 
-    const upgrade_bin = engine.takeUpgradeBinary();
-    defer if (upgrade_bin) |b| allocator.free(b);
-    const is_upgrade = upgrade_bin != null;
-
-    if (is_upgrade) {
-        if (runner.surfaceHub()) |hub| {
-            hub.publishDaemonRestarting("upgrade") catch {};
-            hub.flushSubscribers(75);
-        }
-    }
-
-    var bound_web_port: ?u16 = null;
     if (web_server) |ws| {
-        bound_web_port = ws.boundPort();
         web_server = null;
-        if (is_upgrade) {
-            ws.stopWithCloseCode(1012);
-        } else {
-            ws.stop();
-        }
+        ws.stop();
     }
     web_server_mod.removeDaemonJson(allocator, io, assistant_dir_path);
     remove_daemon_json_on_defer = false;
@@ -3719,36 +3551,6 @@ fn runAssistantDaemonCommand(
     journal.close();
     journal_closed = true;
     runner.store.releaseSchedulerLock();
-
-    if (upgrade_bin) |target_bin| {
-        const spawn_effort: ?[]const u8 = if (flags.effort) |eff| switch (eff) {
-            .default => "default",
-            .level => |lvl| lvl.name(),
-        } else null;
-        const spawn_web_port: ?u16 = if (flags.web_port) |p|
-            (if (p == 0) bound_web_port else p)
-        else if (web_enabled and web_port == 0)
-            bound_web_port
-        else
-            null;
-        attach_client_mod.spawnDetachedDaemon(allocator, io, .{
-            .executable = target_bin,
-            .assistant_dir_path = assistant_dir_path,
-            .environ_map = environ_map,
-            .max_workers = flags.max_workers,
-            .model_arg = flags.model,
-            .effort_arg = spawn_effort,
-            .region_arg = flags.region,
-            .web = flags.web,
-            .web_bind = flags.web_bind,
-            .web_port = spawn_web_port,
-            .web_tailscale_auth = flags.web_tailscale_auth,
-        }) catch |err| {
-            std.log.err("failed to spawn upgraded daemon {s}: {s}", .{ target_bin, @errorName(err) });
-            if (workers_timed_out) std.process.exit(1);
-            return 1;
-        };
-    }
 
     if (workers_timed_out) {
         std.process.exit(0);

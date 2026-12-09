@@ -28,6 +28,7 @@ pub const max_children_per_split: usize = 200;
 pub const IsolationMode = isolation.Boundary.Kind;
 pub const min_supported_schema_version: u32 = 2;
 pub const schema_version: u32 = 3;
+const extended_work_schema: u32 = 4;
 
 const WakePipe = @import("../tui/wake_pipe.zig").WakePipe;
 const wake_types = @import("wake_types.zig");
@@ -1097,6 +1098,8 @@ pub const Store = struct {
     journal_write_failed: bool = false,
     ordinary_report_recovery_blocked: bool = false,
     had_clean_shutdown: bool = false,
+    has_extended_work_schema: bool = false,
+    needs_extended_work_schema: bool = false,
     reconciled_on_open: bool = false,
     now_ms_override: ?i64 = null,
     settlement_order: u64 = 0,
@@ -1159,6 +1162,9 @@ pub const Store = struct {
 
         try self.replayAndTruncatePartialTail();
         if (self.is_scheduler_owner) {
+            if (self.needs_extended_work_schema and !self.has_extended_work_schema) {
+                try self.appendRecordLocked(.{ .schema = extended_work_schema, .record = "extended_work" });
+            }
             try self.reconcileOnStartup();
         }
         return self;
@@ -2456,7 +2462,7 @@ pub const Store = struct {
         try job.events.ensureUnusedCapacity(self.allocator, 1);
         const offset = if (persist) switch (event) {
             inline else => |payload, tag| try self.appendOffsetRecordLocked(.{
-                .schema = schema_version,
+                .schema = workflowSchema(job.workflow),
                 .record = @tagName(tag),
                 .id = job.id,
                 .timestamp_ms = now_ms,
@@ -4401,9 +4407,18 @@ pub const Store = struct {
         created_at_ms: i64,
     };
 
+    fn workflowSchema(workflow: WorkflowSpec) u32 {
+        const wake = workflow.wake orelse return schema_version;
+        if (wake.trigger.isRecurring()) return extended_work_schema;
+        if (wake.trigger.barrier) |barrier| {
+            if (barrier.evidence_only) return extended_work_schema;
+        }
+        return schema_version;
+    }
+
     fn createdRecord(j: *const JobRecord) CreatedRecord {
         return .{
-            .schema = schema_version,
+            .schema = workflowSchema(j.workflow),
             .record = if (j.state == .scheduled) "wake_scheduled" else "job_created",
             .id = j.id,
             .numeric_id = j.numeric_id,
@@ -4630,9 +4645,13 @@ pub const Store = struct {
 
     fn applyPersistedRecord(self: *Store, obj: std.json.ObjectMap, offset: u64) anyerror!void {
         const version = getInt(obj, "schema") orelse return error.UnsupportedDelegationSchema;
-        if (version < min_supported_schema_version or version > schema_version) return error.UnsupportedDelegationSchema;
+        if (version < min_supported_schema_version or version > extended_work_schema) return error.UnsupportedDelegationSchema;
         const rec_kind = getString(obj, "record") orelse return error.CorruptDelegationStore;
 
+        if (version == extended_work_schema) {
+            self.has_extended_work_schema = true;
+            if (std.mem.eql(u8, rec_kind, "extended_work")) return;
+        }
         if (std.mem.eql(u8, rec_kind, "shutdown_clean")) {
             self.had_clean_shutdown = true;
             return;
@@ -4840,6 +4859,7 @@ pub const Store = struct {
         defer if (parsed_workflow) |workflow| workflow.deinit();
         const workflow = if (parsed_workflow) |parsed_spec| parsed_spec.value else WorkflowSpec{};
         if (scheduled != (workflow.wake != null)) return error.CorruptDelegationStore;
+        if (workflowSchema(workflow) == extended_work_schema) self.needs_extended_work_schema = true;
         const legacy_parent = if (version == 2 and parent_id != null)
             if (self.findJobIndexLocked(parent_id.?)) |idx| &self.jobs.items[idx] else null
         else
@@ -6836,6 +6856,42 @@ test "dependency wake firing and legacy wake replay avoid barrier jargon" {
         }
     }
     try std.testing.expect(saw_normalized);
+}
+
+test "new recurring and evidence-only wakes are fenced in their first durable records" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.openWithClock(allocator, io, tmp.dir, 1000);
+    defer store.deinit();
+
+    const ordinary = try store.createJob(.{ .title = "Ordinary", .goal = "Stay compatible" });
+    defer ordinary.deinit(allocator);
+    const standing = try store.createJob(.{
+        .title = "Recurring",
+        .goal = "Run periodically",
+        .workflow = .{ .wake = .{ .trigger = .{ .every_ms = 60_000 } } },
+    });
+    defer standing.deinit(allocator);
+    const constrained = try store.createJob(.{
+        .title = "Evidence only",
+        .goal = "Do not read upstream prose",
+        .workflow = .{ .wake = .{ .trigger = .{ .barrier = .{ .after = &.{ordinary.id}, .evidence_only = true } } } },
+    });
+    defer constrained.deinit(allocator);
+
+    const bytes = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(16_384));
+    defer allocator.free(bytes);
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    for ([_][]const u8{ ordinary.id, standing.id, constrained.id }, [_]i64{ 3, 4, 4 }) |id, schema| {
+        const line = lines.next() orelse return error.MissingCreationRecord;
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, try record_codec.unwrapVerifiedJson(line), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(schema, getInt(parsed.value.object, "schema").?);
+        try std.testing.expectEqualStrings(id, getString(parsed.value.object, "id").?);
+    }
+    try std.testing.expect(lines.next() == null);
 }
 
 test "standing recurring wake spawns one child per tick, skips overlapping ticks while child is active or needs_you, and cancels cleanly on drop" {
