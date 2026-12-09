@@ -311,11 +311,13 @@ const WorkJsonParts = struct {
     counts_json: []u8,
     jobs_json: []u8,
     spaces_json: []u8,
+    summary: []u8,
 
     fn deinit(self: WorkJsonParts, allocator: Allocator) void {
         allocator.free(self.counts_json);
         allocator.free(self.jobs_json);
         allocator.free(self.spaces_json);
+        allocator.free(self.summary);
     }
 };
 
@@ -447,7 +449,7 @@ pub const Server = struct {
     }
 
     pub fn encodeWorkJson(self: *Server, allocator: Allocator) Allocator.Error![]u8 {
-        const work_parts = try self.encodeWorkParts();
+        const work_parts = try self.encodeWorkParts(false);
         defer work_parts.deinit(self.allocator);
         return stdio_rpc.encodeJson(allocator, .{
             .counts = stdio_rpc.RawJson{ .raw = work_parts.counts_json },
@@ -457,7 +459,7 @@ pub const Server = struct {
     }
 
     pub fn encodeSnapshotJson(self: *Server, allocator: Allocator) Allocator.Error![]u8 {
-        const work_parts = try self.encodeWorkParts();
+        const work_parts = try self.encodeWorkParts(false);
         defer work_parts.deinit(self.allocator);
         const work_raw = try stdio_rpc.encodeJson(allocator, .{
             .counts = stdio_rpc.RawJson{ .raw = work_parts.counts_json },
@@ -483,7 +485,7 @@ pub const Server = struct {
         surface_kind: daemon_hub.SurfaceKind,
         surface_label: ?[]const u8,
     ) (Allocator.Error || error{TooManySubscribers})!u64 {
-        const work_parts = try self.encodeWorkParts();
+        const work_parts = try self.encodeWorkParts(false);
         defer work_parts.deinit(self.allocator);
         const work_raw = try stdio_rpc.encodeJson(self.allocator, .{
             .counts = stdio_rpc.RawJson{ .raw = work_parts.counts_json },
@@ -635,7 +637,7 @@ pub const Server = struct {
 
     pub fn notifyWorkUpdateWithResolution(self: *Server, resolution: ?daemon_hub.ResolutionMetadata) void {
         if (self.hub.subscriberCount() == 0) return;
-        const parts = self.encodeWorkParts() catch return;
+        const parts = self.encodeWorkParts(false) catch return;
         defer parts.deinit(self.allocator);
         self.hub.publishWorkUpdateWithMeta(parts.counts_json, parts.jobs_json, parts.spaces_json, resolution) catch {};
     }
@@ -933,7 +935,7 @@ pub const Server = struct {
             }
         }
 
-        const work_parts = try self.encodeWorkParts();
+        const work_parts = try self.encodeWorkParts(false);
         defer work_parts.deinit(self.allocator);
         const work_raw = try stdio_rpc.encodeJson(self.allocator, .{
             .counts = stdio_rpc.RawJson{ .raw = work_parts.counts_json },
@@ -1662,8 +1664,8 @@ pub const Server = struct {
         };
     }
 
-    fn encodeWorkParts(self: *Server) Allocator.Error!WorkJsonParts {
-        const snap = try self.runner.store.summarySnapshot();
+    fn encodeWorkParts(self: *Server, for_status: bool) Allocator.Error!WorkJsonParts {
+        const snap = if (for_status) try self.runner.store.statusSnapshot() else try self.runner.store.summarySnapshot();
         defer snap.deinit(self.runner.allocator);
         var proj = try self.runner.store.workProjection();
         defer proj.deinit();
@@ -1699,6 +1701,14 @@ pub const Server = struct {
             title: []const u8,
             state: []const u8,
             own_state: []const u8,
+            parent_id: ?[]const u8,
+            recipient: []const u8,
+            model: ?[]const u8,
+            provider: ?[]const u8,
+            branch: ?[]const u8,
+            commit: ?[]const u8,
+            expect: ?store_mod.isolation.DeliveryRequirement,
+            delivery_status: ?store_mod.isolation.DeliveryStatus,
             rev: u64,
             decision_seq: usize,
             cwd: ?[]const u8,
@@ -1708,7 +1718,6 @@ pub const Server = struct {
             outcome_kind: ?[]const u8,
             isolation: []const u8,
             authority: []const u8,
-            model: []const u8,
             reasoning_effort: []const u8,
             blocker: []const u8,
             question_choices: []const []const u8,
@@ -1721,6 +1730,8 @@ pub const Server = struct {
         };
 
         const jobs = try aa.alloc(JobItem, snap.requests.len);
+        var cancelled: usize = 0;
+        var delivered_to_parent: usize = 0;
         for (snap.requests, 0..) |req, idx| {
             const entry = proj.find(req.id);
             const raw_progress = if (req.waiting_reason.len > 0) req.waiting_reason else req.last_progress;
@@ -1733,10 +1744,12 @@ pub const Server = struct {
                 e.canceled or (req.effective_state == .failed and std.mem.eql(u8, req.outcome, "Cancelled."))
             else
                 (req.effective_state == .failed and std.mem.eql(u8, req.outcome, "Cancelled."));
+            if (is_cancelled and req.own_state == .failed) cancelled += 1;
+            if (req.own_state == .ready and req.recipient_kind == .delegation) delivered_to_parent += 1;
             const outcome_kind: ?[]const u8 = if (is_cancelled)
                 "cancelled"
-            else if (req.effective_state == .failed)
-                "failed"
+            else if (req.effective_state.isFailure())
+                @tagName(req.effective_state)
             else
                 null;
             jobs[idx] = .{
@@ -1746,6 +1759,14 @@ pub const Server = struct {
                 .title = try store_mod.sanitizePublicText(aa, req.title),
                 .state = @tagName(req.effective_state),
                 .own_state = @tagName(req.own_state),
+                .parent_id = req.parent_id,
+                .recipient = req.recipient,
+                .model = if (req.model_name.len > 0) try store_mod.sanitizePublicText(aa, req.model_name) else null,
+                .provider = modelProvider(req.model_name),
+                .branch = if (req.branch) |branch| try store_mod.sanitizePublicText(aa, branch) else null,
+                .commit = req.commit,
+                .expect = req.expect,
+                .delivery_status = req.delivery_status,
                 .rev = req.rev,
                 .decision_seq = if (entry) |e| e.guard.decision_seq else 0,
                 .cwd = if (req.cwd) |cwd| try store_mod.sanitizePublicText(aa, cwd) else null,
@@ -1755,7 +1776,6 @@ pub const Server = struct {
                 .outcome_kind = outcome_kind,
                 .isolation = if (entry) |e| @tagName(e.isolation) else "shared",
                 .authority = if (entry) |e| @tagName(e.workflow.authority) else "advisory",
-                .model = try store_mod.sanitizePublicText(aa, req.model_name),
                 .reasoning_effort = req.reasoning_effort,
                 .blocker = try store_mod.sanitizePublicText(aa, req.blocker_text),
                 .question_choices = if (entry) |e| e.question_choices else &.{},
@@ -1768,35 +1788,51 @@ pub const Server = struct {
             };
         }
 
+        const c = snap.counts;
+        const active = c.running + c.waiting + c.queued;
+        const needs_human = c.needs_you + c.failed + c.contact_lost + c.paused + c.delivery_blocked - cancelled;
+        const review_backlog = c.ready -| delivered_to_parent;
         const counts_json = try stdio_rpc.encodeJson(self.allocator, .{
-            .outstanding = snap.counts.totalOutstanding(),
-            .scheduled = snap.counts.scheduled,
-            .needs_you = snap.counts.needs_you,
-            .ready = snap.counts.ready,
-            .running = snap.counts.running,
-            .waiting = snap.counts.waiting,
-            .queued = snap.counts.queued,
-            .paused = snap.counts.paused,
-            .contact_lost = snap.counts.contact_lost,
-            .failed = snap.counts.failed,
+            .outstanding = if (for_status) @as(?usize, null) else c.totalOutstanding(),
+            .active = active,
+            .needs_human = needs_human,
+            .review_backlog = review_backlog,
+            .scheduled = c.scheduled,
+            .needs_you = c.needs_you,
+            .ready = c.ready,
+            .running = c.running,
+            .waiting = c.waiting,
+            .queued = c.queued,
+            .paused = c.paused,
+            .contact_lost = c.contact_lost,
+            .failed = c.failed,
+            .cancelled = cancelled,
+            .delivery_blocked = c.delivery_blocked,
         });
         errdefer self.allocator.free(counts_json);
         const jobs_json = try stdio_rpc.encodeJson(self.allocator, jobs);
         errdefer self.allocator.free(jobs_json);
         const spaces_json = try stdio_rpc.encodeJson(self.allocator, space_items);
+        errdefer self.allocator.free(spaces_json);
+        const summary = try std.fmt.allocPrint(self.allocator, "{d} active ({d} running, {d} queued, {d} waiting), {d} need human attention ({d} delivery blocked), {d} awaiting review, {d} scheduled", .{ active, c.running, c.queued, c.waiting, needs_human, c.delivery_blocked, review_backlog, c.scheduled });
         return .{
             .counts_json = counts_json,
             .jobs_json = jobs_json,
             .spaces_json = spaces_json,
+            .summary = summary,
         };
     }
 
     fn handleStatus(self: *Server) Allocator.Error![]u8 {
-        const parts = try self.encodeWorkParts();
+        const parts = try self.encodeWorkParts(true);
         defer parts.deinit(self.allocator);
         const web_url = try self.webUrlAlloc(self.allocator);
         defer if (web_url) |u| self.allocator.free(u);
         const info = self.hub.daemonInfo();
+        const selection = try self.runner.defaultWorkerSelection();
+        defer self.runner.allocator.free(selection.model);
+        const model = if (selection.model.len > 0) try store_mod.sanitizePublicText(self.allocator, selection.model) else null;
+        defer if (model) |value| self.allocator.free(value);
 
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
@@ -1806,6 +1842,9 @@ pub const Server = struct {
             .upgrading = false,
             .scheduler_owner = self.runner.isSchedulerOwner(),
             .web_url = web_url,
+            .summary = parts.summary,
+            .model = model,
+            .provider = modelProvider(selection.model),
             .counts = stdio_rpc.RawJson{ .raw = parts.counts_json },
             .jobs = stdio_rpc.RawJson{ .raw = parts.jobs_json },
             .spaces = stdio_rpc.RawJson{ .raw = parts.spaces_json },
@@ -1868,6 +1907,17 @@ pub const Server = struct {
             }
         }
 
+        const expect_raw = parseOptionalString(obj, "expect") catch {
+            return encodeError(self.allocator, "invalid_request", "trigger 'expect' must be 'push' or 'pr'.");
+        };
+        const expect = if (expect_raw) |raw|
+            std.meta.stringToEnum(store_mod.isolation.DeliveryRequirement, raw) orelse
+                return encodeError(self.allocator, "invalid_request", "trigger 'expect' must be 'push' or 'pr'.")
+        else
+            null;
+        if (expect != null and isolation != .worktree) {
+            return encodeError(self.allocator, "invalid_request", "trigger 'expect' requires worktree isolation.");
+        }
         var owned_payload: ?[]u8 = null;
         defer if (owned_payload) |p| self.allocator.free(p);
         var payload_slice: ?[]const u8 = null;
@@ -1897,6 +1947,7 @@ pub const Server = struct {
             .isolation = isolation,
             .model = model,
             .thinking = thinking,
+            .expect = expect,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
@@ -2880,7 +2931,10 @@ fn formatStatusText(allocator: Allocator, obj: std.json.ObjectMap) Allocator.Err
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(allocator);
     const counts = if (obj.get("counts")) |v| (if (v == .object) v.object else null) else null;
-    if (counts) |c| {
+    const summary = jsonStringOr(obj, "summary", "");
+    if (summary.len > 0) {
+        try out.print(allocator, "Assistant status: {s}\n", .{summary});
+    } else if (counts) |c| {
         try out.print(
             allocator,
             "Assistant status: {d} outstanding (needs_you={d}, ready={d}, running={d}, queued={d}, scheduled={d}, failed={d})\n",
@@ -2904,7 +2958,7 @@ fn formatStatusText(allocator: Allocator, obj: std.json.ObjectMap) Allocator.Err
     }
     const jobs = if (obj.get("jobs")) |v| (if (v == .array) v.array.items else &.{}) else &.{};
     if (jobs.len == 0) {
-        try out.appendSlice(allocator, "No active delegations.\n");
+        try out.appendSlice(allocator, "No open delegations.\n");
         return out.toOwnedSlice(allocator);
     }
     for (jobs) |item| {
@@ -2925,6 +2979,11 @@ fn formatStatusText(allocator: Allocator, obj: std.json.ObjectMap) Allocator.Err
         try out.append(allocator, '\n');
     }
     return out.toOwnedSlice(allocator);
+}
+
+fn modelProvider(qualified: []const u8) ?[]const u8 {
+    const parsed = @import("../config.zig").ModelRef.parseSyntax(qualified) orelse return null;
+    return parsed.providerName();
 }
 
 fn jsonStringOr(obj: std.json.ObjectMap, key: []const u8, fallback: []const u8) []const u8 {
@@ -3157,9 +3216,11 @@ test "control socket status, approve, and cancel enforce live counts, revision g
         .default_cwd = assistant_path,
     });
     defer runner.deinit();
+    try runner.publishNativeSelection(.{ .provider = .chatgpt, .model = "default-worker" }, .medium);
 
     const queued_ref = try runner.store.createJob(.{
         .title = "Queued work",
+        .model_name = "openai/vendor/pinned",
         .goal = "Queued task",
         .cwd = assistant_path,
         .isolation = .readonly,
@@ -3181,7 +3242,7 @@ test "control socket status, approve, and cancel enforce live counts, revision g
         defer snap2.deinit(allocator);
         try std.testing.expectEqualStrings(needs_ref.id, snap2.id);
         try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(snap2.id, snap2.rev, .{
-            .question = "Approve database migration?",
+            .question = "Approve database migration on agy/not-the-worker?",
         }));
         try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(snap1.id, snap1.rev, .{
             .finish = "Audit finished.",
@@ -3207,6 +3268,12 @@ test "control socket status, approve, and cancel enforce live counts, revision g
     });
     defer scheduled_ref.deinit(allocator);
 
+    const child = try runner.store.createJob(.{ .goal = "Running child", .parent_id = queued_ref.id, .model_name = "custom-model/worker" });
+    defer child.deinit(allocator);
+    const running = (try runner.store.claimNextQueued()).?;
+    defer running.deinit(allocator);
+    try std.testing.expectEqualStrings(active_queued_ref.id, running.id);
+
     try runner.startControlSocket();
     const sock_path = runner.controlSocketPath().?;
 
@@ -3218,17 +3285,39 @@ test "control socket status, approve, and cancel enforce live counts, revision g
         const obj = parsed.value.object;
         try std.testing.expect(obj.get("ok").?.bool);
         const counts = obj.get("counts").?.object;
-        try std.testing.expectEqual(@as(i64, 4), counts.get("outstanding").?.integer);
+        try std.testing.expect(counts.get("outstanding") == null);
+        try std.testing.expectEqual(@as(i64, 2), counts.get("active").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), counts.get("running").?.integer);
+        try std.testing.expectEqualStrings("chatgpt/default-worker", obj.get("model").?.string);
+        try std.testing.expectEqualStrings("chatgpt", obj.get("provider").?.string);
+        try std.testing.expect(std.mem.startsWith(u8, obj.get("summary").?.string, "2 active"));
+        try std.testing.expectEqual(@as(i64, 1), counts.get("review_backlog").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), counts.get("needs_human").?.integer);
         try std.testing.expectEqual(@as(i64, 1), counts.get("needs_you").?.integer);
         try std.testing.expectEqual(@as(i64, 1), counts.get("ready").?.integer);
         try std.testing.expectEqual(@as(i64, 1), counts.get("queued").?.integer);
         try std.testing.expectEqual(@as(i64, 1), counts.get("scheduled").?.integer);
-        try std.testing.expectEqual(@as(usize, 4), obj.get("jobs").?.array.items.len);
+        const rows = obj.get("jobs").?.array.items;
+        try std.testing.expectEqual(@as(usize, 5), rows.len);
+        for (rows) |row| {
+            const job = row.object;
+            const id = job.get("id").?.string;
+            if (std.mem.eql(u8, id, queued_ref.id)) {
+                try std.testing.expectEqualStrings("openai/vendor/pinned", job.get("model").?.string);
+                try std.testing.expectEqualStrings("openai", job.get("provider").?.string);
+            } else if (std.mem.eql(u8, id, child.id)) {
+                try std.testing.expectEqualStrings(queued_ref.id, job.get("parent_id").?.string);
+                try std.testing.expectEqualStrings("custom-model/worker", job.get("model").?.string);
+                try std.testing.expectEqualStrings("custom-model", job.get("provider").?.string);
+            } else if (std.mem.eql(u8, id, needs_ref.id)) {
+                try std.testing.expect(job.get("model") == null);
+            }
+        }
 
         const human = try formatHumanResponse(allocator, status_resp);
         defer human.deinit(allocator);
         try std.testing.expect(human.ok);
-        try std.testing.expect(std.mem.indexOf(u8, human.text, "Approve database migration?") != null);
+        try std.testing.expect(std.mem.indexOf(u8, human.text, "Approve database migration on agy/not-the-worker?") != null);
     }
 
     {
@@ -3304,7 +3393,9 @@ test "control socket status, approve, and cancel enforce live counts, revision g
         const counts = parsed.value.object.get("counts").?.object;
         try std.testing.expectEqual(@as(i64, 0), counts.get("needs_you").?.integer);
         try std.testing.expectEqual(@as(i64, 0), counts.get("scheduled").?.integer);
-        try std.testing.expectEqual(@as(i64, 1), counts.get("queued").?.integer);
+        try std.testing.expectEqual(@as(i64, 2), counts.get("queued").?.integer);
+        try std.testing.expectEqual(@as(i64, 1), counts.get("cancelled").?.integer);
+        try std.testing.expectEqual(@as(i64, 0), counts.get("needs_human").?.integer);
         try std.testing.expectEqual(@as(i64, 1), counts.get("ready").?.integer);
         try std.testing.expectEqual(@as(i64, 1), counts.get("failed").?.integer);
     }

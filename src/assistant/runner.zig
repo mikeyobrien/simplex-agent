@@ -120,7 +120,7 @@ pub const RunnerOptions = struct {
     worktree_gc_boot_delay_ms: i64 = 60 * 1000,
 };
 
-const Selection = struct {
+pub const Selection = struct {
     model: []u8 = &.{},
     effort: ?ReasoningEffort = null,
 };
@@ -498,6 +498,7 @@ const WorkerActionState = struct {
 pub fn delegationErrorName(err: anyerror) []const u8 {
     return switch (err) {
         error.AssistantReadOnly => "Orches" ++ "tratorReadOnly",
+        error.DeliveryRequiresWorktree => "Delivery requirements apply only to worktree jobs that run a worker.",
         error.WorktreeReworkUnsafe => Store.worktree_rework_refusal,
         else => @errorName(err),
     };
@@ -861,6 +862,10 @@ pub const AssistantRunner = struct {
         self.selection_mutex.lockUncancelable(self.io);
         defer self.selection_mutex.unlock(self.io);
         self.foreground_uses_acp = true;
+    }
+
+    pub fn defaultWorkerSelection(self: *AssistantRunner) Allocator.Error!Selection {
+        return self.foregroundSelection(.{});
     }
 
     fn foregroundSelection(self: *AssistantRunner, overrides: Overrides) Allocator.Error!Selection {
@@ -2026,6 +2031,7 @@ pub const AssistantRunner = struct {
         isolation: store_mod.IsolationMode = .readonly,
         model: ?[]const u8 = null,
         thinking: ?[]const u8 = null,
+        expect: ?store_mod.isolation.DeliveryRequirement = null,
     };
 
     pub fn createExternalTrigger(self: *AssistantRunner, options: ExternalTriggerOptions) !store_mod.AuthorizedRef {
@@ -2079,6 +2085,7 @@ pub const AssistantRunner = struct {
             .boundary = .{ .kind = options.isolation },
             .workflow = .{
                 .authority = .advisory,
+                .expect = options.expect,
                 .handoff_packet = .{
                     .goal = trimmed_goal,
                     .context = delimited_payload,
@@ -2135,6 +2142,8 @@ pub const AssistantRunner = struct {
     fn createJobWithOverrides(self: *AssistantRunner, options: store_mod.CreateJobOptions, overrides: Overrides, provider_cfg: *const config_mod.LoadedConfig) !store_mod.AuthorizedRef {
         if (!self.isSchedulerOwner()) return error.AssistantReadOnly;
         const boundary: store_mod.isolation.Boundary.Spec = options.boundary orelse .{ .kind = options.isolation };
+        if (options.workflow.expect != null and (boundary.kind != .worktree or
+            (options.workflow.wake != null and options.workflow.wake.?.target != .worker))) return error.DeliveryRequiresWorktree;
         try self.toolBackend().checkAvailable(boundary);
         const selection = try self.foregroundSelection(overrides);
         defer self.allocator.free(selection.model);
@@ -3058,7 +3067,7 @@ pub const AssistantRunner = struct {
                 .summary = tr.outcome,
                 .recipient = tr.recipient,
             }),
-            .failed => hooks_runner.notifyDelegationFailed(.{
+            .failed, .delivery_blocked => hooks_runner.notifyDelegationFailed(.{
                 .job_id = tr.id,
                 .title = tr.title,
                 .summary = tr.outcome,
@@ -3085,10 +3094,22 @@ pub const AssistantRunner = struct {
             return;
         };
         if (cancelled.load(.acquire)) return;
+        const delivery_status = if (snap.workflow.expect) |expect| ctx.verifyDelivery(arena.allocator(), expect, cancelled) catch |err| switch (err) {
+            error.Cancelled => return,
+            else => return err,
+        } else null;
+        if (cancelled.load(.acquire)) return;
+        const note = if (delivery_status) |status| switch (status) {
+            .verified => null,
+            .push_unverified => "Delivery blocked: could not verify this commit on the managed branch at origin.",
+            .pr_unverified => "Delivery blocked: the commit is on origin, but no matching open PR could be verified.",
+        } else null;
+        const outcome = if (note) |text| try std.fmt.allocPrint(arena.allocator(), "{s}\n\n{s}", .{ text, summary }) else summary;
         _ = try self.applyOutcome(snap.id, snap.rev, .{ .finish_with_evidence = .{
             .generation = ctx.boundary.generation,
-            .summary = summary,
+            .summary = outcome,
             .evidence = evidence,
+            .delivery_status = delivery_status,
         } });
     }
 };
@@ -3105,6 +3126,7 @@ fn parseWorkflow(arena: Allocator, obj: std.json.ObjectMap, goal: []const u8) !s
         .attention = try workflow_options.field(store_mod.AttentionTier, arena, obj, "attention") orelse .ambient,
         .gates = try workflow_options.gates(arena, obj, "gates") orelse &.{},
         .max_gate_retries = retries,
+        .expect = try workflow_options.field(store_mod.isolation.DeliveryRequirement, arena, obj, "expect"),
         .handoff_packet = if (obj.get("packet")) |value| try workflow_options.packet(arena, value, goal) else null,
     };
 }
@@ -3137,7 +3159,7 @@ fn parseRecipientOptions(obj: std.json.ObjectMap, opts: *store_mod.CreateJobOpti
 }
 
 fn parseWakeOptions(self: *AssistantRunner, arena: Allocator, obj: std.json.ObjectMap, handoff: bool, source: ?WorkSnapshot, now_ms: i64, profiles: []const config_mod.ProviderProfile, detail_out: *?[]const u8) !WakeOptions {
-    const common = [_][]const u8{ "goal", "title", "target", "packet", "place", "cwd", "recipient", "recipientDelegationId", "recipientJobId", "nextAction", "isolation", "model", "thinking", "gates", "maxGateRetries", "attention", "caps" };
+    const common = [_][]const u8{ "goal", "title", "target", "packet", "place", "cwd", "recipient", "recipientDelegationId", "recipientJobId", "nextAction", "isolation", "model", "thinking", "gates", "maxGateRetries", "attention", "caps", "expect" };
     try workflow_options.checkKeys(obj, if (handoff)
         &(common ++ [_][]const u8{ "refs", "stopCondition", "stateFile" })
     else
@@ -5674,6 +5696,123 @@ fn initGateTestRepo(repo: std.Io.Dir) !void {
     allocator.free(try gitTestOutput(repo, &.{ "git", "init", "-q" }));
     allocator.free(try gitTestOutput(repo, &.{ "git", "add", "answer.txt" }));
     allocator.free(try gitTestOutput(repo, &.{ "git", "-c", "user.name=Simplex Test", "-c", "user.email=test@simplex.local", "commit", "-qm", "Initial" }));
+}
+
+test "required delivery verifies the current origin branch and PR, preserves evidence and replays blocked state" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try tmp.dir.createDirPathOpen(io, "repo", .{});
+    defer repo.close(io);
+    const state = try tmp.dir.createDirPathOpen(io, "assistant", .{});
+    defer state.close(io);
+    try initGateTestRepo(repo);
+    allocator.free(try gitTestOutput(repo, &.{ "git", "config", "core.hooksPath", "/dev/null" }));
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const origin = try std.fs.path.join(allocator, &.{ root, "origin.git" });
+    defer allocator.free(origin);
+    allocator.free(try gitTestOutput(repo, &.{ "git", "init", "-q", "--bare", origin }));
+    allocator.free(try gitTestOutput(repo, &.{ "git", "remote", "add", "origin", origin }));
+    const bin = try tmp.dir.createDirPathOpen(io, "bin", .{});
+    defer bin.close(io);
+    const path = try std.fmt.allocPrint(allocator, "{s}/bin:/usr/bin:/bin", .{root});
+    defer allocator.free(path);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", path);
+    try env.put("TEST_ORIGIN", origin);
+    try bin.writeFile(io, .{
+        .sub_path = "gh",
+        .data =
+        \\#!/bin/sh
+        \\test "$1:$2:$3:$4:$5:$7:$8:$9" = "pr:list:--repo:$TEST_ORIGIN:--head:--state:open:--json" || exit 2
+        \\case "$6" in
+        \\  */dlg_2) exit 1 ;;
+        \\  */dlg_3) commit=$(git rev-parse HEAD^) ;;
+        \\  *) commit=$(git rev-parse HEAD) ;;
+        \\esac
+        \\printf '[{"headRefName":"%s","headRefOid":"%s","isCrossRepository":false}]\n' "$6" "$commit"
+        ,
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+    const Scripted = provider_mod.ScriptedChatProvider;
+    const steps = [_]Scripted.ScriptedToolCall{
+        .{
+            .id = "commit-without-push",
+            .name = "codemode",
+            .arguments =
+            \\{"code":"const r = await bash('echo fix > answer.txt; git add answer.txt && git -c user.name=test -c user.email=test@example.com commit -qm Fix'); if (r.exitCode !== 0) throw Error(r.stderr); const push = await bash('git push -q missing-remote HEAD'); if (push.exitCode === 0) throw Error('expected rejected push'); delegate.finish('Work done');"}
+            ,
+        },
+        .{
+            .id = "commit-and-push",
+            .name = "codemode",
+            .arguments =
+            \\{"code":"const r = await bash('echo fix > answer.txt; git add answer.txt && git -c user.name=test -c user.email=test@example.com commit -qm Fix && git push -q origin HEAD:refs/heads/$(git branch --show-current)'); delegate.finish(r.exitCode === 0 ? 'Work done' : 'fixture push failed: ' + r.stderr);"}
+            ,
+        },
+    };
+    var worker = Scripted.init(allocator, "worker", &.{
+        .{ .tool_calls = .{ .tool_calls = steps[0..1] } },
+        .{ .tool_calls = .{ .tool_calls = steps[1..2] } },
+        .{ .tool_calls = .{ .tool_calls = steps[1..2] } },
+        .{ .tool_calls = .{ .tool_calls = steps[1..2] } },
+        .{ .tool_calls = .{ .tool_calls = steps[1..2] } },
+    });
+    defer worker.deinit();
+    const cases = [_]struct { want: store_mod.isolation.DeliveryRequirement, status: store_mod.isolation.DeliveryStatus }{
+        .{ .want = .push, .status = .push_unverified },
+        .{ .want = .pr, .status = .pr_unverified },
+        .{ .want = .pr, .status = .pr_unverified },
+        .{ .want = .pr, .status = .verified },
+        .{ .want = .push, .status = .verified },
+    };
+    {
+        var runner = try AssistantRunner.init(allocator, io, state, .{ .provider = worker.chatProvider(), .workspace = repo, .assistant_dir = state, .environ_map = &env });
+        defer runner.deinit();
+        for (cases) |case| {
+            const job = try runner.createForegroundJob(.{ .goal = "Deliver changes", .isolation = .worktree, .workflow = .{ .expect = case.want } });
+            defer job.deinit(allocator);
+            try std.testing.expect(try runner.stepOnce());
+            const transcript = (try runner.store.snapshotTranscript(job.id)).?;
+            defer transcript.deinit(allocator);
+            if (transcript.state == .failed or transcript.result.?.delivery_status != case.status) std.debug.print("delivery fixture job {s}: {s}\n", .{ job.id, transcript.outcome });
+            try std.testing.expectEqual(if (case.status == .verified) store_mod.JobState.ready else .delivery_blocked, transcript.state);
+            try std.testing.expectEqual(case.status, transcript.result.?.delivery_status.?);
+            try std.testing.expectEqual(.git_commit, std.meta.activeTag(transcript.result.?.evidence[0]));
+            try std.testing.expect(std.mem.endsWith(u8, transcript.outcome, "Work done"));
+        }
+    }
+    var runner = try AssistantRunner.init(allocator, io, state, .{ .workspace = repo, .assistant_dir = state, .environ_map = &env });
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const reply = try control_socket_mod.sendRequest(allocator, io, runner.controlSocketPath().?, .{ .op = "status" });
+    defer allocator.free(reply);
+    const json = try std.json.parseFromSlice(std.json.Value, allocator, reply, .{});
+    defer json.deinit();
+    const counts = json.value.object.get("counts").?.object;
+    try std.testing.expectEqual(0, counts.get("active").?.integer);
+    try std.testing.expectEqual(2, counts.get("review_backlog").?.integer);
+    try std.testing.expectEqual(3, counts.get("needs_human").?.integer);
+    try std.testing.expectEqual(3, counts.get("delivery_blocked").?.integer);
+    for (json.value.object.get("jobs").?.array.items) |row| {
+        const job = row.object;
+        const case = cases[@intCast(job.get("numeric_id").?.integer - 1)];
+        try std.testing.expectEqualStrings(@tagName(case.want), job.get("expect").?.string);
+        try std.testing.expectEqualStrings(@tagName(case.status), job.get("delivery_status").?.string);
+        try std.testing.expectEqualStrings(if (case.status == .verified) "ready" else "delivery_blocked", job.get("state").?.string);
+        try std.testing.expect(store_mod.isolation.isCommit(job.get("commit").?.string));
+        try std.testing.expect(std.mem.startsWith(u8, job.get("branch").?.string, "simplex/"));
+    }
+    try std.testing.expectError(error.IncompatibleWorkJournal, Store.checkStableRollback(allocator, io, state));
+    const steer = try runner.store.steer("#1", "Retry delivery");
+    defer steer.deinit(allocator);
+    const retry = (try runner.store.snapshotTranscript("#1")).?;
+    defer retry.deinit(allocator);
+    try std.testing.expectEqual(.queued, retry.state);
+    try std.testing.expectEqual(.push, retry.workflow.expect.?);
 }
 
 test "a failed gate retries in fresh worker context without a foreground handoff and becomes ready after the fix" {

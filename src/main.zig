@@ -2742,6 +2742,7 @@ fn runAssistantControlCommand(
             .isolation = flags.isolation,
             .model = flags.model,
             .thinking = flags.thinking,
+            .expect = flags.expect,
         }),
         .approve => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "approve",
