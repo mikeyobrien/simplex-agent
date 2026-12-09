@@ -29,7 +29,7 @@ pub const UserProfileSync = struct {
 
 pub const CommandExecutor = struct {
     ctx: *anyopaque,
-    execute: *const fn (ctx: *anyopaque, input: []const u8) error{OutOfMemory}!commands_mod.Result,
+    execute: *const fn (ctx: *anyopaque, input: []const u8, provider_out: ?*ChatProvider) error{OutOfMemory}!commands_mod.Result,
 };
 
 pub const MetadataHook = struct {
@@ -936,6 +936,9 @@ pub const DaemonEngine = struct {
         if (self.worker.isBusy() or self.pending_submits.items.len > 0) {
             return self.makeModelError(allocator, "turn_busy", "Cannot switch model or effort while a foreground turn is running.");
         }
+        if (model_opt != null and self.providerInUse()) {
+            return self.makeModelError(allocator, "turn_busy", "Cannot switch model until the previous foreground work has stopped.");
+        }
         if (self.model_hook) |hook| {
             if (hook.set_model) |set_fn| {
                 const res = try set_fn(hook.ctx, allocator, model_opt, effort_opt, &self.provider);
@@ -1037,6 +1040,10 @@ pub const DaemonEngine = struct {
             .foreground_busy = fg_busy,
             .active_jobs = active_jobs,
         };
+    }
+
+    fn providerInUse(self: *DaemonEngine) bool {
+        return self.worker.hasInFlightThreads() or self.deepen.hasOutstandingRuns();
     }
 
     fn activeSetupNotice(self: *const DaemonEngine) ?[]const u8 {
@@ -1365,7 +1372,8 @@ pub const DaemonEngine = struct {
 
         if (attachments.len == 0 and trimmed.len > 0 and trimmed[0] == '/') {
             if (self.command_executor) |exec| {
-                switch (try exec.execute(exec.ctx, trimmed)) {
+                const provider_out = if (self.providerInUse()) null else &self.provider;
+                switch (try exec.execute(exec.ctx, trimmed, provider_out)) {
                     .not_a_command => {},
                     .handled => {
                         if (self.metadata_hook) |hook| hook.refresh(hook.ctx) catch {};

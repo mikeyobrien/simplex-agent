@@ -999,12 +999,15 @@ pub const ActiveProvider = struct {
     }
 
     pub fn setModel(self: *ActiveProvider, new_model: []const u8) error{OutOfMemory}!void {
-        const duped = try self.allocator.dupe(u8, new_model);
+        self.setOwnedModel(try self.allocator.dupe(u8, new_model));
+    }
+
+    pub fn setOwnedModel(self: *ActiveProvider, model: []u8) void {
         if (self.owned_model) |prev| self.allocator.free(prev);
-        self.owned_model = duped;
+        self.owned_model = model;
         switch (self.inner) {
             .unconfigured => {},
-            inline else => |*p| p.config.model = duped,
+            inline else => |*p| p.config.model = model,
         }
     }
 

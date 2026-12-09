@@ -5053,6 +5053,7 @@ test "store persists jobs, truncates interrupted final record, reconciles Friday
         defer stale_ref.deinit(allocator);
         const claimed3 = (try store.claimNextQueued()).?;
         defer claimed3.deinit(allocator);
+        try std.testing.expect(try store.heartbeat(stale_ref.id, "Scanned the first shard."));
 
         const raw_file = try tmp.dir.openFile(io, store_file_name, .{ .mode = .read_write });
         defer raw_file.close(io);
@@ -5069,6 +5070,11 @@ test "store persists jobs, truncates interrupted final record, reconciles Friday
     try std.testing.expectEqual(@as(usize, 1), snap.counts.ready);
     try std.testing.expectEqual(@as(usize, 1), snap.counts.contact_lost);
     try std.testing.expectEqual(@as(usize, 0), snap.counts.running);
+    const interrupted = (try reopened.snapshotTranscript("dlg_3")).?;
+    defer interrupted.deinit(allocator);
+    try std.testing.expectEqual(.contact_lost, interrupted.state);
+    try std.testing.expectEqualStrings("Scanned the first shard.", interrupted.last_progress);
+    try std.testing.expect((try reopened.claimNextQueued()) == null);
 
     try std.testing.expectEqual(JobState.needs_you, snap.requests[0].effective_state);
     try std.testing.expect(snap.requests[0].seen);

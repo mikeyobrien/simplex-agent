@@ -3067,7 +3067,7 @@ const DaemonRuntimeBridge = struct {
     fn applyModelRef(
         self: *@This(),
         model: config_mod.ModelRef,
-        provider_out: ?*provider_mod.ChatProvider,
+        provider_out: *provider_mod.ChatProvider,
     ) anyerror!void {
         if (model.provider == .agy) {
             try self.acp_client.connect();
@@ -3079,13 +3079,17 @@ const DaemonRuntimeBridge = struct {
             self.session.context_window_tokens = null;
             if (self.acp_client.effortName()) |eff| self.app.setEffortLabel(eff);
         } else {
+            var effort = self.session.reasoning_effort;
             if (std.mem.eql(u8, self.active_provider.providerName(), model.providerName())) {
-                try self.active_provider.setModel(model.model);
+                const owned_model = try self.active_provider.allocator.dupe(u8, model.model);
+                errdefer self.active_provider.allocator.free(owned_model);
+                try self.runner.publishNativeSelection(model, effort);
+                self.active_provider.setOwnedModel(owned_model);
             } else {
                 const fresh = try self.loadFreshConfigOrNull();
                 defer if (fresh) |cfg| cfg.deinit(self.allocator);
                 const cfg = if (fresh) |*loaded| loaded else self.loaded_config;
-                const replacement = try cli_mod.initNativeProvider(
+                var replacement = try cli_mod.initNativeProvider(
                     self.allocator,
                     self.io,
                     self.environ_map,
@@ -3094,27 +3098,32 @@ const DaemonRuntimeBridge = struct {
                     model,
                     self.region_override,
                 );
+                errdefer replacement.deinit();
+                effort = replacement.default_effort orelse effort;
+                try self.runner.publishNativeSelection(model, effort);
                 self.active_provider.deinit();
                 self.active_provider.* = replacement;
-                if (provider_out) |out| out.* = self.active_provider.chatProvider();
-                if (self.active_provider.default_effort) |profile_effort| {
-                    self.session.reasoning_effort = profile_effort;
-                }
             }
+            provider_out.* = self.active_provider.chatProvider();
+            self.session.reasoning_effort = effort;
             self.session.context_window_tokens = self.active_provider.max_context_tokens;
-            try self.runner.publishNativeSelection(model, self.session.reasoning_effort);
             self.session.use_acp = false;
             self.session.provider_name = self.active_provider.providerName();
             self.session.model_name = self.currentModelName();
-            self.app.setEffortLabel(if (self.session.reasoning_effort) |eff| eff.name() else null);
+            self.app.setEffortLabel(if (effort) |eff| eff.name() else null);
         }
-        try self.app.setModelLabel(self.currentModelName());
+        self.app.setModelLabel(self.currentModelName()) catch {};
     }
 
-    fn setModelCommandErased(ctx: *anyopaque, model: config_mod.ModelRef) anyerror!void {
-        const self: *@This() = @ptrCast(@alignCast(ctx));
-        try self.applyModelRef(model, null);
-    }
+    const ModelCommandContext = struct {
+        bridge: *DaemonRuntimeBridge,
+        provider_out: ?*provider_mod.ChatProvider,
+
+        fn setModel(ctx: *anyopaque, model: config_mod.ModelRef) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            try self.bridge.applyModelRef(model, self.provider_out orelse return error.TurnBusy);
+        }
+    };
 
     fn listModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
         const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -3235,8 +3244,13 @@ const DaemonRuntimeBridge = struct {
         };
     }
 
-    fn executeCommand(ctx: *anyopaque, input: []const u8) error{OutOfMemory}!commands_mod.Result {
+    fn executeCommand(
+        ctx: *anyopaque,
+        input: []const u8,
+        provider_out: ?*provider_mod.ChatProvider,
+    ) error{OutOfMemory}!commands_mod.Result {
         const self: *@This() = @ptrCast(@alignCast(ctx));
+        var model_ctx: ModelCommandContext = .{ .bridge = self, .provider_out = provider_out };
         const cmd_ctx = commands_mod.Context{
             .allocator = self.allocator,
             .io = self.io,
@@ -3245,7 +3259,7 @@ const DaemonRuntimeBridge = struct {
             .assistant_runner = self.runner,
             .mcp = self.mcp_manager,
             .provider_profiles = self.loaded_config.provider_profiles,
-            .set_model = .{ .ctx = self, .set = DaemonRuntimeBridge.setModelCommandErased },
+            .set_model = .{ .ctx = &model_ctx, .set = ModelCommandContext.setModel },
             .list_models = .{ .ctx = self, .list = DaemonRuntimeBridge.listModelsErased },
             .set_config = .{ .ctx = self.config_store, .set = ConfigStore.setErased },
             .provider_name = if (self.session.use_acp) "agy" else self.active_provider.providerName(),
@@ -5532,6 +5546,160 @@ pub fn main(init: std.process.Init) !u8 {
         std.process.exit(0);
     }
     return 0;
+}
+
+fn checkDaemonModelSwitch(use_picker: bool) !void {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const FakeProvider = struct {
+        fn serve(server: *std.Io.net.Server, target: []const u8, expected_model: []const u8, reply: []const u8) !void {
+            const stream = try server.accept(io);
+            defer stream.close(io);
+            var read_buf: [4096]u8 = undefined;
+            var write_buf: [2048]u8 = undefined;
+            var reader = stream.reader(io, &read_buf);
+            var writer = stream.writer(io, &write_buf);
+            var http = std.http.Server.init(&reader.interface, &writer.interface);
+            var request = try http.receiveHead();
+            try std.testing.expectEqualStrings(target, request.head.target);
+            var body_buf: [4096]u8 = undefined;
+            const body = try request.readerExpectNone(&body_buf).allocRemaining(allocator, .limited(16 * 1024));
+            defer allocator.free(body);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqualStrings(expected_model, parsed.value.object.get("model").?.string);
+            var response_buf: [512]u8 = undefined;
+            const response = try std.fmt.bufPrint(
+                &response_buf,
+                "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{s}\"}},\"finish_reason\":\"stop\"}}]}}",
+                .{reply},
+            );
+            try request.respond(response, .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
+        }
+
+        fn turn(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, server: *std.Io.net.Server, target: []const u8, model: []const u8, prompt: []const u8, reply: []const u8) !void {
+            var pending = try io.concurrent(serve, .{ server, target, model, reply });
+            defer pending.cancel(io) catch {};
+            try std.testing.expect((try hub.submitWithAttachments(prompt, "test", prompt, &.{})).accepted);
+            try engine.step();
+            try turn_worker_mod.waitForTestTurn(engine.worker, engine.session, engine.app);
+            const history = engine.session.history.items;
+            try std.testing.expect(history.len > 0);
+            try std.testing.expectEqualStrings(reply, history[history.len - 1].contentSlice());
+            try pending.await(io);
+            try engine.step();
+        }
+
+        fn select(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, model: []const u8, expected_ok: bool, use_model_picker: bool) !void {
+            if (use_model_picker) {
+                const result = try hub.setModelSelection(allocator, model, null, "test");
+                defer result.deinit(allocator);
+                try std.testing.expectEqual(expected_ok, result.ok);
+                if (!expected_ok) try std.testing.expectEqualStrings("invalid_model", result.code.?);
+            } else {
+                const slash = try std.fmt.allocPrint(allocator, "/model {s}", .{model});
+                defer allocator.free(slash);
+                try std.testing.expect((try hub.submitWithAttachments(slash, "test", slash, &.{})).accepted);
+                try engine.step();
+                const entries = engine.app.entries.items;
+                const prefix = if (expected_ok) "Model set to " else "Could not set model to ";
+                try std.testing.expect(std.mem.startsWith(u8, entries[entries.len - 1].text, prefix));
+            }
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var first_server = try addr.listen(io, .{});
+    defer first_server.deinit(io);
+    var second_server = try addr.listen(io, .{});
+    defer second_server.deinit(io);
+    var first_url_buf: [80]u8 = undefined;
+    var second_url_buf: [80]u8 = undefined;
+    const first_url = try std.fmt.bufPrint(&first_url_buf, "http://127.0.0.1:{d}/v1", .{first_server.socket.address.getPort()});
+    const second_url = try std.fmt.bufPrint(&second_url_buf, "http://127.0.0.1:{d}/bedrock-mantle/v1", .{second_server.socket.address.getPort()});
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", path);
+    try env.put("SIMPLEX_BASE_URL", first_url);
+    try env.put("SIMPLEX_BEDROCK_API", "mantle");
+    try env.put("SIMPLEX_BEDROCK_ENDPOINT", second_url);
+    try env.put("AWS_BEARER_TOKEN_BEDROCK", "fake-token");
+    const cfg: config_mod.LoadedConfig = .{};
+    var active: ActiveProvider = .{ .allocator = allocator, .io = io, .inner = .unconfigured };
+    defer active.deinit();
+    var acp = try acp_client_mod.AcpClient.init(allocator, io, .{ .binary = "/nonexistent-test-acp", .cwd = path, .host_environ = &env });
+    defer acp.deinit();
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    runner.useAcpSelection();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.acp = &acp;
+    session.use_acp = true;
+    session.provider_name = "agy";
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var mcp_mgr = try mcp_manager_mod.Manager.init(allocator, io, .{}, null, &env, tmp.dir);
+    defer mcp_mgr.deinit();
+    var config_store: ConfigStore = .{ .io = io, .environ_map = &env };
+    var user_profile: UserProfilePrompt = .{};
+    var bridge: DaemonRuntimeBridge = .{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .active_provider = &active,
+        .acp_client = &acp,
+        .loaded_config = &cfg,
+        .region_override = "us-east-1",
+        .auth_path = null,
+        .instruction_paths = &.{},
+        .foreground_path = path,
+        .assistant_dir_path = path,
+        .launch_cwd = path,
+        .app = &app,
+        .session = &session,
+        .runner = &runner,
+        .mcp_manager = &mcp_mgr,
+        .config_store = &config_store,
+        .user_profile = &user_profile,
+        .stats_registry_path = null,
+        .global_dir = path,
+    };
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = active.chatProvider(),
+        .command_executor = .{ .ctx = &bridge, .execute = DaemonRuntimeBridge.executeCommand },
+        .metadata_hook = .{ .ctx = &bridge, .refresh = DaemonRuntimeBridge.refreshMetadata },
+        .model_hook = .{ .ctx = &bridge, .set_model = DaemonRuntimeBridge.setModelSelection },
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+    const hub = runner.surfaceHub().?;
+    try FakeProvider.select(hub, &engine, "openai/native-one", true, use_picker);
+    try FakeProvider.turn(hub, &engine, &first_server, "/v1/chat/completions", "native-one", "first prompt", "first backend replied");
+    try FakeProvider.select(hub, &engine, "bedrock/native-two", true, use_picker);
+    try FakeProvider.turn(hub, &engine, &second_server, "/bedrock-mantle/v1/chat/completions", "native-two", "second prompt", "second backend replied");
+    try FakeProvider.select(hub, &engine, "chatgpt/no-credentials", false, use_picker);
+    try FakeProvider.turn(hub, &engine, &second_server, "/bedrock-mantle/v1/chat/completions", "native-two", "after rejection", "prior backend still works");
+}
+
+test "daemon slash model switch routes the first turn to the new provider and a rejected switch keeps the old provider" {
+    try checkDaemonModelSwitch(false);
+}
+
+test "daemon model picker routes the first turn to the new provider and a rejected switch keeps the old provider" {
+    try checkDaemonModelSwitch(true);
 }
 
 test "slash model and effort changes leave queued and steered workers pinned across provider retries" {
