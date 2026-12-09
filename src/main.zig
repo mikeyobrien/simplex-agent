@@ -8720,7 +8720,6 @@ test "two-pane AttachedRuntime and DaemonEngine deepen via Ctrl+D, /deepen, /bet
         }
     }.ready);
     _ = try runtime_a.handleEvent(.escape);
-    // Keep the response blocked until both panes receive the cancellation.
     try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
         fn done(ctx: BothApps) bool {
             return !ctx.a.isDeepening() and !ctx.b.isDeepening() and
@@ -8748,7 +8747,6 @@ test "two-pane AttachedRuntime and DaemonEngine deepen via Ctrl+D, /deepen, /bet
     const cancel_out = try runtime_a.handleEvent(.ctrl_c);
     try std.testing.expect(!cancel_out.quit);
     try std.testing.expect(!app_a.isExitArmed());
-    // Keep the response blocked until both panes receive the cancellation.
     try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
         fn done(ctx: BothApps) bool {
             return !ctx.a.isDeepening() and !ctx.b.isDeepening() and
