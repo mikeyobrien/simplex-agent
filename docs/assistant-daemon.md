@@ -121,6 +121,12 @@ Submits a user prompt or slash command from any attached surface into the single
 - Invokes the daemon's foreground submit callback outside the hub lock (handling `/shutdown` as a clean daemon stop).
 - Returns `{"ok":true,"op":"submit","accepted":true,"seq":N,"draft_rev":R,"entry_id":I}`.
 
+#### Model listing and selection
+
+Model RPCs run on the engine thread. The five-second deadline is a **queue wait**, not an execution timeout: an expired or cancelled request that is still queued is removed without running. Once dequeued, the server waits for the operation's actual result, even past that deadline or during shutdown. A transport disconnect after dequeue does not undo the operation; reconnect and read the current model before retrying.
+
+While the foreground is busy, attachment-free `/model` reports the current model and `/model <id>` is rejected just like a picker switch. Neither becomes provider input. Ordinary chat still follows the normal queue rules.
+
 #### `cancel_turn`
 
 Cancels the active foreground turn from any attached surface:

@@ -3002,6 +3002,7 @@ const DaemonRuntimeBridge = struct {
     environ_map: *const std.process.Environ.Map,
     active_provider: *ActiveProvider,
     acp_client: *acp_client_mod.AcpClient,
+    worker: *TurnWorker,
     loaded_config: *const config_mod.LoadedConfig,
     region_override: ?[]const u8,
     auth_path: ?[]const u8,
@@ -3132,7 +3133,9 @@ const DaemonRuntimeBridge = struct {
             for (entries.items) |entry| allocator.free(entry);
             entries.deinit(allocator);
         }
-        try Runtime.appendModelCatalog(allocator, &entries, "agy", try self.acp_client.listModels(allocator));
+        if (!self.session.use_acp or !self.worker.hasInFlightThreads()) {
+            try Runtime.appendModelCatalog(allocator, &entries, "agy", try self.acp_client.listModels(allocator));
+        }
         const fresh = try self.loadFreshConfigOrNull();
         defer if (fresh) |cfg| cfg.deinit(self.allocator);
         const cfg = if (fresh) |*loaded| loaded else self.loaded_config;
@@ -3567,6 +3570,7 @@ fn runAssistantDaemonCommand(
         .environ_map = environ_map,
         .active_provider = &active_provider,
         .acp_client = &acp_client,
+        .worker = &worker,
         .loaded_config = &loaded_config,
         .region_override = flags.region,
         .auth_path = auth_path,
@@ -3605,6 +3609,7 @@ fn runAssistantDaemonCommand(
     });
     defer engine.deinit();
     try engine.attachToRunner();
+    defer runner.stopControlSocket();
     try runner.bindControlSocket();
 
     const signals = DaemonShutdownSignals.install(engine.wakeWriteFd());
@@ -5548,11 +5553,91 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
+fn testDaemonPickerSelect(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, model: []const u8) !daemon_hub_mod.ModelSelectionResult {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var selection = try io.concurrent(daemon_hub_mod.SurfaceHub.setModelSelection, .{ hub, allocator, model, null, "test" });
+    errdefer if (selection.cancel(io)) |result| result.deinit(allocator) else |_| {};
+    var wake = [_]std.posix.pollfd{.{ .fd = engine.command_pipe.readFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, 2000));
+    try engine.step();
+    return selection.await(io);
+}
+
+fn submitDaemonModelCommands(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, expected_current: []const u8, rejected_model: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const before = engine.app.entryCount();
+    const selection = try std.fmt.allocPrint(allocator, " /MODEL\t{s} ", .{rejected_model});
+    defer allocator.free(selection);
+    try std.testing.expect((try hub.submitWithAttachments(" /MoDeL ", "test", "/model", &.{})).accepted);
+    try std.testing.expect((try hub.submitWithAttachments(selection, "test", selection, &.{})).accepted);
+    try engine.step();
+    const query = try std.fmt.allocPrint(allocator, "Model: {s}", .{expected_current});
+    defer allocator.free(query);
+    try std.testing.expectEqualStrings(query, engine.app.entryText(before));
+    try std.testing.expectEqualStrings("Cannot switch model or effort while a foreground turn is running.", engine.app.entryText(before + 1));
+    const busy = try hub.setModelSelection(allocator, rejected_model, null, "test");
+    defer busy.deinit(allocator);
+    try std.testing.expect(!busy.ok);
+    try std.testing.expectEqualStrings("turn_busy", busy.code.?);
+}
+
+const model_switch_acp_script =
+    \\import json, sys
+    \\sid = "model-switch-session"
+    \\model = "acp-one"
+    \\history = []
+    \\def emit(**fields):
+    \\    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+    \\def options():
+    \\    return [{"id":"model","currentValue":model,"options":[{"value":"acp-one"},{"value":"acp-two"}]}]
+    \\for line in sys.stdin:
+    \\    msg = json.loads(line)
+    \\    method = msg["method"]
+    \\    mid = msg.get("id")
+    \\    if method == "initialize":
+    \\        emit(id=mid, result={"protocolVersion":1})
+    \\    elif method == "session/new":
+    \\        assert not history, "unexpected reset"
+    \\        emit(id=mid, result={"sessionId":sid,"configOptions":options()})
+    \\    elif method == "session/set_config_option":
+    \\        assert msg["params"]["sessionId"] == sid
+    \\        assert msg["params"]["configId"] == "model"
+    \\        model = msg["params"]["value"]
+    \\        emit(id=mid, result={"configOptions":options()})
+    \\    elif method == "session/prompt":
+    \\        assert msg["params"]["sessionId"] == sid
+    \\        text = msg["params"]["prompt"][0]["text"]
+    \\        if not history:
+    \\            assert model == "acp-one"
+    \\            assert "User: first prompt\nAssistant: first backend replied\n" in text
+    \\            assert "User: after rejection\nAssistant: prior backend still works\n" in text
+    \\            assert text.endswith("[Current user message:]\nfirst ACP prompt")
+    \\            reply = "acp-one retained native history"
+    \\        else:
+    \\            assert model == "acp-two"
+    \\            assert text == "second ACP prompt"
+    \\            assert history[-1] == "acp-one retained native history"
+    \\            reply = "acp-two retained ACP history"
+    \\        history.extend([text, reply])
+    \\        emit(method="session/update", params={"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}})
+    \\        emit(id=mid, result={"stopReason":"end_turn"})
+;
+
+fn checkDaemonAcpTurn(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, prompt: []const u8, reply: []const u8) !void {
+    try std.testing.expect((try hub.submitWithAttachments(prompt, "test", prompt, &.{})).accepted);
+    try engine.step();
+    try turn_worker_mod.waitForTestTurn(engine.worker, engine.session, engine.app);
+    const history = engine.session.history.items;
+    try std.testing.expectEqualStrings(reply, history[history.len - 1].contentSlice());
+    try engine.step();
+}
+
 fn checkDaemonModelSwitch(use_picker: bool) !void {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const FakeProvider = struct {
-        fn serve(server: *std.Io.net.Server, target: []const u8, expected_model: []const u8, reply: []const u8) !void {
+        fn serve(server: *std.Io.net.Server, target: []const u8, expected_model: []const u8, reply: []const u8, expected: []const [2][]const u8) !void {
             const stream = try server.accept(io);
             defer stream.close(io);
             var read_buf: [4096]u8 = undefined;
@@ -5568,6 +5653,17 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
             const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
             defer parsed.deinit();
             try std.testing.expectEqualStrings(expected_model, parsed.value.object.get("model").?.string);
+            const messages = parsed.value.object.get("messages").?.array.items;
+            var index: usize = 0;
+            for (messages) |message| {
+                const role = message.object.get("role").?.string;
+                if (std.mem.eql(u8, role, "system")) continue;
+                try std.testing.expect(index < expected.len);
+                try std.testing.expectEqualStrings(expected[index][0], role);
+                try std.testing.expectEqualStrings(expected[index][1], message.object.get("content").?.string);
+                index += 1;
+            }
+            try std.testing.expectEqual(expected.len, index);
             var response_buf: [512]u8 = undefined;
             const response = try std.fmt.bufPrint(
                 &response_buf,
@@ -5577,11 +5673,16 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
             try request.respond(response, .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
         }
 
-        fn turn(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, server: *std.Io.net.Server, target: []const u8, model: []const u8, prompt: []const u8, reply: []const u8) !void {
-            var pending = try io.concurrent(serve, .{ server, target, model, reply });
+        fn turn(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, server: *std.Io.net.Server, target: []const u8, model: []const u8, reply: []const u8, expected: []const [2][]const u8, busy_check: bool) !void {
+            const prompt = expected[expected.len - 1][1];
+            var pending = try io.concurrent(serve, .{ server, target, model, reply, expected });
             defer pending.cancel(io) catch {};
             try std.testing.expect((try hub.submitWithAttachments(prompt, "test", prompt, &.{})).accepted);
             try engine.step();
+            if (busy_check) {
+                try std.testing.expect(engine.worker.isBusy());
+                try submitDaemonModelCommands(hub, engine, "openai/native-one", "bedrock/must-not-apply");
+            }
             try turn_worker_mod.waitForTestTurn(engine.worker, engine.session, engine.app);
             const history = engine.session.history.items;
             try std.testing.expect(history.len > 0);
@@ -5592,7 +5693,7 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
 
         fn select(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, model: []const u8, expected_ok: bool, use_model_picker: bool) !void {
             if (use_model_picker) {
-                const result = try hub.setModelSelection(allocator, model, null, "test");
+                const result = try testDaemonPickerSelect(hub, engine, model);
                 defer result.deinit(allocator);
                 try std.testing.expectEqual(expected_ok, result.ok);
                 if (!expected_ok) try std.testing.expectEqualStrings("invalid_model", result.code.?);
@@ -5632,7 +5733,13 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
     const cfg: config_mod.LoadedConfig = .{};
     var active: ActiveProvider = .{ .allocator = allocator, .io = io, .inner = .unconfigured };
     defer active.deinit();
-    var acp = try acp_client_mod.AcpClient.init(allocator, io, .{ .binary = "/nonexistent-test-acp", .cwd = path, .host_environ = &env });
+    try env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    var acp = try acp_client_mod.AcpClient.init(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &.{ "-u", "-c", model_switch_acp_script },
+        .cwd = path,
+        .host_environ = &env,
+    });
     defer acp.deinit();
     var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
     defer runner.deinit();
@@ -5657,6 +5764,7 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
         .environ_map = &env,
         .active_provider = &active,
         .acp_client = &acp,
+        .worker = &worker,
         .loaded_config = &cfg,
         .region_override = "us-east-1",
         .auth_path = null,
@@ -5684,14 +5792,22 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
         .model_hook = .{ .ctx = &bridge, .set_model = DaemonRuntimeBridge.setModelSelection },
     });
     defer engine.deinit();
+    defer runner.stopControlSocket();
     try engine.attachToRunner();
     const hub = runner.surfaceHub().?;
     try FakeProvider.select(hub, &engine, "openai/native-one", true, use_picker);
-    try FakeProvider.turn(hub, &engine, &first_server, "/v1/chat/completions", "native-one", "first prompt", "first backend replied");
+    const first = [_][2][]const u8{.{ "user", "first prompt" }};
+    const second = first ++ [_][2][]const u8{ .{ "assistant", "first backend replied" }, .{ "user", "second prompt" } };
+    const third = second ++ [_][2][]const u8{ .{ "assistant", "second backend replied" }, .{ "user", "after rejection" } };
+    try FakeProvider.turn(hub, &engine, &first_server, "/v1/chat/completions", "native-one", "first backend replied", &first, true);
     try FakeProvider.select(hub, &engine, "bedrock/native-two", true, use_picker);
-    try FakeProvider.turn(hub, &engine, &second_server, "/bedrock-mantle/v1/chat/completions", "native-two", "second prompt", "second backend replied");
+    try FakeProvider.turn(hub, &engine, &second_server, "/bedrock-mantle/v1/chat/completions", "native-two", "second backend replied", &second, false);
     try FakeProvider.select(hub, &engine, "chatgpt/no-credentials", false, use_picker);
-    try FakeProvider.turn(hub, &engine, &second_server, "/bedrock-mantle/v1/chat/completions", "native-two", "after rejection", "prior backend still works");
+    try FakeProvider.turn(hub, &engine, &second_server, "/bedrock-mantle/v1/chat/completions", "native-two", "prior backend still works", &third, false);
+    try FakeProvider.select(hub, &engine, "agy/acp-one", true, use_picker);
+    try checkDaemonAcpTurn(hub, &engine, "first ACP prompt", "acp-one retained native history");
+    try FakeProvider.select(hub, &engine, "agy/acp-two", true, use_picker);
+    try checkDaemonAcpTurn(hub, &engine, "second ACP prompt", "acp-two retained ACP history");
 }
 
 test "daemon slash model switch routes the first turn to the new provider and a rejected switch keeps the old provider" {
@@ -5700,6 +5816,69 @@ test "daemon slash model switch routes the first turn to the new provider and a 
 
 test "daemon model picker routes the first turn to the new provider and a rejected switch keeps the old provider" {
     try checkDaemonModelSwitch(true);
+}
+
+test "daemon model slash dispatch preserves ordinary chat queued at a closing turn" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Gate = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn close(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.entered.isSet()) return;
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+        }
+    };
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{ .{ .reply = "first answer" }, .{ .reply = "second answer" } };
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "fake", &steps);
+    defer fake.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.setModelLabel("old");
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.provider_name = "openai";
+    var gate: Gate = .{};
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    defer gate.release.set(io);
+    worker.test_closing_gate = .{ .ctx = &gate, .on_closing = Gate.close };
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = fake.chatProvider(),
+    });
+    defer engine.deinit();
+    defer runner.stopControlSocket();
+    try engine.attachToRunner();
+    const hub = runner.surfaceHub().?;
+    try std.testing.expect((try hub.submitWithAttachments("initial", "test", "initial", &.{})).accepted);
+    try engine.step();
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try std.testing.expect((try hub.submitWithAttachments("queued chat", "test", "queued chat", &.{})).accepted);
+    try engine.step();
+    try std.testing.expectEqual(@as(usize, 1), engine.pendingSubmitCount());
+    try submitDaemonModelCommands(hub, &engine, "openai/old", "openai/rejected");
+    try std.testing.expectEqual(@as(usize, 1), engine.pendingSubmitCount());
+    gate.release.set(io);
+    try turn_worker_mod.waitForTestTurn(&worker, &session, &app);
+    try engine.step();
+    try turn_worker_mod.waitForTestTurn(&worker, &session, &app);
+    try engine.step();
+    try std.testing.expectEqual(@as(usize, 2), fake.recordedCount());
+    const next = fake.recordedMessages(1);
+    try std.testing.expectEqualStrings("queued chat", next[next.len - 1].content);
+    try std.testing.expectEqual(@as(usize, 0), engine.pendingSubmitCount());
 }
 
 test "slash model and effort changes leave queued and steered workers pinned across provider retries" {
