@@ -150,10 +150,11 @@ pub const Attempt = struct {
             .onPromptSent = if (self.optional_backend == null) Bridge.openTools else null,
             .onToolUpdate = if (self.optional_backend != null) Bridge.reportExternalTool else null,
         }) catch |err| {
+            if (bridge.expired()) return error.Timeout;
             if (self.optional_backend != null) if (client.lastErrorMessage()) |message| {
                 detail.* = try allocator.dupe(u8, message);
             };
-            return if (bridge.expired()) error.Timeout else err;
+            return err;
         };
         return outcome;
     }

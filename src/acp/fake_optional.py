@@ -81,7 +81,7 @@ for line in sys.stdin:
         assert p['sessionId'] == sid and (locked or not codex)
         text = p['prompt'][0]['text']
         assert not text.startswith('/') or not codex
-        if text == 'cancel me':
+        if text == 'cancel me' or 'hang fixture' in text:
             pending = mid
             update('agent_message_chunk', content=dict(type='text', text='begun'))
             continue
@@ -90,15 +90,22 @@ for line in sys.stdin:
             update('current_mode_update', currentModeId='auto')
             continue
         update('agent_message_chunk', content=dict(type='text', text='fixture '))
-        update('agent_message_chunk', content=dict(type='text', text=f'turn {turns}'))
         update('tool_call', toolCallId='safe', title='Benign fixture read', kind='read', status='completed')
         if codex:
             call = dict(toolCallId='blocked', title='Attempted benign fixture write', kind='edit')
-            send(id='permission', method='session/request_permission', params=dict(sessionId=sid, toolCall=call,
-                 options=[dict(optionId='allow', kind='allow_once'), dict(optionId='always', kind='allow_always')]))
-            assert json.loads(next(sys.stdin))['result']['outcome'] == dict(outcome='cancelled')
+            options = [dict(optionId='approved', kind='allow_once'), dict(optionId='approved-for-session', kind='allow_always')]
+            if 'patch fixture' not in text:
+                options.append(dict(optionId='denied', kind='reject_once'))
+            options.append(dict(optionId='abort', kind='reject_once'))
+            send(id='permission', method='session/request_permission', params=dict(sessionId=sid, toolCall=call, options=options))
+            outcome = json.loads(next(sys.stdin))['result']['outcome']
+            assert not outcome.get('optionId', '').startswith('approved'), outcome
+            if outcome != dict(outcome='selected', optionId='denied'):
+                result(mid, stopReason='cancelled')
+                continue
             send(id='terminal', method='terminal/create', params=dict(sessionId=sid, command='not executed'))
             assert json.loads(next(sys.stdin))['error']['code'] == -32601
+        update('agent_message_chunk', content=dict(type='text', text=f'turn {turns}'))
         result(mid, stopReason='end_turn')
     elif method == 'session/cancel':
         assert p['sessionId'] == sid and pending is not None

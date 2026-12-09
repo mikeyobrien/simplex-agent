@@ -376,6 +376,32 @@ pub fn buildPermissionSelectedResponse(
     });
 }
 
+pub const PermissionDenial = union(enum) {
+    selected: []const u8,
+    cancelled,
+};
+
+pub fn selectPermissionDenial(options: std.json.Value) PermissionDenial {
+    if (options != .array) return .cancelled;
+    for (options.array.items) |option| {
+        const id = rejectOptionId(option) orelse continue;
+        if (std.mem.eql(u8, id, "denied")) return .{ .selected = id };
+    }
+    for (options.array.items) |option| {
+        const id = rejectOptionId(option) orelse continue;
+        if (!std.mem.eql(u8, id, "abort") and !std.mem.eql(u8, id, "timed_out")) return .{ .selected = id };
+    }
+    return .cancelled;
+}
+
+fn rejectOptionId(option: std.json.Value) ?[]const u8 {
+    if (option != .object) return null;
+    const kind = getStringField(option.object, "kind") orelse return null;
+    if (!std.mem.eql(u8, kind, "reject_once") and !std.mem.eql(u8, kind, "reject_always")) return null;
+    const id = getStringField(option.object, "optionId") orelse return null;
+    return if (id.len > 0) id else null;
+}
+
 pub fn selectWorkerPermissionOption(allocator: Allocator, params_json: []const u8, session_id: []const u8) !?[]u8 {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, params_json, .{});
     defer parsed.deinit();
@@ -995,6 +1021,24 @@ test "parses agy acp session/new configOptions, streaming updates, permission op
     try std.testing.expectEqual(@as(u64, 27), prompt_res.usage.?.completion_tokens.?);
     try std.testing.expectEqual(@as(u64, 400), prompt_res.usage.?.cached_tokens.?);
     try std.testing.expectEqual(@as(u64, 24), prompt_res.usage.?.reasoning_tokens.?);
+}
+
+test "selectPermissionDenial prefers continuing without the action and never picks abort or timeout" {
+    const cases = [_]struct { options: []const u8, expected: ?[]const u8 }{
+        .{ .options = "[{\"optionId\":\"approved\",\"kind\":\"allow_once\"},{\"optionId\":\"abort\",\"kind\":\"reject_once\"},{\"optionId\":\"denied\",\"kind\":\"reject_once\"}]", .expected = "denied" },
+        .{ .options = "[{\"optionId\":\"abort\",\"kind\":\"reject_once\"},{\"optionId\":\"network-policy-amendment-deny\",\"kind\":\"reject_always\"}]", .expected = "network-policy-amendment-deny" },
+        .{ .options = "[{\"optionId\":\"approved\",\"kind\":\"allow_once\"},{\"optionId\":\"abort\",\"kind\":\"reject_once\"},{\"optionId\":\"timed_out\",\"kind\":\"reject_once\"}]", .expected = null },
+        .{ .options = "[{\"optionId\":\"denied\",\"kind\":\"allow_once\"}]", .expected = null },
+        .{ .options = "{}", .expected = null },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.options, .{});
+        defer parsed.deinit();
+        switch (selectPermissionDenial(parsed.value)) {
+            .selected => |id| try std.testing.expectEqualStrings(case.expected orelse return error.TestUnexpectedResult, id),
+            .cancelled => try std.testing.expectEqual(@as(?[]const u8, null), case.expected),
+        }
+    }
 }
 
 test "parseIncomingLine normalizes call_mcp_tool for codemode and recall and buildSessionNewRequest encodes systemPrompt append" {

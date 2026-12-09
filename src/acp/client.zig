@@ -439,7 +439,10 @@ pub const AcpClient = struct {
 
         const result_json = self.exchangePromptLocked(req, req_id, sid, cancelled, &acc) catch |err| {
             if (self.backend == .agy and self.worker == null and (err == error.ServerExited or err == error.WriteFailed)) self.closeProcessLocked();
-            if (self.backend != .agy and self.last_error_msg == null and err != error.Cancelled) self.setLastErrorLocked("The optional ACP connection failed. Check the adapter, credentials, and sandbox; the next turn starts a fresh session.");
+            if (self.backend != .agy and self.last_error_msg == null and err != error.Cancelled) self.setLastErrorLocked(if (self.worker == null)
+                "The optional ACP connection failed. Check the adapter, credentials, and sandbox; the next turn starts a fresh session."
+            else
+                "The optional ACP connection failed. Check the adapter, credentials, and sandbox.");
             return err;
         };
         defer self.allocator.free(result_json);
@@ -447,8 +450,11 @@ pub const AcpClient = struct {
         const parsed = protocol.parsePromptResult(allocator, result_json) catch return error.InvalidResponse;
         defer parsed.deinit(allocator);
 
-        if (self.backend != .agy and std.mem.eql(u8, parsed.stop_reason, "cancelled")) return error.Cancelled;
-        return acc.toOutcome(self.io, self.modelName(), parsed);
+        if (self.backend != .agy and std.mem.eql(u8, parsed.stop_reason, "cancelled")) {
+            if (cancelled.load(.acquire) or !acc.permission_cancel_fallback) return error.Cancelled;
+            return acc.toOutcome(self.io, self.modelName(), "end_turn", parsed.usage);
+        }
+        return acc.toOutcome(self.io, self.modelName(), parsed.stop_reason, parsed.usage);
     }
 
     fn ensureSessionLocked(self: *AcpClient, cancelled: *const std.atomic.Value(bool)) ClientError!void {
@@ -881,18 +887,15 @@ pub const AcpClient = struct {
         params_json: []const u8,
         cancelling: bool,
         cancelled: *const std.atomic.Value(bool),
-    ) void {
+    ) bool {
         if (self.backend != .agy) {
-            if (std.mem.eql(u8, method, "session/request_permission")) {
-                self.sendBestEffortReplyLocked(protocol.buildPermissionSelectedResponse(self.allocator, id_json, null), cancelled);
-            } else {
-                self.sendBestEffortReplyLocked(protocol.buildUnsupportedClientRequest(self.allocator, id_json), cancelled);
-            }
-            return;
+            if (std.mem.eql(u8, method, "session/request_permission")) return self.denyPermissionLocked(id_json, params_json, cancelled) == .cancelled;
+            self.sendBestEffortReplyLocked(protocol.buildUnsupportedClientRequest(self.allocator, id_json), cancelled);
+            return false;
         }
         if (cancelling) {
             self.sendBestEffortReplyLocked(protocol.buildPermissionSelectedResponse(self.allocator, id_json, null), cancelled);
-            return;
+            return false;
         }
         if (std.mem.eql(u8, method, "session/request_permission")) {
             const opt_id = if (self.worker == null)
@@ -906,6 +909,23 @@ pub const AcpClient = struct {
         } else if (self.worker != null) {
             self.sendBestEffortReplyLocked(protocol.buildUnsupportedClientRequest(self.allocator, id_json), cancelled);
         }
+        return false;
+    }
+
+    fn denyPermissionLocked(self: *const AcpClient, id_json: []const u8, params_json: []const u8, cancelled: *const std.atomic.Value(bool)) std.meta.Tag(protocol.PermissionDenial) {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, params_json, .{}) catch null;
+        defer if (parsed) |root| root.deinit();
+        var options: std.json.Value = .null;
+        if (parsed) |root| if (root.value == .object) {
+            options = root.value.object.get("options") orelse .null;
+        };
+        const denial = protocol.selectPermissionDenial(options);
+        const option_id: ?[]const u8 = switch (denial) {
+            .selected => |id| id,
+            .cancelled => null,
+        };
+        self.sendBestEffortReplyLocked(protocol.buildPermissionSelectedResponse(self.allocator, id_json, option_id), cancelled);
+        return denial;
     }
 
     fn writeLocked(self: *const AcpClient, bytes: []const u8, cancelled: *const std.atomic.Value(bool)) ClientError!void {
@@ -963,7 +983,7 @@ pub const AcpClient = struct {
                             self.allocator.free(sr.method);
                             self.allocator.free(sr.params_json);
                         }
-                        self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json, false, cancelled);
+                        _ = self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json, false, cancelled);
                     },
                     .session_update => |u| {
                         defer u.deinit(self.allocator);
@@ -1102,7 +1122,8 @@ pub const AcpClient = struct {
                     self.allocator.free(sr.method);
                     self.allocator.free(sr.params_json);
                 }
-                self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json, cancelling, cancelled);
+                const cancelled_permission = self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json, cancelling, cancelled);
+                if (cancelled_permission) acc.permission_cancel_fallback = true;
                 if (!cancelling and self.backend != .agy and std.mem.eql(u8, sr.method, "session/request_permission")) {
                     if (acc.observer) |observer| if (observer.onToolUpdate) |cb| {
                         const denied = try protocol.parsePermissionDenied(self.allocator, sr.params_json, self.session_id orelse "");
@@ -1174,6 +1195,7 @@ const PromptAccumulator = struct {
     text: std.ArrayList(u8) = .empty,
     thought: std.ArrayList(u8) = .empty,
     ttft_ms: ?u64 = null,
+    permission_cancel_fallback: bool = false,
 
     fn deinit(self: *PromptAccumulator) void {
         self.text.deinit(self.allocator);
@@ -1219,7 +1241,7 @@ const PromptAccumulator = struct {
         }
     }
 
-    fn toOutcome(self: *PromptAccumulator, io: Io, model: []const u8, parsed: protocol.PromptResponse) error{OutOfMemory}!PromptOutcome {
+    fn toOutcome(self: *PromptAccumulator, io: Io, model: []const u8, stop_reason: []const u8, usage: ?provider_mod.Usage) error{OutOfMemory}!PromptOutcome {
         const elapsed_ms = elapsedSince(io, self.started);
         const model_copy = try self.allocator.dupe(u8, model);
         errdefer self.allocator.free(model_copy);
@@ -1227,14 +1249,14 @@ const PromptAccumulator = struct {
         errdefer self.allocator.free(text_copy);
         const reason_copy: ?[]u8 = if (self.thought.items.len > 0) try self.thought.toOwnedSlice(self.allocator) else null;
         errdefer if (reason_copy) |r| self.allocator.free(r);
-        const stop_copy = try self.allocator.dupe(u8, parsed.stop_reason);
+        const stop_copy = try self.allocator.dupe(u8, stop_reason);
 
         return .{
             .model = model_copy,
             .text = text_copy,
             .reasoning = reason_copy,
             .stop_reason = stop_copy,
-            .usage = parsed.usage,
+            .usage = usage,
             .ttft_ms = self.ttft_ms,
             .elapsed_ms = elapsed_ms,
         };
@@ -2307,6 +2329,43 @@ test "optional adapters negotiate, stream, deny permissions, retain context and 
         try std.testing.expectEqualStrings("fixture turn 1", reply.text);
         try std.testing.expectEqualStrings("fixture-selected", reply.model);
     }
+}
+
+test "Codex permission requests are denied without ending the turn, and an abort-only request keeps the session" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try writeFakeOptional(tmp.dir, io);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "adapter.py" });
+    defer allocator.free(script);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try configureFakeOptional(&env, .codex_acp, script, "good");
+    var client = try AcpClient.initOptional(allocator, io, .codex_acp, cwd, &env, null);
+    defer client.deinit();
+    var never_cancel = std.atomic.Value(bool).init(false);
+    var observer = OptionalTestObserver{};
+
+    const denied = try client.prompt(allocator, "run fixture command", &never_cancel, observer.observer());
+    defer denied.deinit(allocator);
+    try std.testing.expectEqualStrings("fixture turn 1", denied.text);
+    const session = try allocator.dupe(u8, client.sessionId().?);
+    defer allocator.free(session);
+
+    const aborted = try client.prompt(allocator, "patch fixture", &never_cancel, observer.observer());
+    defer aborted.deinit(allocator);
+    try std.testing.expectEqualStrings("fixture ", aborted.text);
+    try std.testing.expectEqualStrings("end_turn", aborted.stop_reason);
+    try std.testing.expectEqual(@as(usize, 2), observer.denied);
+    try std.testing.expectEqualStrings(session, client.sessionId().?);
+
+    const next = try client.prompt(allocator, "run fixture command", &never_cancel, null);
+    defer next.deinit(allocator);
+    try std.testing.expectEqualStrings("fixture turn 3", next.text);
+    try std.testing.expectEqualStrings(session, client.sessionId().?);
 }
 
 test "optional adapters reject missing path, auth, protocol and unsafe Codex modes" {

@@ -2800,7 +2800,7 @@ pub const AssistantRunner = struct {
             .effort = if (snap.reasoning_effort) |effort| effort.name() else null,
             .system_prompt = "",
             .prompt = prompt,
-            .deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + (self.opts.provider_request_timeout_ms orelse 180_000),
+            .deadline_ms = self.acpWorkerDeadlineMs(),
             .heartbeat_interval_ms = heartbeat_interval_ms,
             .job_cancel = cancelled,
             .observer = host_obs.observer(),
@@ -2818,11 +2818,9 @@ pub const AssistantRunner = struct {
         }
         if (cancelled.load(.acquire)) return;
         const reply = result catch |err| {
-            if (detail) |msg| {
-                _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = msg });
-                return;
-            }
-            return err;
+            const message = detail orelse optionalWorkerFailure(err) orelse return err;
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = message });
+            return;
         };
         try self.finishAcpReply(snap, tools, reply, cancelled);
     }
@@ -2850,10 +2848,7 @@ pub const AssistantRunner = struct {
             .system_prompt = system_prompt,
             .prompt = prompt,
             .job_cancel = cancelled,
-            .deadline_ms = if (self.opts.provider_request_timeout_ms) |timeout_ms|
-                Io.Clock.awake.now(self.io).toMilliseconds() + timeout_ms
-            else
-                null,
+            .deadline_ms = self.acpWorkerDeadlineMs(),
             .heartbeat_interval_ms = heartbeat_interval_ms,
             .observer = host_obs.observer(),
             .delegation = state.bridge(),
@@ -2879,6 +2874,18 @@ pub const AssistantRunner = struct {
         if (state.terminal_outcome) |outcome| return self.applyOwnedWorkerOutcome(snap, tools, outcome, cancelled);
         const reply = result catch |err| return if (err == error.Timeout) error.WorkerAcpTimeout else err;
         try self.finishAcpReply(snap, tools, reply, cancelled);
+    }
+
+    fn optionalWorkerFailure(err: anyerror) ?[]const u8 {
+        return switch (err) {
+            error.Timeout => "The optional ACP worker exceeded its deadline.",
+            else => null,
+        };
+    }
+
+    fn acpWorkerDeadlineMs(self: *const AssistantRunner) ?i64 {
+        const timeout_ms = self.opts.provider_request_timeout_ms orelse return null;
+        return Io.Clock.awake.now(self.io).toMilliseconds() + timeout_ms;
     }
 
     fn finishAcpReply(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, reply: @import("../acp/client.zig").PromptOutcome, cancelled: *const std.atomic.Value(bool)) !void {
@@ -8251,4 +8258,50 @@ test "optional workers route pinned selections and reject shared isolation" {
         try std.testing.expectEqual(.ready, revised.state);
         try std.testing.expectEqualStrings("fixture turn 1", revised.outcome);
     }
+}
+
+test "ACP workers have no deadline unless a provider request timeout is configured" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var unbounded = AssistantRunner.initInMemory(allocator, io, .{});
+    defer unbounded.deinit();
+    try std.testing.expectEqual(@as(?i64, null), unbounded.acpWorkerDeadlineMs());
+
+    var bounded = AssistantRunner.initInMemory(allocator, io, .{ .provider_request_timeout_ms = 5_000 });
+    defer bounded.deinit();
+    const before_ms = Io.Clock.awake.now(io).toMilliseconds();
+    const deadline_ms = bounded.acpWorkerDeadlineMs().?;
+    try std.testing.expect(deadline_ms >= before_ms + 5_000);
+    try std.testing.expect(deadline_ms <= Io.Clock.awake.now(io).toMilliseconds() + 5_000);
+}
+
+test "an optional worker past its configured timeout fails with a deadline message instead of blaming credentials" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const client = @import("../acp/client.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try client.writeFakeOptional(tmp.dir, io);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "adapter.py" });
+    defer allocator.free(script);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try client.configureFakeOptional(&env, .codex_acp, script, "good");
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .workspace = tmp.dir,
+        .default_cwd = cwd,
+        .environ_map = &env,
+        .provider_request_timeout_ms = 1_500,
+    });
+    defer runner.deinit();
+    try runner.useOptionalAcpSelection(.codex_acp, "fixture-selected", null);
+    const job = try runner.createForegroundJob(.{ .goal = "hang fixture", .cwd = cwd, .isolation = .readonly });
+    defer job.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+    const failed = (try runner.store.snapshotTranscript(job.id)).?;
+    defer failed.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.failed, failed.state);
+    try std.testing.expectEqualStrings("The optional ACP worker exceeded its deadline.", failed.outcome);
 }
