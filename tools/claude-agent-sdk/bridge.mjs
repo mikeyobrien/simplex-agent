@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 import { randomUUID } from 'node:crypto';
-import { mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
 import { createInterface } from 'node:readline';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const SDK = '@anthropic-ai/claude-agent-sdk';
 const VERSION = '0.3.337';
@@ -99,6 +99,7 @@ function sdkOptions(s, reportDenial, environment) {
     permissionMode: 'default',
     strictMcpConfig: true,
     mcpServers: {},
+    plugins: [],
     settingSources: [],
     skills: [],
     systemPrompt: 'You are a text-only assistant. Answer in text without using tools or commands.',
@@ -108,6 +109,12 @@ function sdkOptions(s, reportDenial, environment) {
       claudeMdExcludes: ['**/*'],
       disableBundledSkills: true,
       disableClaudeAiConnectors: true,
+      enabledPlugins: {
+        'cc-plugin-agents-md@builtin': false,
+        'cc-plugin-privacy@builtin': false,
+        'cc-plugin-plugin-authoring@builtin': false,
+        'cc-plugin-verbs@builtin': false,
+      },
     },
     extraArgs: { 'disable-slash-commands': null },
     persistSession: false,
@@ -467,4 +474,13 @@ function run() {
   });
 }
 
-if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) run();
+function isEntrypoint(argvPath) {
+  if (!argvPath) return false;
+  try {
+    return realpathSync(argvPath) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return pathToFileURL(argvPath).href === import.meta.url;
+  }
+}
+
+if (isEntrypoint(process.argv[1])) run();

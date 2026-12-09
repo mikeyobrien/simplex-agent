@@ -228,7 +228,7 @@ fn AcpTurnTracker(comptime Turn: type) type {
         parking_lot: *tools_mod.ParkingLot,
         synced_history_count: *usize,
         segment_text: std.ArrayList(u8) = .empty,
-        collect_prose: bool,
+        collect_prose: bool = false,
         collected_prose: std.ArrayList(u8) = .empty,
         had_tool_calls: bool = false,
         prompt_write_state: enum { not_entered, zero_bytes, possibly_sent } = .not_entered,

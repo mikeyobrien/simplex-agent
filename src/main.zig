@@ -5927,7 +5927,7 @@ test "the Assistant daemon rejects optional ACP foreground models through /model
     try engine.step();
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, rejection) != null);
 
-    const picked = try hub.setModelSelection(allocator, "codex-acp/default", null, "test");
+    const picked = try testDaemonPickerSelect(hub, &engine, "codex-acp/default");
     defer picked.deinit(allocator);
     try std.testing.expect(!picked.ok);
     try std.testing.expectEqualStrings(rejection, picked.message.?);

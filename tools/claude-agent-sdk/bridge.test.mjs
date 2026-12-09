@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync, symlinkSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
@@ -207,8 +210,21 @@ test('SDK options close tool and ambient capabilities; all denial surfaces emit 
   assert.deepEqual(options.tools, []);
   assert.deepEqual(options.allowedTools, []);
   assert.deepEqual(options.settingSources, []);
+  assert.deepEqual(options.plugins, []);
   assert.deepEqual(options.skills, []);
-  assert.deepEqual(options.settings, { autoMemoryEnabled: false, autoDreamEnabled: false, claudeMdExcludes: ['**/*'], disableBundledSkills: true, disableClaudeAiConnectors: true });
+  assert.deepEqual(options.settings, {
+    autoMemoryEnabled: false,
+    autoDreamEnabled: false,
+    claudeMdExcludes: ['**/*'],
+    disableBundledSkills: true,
+    disableClaudeAiConnectors: true,
+    enabledPlugins: {
+      'cc-plugin-agents-md@builtin': false,
+      'cc-plugin-privacy@builtin': false,
+      'cc-plugin-plugin-authoring@builtin': false,
+      'cc-plugin-verbs@builtin': false,
+    },
+  });
   assert.equal(options.strictMcpConfig, true);
   assert.deepEqual(options.mcpServers, {});
   assert.equal(options.permissionMode, 'default');
@@ -367,4 +383,18 @@ test('executable uses JSON-only stdio, has no SDK requirement for initialize, an
   assert.ok(child.kill('SIGTERM'));
   assert.deepEqual(await ended, { code: 0, signal: null });
   assert.equal(stderr, '');
+});
+
+test('executable starts when invoked through a symlink path', opts, async (ctx) => {
+  const dir = mkdtempSync(join(tmpdir(), 'simplex-bridge-link-'));
+  ctx.after(() => rmSync(dir, { recursive: true, force: true }));
+  const link = join(dir, 'bridge.mjs');
+  symlinkSync(fileURLToPath(new URL('./bridge.mjs', import.meta.url)), link);
+  const child = spawn(process.execPath, [link], { cwd, env: {}, stdio: ['pipe', 'pipe', 'pipe'] });
+  ctx.after(() => child.kill('SIGKILL'));
+  const c = client(child.stdin, child.stdout);
+  assert.deepEqual((await c.ask('initialize', { protocolVersion: 1 })).result.agentInfo, agent);
+  const ended = new Promise((resolve) => child.once('close', (code, signal) => resolve({ code, signal })));
+  assert.ok(child.kill('SIGTERM'));
+  assert.deepEqual(await ended, { code: 0, signal: null });
 });

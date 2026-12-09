@@ -90,7 +90,15 @@ pub const AcpClient = struct {
     pub fn init(allocator: Allocator, io: Io, cfg: Config) error{OutOfMemory}!AcpClient {
         const bin = try allocator.dupe(u8, cfg.binary);
         errdefer allocator.free(bin);
-        const cwd_copy = try allocator.dupe(u8, cfg.cwd);
+        const cwd_copy = blk: {
+            if (cfg.backend != .agy and std.fs.path.isAbsolute(cfg.cwd)) {
+                var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+                if (Io.Dir.cwd().realPathFile(io, cfg.cwd, &path_buf)) |len| {
+                    break :blk try allocator.dupe(u8, path_buf[0..len]);
+                } else |_| {}
+            }
+            break :blk try allocator.dupe(u8, cfg.cwd);
+        };
         errdefer allocator.free(cwd_copy);
         const recall_exe = if (cfg.mcp_recall_exe) |p| try allocator.dupe(u8, p) else null;
         errdefer if (recall_exe) |p| allocator.free(p);
