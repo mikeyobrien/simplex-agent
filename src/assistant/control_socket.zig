@@ -3050,6 +3050,18 @@ test "control socket trigger wakes target Space with advisory authority, delimit
 
     const space = try places_mod.createSpace(allocator, io, assistant_path, "ops", "Operations automation space");
     defer space.deinit(allocator);
+    var space_dir = try std.Io.Dir.openDirAbsolute(io, space.path, .{});
+    defer space_dir.close(io);
+    const git_commands = [_][]const []const u8{
+        &.{ "git", "init", "-q" },
+        &.{ "git", "-c", "user.name=Simplex Test", "-c", "user.email=test@simplex.local", "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "--allow-empty", "-qm", "Initial commit" },
+    };
+    for (git_commands) |argv| {
+        const result = try std.process.run(allocator, io, .{ .argv = argv, .cwd = .{ .dir = space_dir } });
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        try std.testing.expectEqual(std.process.Child.Term{ .exited = 0 }, result.term);
+    }
 
     const CapturingProvider = struct {
         system_prompt: ?[]u8 = null,
