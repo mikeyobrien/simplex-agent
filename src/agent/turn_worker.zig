@@ -209,17 +209,17 @@ const ActiveTurn = struct {
         if (self.cancelled.load(.acquire)) return false;
 
         self.native_reply_started = self.native_reply_started or chunk.len != 0;
-        self.publishTextDelta(chunk, self.journal == null) catch return false;
+        self.publishTextDelta(chunk) catch return false;
         return !self.cancelled.load(.acquire);
     }
 
     pub fn onAcpMessageDelta(self: *ActiveTurn, chunk: []const u8) void {
         if (self.cancelled.load(.acquire) or chunk.len == 0) return;
 
-        self.publishTextDelta(chunk, true) catch return;
+        self.publishTextDelta(chunk) catch return;
     }
 
-    fn publishTextDelta(self: *ActiveTurn, chunk: []const u8, stream_prose: bool) error{OutOfMemory}!void {
+    fn publishTextDelta(self: *ActiveTurn, chunk: []const u8) error{OutOfMemory}!void {
         var should_notify = false;
         self.mutex.lockUncancelable(self.io);
         {
@@ -232,11 +232,9 @@ const ActiveTurn = struct {
                 self.notified_thinking = false;
                 should_notify = true;
             }
-            if (stream_prose) {
-                if (try self.text_stream.appendAndTakePrefix(self.allocator, chunk)) |prefix| {
-                    try self.appendUiUpdateLocked(.{ .stream_prefix = prefix });
-                    should_notify = true;
-                }
+            if (try self.text_stream.appendAndTakePrefix(self.allocator, chunk)) |prefix| {
+                try self.appendUiUpdateLocked(.{ .stream_prefix = prefix });
+                should_notify = true;
             }
         }
         if (should_notify) {
@@ -1945,6 +1943,93 @@ test "publishes completed markdown blocks while turn is still streaming and keep
         app.copyLatest().?,
     );
     try std.testing.expectEqual(@as(usize, 2), session.history.items.len);
+}
+
+test "journaled turn publishes completed markdown blocks while streaming and finalizes into single assistant entry" {
+    const GatedStreamProvider = struct {
+        block1_sent: std.atomic.Value(bool) = .init(false),
+        release_rest: std.atomic.Value(bool) = .init(false),
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .complete = completeErased },
+            };
+        }
+
+        fn completeErased(
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const sink = request.stream_sink orelse return error.InvalidResponse;
+
+            _ = sink.emit("Journaled block one.\n\nBlock two ");
+            self.block1_sent.store(true, .release);
+
+            while (!self.release_rest.load(.acquire)) {
+                io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+
+            _ = sink.emit("finished.");
+            return .{
+                .model = try allocator.dupe(u8, "journal-stream-model"),
+                .text = try allocator.dupe(u8, "Journaled block one.\n\nBlock two finished."),
+            };
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+
+    var fake = GatedStreamProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "stream with journal");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+
+    while (!fake.block1_sent.load(.acquire)) {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = worker.wakeFd().?,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    _ = try std.posix.poll(&poll_fds, 1000);
+    try std.testing.expect(try worker.pollCompletion(&session, &app));
+    try std.testing.expect(worker.isBusy());
+    try std.testing.expect(session.streaming_entry_index != null);
+    try std.testing.expectEqual(@as(usize, 2), app.entryCount());
+    try std.testing.expectEqualStrings("Journaled block one.", app.entryText(1));
+
+    fake.release_rest.store(true, .release);
+    while (worker.isBusy()) {
+        _ = try std.posix.poll(&poll_fds, 1000);
+        _ = try worker.pollCompletion(&session, &app);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), app.entryCount());
+    try std.testing.expectEqual(app_mod.EntryKind.assistant_prose, app.entries.items[1].kind);
+    try std.testing.expectEqual(app_mod.EntryKind.turn_summary, app.entries.items[2].kind);
+    try std.testing.expectEqualStrings(
+        "Journaled block one.\n\nBlock two finished.",
+        app.entries.items[1].text,
+    );
 }
 
 test "a Bash turn feeds output back to the model and reopens with durable linked records" {

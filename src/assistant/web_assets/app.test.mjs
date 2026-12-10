@@ -1581,9 +1581,11 @@ function createAppTestHarness(opts = {}) {
   };
 
   const storage = new Map();
+  const winListeners = new Map();
   const win = {
     innerWidth: opts.innerWidth || 1280,
-    innerHeight: 800,
+    innerHeight: opts.innerHeight || 800,
+    navigator: opts.navigator || { onLine: true },
     WebSocket: opts.WebSocket,
     location: { protocol: "https:", host: "example.test", pathname: "/", search: "", hash: "" },
     history: { replaceState() {} },
@@ -1597,7 +1599,14 @@ function createAppTestHarness(opts = {}) {
     clearTimeout() {},
     setInterval() { return 1; },
     clearInterval() {},
-    addEventListener() {}
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, []);
+      winListeners.get(type).push(fn);
+    },
+    dispatchEvent(ev) {
+      const list = winListeners.get(ev.type) || [];
+      for (const fn of list) fn.call(win, ev);
+    }
   };
 
   const app = pwa.createApp(win, doc);
@@ -2563,4 +2572,232 @@ test("Copy polish: Handoff · and legacy Handoff sent · match legacy replay whi
     pwa.normalizeEntryRole("user", "↳ Handoff · dlg_8 · Child handoff", [], { legacy_replay: true }),
     "handoff_sent"
   );
+});
+
+test("Offline event and probeAuthAndReconnect close half-open WebSocket, surface disconnected/#failedQueueDock, and reconnect cleanly on online", async () => {
+  const sockets = [];
+  let authChecks = 0;
+  class FakeWebSocket {
+    constructor() {
+      this.readyState = 1;
+      this.closed = false;
+      this.sent = [];
+      sockets.push(this);
+    }
+    send(raw) { this.sent.push(JSON.parse(raw)); }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+      if (typeof this.onclose === "function") this.onclose({ code: 1000 });
+    }
+    receive(msg) {
+      if (typeof this.onmessage === "function") this.onmessage({ data: JSON.stringify(msg) });
+    }
+  }
+
+  const nav = { onLine: true };
+  const { app, doc, win } = createAppTestHarness({
+    fullShell: true,
+    innerWidth: 1280,
+    navigator: nav,
+    WebSocket: FakeWebSocket,
+    fetch: async (url) => {
+      if (url === "/api/auth/check") {
+        authChecks += 1;
+        return { ok: true, status: 200, async json() { return { ok: true, method: "cookie", user: "" }; } };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    }
+  });
+
+  await new Promise(setImmediate);
+  assert.equal(sockets.length, 1);
+  sockets[0].onopen();
+  assert.equal(app.store.connection, "connected");
+  const banner = doc.getElementById("reconnectBanner");
+  assert.ok(banner.classList.contains("hidden"));
+
+  // Going offline closes the half-open socket immediately and surfaces disconnected state
+  nav.onLine = false;
+  win.dispatchEvent({ type: "offline" });
+  assert.equal(sockets[0].closed, true, "offline event must close the half-open WebSocket");
+  assert.equal(app.store.connection, "disconnected");
+  assert.ok(!banner.classList.contains("hidden"), "reconnect banner must appear immediately when offline");
+  assert.ok(banner.classList.contains("is-disconnected"));
+  assert.equal(doc.getElementById("reconnectBannerText").textContent, "Connection lost — offline");
+
+  // Submitting while offline lands directly in #failedQueueDock instead of hanging on a half-open socket
+  const composer = doc.getElementById("composerInput");
+  composer.value = "Queued offline prompt";
+  const sent = await app.submitComposerMessage();
+  assert.equal(sent, false);
+  assert.equal(sockets[0].sent.length, 0);
+  assert.equal(app.store.failedSubmissions.length, 1);
+  assert.equal(app.store.failedSubmissions[0].text, "Queued offline prompt");
+  const dock = doc.getElementById("failedQueueDock");
+  assert.ok(!dock.classList.contains("hidden"), "#failedQueueDock must be visible while offline");
+
+  // probeAuthAndReconnect while offline also closes any half-open socket without calling /api/auth/check
+  const halfOpen = new FakeWebSocket();
+  app._setSocketForTest(halfOpen);
+  const authChecksBeforeProbe = authChecks;
+  await app.probeAuthAndReconnect();
+  assert.equal(halfOpen.closed, true, "probeAuthAndReconnect must close half-open socket when navigator.onLine is false");
+  assert.equal(authChecks, authChecksBeforeProbe, "must not probe /api/auth/check while offline");
+  assert.equal(app.store.connection, "disconnected");
+
+  // Returning online reconnects cleanly and allows Retry from #failedQueueDock
+  nav.onLine = true;
+  win.dispatchEvent({ type: "online" });
+  await new Promise(setImmediate);
+  await new Promise(setImmediate);
+  assert.equal(authChecks, authChecksBeforeProbe + 1, "online event must probe auth and reconnect");
+  const reconnected = sockets[sockets.length - 1];
+  assert.notEqual(reconnected, sockets[0]);
+  reconnected.onopen();
+  assert.equal(app.store.connection, "connected");
+  assert.ok(banner.classList.contains("hidden"), "banner must hide once reconnected");
+
+  const retryBtn = dock.querySelector('[data-action="retry-failed"]');
+  assert.ok(retryBtn, "Retry button should still be present in #failedQueueDock");
+  retryBtn.dispatchEvent({ type: "click" });
+  assert.equal(reconnected.sent.length, 1);
+  assert.equal(reconnected.sent[0].op, "submit");
+  assert.equal(reconnected.sent[0].text, "Queued offline prompt");
+  assert.equal(app.store.failedSubmissions.length, 0);
+});
+
+test("Toast clears bottom composer bounding box on desktop (1440x900) and mobile (390x844)", () => {
+  const css = fs.readFileSync(path.join(ASSETS_DIR, "app.css"), "utf8");
+  const toastRule = css.match(/\.toast\s*\{[\s\S]*?\}/);
+  assert.ok(toastRule, ".toast rule must exist in app.css");
+  assert.ok(toastRule[0].includes("var(--toast-bottom"), ".toast must use --toast-bottom custom property");
+  assert.ok(!/bottom:\s*20px\s*;/.test(toastRule[0]), ".toast must not hardcode bottom: 20px over composer");
+
+  for (const vp of [
+    { name: "desktop", width: 1440, height: 900, mainLeft: 252, mainWidth: 1188, composerTop: 796, composerHeight: 104 },
+    { name: "mobile", width: 390, height: 844, mainLeft: 0, mainWidth: 390, composerTop: 736, composerHeight: 108 }
+  ]) {
+    const { app, doc } = createAppTestHarness({ innerWidth: vp.width, innerHeight: vp.height });
+    const toast = doc.getElementById("toast");
+    const toastProps = new Map();
+    toast.style = {
+      setProperty(k, v) { toastProps.set(k, v); }
+    };
+    const composerDock = doc.getElementById("composerDock");
+    composerDock.getBoundingClientRect = () => ({
+      top: vp.composerTop,
+      bottom: vp.height,
+      height: vp.composerHeight,
+      left: vp.mainLeft,
+      right: vp.mainLeft + vp.mainWidth,
+      width: vp.mainWidth
+    });
+    const mainPane = doc.getElementById("mainPane");
+    mainPane.getBoundingClientRect = () => ({
+      top: 0,
+      bottom: vp.height,
+      height: vp.height,
+      left: vp.mainLeft,
+      right: vp.mainLeft + vp.mainWidth,
+      width: vp.mainWidth
+    });
+
+    app.showToast("Decision submitted (Approve Now)");
+    assert.ok(toast.classList.contains("show"));
+    const bottomPx = parseInt(toastProps.get("--toast-bottom"), 10);
+    assert.ok(Number.isFinite(bottomPx), `${vp.name}: --toast-bottom must be numeric px`);
+    const toastBottomY = vp.height - bottomPx;
+    assert.ok(
+      toastBottomY <= vp.composerTop - 8,
+      `${vp.name}: toast bottom (${toastBottomY}) must sit cleanly above composer top (${vp.composerTop})`
+    );
+    if (vp.name === "desktop") {
+      assert.equal(toastProps.get("--toast-left"), `${Math.round(vp.mainLeft + vp.mainWidth / 2)}px`);
+    } else {
+      assert.equal(toastProps.get("--toast-left"), "50%");
+    }
+
+    // When composerDock is hidden (e.g. Work Dashboard), toast settles near bottom
+    composerDock.classList.add("hidden");
+    app.showToast("Decision submitted (Approve Now)");
+    assert.equal(toastProps.get("--toast-bottom"), "20px");
+  }
+});
+
+test("Web PWA notices rewrite TUI-only Ctrl+T instructions to web-appropriate copy", () => {
+  const choicesNotice =
+    "Worker #1 · PWA Approval Audit needs your decision:\n" +
+    "Approve deployment from PWA?\n" +
+    "  1. Approve Now\n" +
+    "  2. Hold\n" +
+    "Press Ctrl+T to quick-pick or reply: /answer #1 <your decision>";
+  const formattedChoices = pwa.formatSystemEventText(choicesNotice);
+  assert.ok(!/Ctrl\+T/i.test(formattedChoices), "web notice must not mention Ctrl+T");
+  assert.ok(
+    formattedChoices.includes("Choose an option below or reply: /answer #1 <your decision>"),
+    `expected web-friendly choice prompt, got: ${formattedChoices}`
+  );
+
+  const inspectNotice = "Work #2 · Audit · ready for review\nDone\nPress Ctrl+T to inspect.";
+  const formattedInspect = pwa.formatSystemEventText(inspectNotice);
+  assert.ok(!/Ctrl\+T/i.test(formattedInspect));
+  assert.ok(formattedInspect.includes("Open Work to inspect."));
+
+  const digestNotice =
+    "Since you left: 2 need you · 1 overdue wake\n" +
+    "  #1 Deploy\n" +
+    "Press Ctrl+T to inspect overdue wakes and choose Run now, Snooze, or Drop.\n" +
+    "Reply with /answer #<number> <decision>, or press Ctrl+T to inspect.";
+  const formattedDigest = pwa.formatSystemEventText(digestNotice);
+  assert.ok(!/Ctrl\+T/i.test(formattedDigest));
+  assert.ok(formattedDigest.includes("Open Work to inspect overdue wakes"));
+  assert.ok(formattedDigest.includes(", or open Work to inspect."));
+
+  const { app, doc } = createAppTestHarness();
+  app.handleIncomingEvent({
+    type: "entry_append",
+    seq: 2,
+    entry: { id: 101, role: "notice", text: choicesNotice }
+  });
+  const streamText = doc.getElementById("streamInner").textContent;
+  assert.ok(!/Ctrl\+T/i.test(streamText), "rendered notice DOM must not include Ctrl+T");
+  assert.ok(streamText.includes("Choose an option below or reply: /answer #1 <your decision>"));
+});
+
+test("Incremental prose stream_delta chunks render live and clear cleanly without duplication on assistant entry_append", () => {
+  const { app, doc } = createAppTestHarness();
+  app.handleIncomingEvent({ type: "turn_state", seq: 1, busy: true, phase: "streaming" });
+  app.handleIncomingEvent({ type: "stream_delta", seq: 2, channel: "text", delta: "First live paragraph.", reset: true });
+  app.handleIncomingEvent({ type: "stream_delta", seq: 3, channel: "text", delta: "\n\nSecond live paragraph.", reset: false });
+  app.renderAssistantStream(false);
+
+  const liveHost = doc.getElementById("liveStreamHost");
+  assert.ok(liveHost, "#liveStreamHost must render during active streaming");
+  assert.ok(liveHost.textContent.includes("First live paragraph."));
+  assert.ok(liveHost.textContent.includes("Second live paragraph."));
+
+  const fullText = "First live paragraph.\n\nSecond live paragraph.\n\nFinal closing line.";
+  app.handleIncomingEvent({
+    type: "entry_append",
+    seq: 4,
+    entry: { id: 50, role: "assistant", text: fullText }
+  });
+  // Streamed prose slot clears synchronously on entry_append before turn_state(busy: false) arrives
+  assert.equal(app.store.turn.streaming_text, "");
+  assert.equal(liveHost.querySelector(".live-prose-slot").textContent, "");
+
+  app.handleIncomingEvent({ type: "stream_delta", seq: 5, channel: "text", delta: "", reset: true });
+  app.handleIncomingEvent({ type: "turn_state", seq: 6, busy: false, phase: "idle" });
+  app.renderAssistantStream(false);
+
+  assert.equal(
+    doc.getElementById("streamInner").querySelector("#liveStreamHost"),
+    null,
+    "#liveStreamHost must be detached once final entry and idle turn_state land"
+  );
+  const assistantRows = doc.getElementById("streamInner").querySelectorAll(".entry-assistant");
+  assert.equal(assistantRows.length, 1, "final assistant message must appear exactly once");
+  assert.ok(assistantRows[0].textContent.includes("First live paragraph."));
+  assert.ok(assistantRows[0].textContent.includes("Final closing line."));
 });
