@@ -165,7 +165,7 @@ fn addQuickJs(b: *std.Build, module: *std.Build.Module, quickjs: *std.Build.Depe
             "libregexp.c",
             "libunicode.c",
             "quickjs.c",
-            "xsum.c",
+            "dtoa.c",
         },
         .flags = upstream_flags,
     });
