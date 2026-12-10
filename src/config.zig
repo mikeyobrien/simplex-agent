@@ -1828,7 +1828,8 @@ pub fn load(
         if (index >= global_layer_count) {
             if (layer.hooks != null) {
                 result.ignored_workspace_hooks = true;
-                try ignored_hooks_paths.append(allocator, try allocator.dupe(u8, path));
+                try ignored_hooks_paths.ensureUnusedCapacity(allocator, 1);
+                ignored_hooks_paths.appendAssumeCapacity(try allocator.dupe(u8, path));
             }
             layer.assistant = null;
             layer.max_workers = null;
@@ -1841,7 +1842,8 @@ pub fn load(
             layer.api_key = null;
         }
         try mergeLayer(allocator, &result, layer, options.validate_worker_limits);
-        try loaded_paths.append(allocator, try allocator.dupe(u8, path));
+        try loaded_paths.ensureUnusedCapacity(allocator, 1);
+        loaded_paths.appendAssumeCapacity(try allocator.dupe(u8, path));
     }
 
     if (options.global_dir) |global_dir| {
@@ -2159,7 +2161,8 @@ fn mergeLayer(
                 for (users) |item| {
                     const trimmed = std.mem.trim(u8, item, " \t\r\n");
                     if (trimmed.len == 0) continue;
-                    try copied.append(arena, try arena.dupe(u8, trimmed));
+                    try copied.ensureUnusedCapacity(arena, 1);
+                    copied.appendAssumeCapacity(try arena.dupe(u8, trimmed));
                 }
                 const owned = try copied.toOwnedSlice(arena);
                 if (dst.assistant_web_storage) |*previous| previous.deinit();
@@ -2361,7 +2364,8 @@ fn appendUniqueExisting(
     for (out.items) |existing| {
         if (std.mem.eql(u8, existing, canonical)) return;
     }
-    try out.append(allocator, try allocator.dupe(u8, canonical));
+    try out.ensureUnusedCapacity(allocator, 1);
+    out.appendAssumeCapacity(try allocator.dupe(u8, canonical));
 }
 
 pub const hooks_trust_filename = "hooks-trust.json";
@@ -2602,7 +2606,8 @@ pub fn loadHookTrustStore(
             .integer => ts_val.integer,
             else => 0,
         } else 0;
-        try list.append(allocator, .{
+        try list.ensureUnusedCapacity(allocator, 1);
+        list.appendAssumeCapacity(.{
             .path = try allocator.dupe(u8, key),
             .sha256 = formatSha256Hex(digest),
             .approved_at_ms = approved_at_ms,
@@ -2772,14 +2777,16 @@ pub fn trustRepoHooksFile(
     var replaced = false;
     for (store.entries) |entry| {
         if (std.mem.eql(u8, entry.path, canonical_path)) {
-            try updated.append(allocator, .{
+            try updated.ensureUnusedCapacity(allocator, 1);
+            updated.appendAssumeCapacity(.{
                 .path = try allocator.dupe(u8, canonical_path),
                 .sha256 = hex,
                 .approved_at_ms = approved_at_ms,
             });
             replaced = true;
         } else {
-            try updated.append(allocator, .{
+            try updated.ensureUnusedCapacity(allocator, 1);
+            updated.appendAssumeCapacity(.{
                 .path = try allocator.dupe(u8, entry.path),
                 .sha256 = entry.sha256,
                 .approved_at_ms = entry.approved_at_ms,
@@ -2787,7 +2794,8 @@ pub fn trustRepoHooksFile(
         }
     }
     if (!replaced) {
-        try updated.append(allocator, .{
+        try updated.ensureUnusedCapacity(allocator, 1);
+        updated.appendAssumeCapacity(.{
             .path = try allocator.dupe(u8, canonical_path),
             .sha256 = hex,
             .approved_at_ms = approved_at_ms,
@@ -2833,7 +2841,8 @@ pub fn untrustRepoHooksFile(
             removed = true;
             continue;
         }
-        try updated.append(allocator, .{
+        try updated.ensureUnusedCapacity(allocator, 1);
+        updated.appendAssumeCapacity(.{
             .path = try allocator.dupe(u8, entry.path),
             .sha256 = entry.sha256,
             .approved_at_ms = entry.approved_at_ms,
@@ -2871,7 +2880,8 @@ fn appendUniqueExistingRegularFile(
     for (out.items) |existing| {
         if (std.mem.eql(u8, existing, canonical)) return;
     }
-    try out.append(allocator, try allocator.dupe(u8, canonical));
+    try out.ensureUnusedCapacity(allocator, 1);
+    out.appendAssumeCapacity(try allocator.dupe(u8, canonical));
 }
 
 fn appendTaggedSpecs(
@@ -3124,44 +3134,83 @@ fn hookSpecToJsonValue(
 ) error{OutOfMemory}!std.json.Value {
     var obj: std.json.ObjectMap = .empty;
     if (spec.name) |n| {
-        try obj.put(allocator, "name", .{ .string = try allocator.dupe(u8, n) });
+        try obj.ensureUnusedCapacity(allocator, 1);
+        obj.putAssumeCapacity("name", .{ .string = try allocator.dupe(u8, n) });
     }
     if (!spec.match.isEmpty()) {
         var mobj: std.json.ObjectMap = .empty;
         if (spec.match.command_prefix.len > 0) {
             var arr = std.json.Array.init(allocator);
-            for (spec.match.command_prefix) |w| try arr.append(.{ .string = try allocator.dupe(u8, w) });
-            try mobj.put(allocator, "command_prefix", .{ .array = arr });
+            for (spec.match.command_prefix) |w| {
+                try arr.ensureUnusedCapacity(1);
+                arr.appendAssumeCapacity(.{ .string = try allocator.dupe(u8, w) });
+            }
+            try mobj.ensureUnusedCapacity(allocator, 1);
+            mobj.putAssumeCapacity("command_prefix", .{ .array = arr });
         }
-        if (spec.match.command_glob) |v| try mobj.put(allocator, "command_glob", .{ .string = try allocator.dupe(u8, v) });
-        if (spec.match.command_contains) |v| try mobj.put(allocator, "command_contains", .{ .string = try allocator.dupe(u8, v) });
-        if (spec.match.path_glob) |v| try mobj.put(allocator, "path_glob", .{ .string = try allocator.dupe(u8, v) });
-        if (spec.match.mcp_server) |v| try mobj.put(allocator, "mcp_server", .{ .string = try allocator.dupe(u8, v) });
-        if (spec.match.mcp_tool) |v| try mobj.put(allocator, "mcp_tool", .{ .string = try allocator.dupe(u8, v) });
-        if (spec.match.cwd_prefix) |v| try mobj.put(allocator, "cwd_prefix", .{ .string = try allocator.dupe(u8, v) });
+        if (spec.match.command_glob) |v| {
+            try mobj.ensureUnusedCapacity(allocator, 1);
+            mobj.putAssumeCapacity("command_glob", .{ .string = try allocator.dupe(u8, v) });
+        }
+        if (spec.match.command_contains) |v| {
+            try mobj.ensureUnusedCapacity(allocator, 1);
+            mobj.putAssumeCapacity("command_contains", .{ .string = try allocator.dupe(u8, v) });
+        }
+        if (spec.match.path_glob) |v| {
+            try mobj.ensureUnusedCapacity(allocator, 1);
+            mobj.putAssumeCapacity("path_glob", .{ .string = try allocator.dupe(u8, v) });
+        }
+        if (spec.match.mcp_server) |v| {
+            try mobj.ensureUnusedCapacity(allocator, 1);
+            mobj.putAssumeCapacity("mcp_server", .{ .string = try allocator.dupe(u8, v) });
+        }
+        if (spec.match.mcp_tool) |v| {
+            try mobj.ensureUnusedCapacity(allocator, 1);
+            mobj.putAssumeCapacity("mcp_tool", .{ .string = try allocator.dupe(u8, v) });
+        }
+        if (spec.match.cwd_prefix) |v| {
+            try mobj.ensureUnusedCapacity(allocator, 1);
+            mobj.putAssumeCapacity("cwd_prefix", .{ .string = try allocator.dupe(u8, v) });
+        }
         if (spec.match.status.len > 0) {
             var arr = std.json.Array.init(allocator);
-            for (spec.match.status) |s| try arr.append(.{ .string = try allocator.dupe(u8, s) });
-            try mobj.put(allocator, "status", .{ .array = arr });
+            for (spec.match.status) |s| {
+                try arr.ensureUnusedCapacity(1);
+                arr.appendAssumeCapacity(.{ .string = try allocator.dupe(u8, s) });
+            }
+            try mobj.ensureUnusedCapacity(allocator, 1);
+            mobj.putAssumeCapacity("status", .{ .array = arr });
         }
-        try obj.put(allocator, "match", .{ .object = mobj });
+        try obj.ensureUnusedCapacity(allocator, 1);
+        obj.putAssumeCapacity("match", .{ .object = mobj });
     }
     if (spec.isWebhook()) {
-        try obj.put(allocator, "url", .{ .string = try allocator.dupe(u8, spec.url.?) });
+        try obj.ensureUnusedCapacity(allocator, 1);
+        obj.putAssumeCapacity("url", .{ .string = try allocator.dupe(u8, spec.url.?) });
         if (spec.method != .POST) {
-            try obj.put(allocator, "method", .{ .string = try allocator.dupe(u8, spec.method.name()) });
+            try obj.ensureUnusedCapacity(allocator, 1);
+            obj.putAssumeCapacity("method", .{ .string = try allocator.dupe(u8, spec.method.name()) });
         }
         if (spec.headers.len > 0) {
             var hobj: std.json.ObjectMap = .empty;
             for (spec.headers) |h| {
-                try hobj.put(allocator, try allocator.dupe(u8, h.name), .{ .string = try allocator.dupe(u8, h.value) });
+                try hobj.ensureUnusedCapacity(allocator, 1);
+                const name = try allocator.dupe(u8, h.name);
+                errdefer allocator.free(name);
+                const value = try allocator.dupe(u8, h.value);
+                hobj.putAssumeCapacity(name, .{ .string = value });
             }
-            try obj.put(allocator, "headers", .{ .object = hobj });
+            try obj.ensureUnusedCapacity(allocator, 1);
+            obj.putAssumeCapacity("headers", .{ .object = hobj });
         }
     } else {
         var argv_arr = std.json.Array.init(allocator);
-        for (spec.argv) |arg| try argv_arr.append(.{ .string = try allocator.dupe(u8, arg) });
-        try obj.put(allocator, "argv", .{ .array = argv_arr });
+        for (spec.argv) |arg| {
+            try argv_arr.ensureUnusedCapacity(1);
+            argv_arr.appendAssumeCapacity(.{ .string = try allocator.dupe(u8, arg) });
+        }
+        try obj.ensureUnusedCapacity(allocator, 1);
+        obj.putAssumeCapacity("argv", .{ .array = argv_arr });
     }
     if (spec.timeout_ms != default_hook_timeout_ms) {
         try obj.put(allocator, "timeout_ms", .{ .integer = spec.timeout_ms });
@@ -3170,7 +3219,8 @@ fn hookSpecToJsonValue(
         try obj.put(allocator, "enabled", .{ .bool = false });
     }
     if (!spec.isWebhook() and spec.fail_mode != default_fail_mode) {
-        try obj.put(allocator, "fail_mode", .{ .string = try allocator.dupe(u8, spec.fail_mode.name()) });
+        try obj.ensureUnusedCapacity(allocator, 1);
+        obj.putAssumeCapacity("fail_mode", .{ .string = try allocator.dupe(u8, spec.fail_mode.name()) });
     }
     return .{ .object = obj };
 }
@@ -3227,12 +3277,14 @@ fn mergeEventHooksIntoJsonObject(
             stats.skipped_capacity += 1;
             continue;
         }
-        try arr.append(try hookSpecToJsonValue(arena, spec, default_fail_mode));
+        const spec_value = try hookSpecToJsonValue(arena, spec, default_fail_mode);
+        try arr.append(spec_value);
         try existing_specs.append(arena, spec);
         stats.added += 1;
     }
 
-    try hooks_obj.put(arena, try arena.dupe(u8, event_key), .{ .array = arr });
+    try hooks_obj.ensureUnusedCapacity(arena, 1);
+    hooks_obj.putAssumeCapacity(try arena.dupe(u8, event_key), .{ .array = arr });
 }
 
 pub fn mergeHooksIntoConfigFile(

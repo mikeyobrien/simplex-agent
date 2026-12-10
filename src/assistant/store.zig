@@ -2710,7 +2710,8 @@ pub const Store = struct {
         try replaceOwned(self.allocator, &j.blocker_text, "");
         try replaceOwned(self.allocator, &j.outcome, "Cancelled.");
         try replaceOwned(self.allocator, &j.last_progress, "Cancelled.");
-        try j.events.append(self.allocator, .{
+        try j.events.ensureUnusedCapacity(self.allocator, 1);
+        j.events.appendAssumeCapacity(.{
             .kind = .status,
             .timestamp_ms = now_ms,
             .rev = j.rev,
@@ -2752,7 +2753,8 @@ pub const Store = struct {
             j.announced = false;
             try replaceOwned(self.allocator, &j.waiting_reason, "No worker heartbeat received; marked contact lost.");
             const note = "Worker stopped reporting within the stale-contact window; marked contact lost.";
-            try j.events.append(self.allocator, .{
+            try j.events.ensureUnusedCapacity(self.allocator, 1);
+            j.events.appendAssumeCapacity(.{
                 .kind = .status,
                 .timestamp_ms = now_ms,
                 .rev = j.rev,
@@ -2760,7 +2762,8 @@ pub const Store = struct {
             });
             try self.persistEventLocked(j.id, .status, now_ms, j.rev, note);
             try self.persistJobStateLocked(j);
-            try stale_ids.append(self.allocator, try self.allocator.dupe(u8, j.id));
+            try stale_ids.ensureUnusedCapacity(self.allocator, 1);
+            stale_ids.appendAssumeCapacity(try self.allocator.dupe(u8, j.id));
         }
         if (stale_ids.items.len > 0) self.bumpVersion();
         return stale_ids.toOwnedSlice(self.allocator);
@@ -2966,7 +2969,8 @@ pub const Store = struct {
                 j.updated_at_ms = now_ms;
                 j.last_contact_ms = now_ms;
                 try replaceOwned(self.allocator, &j.last_progress, clean);
-                try j.events.append(self.allocator, .{
+                try j.events.ensureUnusedCapacity(self.allocator, 1);
+                j.events.appendAssumeCapacity(.{
                     .kind = .progress,
                     .timestamp_ms = now_ms,
                     .rev = j.rev,
@@ -2989,7 +2993,8 @@ pub const Store = struct {
                         .delegation, .user => true,
                     };
                     try replaceOwned(self.allocator, &j.outcome, clean);
-                    try j.events.append(self.allocator, .{
+                    try j.events.ensureUnusedCapacity(self.allocator, 1);
+                    j.events.appendAssumeCapacity(.{
                         .kind = .failed,
                         .timestamp_ms = now_ms,
                         .rev = j.rev,
@@ -3063,7 +3068,8 @@ pub const Store = struct {
         try replaceOwned(self.allocator, &parent.last_progress, reason);
         const note = try std.fmt.allocPrint(self.allocator, "Waiting for {d} child tasks", .{specs.len});
         defer self.allocator.free(note);
-        try parent.events.append(self.allocator, .{
+        try parent.events.ensureUnusedCapacity(self.allocator, 1);
+        parent.events.appendAssumeCapacity(.{
             .kind = .status,
             .timestamp_ms = now_ms,
             .rev = parent.rev,
@@ -3231,7 +3237,8 @@ pub const Store = struct {
         const delivery = delivery_buf.items;
 
         const target = &self.jobs.items[target_idx];
-        try target.events.append(self.allocator, .{
+        try target.events.ensureUnusedCapacity(self.allocator, 1);
+        target.events.appendAssumeCapacity(.{
             .kind = .child_delivered,
             .timestamp_ms = now_ms,
             .rev = target.rev,
@@ -3503,7 +3510,8 @@ pub const Store = struct {
         j.handled_at_ms = now_ms;
         j.updated_at_ms = now_ms;
         j.announced = true;
-        try j.events.append(self.allocator, .{
+        try j.events.ensureUnusedCapacity(self.allocator, 1);
+        j.events.appendAssumeCapacity(.{
             .kind = .accepted,
             .timestamp_ms = now_ms,
             .rev = j.rev,
@@ -3882,12 +3890,18 @@ pub const Store = struct {
 
             const body = if (j.state == .needs_you) j.blocker_text else j.outcome;
             const preview = body[0..@min(body.len, 400)];
-            try out.append(self.allocator, .{
-                .id = try self.allocator.dupe(u8, j.id),
+            try out.ensureUnusedCapacity(self.allocator, 1);
+            const item_id = try self.allocator.dupe(u8, j.id);
+            errdefer self.allocator.free(item_id);
+            const item_title = try self.allocator.dupe(u8, j.title);
+            errdefer self.allocator.free(item_title);
+            const item_summary = try self.allocator.dupe(u8, preview);
+            out.appendAssumeCapacity(.{
+                .id = item_id,
                 .numeric_id = j.numeric_id,
-                .title = try self.allocator.dupe(u8, j.title),
+                .title = item_title,
                 .state = j.state,
-                .summary_text = try self.allocator.dupe(u8, preview),
+                .summary_text = item_summary,
             });
             j.announced = true;
             try self.persistJobStateLocked(j);
@@ -4207,15 +4221,27 @@ pub const Store = struct {
                     if (child_blocker == null and k.blocker_text.len > 0) child_blocker = k.blocker_text;
                 }
                 if (k.state == .running) c_running += 1;
-                try child_list.append(self.allocator, .{
-                    .id = try self.allocator.dupe(u8, k.id),
+                try child_list.ensureUnusedCapacity(self.allocator, 1);
+                const child_id = try self.allocator.dupe(u8, k.id);
+                errdefer self.allocator.free(child_id);
+                const child_repo_root = try k.repoRootAlloc(self.allocator);
+                errdefer if (child_repo_root) |root| self.allocator.free(root);
+                const child_title = try self.allocator.dupe(u8, k.title);
+                errdefer self.allocator.free(child_title);
+                const child_blocker_text = try self.allocator.dupe(u8, k.blocker_text);
+                errdefer self.allocator.free(child_blocker_text);
+                const child_last_progress = try self.allocator.dupe(u8, k.last_progress);
+                errdefer self.allocator.free(child_last_progress);
+                const child_outcome = try self.allocator.dupe(u8, k.outcome);
+                child_list.appendAssumeCapacity(.{
+                    .id = child_id,
                     .numeric_id = k.numeric_id,
-                    .repo_root = try k.repoRootAlloc(self.allocator),
-                    .title = try self.allocator.dupe(u8, k.title),
+                    .repo_root = child_repo_root,
+                    .title = child_title,
                     .state = k.state,
-                    .blocker_text = try self.allocator.dupe(u8, k.blocker_text),
-                    .last_progress = try self.allocator.dupe(u8, k.last_progress),
-                    .outcome = try self.allocator.dupe(u8, k.outcome),
+                    .blocker_text = child_blocker_text,
+                    .last_progress = child_last_progress,
+                    .outcome = child_outcome,
                 });
             }
 
@@ -4260,35 +4286,69 @@ pub const Store = struct {
             }
 
             const current_result = if (j.result) |result| (if (result.rev == j.rev) result else null) else null;
-            try requests.append(self.allocator, .{
-                .id = try self.allocator.dupe(u8, j.id),
+            try requests.ensureUnusedCapacity(self.allocator, 1);
+            const req_id = try self.allocator.dupe(u8, j.id);
+            errdefer self.allocator.free(req_id);
+            const req_title = try self.allocator.dupe(u8, j.title);
+            errdefer self.allocator.free(req_title);
+            const req_cwd = try j.cwdAlloc(self.allocator);
+            errdefer if (req_cwd) |cwd| self.allocator.free(cwd);
+            const req_repo_root = try j.repoRootAlloc(self.allocator);
+            errdefer if (req_repo_root) |root| self.allocator.free(root);
+            const req_model_name = try self.allocator.dupe(u8, j.model_name);
+            errdefer self.allocator.free(req_model_name);
+            const req_reasoning_effort = try self.allocator.dupe(u8, if (j.reasoning_effort) |effort| effort.name() else "");
+            errdefer self.allocator.free(req_reasoning_effort);
+            const req_recipient = try self.allocator.dupe(u8, recipientValue(j));
+            errdefer self.allocator.free(req_recipient);
+            const req_recipient_label = try self.formatRecipientLabelLocked(j);
+            errdefer self.allocator.free(req_recipient_label);
+            const req_next_action = try self.allocator.dupe(u8, j.next_action);
+            errdefer self.allocator.free(req_next_action);
+            const req_waiting_reason = try self.allocator.dupe(u8, j.waiting_reason);
+            errdefer self.allocator.free(req_waiting_reason);
+            const req_blocker_text = try self.allocator.dupe(u8, blocker_src);
+            errdefer self.allocator.free(req_blocker_text);
+            const req_last_progress = try self.allocator.dupe(u8, j.last_progress);
+            errdefer self.allocator.free(req_last_progress);
+            const req_outcome = try self.allocator.dupe(u8, j.outcome);
+            errdefer self.allocator.free(req_outcome);
+            const req_parent_id = if (j.parent_id) |id| try self.allocator.dupe(u8, id) else null;
+            errdefer if (req_parent_id) |id| self.allocator.free(id);
+            const req_branch = if (all_jobs and j.boundary.branchName().len > 0) try self.allocator.dupe(u8, j.boundary.branchName()) else null;
+            errdefer if (req_branch) |branch| self.allocator.free(branch);
+            const req_commit = if (all_jobs and current_result != null) blk: {
+                for (current_result.?.evidence) |item| {
+                    if (item == .git_commit) break :blk try self.allocator.dupe(u8, item.git_commit);
+                }
+                break :blk null;
+            } else null;
+            errdefer if (req_commit) |commit| self.allocator.free(commit);
+            const req_children = try child_list.toOwnedSlice(self.allocator);
+            requests.appendAssumeCapacity(.{
+                .id = req_id,
                 .numeric_id = j.numeric_id,
-                .title = try self.allocator.dupe(u8, j.title),
-                .cwd = try j.cwdAlloc(self.allocator),
-                .repo_root = try j.repoRootAlloc(self.allocator),
+                .title = req_title,
+                .cwd = req_cwd,
+                .repo_root = req_repo_root,
                 .effective_state = effective_state,
                 .own_state = j.state,
-                .parent_id = if (j.parent_id) |id| try self.allocator.dupe(u8, id) else null,
+                .parent_id = req_parent_id,
                 .recipient_kind = j.recipient_kind,
-                .branch = if (all_jobs and j.boundary.branchName().len > 0) try self.allocator.dupe(u8, j.boundary.branchName()) else null,
-                .commit = if (all_jobs and current_result != null) blk: {
-                    for (current_result.?.evidence) |item| {
-                        if (item == .git_commit) break :blk try self.allocator.dupe(u8, item.git_commit);
-                    }
-                    break :blk null;
-                } else null,
+                .branch = req_branch,
+                .commit = req_commit,
                 .expect = j.workflow.expect,
                 .delivery_status = if (current_result) |result| result.delivery_status else null,
                 .location = j.location,
-                .model_name = try self.allocator.dupe(u8, j.model_name),
-                .reasoning_effort = try self.allocator.dupe(u8, if (j.reasoning_effort) |effort| effort.name() else ""),
-                .recipient = try self.allocator.dupe(u8, recipientValue(j)),
-                .recipient_label = try self.formatRecipientLabelLocked(j),
-                .next_action = try self.allocator.dupe(u8, j.next_action),
-                .waiting_reason = try self.allocator.dupe(u8, j.waiting_reason),
-                .blocker_text = try self.allocator.dupe(u8, blocker_src),
-                .last_progress = try self.allocator.dupe(u8, j.last_progress),
-                .outcome = try self.allocator.dupe(u8, j.outcome),
+                .model_name = req_model_name,
+                .reasoning_effort = req_reasoning_effort,
+                .recipient = req_recipient,
+                .recipient_label = req_recipient_label,
+                .next_action = req_next_action,
+                .waiting_reason = req_waiting_reason,
+                .blocker_text = req_blocker_text,
+                .last_progress = req_last_progress,
+                .outcome = req_outcome,
                 .started_at_ms = j.started_at_ms,
                 .last_contact_ms = j.last_contact_ms,
                 .updated_at_ms = j.updated_at_ms,
@@ -4299,7 +4359,7 @@ pub const Store = struct {
                 .children_done = c_done,
                 .children_needs_you = c_needs,
                 .children_running = c_running,
-                .children = try child_list.toOwnedSlice(self.allocator),
+                .children = req_children,
             });
         }
 
@@ -4412,7 +4472,8 @@ pub const Store = struct {
                     self.setJobStateLocked(j, .paused, j.last_contact_ms);
                     try replaceOwned(self.allocator, &j.waiting_reason, "Paused when client closed");
                     const note = "Client closed while running locally; paused rather than continuing offline.";
-                    try j.events.append(self.allocator, .{
+                    try j.events.ensureUnusedCapacity(self.allocator, 1);
+                    j.events.appendAssumeCapacity(.{
                         .kind = .status,
                         .timestamp_ms = now_ms,
                         .rev = j.rev,
@@ -4423,7 +4484,8 @@ pub const Store = struct {
                     self.setJobStateLocked(j, .contact_lost, j.last_contact_ms);
                     try replaceOwned(self.allocator, &j.waiting_reason, "Worker stopped reporting before finishing");
                     const note = "Contact lost before worker reported an outcome; not replayed automatically.";
-                    try j.events.append(self.allocator, .{
+                    try j.events.ensureUnusedCapacity(self.allocator, 1);
+                    j.events.appendAssumeCapacity(.{
                         .kind = .status,
                         .timestamp_ms = now_ms,
                         .rev = j.rev,

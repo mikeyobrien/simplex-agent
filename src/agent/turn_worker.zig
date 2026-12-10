@@ -1155,8 +1155,9 @@ const ActiveTurn = struct {
             for (working.items) |msg| msg.deinit(self.allocator);
             working.deinit(self.allocator);
         }
+        try working.ensureUnusedCapacity(self.allocator, self.messages.len);
         for (self.messages) |msg| {
-            try working.append(self.allocator, try msg.clone(self.allocator));
+            working.appendAssumeCapacity(try msg.clone(self.allocator));
         }
 
         const last_user_idx = findLastUserMessageIndex(working.items);

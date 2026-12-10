@@ -652,7 +652,8 @@ fn appendUniqueString(allocator: std.mem.Allocator, list: *std.ArrayList([]u8), 
     for (list.items) |existing| {
         if (std.mem.eql(u8, existing, value)) return;
     }
-    try list.append(allocator, try allocator.dupe(u8, value));
+    try list.ensureUnusedCapacity(allocator, 1);
+    list.appendAssumeCapacity(try allocator.dupe(u8, value));
 }
 
 fn appendInferenceProfileIds(allocator: std.mem.Allocator, ids: *std.ArrayList([]u8), body: []const u8) error{OutOfMemory}!void {

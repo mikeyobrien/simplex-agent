@@ -1088,7 +1088,10 @@ fn tokenizeUnique(allocator: Allocator, text: []const u8) error{OutOfMemory}!std
                 break;
             }
         }
-        if (!seen) try unique.append(allocator, try allocator.dupe(u8, tok));
+        if (!seen) {
+            try unique.ensureUnusedCapacity(allocator, 1);
+            unique.appendAssumeCapacity(try allocator.dupe(u8, tok));
+        }
     }
 
     return unique;

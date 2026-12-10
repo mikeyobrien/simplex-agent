@@ -512,41 +512,42 @@ pub fn buildSplitArgv(
         "--json",
         "--",
     };
+    try list.ensureUnusedCapacity(allocator, prefix.len + editor.argv.len + 3);
     for (prefix) |part| {
-        try list.append(allocator, try allocator.dupe(u8, part));
+        list.appendAssumeCapacity(try allocator.dupe(u8, part));
     }
     for (editor.argv) |arg| {
-        try list.append(allocator, try allocator.dupe(u8, arg));
+        list.appendAssumeCapacity(try allocator.dupe(u8, arg));
     }
 
     switch (editor.line_style) {
         .plus => {
             if (line) |ln| {
-                try list.append(allocator, try std.fmt.allocPrint(allocator, "+{d}", .{ln}));
+                list.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "+{d}", .{ln}));
             }
-            try list.append(allocator, try allocator.dupe(u8, "--"));
-            try list.append(allocator, try allocator.dupe(u8, canonical_path));
+            list.appendAssumeCapacity(try allocator.dupe(u8, "--"));
+            list.appendAssumeCapacity(try allocator.dupe(u8, canonical_path));
         },
         .colon => {
-            try list.append(allocator, try allocator.dupe(u8, "--"));
+            list.appendAssumeCapacity(try allocator.dupe(u8, "--"));
             if (line) |ln| {
-                try list.append(allocator, try std.fmt.allocPrint(allocator, "{s}:{d}", .{ canonical_path, ln }));
+                list.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s}:{d}", .{ canonical_path, ln }));
             } else {
-                try list.append(allocator, try allocator.dupe(u8, canonical_path));
+                list.appendAssumeCapacity(try allocator.dupe(u8, canonical_path));
             }
         },
         .goto => {
             if (line) |ln| {
-                try list.append(allocator, try allocator.dupe(u8, "--goto"));
-                try list.append(allocator, try std.fmt.allocPrint(allocator, "{s}:{d}", .{ canonical_path, ln }));
+                list.appendAssumeCapacity(try allocator.dupe(u8, "--goto"));
+                list.appendAssumeCapacity(try std.fmt.allocPrint(allocator, "{s}:{d}", .{ canonical_path, ln }));
             } else {
-                try list.append(allocator, try allocator.dupe(u8, "--"));
-                try list.append(allocator, try allocator.dupe(u8, canonical_path));
+                list.appendAssumeCapacity(try allocator.dupe(u8, "--"));
+                list.appendAssumeCapacity(try allocator.dupe(u8, canonical_path));
             }
         },
         .none => {
-            try list.append(allocator, try allocator.dupe(u8, "--"));
-            try list.append(allocator, try allocator.dupe(u8, canonical_path));
+            list.appendAssumeCapacity(try allocator.dupe(u8, "--"));
+            list.appendAssumeCapacity(try allocator.dupe(u8, canonical_path));
         },
     }
 

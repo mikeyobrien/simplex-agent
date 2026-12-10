@@ -928,7 +928,8 @@ fn collectFallbackSelectValues(
             for (av.array.items) |item| {
                 if (item != .object) continue;
                 if (getStringField(item.object, item_id_key)) |item_id| {
-                    try out.append(allocator, try allocator.dupe(u8, item_id));
+                    try out.ensureUnusedCapacity(allocator, 1);
+                    out.appendAssumeCapacity(try allocator.dupe(u8, item_id));
                 }
             }
         }
@@ -976,7 +977,8 @@ fn collectSelectValues(allocator: Allocator, obj: std.json.ObjectMap, list: *std
     for (opts.array.items) |item| {
         if (item != .object) continue;
         if (getStringField(item.object, "value")) |v| {
-            try list.append(allocator, try allocator.dupe(u8, v));
+            try list.ensureUnusedCapacity(allocator, 1);
+            list.appendAssumeCapacity(try allocator.dupe(u8, v));
         }
     }
 }
