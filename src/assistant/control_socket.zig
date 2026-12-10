@@ -764,8 +764,10 @@ pub const Server = struct {
             return;
         }
         if (std.mem.eql(u8, op, "draft_update")) {
-            const resp = self.handleDraftUpdate(obj, default_client_id) catch return;
-            self.allocator.free(resp);
+            var stale = false;
+            const resp = self.handleDraftUpdate(obj, default_client_id, &stale) catch return;
+            defer self.allocator.free(resp);
+            if (stale) self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
         if (std.mem.eql(u8, op, "submit")) {
@@ -885,7 +887,7 @@ pub const Server = struct {
         if (std.mem.eql(u8, op, "done")) return .{ .reply = try self.handleDone(obj) };
         if (std.mem.eql(u8, op, "cancel")) return .{ .reply = try self.handleCancel(obj) };
         if (std.mem.eql(u8, op, "wake_control")) return .{ .reply = try self.handleWakeControl(obj) };
-        if (std.mem.eql(u8, op, "draft_update")) return .{ .reply = try self.handleDraftUpdate(obj, "") };
+        if (std.mem.eql(u8, op, "draft_update")) return .{ .reply = try self.handleDraftUpdate(obj, "", null) };
         if (std.mem.eql(u8, op, "submit")) return .{ .reply = try self.handleSubmit(obj, "") };
         if (std.mem.eql(u8, op, "cancel_turn")) return .{ .reply = try self.handleCancelTurn(obj, "") };
         if (std.mem.eql(u8, op, "deepen_start")) return .{ .reply = try self.handleDeepenStart(obj, "") };
@@ -1001,6 +1003,7 @@ pub const Server = struct {
         self: *Server,
         obj: std.json.ObjectMap,
         default_client_id: []const u8,
+        stale_out: ?*bool,
     ) Allocator.Error![]u8 {
         const text_val = obj.get("text") orelse {
             return encodeError(self.allocator, "invalid_request", "draft_update requires a string 'text'.");
@@ -1042,6 +1045,7 @@ pub const Server = struct {
 
         const updated = try self.hub.updateDraft(text_val.string, cursor, base_rev, client_id);
         defer updated.deinit(self.allocator);
+        if (stale_out) |out| out.* = !updated.accepted;
 
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
@@ -3616,6 +3620,28 @@ test "multi-surface subscribe mirrors snapshots, live drafts, submit, cancel_tur
         try std.testing.expectEqual(@as(i64, 1), obj.get("rev").?.integer);
         try std.testing.expectEqualStrings("hello from laptop", obj.get("text").?.string);
         try std.testing.expectEqualStrings("laptop-a", obj.get("origin_client_id").?.string);
+    }
+
+    {
+        try client_b.sendCommand(.{
+            .op = "draft_update",
+            .text = "stale phone edit",
+            .cursor = 16,
+            .base_rev = 0,
+            .client_id = "phone-b",
+        });
+        const rejected = try client_b.nextEvent(2000);
+        defer allocator.free(rejected);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, rejected, .{});
+        defer parsed.deinit();
+        const reply = parsed.value.object;
+        try std.testing.expect(reply.get("ok").?.bool);
+        try std.testing.expectEqualStrings("draft_update", reply.get("op").?.string);
+        try std.testing.expect(!reply.get("accepted").?.bool);
+        try std.testing.expectEqual(@as(i64, 1), reply.get("rev").?.integer);
+        try std.testing.expectEqual(@as(i64, 17), reply.get("cursor").?.integer);
+        try std.testing.expectEqualStrings("hello from laptop", reply.get("text").?.string);
+        try std.testing.expectEqualStrings("laptop-a", reply.get("origin_client_id").?.string);
     }
 
     {
