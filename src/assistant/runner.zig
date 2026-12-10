@@ -881,9 +881,13 @@ pub const AssistantRunner = struct {
         self.selection_mutex.lockUncancelable(self.io);
         defer self.selection_mutex.unlock(self.io);
         const selection = if (self.foreground_uses_acp) self.acp_selection else self.native_selection;
+        const effort = if (overrides.model) |model| blk: {
+            if (model.provider.acpBackend()) |backend| if (backend != .agy) break :blk null;
+            break :blk selection.effort;
+        } else selection.effort;
         return .{
             .model = if (overrides.model) |model| try model.allocQualified(self.allocator) else try self.allocator.dupe(u8, selection.model),
-            .effort = overrides.effort orelse selection.effort,
+            .effort = overrides.effort orelse effort,
         };
     }
 
@@ -1442,7 +1446,7 @@ pub const AssistantRunner = struct {
         defer provider_cfg.deinit(allocator);
         const provider = codemode_mod.parseDelegationModelFilterWithProfiles(args, provider_cfg.provider_profiles) catch {
             return .{ .err = .{
-                .message = try allocator.dupe(u8, "delegate.models({ provider? }) accepts agy, bedrock, chatgpt, openai, or a configured provider alias"),
+                .message = try allocator.dupe(u8, "delegate.models({ provider? }) accepts agy, claude-sdk, codex-acp, bedrock, chatgpt, openai, or a configured provider alias. claude-sdk and codex-acp return no catalog here; use provider/default or /models after selecting that backend."),
                 .is_type_error = true,
             } };
         };
@@ -2114,6 +2118,10 @@ pub const AssistantRunner = struct {
     pub fn workerSelectionError(err: anyerror) ?[]const u8 {
         return switch (err) {
             error.NoWorkerModel => "No foreground model is selected. Use /model <provider/model> or choose an explicit model from delegate.models().",
+            error.OptionalAcpWorkerBoundaryUnavailable => "Optional ACP workers only support local read-only delegation; choose isolation: 'read-only' or a native backend.",
+            error.OptionalAcpNotConfigured => "The optional ACP adapter path is not configured. Set absolute SIMPLEX_CLAUDE_SDK_NODE and SIMPLEX_CLAUDE_SDK_BRIDGE, or SIMPLEX_CODEX_ACP_BIN.",
+            error.OptionalAcpAuthUnavailable => "The optional ACP adapter has no API key. Set ANTHROPIC_API_KEY for claude-sdk or SIMPLEX_CODEX_ACP_API_KEY for codex-acp.",
+            error.OptionalAcpEffortUnavailable => "Claude SDK workers do not support thinking overrides.",
             error.AcpWorkerBoundaryUnavailable => "agy delegation workers require a local workspace boundary. Specify a native provider/model or a local boundary.",
             error.AcpWorkersUnavailable => "This Assistant cannot launch agy delegation workers. Specify a native provider/model instead.",
             error.WorkerCapabilityUnavailable => "agy did not advertise the ACP capabilities required for delegation. Update agy or specify a native provider/model.",
@@ -2172,9 +2180,13 @@ pub const AssistantRunner = struct {
         const pinned_model = ModelRef.parseWithProfiles(selection.model, provider_cfg.provider_profiles);
         const needs_worker_model = if (options.workflow.wake) |wake| wake.target == .worker else true;
         if (needs_worker_model) {
-            if (pinned_model != null and pinned_model.?.provider == .agy) {
-                if (self.opts.acp_workers == null) return error.AcpWorkersUnavailable;
-                try acp_worker.checkBoundary(boundary.kind);
+            if (if (pinned_model) |model| model.provider.acpBackend() else null) |backend| {
+                if (backend == .agy) {
+                    if (self.opts.acp_workers == null) return error.AcpWorkersUnavailable;
+                    try acp_worker.checkBoundary(boundary.kind);
+                } else {
+                    try acp_worker.checkOptional(backend, boundary.kind, self.opts.environ_map, selection.effort != null);
+                }
             } else if (self.opts.native_workers) |native| {
                 const model = pinned_model orelse return error.NoWorkerModel;
                 try native.preflight(self.allocator, self.io, model, overrides.model != null, overrides.effort);
@@ -2346,7 +2358,10 @@ pub const AssistantRunner = struct {
         defer provider_cfg.deinit(self.allocator);
         const parsed_worker_model = ModelRef.parseWithProfiles(snap.model_name, provider_cfg.provider_profiles);
         if (parsed_worker_model) |model| {
-            if (model.provider == .agy) return self.runAcpAttempt(snap, &tool_context, model.model, job_cancel);
+            if (model.provider.acpBackend()) |acp| {
+                if (acp == .agy) return self.runAcpAttempt(snap, &tool_context, model.model, job_cancel);
+                return self.runOptionalAcpAttempt(snap, &tool_context, acp, model.model, job_cancel);
+            }
         }
         var native = if (self.opts.native_workers) |factory| blk: {
             const model = parsed_worker_model orelse return error.NoWorkerModel;
@@ -2753,6 +2768,50 @@ pub const AssistantRunner = struct {
         return true;
     }
 
+    fn runOptionalAcpAttempt(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, backend: acp_worker.AcpBackend, model: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
+        const prompt = try worker_context.formatWorkerContext(self.allocator, snap, tools.boundary);
+        defer self.allocator.free(prompt);
+        var state = WorkerActionState.init(self, snap);
+        defer state.deinit();
+        var host_obs = WorkerHostObserver{ .allocator = self.allocator, .assistant_runner = self, .job_id = snap.id };
+        const heartbeat_interval_ms: i64 = if (self.opts.stale_contact_ms > 0)
+            @min(acp_heartbeat_interval_ms, @max(@divFloor(self.opts.stale_contact_ms, 4), 25))
+        else
+            acp_heartbeat_interval_ms;
+        const attempt = acp_worker.Attempt{
+            .backend = .{ .executable = "" },
+            .optional_backend = backend,
+            .io = self.io,
+            .tools = tools,
+            .model = model,
+            .effort = if (snap.reasoning_effort) |effort| effort.name() else null,
+            .system_prompt = "",
+            .prompt = prompt,
+            .deadline_ms = self.acpWorkerDeadlineMs(),
+            .heartbeat_interval_ms = heartbeat_interval_ms,
+            .job_cancel = cancelled,
+            .observer = host_obs.observer(),
+            .delegation = state.bridge(),
+            .hooks = .{ .ctx = &state, .is_current = WorkerActionState.isCurrent, .report_tool = WorkerActionState.reportTool, .has_outcome = WorkerActionState.hasOutcome, .heartbeat = WorkerActionState.heartbeat },
+        };
+        var detail: ?[]u8 = null;
+        defer if (detail) |msg| self.allocator.free(msg);
+        const result = attempt.runWithDetail(self.allocator, &detail);
+        defer if (result) |reply| reply.deinit(self.allocator) else |_| {};
+        if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
+        if (!self.store.isRevCurrent(snap.id, snap.rev)) {
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+            return;
+        }
+        if (cancelled.load(.acquire)) return;
+        const reply = result catch |err| {
+            const message = detail orelse optionalWorkerFailure(backend, err) orelse return err;
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = message });
+            return;
+        };
+        try self.finishAcpReply(snap, tools, reply, cancelled);
+    }
+
     fn runAcpAttempt(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, model: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
         const backend = self.opts.acp_workers orelse return error.AcpWorkersUnavailable;
         const system_prompt = try worker_context.loadSystemPrompt(self.allocator, tools, workerSystemPrompt(tools.disable_recall), snap);
@@ -2776,10 +2835,7 @@ pub const AssistantRunner = struct {
             .system_prompt = system_prompt,
             .prompt = prompt,
             .job_cancel = cancelled,
-            .deadline_ms = if (self.opts.provider_request_timeout_ms) |timeout_ms|
-                Io.Clock.awake.now(self.io).toMilliseconds() + timeout_ms
-            else
-                null,
+            .deadline_ms = self.acpWorkerDeadlineMs(),
             .heartbeat_interval_ms = heartbeat_interval_ms,
             .observer = host_obs.observer(),
             .delegation = state.bridge(),
@@ -2804,6 +2860,25 @@ pub const AssistantRunner = struct {
         }
         if (state.terminal_outcome) |outcome| return self.applyOwnedWorkerOutcome(snap, tools, outcome, cancelled);
         const reply = result catch |err| return if (err == error.Timeout) error.WorkerAcpTimeout else err;
+        try self.finishAcpReply(snap, tools, reply, cancelled);
+    }
+
+    fn optionalWorkerFailure(backend: acp_worker.AcpBackend, err: anyerror) ?[]const u8 {
+        return switch (err) {
+            error.Timeout => "The optional ACP worker exceeded its deadline.",
+            error.WorkerCapabilityUnavailable => backend.capabilityError(),
+            error.InvalidModel => "The optional ACP adapter did not confirm the pinned worker model. Start a new delegation with a model it advertises.",
+            error.InvalidEffort => "The optional ACP adapter did not confirm the pinned worker thinking level. Start a new delegation with a level it supports.",
+            else => null,
+        };
+    }
+
+    fn acpWorkerDeadlineMs(self: *const AssistantRunner) ?i64 {
+        const timeout_ms = self.opts.provider_request_timeout_ms orelse return null;
+        return Io.Clock.awake.now(self.io).toMilliseconds() + timeout_ms;
+    }
+
+    fn finishAcpReply(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, reply: @import("../acp/client.zig").PromptOutcome, cancelled: *const std.atomic.Value(bool)) !void {
         if (!std.mem.eql(u8, reply.stop_reason, "end_turn")) return error.WorkerAcpIncomplete;
         const reply_text = std.mem.trim(u8, reply.text, " \t\r\n");
         if (reply_text.len == 0) {
@@ -8132,4 +8207,152 @@ test "sweepStaleJobs holds active_jobs_mutex across stale mark and cancel so rec
     defer after_reclaim.deinit(allocator);
     try std.testing.expectEqual(store_mod.JobState.running, after_reclaim.state);
     try std.testing.expectEqual(@as(u64, 2), after_reclaim.ack_rev);
+}
+
+const DelegateStartResult = union(enum) { id: []const u8, message: []u8 };
+
+fn delegateStartForTest(runner: *AssistantRunner, options_json: []const u8) !DelegateStartResult {
+    const allocator = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, options_json, .{});
+    defer parsed.deinit();
+    return switch (try runner.handleForegroundDelegateCall(allocator, "start", &.{parsed.value})) {
+        .started => |started| blk: {
+            allocator.free(started.json);
+            allocator.free(started.queued.title);
+            break :blk .{ .id = started.queued.id };
+        },
+        .err => |failure| .{ .message = failure.message },
+        .json => |json| {
+            allocator.free(json);
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+test "optional workers start from an explicit delegate.start model with read-only isolation and reject shared isolation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const client = @import("../acp/client.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try client.writeFakeOptional(tmp.dir, io);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "adapter.py" });
+    defer allocator.free(script);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    for ([_]client.Backend{ .claude_sdk, .codex_acp }) |backend| {
+        try client.configureFakeOptional(&env, backend, script, "good");
+        var runner = AssistantRunner.initInMemory(allocator, io, .{
+            .workspace = tmp.dir,
+            .default_cwd = cwd,
+            .environ_map = &env,
+            .provider_request_timeout_ms = 5_000,
+        });
+        defer runner.deinit();
+        const shared_json = try std.fmt.allocPrint(allocator, "{{\"goal\":\"No shared fallback\",\"model\":\"{s}/fixture-selected\",\"cwd\":\"{s}\"}}", .{ backend.name(), cwd });
+        defer allocator.free(shared_json);
+        const shared = try delegateStartForTest(&runner, shared_json);
+        try std.testing.expect(shared == .message);
+        defer allocator.free(shared.message);
+        try std.testing.expect(std.mem.indexOf(u8, shared.message, "isolation: 'read-only'") != null);
+
+        const readonly_json = try std.fmt.allocPrint(allocator, "{{\"goal\":\"Benign fixture\",\"model\":\"{s}/fixture-selected\",\"isolation\":\"read-only\",\"cwd\":\"{s}\"}}", .{ backend.name(), cwd });
+        defer allocator.free(readonly_json);
+        const started = try delegateStartForTest(&runner, readonly_json);
+        try std.testing.expect(started == .id);
+        defer allocator.free(started.id);
+        try std.testing.expect(try runner.stepOnce());
+        const completed = (try runner.store.snapshotTranscript(started.id)).?;
+        defer completed.deinit(allocator);
+        try std.testing.expectEqual(.ready, completed.state);
+        try std.testing.expectEqualStrings("fixture turn 1", completed.outcome);
+        const steer = try runner.store.steer(started.id, "Repeat the fixture summary");
+        defer steer.deinit(allocator);
+        try std.testing.expect(try runner.stepOnce());
+        const revised = (try runner.store.snapshotTranscript(started.id)).?;
+        defer revised.deinit(allocator);
+        try std.testing.expectEqual(.ready, revised.state);
+        try std.testing.expectEqualStrings("fixture turn 1", revised.outcome);
+    }
+}
+
+test "ACP workers have no deadline unless a provider request timeout is configured" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var unbounded = AssistantRunner.initInMemory(allocator, io, .{});
+    defer unbounded.deinit();
+    try std.testing.expectEqual(@as(?i64, null), unbounded.acpWorkerDeadlineMs());
+
+    var bounded = AssistantRunner.initInMemory(allocator, io, .{ .provider_request_timeout_ms = 5_000 });
+    defer bounded.deinit();
+    const before_ms = Io.Clock.awake.now(io).toMilliseconds();
+    const deadline_ms = bounded.acpWorkerDeadlineMs().?;
+    try std.testing.expect(deadline_ms >= before_ms + 5_000);
+    try std.testing.expect(deadline_ms <= Io.Clock.awake.now(io).toMilliseconds() + 5_000);
+}
+
+test "an optional worker past its configured timeout fails with a deadline message instead of blaming credentials" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const client = @import("../acp/client.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try client.writeFakeOptional(tmp.dir, io);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "adapter.py" });
+    defer allocator.free(script);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try client.configureFakeOptional(&env, .codex_acp, script, "good");
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .workspace = tmp.dir,
+        .default_cwd = cwd,
+        .environ_map = &env,
+        .provider_request_timeout_ms = 1_500,
+    });
+    defer runner.deinit();
+    const options_json = try std.fmt.allocPrint(allocator, "{{\"goal\":\"hang fixture\",\"model\":\"codex-acp/fixture-selected\",\"isolation\":\"read-only\",\"cwd\":\"{s}\"}}", .{cwd});
+    defer allocator.free(options_json);
+    const started = try delegateStartForTest(&runner, options_json);
+    try std.testing.expect(started == .id);
+    defer allocator.free(started.id);
+    try std.testing.expect(try runner.stepOnce());
+    const failed = (try runner.store.snapshotTranscript(started.id)).?;
+    defer failed.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.failed, failed.state);
+    try std.testing.expectEqualStrings("The optional ACP worker exceeded its deadline.", failed.outcome);
+}
+
+test "an optional worker whose adapter ignores the pinned model fails with a model message that never names agy" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const client = @import("../acp/client.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try client.writeFakeOptional(tmp.dir, io);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "adapter.py" });
+    defer allocator.free(script);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    for ([_]client.Backend{ .claude_sdk, .codex_acp }) |backend| {
+        try client.configureFakeOptional(&env, backend, script, "ignore-model");
+        var runner = AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir, .default_cwd = cwd, .environ_map = &env });
+        defer runner.deinit();
+        const options_json = try std.fmt.allocPrint(allocator, "{{\"goal\":\"Benign fixture\",\"model\":\"{s}/fixture-selected\",\"isolation\":\"read-only\",\"cwd\":\"{s}\"}}", .{ backend.name(), cwd });
+        defer allocator.free(options_json);
+        const started = try delegateStartForTest(&runner, options_json);
+        try std.testing.expect(started == .id);
+        defer allocator.free(started.id);
+        try std.testing.expect(try runner.stepOnce());
+        const failed = (try runner.store.snapshotTranscript(started.id)).?;
+        defer failed.deinit(allocator);
+        try std.testing.expectEqual(store_mod.JobState.failed, failed.state);
+        try std.testing.expect(std.mem.indexOf(u8, failed.outcome, "did not confirm the pinned worker model") != null);
+        try std.testing.expect(std.mem.indexOf(u8, failed.outcome, "agy") == null);
+    }
 }

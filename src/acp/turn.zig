@@ -49,6 +49,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
     var parking_nudges: usize = 0;
     var retried_unsent = false;
 
+    const replay_history = acp.backend == .agy;
     var synced_history_count: usize = turn.messages.len;
     var current_images: []const image.Attachment = &.{};
     var current_prompt = if (turn.has_initial_user) blk: {
@@ -56,7 +57,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
         const prior = turn.messages[0 .. turn.messages.len - 1];
         const text = turn.messages[prior.len].contentSlice();
         current_images = turn.messages[prior.len].images();
-        break :blk try buildAcpPromptText(turn.allocator, prior, acp.last_synced_history_len, text, true);
+        break :blk try buildAcpPromptText(turn.allocator, prior, if (replay_history) acp.last_synced_history_len else prior.len, text, true);
     } else blk: {
         const initial = (try turn.nextAcpInput()) orelse return error.Cancelled;
         defer initial.deinit(turn.allocator);
@@ -64,7 +65,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
             current_images = try turn.recordAcpUserMessage(initial.text, initial.images);
             synced_history_count += 1;
         }
-        break :blk try buildAcpPromptText(turn.allocator, turn.messages, acp.last_synced_history_len, initial.text, initial.is_user);
+        break :blk try buildAcpPromptText(turn.allocator, turn.messages, if (replay_history) acp.last_synced_history_len else turn.messages.len, initial.text, initial.is_user);
     };
     defer turn.allocator.free(current_prompt);
 
@@ -75,6 +76,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
             .turn = turn,
             .parking_lot = &parking_lot,
             .synced_history_count = &synced_history_count,
+            .collect_prose = turn.collect_acp_prose and acp.backend != .agy,
         };
         defer tracker.deinit();
 
@@ -153,6 +155,10 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
         if (is_final) {
             try turn.noteReadyReports(display_text);
             acp.last_synced_history_len = synced_history_count + 1;
+            if (tracker.collect_prose and tracker.flushed_any_prose) {
+                try tracker.collectSegment();
+                return buildFinalAcpResponse(turn.allocator, outcome, tracker.collected_prose.items, tracker.had_tool_calls);
+            }
             return buildFinalAcpResponse(turn.allocator, outcome, display_text, tracker.had_tool_calls);
         }
 
@@ -222,6 +228,8 @@ fn AcpTurnTracker(comptime Turn: type) type {
         parking_lot: *tools_mod.ParkingLot,
         synced_history_count: *usize,
         segment_text: std.ArrayList(u8) = .empty,
+        collect_prose: bool = false,
+        collected_prose: std.ArrayList(u8) = .empty,
         had_tool_calls: bool = false,
         prompt_write_state: enum { not_entered, zero_bytes, possibly_sent } = .not_entered,
         fence_failed: bool = false,
@@ -230,6 +238,7 @@ fn AcpTurnTracker(comptime Turn: type) type {
 
         fn deinit(self: *Self) void {
             self.segment_text.deinit(self.turn.allocator);
+            self.collected_prose.deinit(self.turn.allocator);
             for (self.tools.items) |t| t.deinit(self.turn.allocator);
             self.tools.deinit(self.turn.allocator);
         }
@@ -317,6 +326,13 @@ fn AcpTurnTracker(comptime Turn: type) type {
             }
         }
 
+        fn collectSegment(self: *Self) error{OutOfMemory}!void {
+            const segment = std.mem.trim(u8, self.segment_text.items, " \t\r\n");
+            if (segment.len == 0) return;
+            if (self.collected_prose.items.len > 0) try self.collected_prose.appendSlice(self.turn.allocator, "\n\n");
+            try self.collected_prose.appendSlice(self.turn.allocator, segment);
+        }
+
         fn findToolIndex(self: *const Self, tool_call_id: []const u8) ?usize {
             for (self.tools.items, 0..) |item, i| {
                 if (std.mem.eql(u8, item.id, tool_call_id)) return i;
@@ -329,6 +345,7 @@ fn AcpTurnTracker(comptime Turn: type) type {
             self.had_tool_calls = true;
             self.turn.flushInterimReasoning(null) catch {};
             if (std.mem.trim(u8, self.segment_text.items, " \t\r\n").len > 0) {
+                if (self.collect_prose) self.collectSegment() catch {};
                 if (self.turn.flushCompletedInterimProse(self.segment_text.items, true)) |_| {
                     self.flushed_any_prose = true;
                     self.segment_text.clearRetainingCapacity();

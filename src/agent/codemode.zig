@@ -134,7 +134,7 @@ pub fn parseDelegationModelFilterWithProfiles(
     if (object.count() != 1) return error.InvalidProviderFilter;
     const provider = object.get("provider") orelse return error.InvalidProviderFilter;
     if (provider != .string) return error.InvalidProviderFilter;
-    if (ModelRef.Provider.parse(provider.string)) |builtin| return @tagName(builtin);
+    if (ModelRef.Provider.parse(provider.string)) |builtin| return builtin.name();
     if (config_mod.findProviderProfileInSlice(profiles, provider.string)) |profile| return profile.alias;
     return error.InvalidProviderFilter;
 }

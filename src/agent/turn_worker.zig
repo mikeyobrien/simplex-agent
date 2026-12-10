@@ -115,6 +115,7 @@ const ActiveTurn = struct {
     claimed_handoffs: std.ArrayList(ClaimedHandoff) = .empty,
     has_initial_user: bool = true,
     scheduled_wake: bool = false,
+    collect_acp_prose: bool = false,
     owned_system_prompt: ?[]u8 = null,
     model_parked_count: usize = 0,
     native_reply_started: bool = false,
@@ -1438,6 +1439,7 @@ pub const TurnWorker = struct {
     wake_pipe: WakePipe = .{},
     active: ?*ActiveTurn = null,
     retired: std.ArrayList(*ActiveTurn) = .empty,
+    collect_acp_prose: bool = false,
     test_closing_gate: if (builtin.is_test) ?TestClosingGate else void = if (builtin.is_test) null else {},
 
     pub fn init(allocator: std.mem.Allocator) TurnWorker {
@@ -1603,6 +1605,7 @@ pub const TurnWorker = struct {
             .request_offset = req_offset,
             .has_initial_user = handoff == null,
             .scheduled_wake = scheduled,
+            .collect_acp_prose = self.collect_acp_prose,
             .notify_write_fd = self.wake_pipe.write_fd,
             .test_closing_gate = if (builtin.is_test) self.test_closing_gate else {},
         };
@@ -3554,6 +3557,47 @@ test "TurnWorker runs ACP turns with journal mirroring and hands off delta conte
 
 test {
     _ = acp_turn;
+}
+
+test "headless prose collection keeps optional ACP text from before and after a tool call in the final reply" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try acp_client.writeFakeOptional(tmp.dir, io);
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "adapter.py" });
+    defer allocator.free(script_path);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var unused_native = provider_mod.ScriptedChatProvider.init(allocator, "gpt-5", &.{});
+    defer unused_native.deinit();
+
+    for ([_]acp_client.Backend{ .claude_sdk, .codex_acp }) |backend| {
+        for ([_]bool{ false, true }) |collect| {
+            try acp_client.configureFakeOptional(&env, backend, script_path, "good");
+            var acp = try acp_client.AcpClient.initOptional(allocator, io, backend, dir_path, &env, null);
+            defer acp.deinit();
+            var app = App.init(allocator);
+            defer app.deinit();
+            var session = Session.init(allocator);
+            defer session.deinit();
+            session.acp = &acp;
+            session.use_acp = true;
+            session.provider_name = backend.name();
+            var worker = TurnWorker.init(allocator);
+            defer worker.deinit();
+            worker.collect_acp_prose = collect;
+
+            typeText(&app, "Summarize the fixture");
+            try std.testing.expect(try worker.start(io, &session, &app, unused_native.chatProvider()));
+            try waitForTestTurn(&worker, &session, &app);
+            const last = session.history.items[session.history.items.len - 1];
+            try std.testing.expectEqual(.assistant, last.role);
+            try std.testing.expectEqualStrings(if (collect) "fixture\n\nturn 1" else "turn 1", last.contentSlice());
+        }
+    }
 }
 
 test "ACP mid-turn message steers concurrently, supports simplex.park with live badge, and blocks turn end until cleared" {

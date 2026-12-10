@@ -293,14 +293,30 @@ fn parseProviderProfileObject(
 pub const ModelRef = struct {
     pub const Provider = enum {
         agy,
+        claude_sdk,
+        codex_acp,
         bedrock,
         chatgpt,
         openai,
         profile,
 
-        pub fn parse(name: []const u8) ?Provider {
-            for ([_]Provider{ .agy, .bedrock, .chatgpt, .openai }) |provider| {
-                if (std.ascii.eqlIgnoreCase(name, @tagName(provider))) return provider;
+        pub fn acpBackend(self: Provider) ?@import("acp/backend.zig").Backend {
+            return switch (self) {
+                .agy => .agy,
+                .claude_sdk => .claude_sdk,
+                .codex_acp => .codex_acp,
+                else => null,
+            };
+        }
+
+        pub fn name(self: Provider) []const u8 {
+            if (self.acpBackend()) |backend| return backend.name();
+            return @tagName(self);
+        }
+
+        pub fn parse(text: []const u8) ?Provider {
+            for ([_]Provider{ .agy, .claude_sdk, .codex_acp, .bedrock, .chatgpt, .openai }) |provider| {
+                if (std.ascii.eqlIgnoreCase(text, provider.name())) return provider;
             }
             return null;
         }
@@ -313,7 +329,7 @@ pub const ModelRef = struct {
     pub fn providerName(self: ModelRef) []const u8 {
         return switch (self.provider) {
             .profile => self.profile_alias orelse "",
-            else => @tagName(self.provider),
+            else => self.provider.name(),
         };
     }
 
