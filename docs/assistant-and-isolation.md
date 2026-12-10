@@ -62,7 +62,7 @@ delegate.start({
 })
 ```
 
-When `isolation` is omitted, `delegate.start` defaults to `shared`.
+When `isolation` is omitted, `delegate.start` defaults to `shared`. External `assistant trigger` jobs default to advisory `readonly` instead; use `--isolation worktree` for a triggered job that needs a separate Git checkout.
 
 ### Mode Summary
 
