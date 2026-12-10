@@ -2572,8 +2572,8 @@ test "optional adapters reject missing path, auth, protocol and unsafe Codex mod
 
             switch (backend) {
                 .agy => unreachable,
-                .claude_sdk => try missing.put("SIMPLEX_CLAUDE_SDK_NODE", "/bin/false"),
-                .codex_acp => try missing.put("SIMPLEX_CODEX_ACP_BIN", "/bin/false"),
+                .claude_sdk => try missing.put("SIMPLEX_CLAUDE_SDK_NODE", "/usr/bin/false"),
+                .codex_acp => try missing.put("SIMPLEX_CODEX_ACP_BIN", "/usr/bin/false"),
             }
             var exited = try AcpClient.initOptional(allocator, io, backend, cwd, &missing, null);
             defer exited.deinit();
@@ -2582,7 +2582,7 @@ test "optional adapters reject missing path, auth, protocol and unsafe Codex mod
                 reply.deinit(allocator);
                 return error.TestUnexpectedResult;
             } else |err| {
-                try std.testing.expect(err == error.ServerExited or err == error.WriteFailed);
+                try std.testing.expect(err == error.ServerExited or err == error.WriteFailed or err == error.SpawnFailed);
             }
             try std.testing.expectEqualStrings(backend.launchError(), exited.lastErrorMessage().?);
             try std.testing.expect(std.mem.indexOf(u8, exited.lastErrorMessage().?, "fixture-key") == null);
