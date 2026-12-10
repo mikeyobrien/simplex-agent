@@ -819,13 +819,22 @@ pub const AssistantRunner = struct {
 
     pub fn sweepStaleJobs(self: *AssistantRunner) !usize {
         if (!self.store.is_scheduler_owner) return 0;
-        const stale_ids = try self.store.markStaleRunningJobs(self.opts.stale_contact_ms);
+        const stale_ids = blk: {
+            self.active_jobs_mutex.lockUncancelable(self.io);
+            defer self.active_jobs_mutex.unlock(self.io);
+            const ids = try self.store.markStaleRunningJobs(self.opts.stale_contact_ms);
+            for (ids) |id| {
+                for (self.active_jobs.items) |slot| {
+                    if (std.mem.eql(u8, slot.job_id, id)) {
+                        slot.cancel_flag.store(true, .release);
+                    }
+                }
+            }
+            break :blk ids;
+        };
         defer {
             for (stale_ids) |id| self.allocator.free(id);
             self.allocator.free(stale_ids);
-        }
-        for (stale_ids) |id| {
-            self.cancelActiveJob(id);
         }
         if (stale_ids.len > 0) self.signalWake();
         return stale_ids.len;
@@ -2328,8 +2337,9 @@ pub const AssistantRunner = struct {
         }
         tool_context.disable_recall = worker_context.isEvidenceOnly(snap);
 
+        if (self.shutdown.load(.acquire)) return;
         if (job_cancel.load(.acquire)) {
-            if (!self.store.isRevCurrent(snap.id, snap.rev)) _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+            try self.reconcileCancelledAttempt(snap);
             return;
         }
         const provider_cfg = try self.loadProviderConfig(self.allocator);
@@ -2382,10 +2392,7 @@ pub const AssistantRunner = struct {
         while (true) {
             if (self.shutdown.load(.acquire)) return;
             if (job_cancel.load(.acquire)) {
-                if (self.store.isJobCancelledOrClosed(snap.id)) return;
-                if (!self.store.isRevCurrent(snap.id, snap.rev)) {
-                    _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
-                }
+                try self.reconcileCancelledAttempt(snap);
                 return;
             }
             if (!self.store.isRevCurrent(snap.id, snap.rev)) {
@@ -2528,11 +2535,18 @@ pub const AssistantRunner = struct {
         overflow_compactions: *usize,
     ) !bool {
         if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return false;
+        if (job_cancel.load(.acquire)) {
+            try self.reconcileCancelledAttempt(snap);
+            return false;
+        }
         if (!self.store.isRevCurrent(snap.id, snap.rev)) {
             _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
             return false;
         }
-        if (err == error.WorkerInterrupted) return false;
+        if (err == error.WorkerInterrupted) {
+            try self.reconcileCancelledAttempt(snap);
+            return false;
+        }
         if (err == error.WorkerProviderIdleTimeout) {
             if (!retried_idle_timeout.* and !tool_execution_started) {
                 retried_idle_timeout.* = true;
@@ -2560,8 +2574,7 @@ pub const AssistantRunner = struct {
             const shift: u6 = @intCast(@min(transient_retries.* - 1, 5));
             const backoff_ms = self.opts.transient_retry_base_ms << shift;
             if (!self.sleepInterruptible(backoff_ms, job_cancel, snap.id, snap.rev)) {
-                if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return false;
-                _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                try self.reconcileCancelledAttempt(snap);
                 return false;
             }
             return true;
@@ -2657,7 +2670,11 @@ pub const AssistantRunner = struct {
                 .delegation = action_state.bridge(),
             }) catch |err| {
                 if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return false;
-                if (job_cancel.load(.acquire) and !self.store.isRevCurrent(snap.id, snap.rev)) {
+                if (job_cancel.load(.acquire)) {
+                    try self.reconcileCancelledAttempt(snap);
+                    return false;
+                }
+                if (!self.store.isRevCurrent(snap.id, snap.rev)) {
                     _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
                     return false;
                 }
@@ -2678,9 +2695,7 @@ pub const AssistantRunner = struct {
 
             if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return false;
             if (job_cancel.load(.acquire)) {
-                if (!self.store.isRevCurrent(snap.id, snap.rev)) {
-                    _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
-                }
+                try self.reconcileCancelledAttempt(snap);
                 return false;
             }
 
@@ -2779,11 +2794,14 @@ pub const AssistantRunner = struct {
         const result = attempt.run(self.allocator);
         defer if (result) |reply| reply.deinit(self.allocator) else |_| {};
         if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
+        if (cancelled.load(.acquire)) {
+            try self.reconcileCancelledAttempt(snap);
+            return;
+        }
         if (!self.store.isRevCurrent(snap.id, snap.rev)) {
             _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
             return;
         }
-        if (cancelled.load(.acquire)) return;
         if (state.terminal_outcome) |outcome| return self.applyOwnedWorkerOutcome(snap, tools, outcome, cancelled);
         const reply = result catch |err| return if (err == error.Timeout) error.WorkerAcpTimeout else err;
         if (!std.mem.eql(u8, reply.stop_reason, "end_turn")) return error.WorkerAcpIncomplete;
@@ -3048,11 +3066,14 @@ pub const AssistantRunner = struct {
             evaluated += 1;
         }
         if (self.shutdown.load(.acquire)) return false;
+        if (cancelled.load(.acquire)) {
+            try self.reconcileCancelledAttempt(snap);
+            return false;
+        }
         if (!self.store.isRevCurrent(snap.id, snap.rev)) {
             _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
             return false;
         }
-        if (cancelled.load(.acquire)) return false;
         const summary: gates.GateRunSummary = .{ .outcomes = outcomes[0..evaluated] };
         const feedback = try summary.failureFeedback(arena) orelse if (evaluated != specs.len)
             "Completion gates could not finish within the lineage budget."
@@ -3063,6 +3084,11 @@ pub const AssistantRunner = struct {
             .feedback = feedback,
         } });
         return false;
+    }
+
+    fn reconcileCancelledAttempt(self: *AssistantRunner, snap: WorkSnapshot) !void {
+        if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
+        _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
     }
 
     fn applyOutcome(self: *AssistantRunner, job_id: []const u8, rev: u64, outcome: store_mod.StepOutcome) !store_mod.StepApplyResult {
@@ -3105,18 +3131,42 @@ pub const AssistantRunner = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         if (!try self.evaluateCompletionGates(arena.allocator(), snap, ctx, cancelled)) return;
-        if (cancelled.load(.acquire)) return;
+        if (self.shutdown.load(.acquire)) return;
+        if (cancelled.load(.acquire)) {
+            try self.reconcileCancelledAttempt(snap);
+            return;
+        }
+        if (!self.store.isRevCurrent(snap.id, snap.rev)) {
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+            return;
+        }
         const evidence = ctx.inspectEvidence(arena.allocator(), artifacts, true) catch |err| {
+            if (self.shutdown.load(.acquire)) return;
+            if (cancelled.load(.acquire)) {
+                try self.reconcileCancelledAttempt(snap);
+                return;
+            }
             const msg = try std.fmt.allocPrint(arena.allocator(), "Could not record result evidence ({s}). The runtime was not removed; inspect the changes or artifact references before retrying.", .{@errorName(err)});
             _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = msg });
             return;
         };
-        if (cancelled.load(.acquire)) return;
+        if (self.shutdown.load(.acquire)) return;
+        if (cancelled.load(.acquire)) {
+            try self.reconcileCancelledAttempt(snap);
+            return;
+        }
         const delivery_status = if (snap.workflow.expect) |expect| ctx.verifyDelivery(arena.allocator(), expect, cancelled) catch |err| switch (err) {
-            error.Cancelled => return,
+            error.Cancelled => {
+                try self.reconcileCancelledAttempt(snap);
+                return;
+            },
             else => return err,
         } else null;
-        if (cancelled.load(.acquire)) return;
+        if (self.shutdown.load(.acquire)) return;
+        if (cancelled.load(.acquire)) {
+            try self.reconcileCancelledAttempt(snap);
+            return;
+        }
         const note = if (delivery_status) |status| switch (status) {
             .verified => null,
             .push_unverified => "Delivery blocked: could not verify this commit on the managed branch at origin.",
@@ -7848,4 +7898,238 @@ test "automatic cleanup protects local work and a reopened saved worktree resume
     try std.testing.expectEqualStrings(new_head, reworked.result.?.evidence[0].git_commit);
     try std.testing.expect(std.mem.indexOf(u8, scripted.recordedMessages(0)[1].content, "Check the saved file in the original subdirectory") != null);
     try std.testing.expect(std.mem.indexOf(u8, scripted.recordedMessages(1)[1].content, "Keep the new commit") != null);
+}
+
+test "steer arriving during finishWithEvidence requeues instead of stranding job in running" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .workspace = tmp.dir,
+        .max_workers = 1,
+    });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{
+        .title = "Finish steer race",
+        .goal = "Collect evidence cleanly",
+    });
+    defer ref.deinit(allocator);
+
+    var job_cancel = std.atomic.Value(bool).init(false);
+    const snap = (try runner.claimWork(&job_cancel, false)).?;
+    defer snap.deinit(allocator);
+
+    const backend = runner.toolBackend();
+    const prepared = try runner.prepareBoundary(backend, snap.id, snap.rev, snap.boundary, snap.target);
+    defer prepared.deinit(allocator);
+    var tool_context = try backend.attach(snap.target, prepared);
+    defer {
+        _ = tool_context.disconnect();
+        _ = tool_context.teardown();
+    }
+
+    const receipt = try runner.steerJob(ref.id, "Narrow scope before finish");
+    defer receipt.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), receipt.rev);
+    try std.testing.expect(job_cancel.load(.acquire));
+
+    try runner.finishWithEvidence(snap, &tool_context, "stale summary", &.{}, &job_cancel);
+    runner.unregisterActiveJob(&job_cancel);
+
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.queued, tr.state);
+    try std.testing.expectEqual(@as(u64, 1), tr.rev);
+    try std.testing.expectEqual(@as(u64, 0), tr.ack_rev);
+    try std.testing.expectEqual(@as(usize, 0), runner.activeJobCount());
+
+    var next_cancel = std.atomic.Value(bool).init(false);
+    const reclaimed = (try runner.claimWork(&next_cancel, false)).?;
+    defer {
+        runner.unregisterActiveJob(&next_cancel);
+        reclaimed.deinit(allocator);
+    }
+    try std.testing.expectEqual(@as(u64, 1), reclaimed.rev);
+    const tr2 = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr2.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.running, tr2.state);
+    try std.testing.expectEqual(@as(u64, 1), tr2.ack_rev);
+}
+
+test "evaluateCompletionGates requeues running job when cancel flag is set after rev check" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .workspace = tmp.dir,
+        .max_workers = 1,
+    });
+    defer runner.deinit();
+
+    const gate_specs = [_]store_mod.GateSpec{.{
+        .name = "ok",
+        .cmd = "true",
+        .required = true,
+    }};
+    const ref = try runner.store.createJob(.{
+        .title = "Gate cancel race",
+        .goal = "Pass completion gate",
+        .workflow = .{ .gates = &gate_specs },
+    });
+    defer ref.deinit(allocator);
+
+    var job_cancel = std.atomic.Value(bool).init(false);
+    const snap = (try runner.claimWork(&job_cancel, false)).?;
+    defer snap.deinit(allocator);
+
+    const backend = runner.toolBackend();
+    const prepared = try runner.prepareBoundary(backend, snap.id, snap.rev, snap.boundary, snap.target);
+    defer prepared.deinit(allocator);
+    var tool_context = try backend.attach(snap.target, prepared);
+    defer {
+        _ = tool_context.disconnect();
+        _ = tool_context.teardown();
+    }
+
+    job_cancel.store(true, .release);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const passed = try runner.evaluateCompletionGates(arena.allocator(), snap, &tool_context, &job_cancel);
+    runner.unregisterActiveJob(&job_cancel);
+
+    try std.testing.expect(!passed);
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.queued, tr.state);
+    try std.testing.expectEqual(@as(usize, 0), runner.activeJobCount());
+}
+
+test "runAcpAttempt requeues running job when cancel flag is set without stranding" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .workspace = tmp.dir,
+        .max_workers = 1,
+        .acp_workers = .{
+            .executable = "/simplex-test",
+            .binary = "true",
+            .args = &.{},
+            .ensure_profile = false,
+        },
+    });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{
+        .title = "ACP cancel race",
+        .goal = "Run ACP attempt",
+    });
+    defer ref.deinit(allocator);
+
+    var job_cancel = std.atomic.Value(bool).init(false);
+    const snap = (try runner.claimWork(&job_cancel, false)).?;
+    defer snap.deinit(allocator);
+
+    const backend = runner.toolBackend();
+    const prepared = try runner.prepareBoundary(backend, snap.id, snap.rev, snap.boundary, snap.target);
+    defer prepared.deinit(allocator);
+    var tool_context = try backend.attach(snap.target, prepared);
+    defer {
+        _ = tool_context.disconnect();
+        _ = tool_context.teardown();
+    }
+
+    job_cancel.store(true, .release);
+    try runner.runAcpAttempt(snap, &tool_context, "test-model", &job_cancel);
+    runner.unregisterActiveJob(&job_cancel);
+
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.queued, tr.state);
+    try std.testing.expectEqual(@as(usize, 0), runner.activeJobCount());
+}
+
+test "sweepStaleJobs holds active_jobs_mutex across stale mark and cancel so reclaimed workers are never cancelled" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .max_workers = 2,
+        .stale_contact_ms = 5,
+    });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{
+        .title = "Stale sweep atomicity",
+        .goal = "Recover cleanly from stale contact",
+    });
+    defer ref.deinit(allocator);
+
+    var cancel1 = std.atomic.Value(bool).init(false);
+    const snap1 = (try runner.claimWork(&cancel1, false)).?;
+    defer snap1.deinit(allocator);
+
+    try io.sleep(.fromMilliseconds(15), .awake);
+
+    const SweepCtx = struct {
+        runner: *AssistantRunner,
+        swept: usize = 0,
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            ctx.swept = ctx.runner.sweepStaleJobs() catch |err| {
+                ctx.err = err;
+                return;
+            };
+        }
+    };
+
+    var sweep_ctx = SweepCtx{ .runner = &runner };
+    runner.active_jobs_mutex.lockUncancelable(io);
+    const sweep_thread = try std.Thread.spawn(.{}, SweepCtx.run, .{&sweep_ctx});
+    try io.sleep(.fromMilliseconds(30), .awake);
+
+    const during_lock = (try runner.store.snapshotTranscript(ref.id)).?;
+    const state_during_lock = during_lock.state;
+    during_lock.deinit(allocator);
+
+    runner.active_jobs_mutex.unlock(io);
+    sweep_thread.join();
+
+    try std.testing.expectEqual(store_mod.JobState.running, state_during_lock);
+    try std.testing.expect(sweep_ctx.err == null);
+    try std.testing.expectEqual(@as(usize, 1), sweep_ctx.swept);
+    try std.testing.expect(cancel1.load(.acquire));
+
+    const after_sweep = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer after_sweep.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.contact_lost, after_sweep.state);
+    try std.testing.expectEqual(@as(u64, 1), after_sweep.rev);
+
+    runner.unregisterActiveJob(&cancel1);
+
+    const steer_receipt = try runner.steerJob(ref.id, "Retry after contact lost");
+    defer steer_receipt.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 2), steer_receipt.rev);
+
+    var cancel2 = std.atomic.Value(bool).init(false);
+    const snap2 = (try runner.claimWork(&cancel2, false)).?;
+    defer {
+        runner.unregisterActiveJob(&cancel2);
+        snap2.deinit(allocator);
+    }
+    try std.testing.expect(!cancel2.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 2), snap2.rev);
+    const after_reclaim = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer after_reclaim.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.running, after_reclaim.state);
+    try std.testing.expectEqual(@as(u64, 2), after_reclaim.ack_rev);
 }
