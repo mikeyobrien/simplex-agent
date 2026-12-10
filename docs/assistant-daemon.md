@@ -35,14 +35,39 @@ Exactly one `AssistantDaemon` process per `<assistant_dir>` owns all mutable Ass
 
 All traffic on `control.sock` uses newline-delimited JSON (NDJSON, max 256 KiB per request line, max 1 MiB per response line) over a local `0600` Unix domain socket.
 
-### Backward-Compatible E3 Operations (One-Shot RPC)
+### One-Shot RPC Operations
 
-Existing CLI callers remain 100% compatible without changes:
-
-- `{"op":"status"}` — returns delegation counts, active job list, and scheduler ownership.
-- `{"op":"trigger","goal":"...", ...}` — wakes a target Space/path with strictly advisory authority and `readonly`/`worktree` isolation.
+- `{"op":"status"}` — returns a one-line `summary`, delegation counts, open jobs, the daemon’s default model, and scheduler ownership.
+- `{"op":"trigger","goal":"...", ...}` — wakes a target Space/path with strictly advisory authority. Isolation defaults to advisory `readonly` when omitted (unlike `delegate.start`, which defaults to `shared`). Pass `--isolation worktree` on the CLI or `"isolation":"worktree"` in the RPC for jobs that should edit or commit in a separate Git checkout. Optional `model` (exact `provider/id`) and `thinking` pin the worker selection for that job; see [worker model overrides](assistant-and-isolation.md#5-worker-model-inheritance--overrides). On acceptance the conversation transcript records a user-side `source: goal` row (default source: `external`), followed by the standard `Work #N` notice when the result is ready for review. The trigger does not submit a foreground prompt, clear the composer, or display the payload. The goal row survives a daemon restart and is not added to foreground model history.
 - `{"op":"approve","id":"...","answer":"...","rev":N}` — answers a `needs_you` blocker with optimistic revision check.
 - `{"op":"cancel","id":"..."}` — cancels an active delegation.
+
+### Reading status as an agent
+
+`simplex-agent assistant status --json` counts every authorized, non-handled job once, including children. The `jobs` array uses each job's own state rather than folding a child's state into its parent's. Use the grouped counters for routing:
+
+| Field | Meaning |
+| --- | --- |
+| `counts.active` | `running + queued + waiting`. Use `running` alone to count jobs currently running. |
+| `counts.needs_human` | `needs_you + failed + contact_lost + paused + delivery_blocked - cancelled`. Cancelled jobs still appear in the raw `failed` count. |
+| `counts.review_backlog` | `ready` jobs awaiting review or reporting; excludes results routed directly to another delegation. |
+| `counts.scheduled` | Jobs armed for a future wake. |
+
+The individual state counts are still available. `counts.outstanding` was removed from one-shot status because it mixed active work with finished work; existing subscribed work projections still use their root rollup. The top-level `model` (qualified `provider/model`) and `provider` describe the daemon's current default for new workers. Each job reports its own pinned selection (`model`, `provider`, and `reasoning_effort`), which may differ from that default or from a model mentioned in a blocker's text. Missing model/provider fields mean no selection was recorded (e.g. legacy jobs); they do not imply the current default.
+
+### Requiring delivery from a worktree job
+
+Declare the requirement at creation; the daemon does not infer delivery requirements or delivery failures from the goal or outcome text.
+
+```sh
+simplex-agent assistant trigger --cwd /path/to/repo --isolation worktree --expect pr --goal 'Commit the fix, push the managed branch, and open a draft PR'
+```
+
+The control RPC takes `"expect":"pr"`; codemode accepts `delegate.start({ goal, isolation: 'worktree', expect: 'pr' })`. Use `push` if no PR is required. At completion the daemon checks that the managed branch on `origin` points to the job's HEAD. For `pr` it also checks for a matching open PR (draft or ready) from that branch in the origin repository. This check does not enforce PR base, draft status, or body requirements. The daemon does not push or create PRs on the worker's behalf.
+
+If either check fails or cannot be verified, the job settles as `delivery_blocked`, never `ready`, and counts under `needs_human`. Read `jobs[].delivery_status` for `push_unverified`, `pr_unverified`, or `verified`. Status includes the managed `branch` and recorded `commit` when available. Local changes and evidence remain available; fix the credentials or missing deliverable, then steer the job to retry. Jobs created without a declared requirement retain their existing completion behavior.
+
+The checks use the daemon's Git and GitHub CLI environment, not the shell polling status. A daemon launched via SSH or a background service may not have the macOS login keychain or credential helper available. Before starting that daemon, check `gh auth status` and, in the repository, `GIT_TERMINAL_PROMPT=0 git ls-remote origin HEAD` from the same account and launch environment. These read-only checks do not prove permission to push or create a PR. Never put credentials in trigger payloads or job goals.
 
 ### Multi-Surface Operations
 
@@ -85,7 +110,7 @@ Opens a persistent server-to-client NDJSON event stream for an attached surface:
 3. **Backpressure and slow-client isolation:**
    - All subscriber sockets are non-blocking (`O_NONBLOCK`, `SO_NOSIGPIPE` / `MSG_NOSIGNAL`) and serviced by a single dedicated poll-based pump thread in `SurfaceHub`.
    - Each subscriber has a bounded outbound queue (256 frames / 2 MiB max). If a slow or stalled client fills its queue or disconnects, the daemon evicts and closes only that subscriber—never blocking the daemon, worker pool, or healthy surfaces.
-   - Subscribers may send mutating operations (`draft_update`, `submit`, `cancel_turn`, and the deepen operations below) either over short-lived one-shot `control.sock` connections or inline over their open `subscribe` stream.
+   - Subscribers may send mutating operations (`draft_update`, `submit`, `cancel_turn`, and the deepen operations below) either over short-lived one-shot `control.sock` connections or inline over their open `subscribe` stream. Trigger requests are supported only on one-shot local control connections, not on the subscribe stream or web WebSocket.
 
 #### `draft_update` (Shared Live Composer Synchronization)
 

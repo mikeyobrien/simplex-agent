@@ -535,6 +535,7 @@ pub const DaemonEngine = struct {
     pub fn deinit(self: *DaemonEngine) void {
         self.closeModelQueue();
         self.runner.setDaemonCallbacks(.{});
+        if (self.runner.surfaceHub()) |hub| hub.setTranscriptJournal(null);
         self.deepen.deinit(self.allocator);
         self.cmd_mutex.lockUncancelable(self.io);
         for (self.pending_cmds.items) |cmd| cmd.deinit(self.allocator);
@@ -551,6 +552,7 @@ pub const DaemonEngine = struct {
     pub fn attachToRunner(self: *DaemonEngine) Allocator.Error!void {
         if (self.runner.surfaceHub()) |hub| {
             try self.mirror.markInitialEntriesSynced(self.app, hub);
+            hub.setTranscriptJournal(self.session.journal);
         }
         self.runner.setDaemonCallbacks(.{
             .ctx = self,
@@ -1448,6 +1450,77 @@ pub const DaemonEngine = struct {
     }
 };
 
+test "daemon restart restores an attributed one-shot trigger goal without adding it to model history" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const control_socket = @import("control_socket.zig");
+    const goal = "engineering-lead: Check build logs\nReport the failure";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "fake/foreground", &.{});
+    defer provider.deinit();
+
+    for (0..2) |start| {
+        var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+        defer runner.deinit();
+        const fork = try event_log.loadLatestSessionFork(allocator, io, tmp.dir);
+        defer if (fork) |snapshot| snapshot.deinit(allocator);
+        var journal = try event_log.SessionWriter.openLazyAt(allocator, io, tmp.dir, tmp.dir, .{
+            .forked_from = if (fork) |snapshot| snapshot.parent_session_id else null,
+        });
+        defer journal.close();
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        if (fork) |snapshot| try session.attachFork(&app, snapshot);
+        try session.attachJournal(&app, &journal);
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+        try runner.startControlSocketDeferred();
+        var engine = DaemonEngine.init(allocator, io, .{
+            .runner = &runner,
+            .session = &session,
+            .worker = &worker,
+            .app = &app,
+            .provider = provider.chatProvider(),
+        });
+        defer engine.deinit();
+        defer runner.stopControlSocket();
+        try engine.attachToRunner();
+        try runner.bindControlSocket();
+
+        if (start == 0) {
+            try std.testing.expect(fork == null);
+            const reply = try control_socket.sendRequest(allocator, io, runner.controlSocketPath().?, .{
+                .op = "trigger",
+                .source = "engineering-lead",
+                .goal = "Check build logs\nReport the failure",
+                .payload = "private payload",
+            });
+            defer allocator.free(reply);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, reply, .{});
+            defer parsed.deinit();
+            try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        } else {
+            try std.testing.expectEqual(@as(usize, 1), app.entryCount());
+            try std.testing.expectEqualStrings(goal, app.entryText(0));
+        }
+        try engine.step();
+        try std.testing.expect(!worker.isBusy());
+        try std.testing.expectEqual(@as(usize, 0), provider.recordedCount());
+        try std.testing.expectEqual(@as(usize, 0), session.history.items.len);
+        const json = try runner.surfaceHub().?.encodeSnapshotJson(allocator, "[]", true);
+        defer allocator.free(json);
+        const snapshot = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+        defer snapshot.deinit();
+        const entries = snapshot.value.object.get("entries").?.array.items;
+        try std.testing.expectEqual(@as(usize, 1), entries.len);
+        try std.testing.expectEqualStrings("user", entries[0].object.get("role").?.string);
+        try std.testing.expectEqualStrings(goal, entries[0].object.get("text").?.string);
+    }
+}
+
 test "HubMirror skips already-published user entries preceded by unsynced reasoning or notice entries and clears skips on transcript reset" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -2343,4 +2416,159 @@ test "daemon model RPC: slow listing completes but a queued selection times out 
 
 test "daemon model RPC: a dequeued selection returns its actual result after the queue deadline and shutdown" {
     try TestModelGate.exercise(.select);
+}
+
+test "DaemonEngine with attached journal broadcasts live prose stream_delta chunks and deduplicates final entry_append" {
+    const GatedJournalStreamProvider = struct {
+        block1_sent: std.atomic.Value(bool) = .init(false),
+        release_block2: std.atomic.Value(bool) = .init(false),
+        block2_sent: std.atomic.Value(bool) = .init(false),
+        release_finish: std.atomic.Value(bool) = .init(false),
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .complete = completeErased },
+            };
+        }
+
+        fn completeErased(
+            ptr: *anyopaque,
+            alloc: Allocator,
+            call_io: Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const sink = request.stream_sink orelse return error.InvalidResponse;
+
+            _ = sink.emit("First live paragraph.\n\n");
+            self.block1_sent.store(true, .release);
+            while (!self.release_block2.load(.acquire)) {
+                call_io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+
+            _ = sink.emit("Second live paragraph.\n\n");
+            self.block2_sent.store(true, .release);
+            while (!self.release_finish.load(.acquire)) {
+                call_io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+
+            _ = sink.emit("Final tail.");
+            return .{
+                .model = try alloc.dupe(u8, "fake/journal-stream"),
+                .text = try alloc.dupe(u8, "First live paragraph.\n\nSecond live paragraph.\n\nFinal tail."),
+            };
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const hub = runner.surfaceHub().?;
+
+    var peer: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &peer));
+    defer _ = std.c.close(peer[1]);
+    setFdNonBlockingForTest(peer[0]);
+    setFdNonBlockingForTest(peer[1]);
+    _ = try hub.addSubscriber(peer[0], "web-stream-test", "{\"counts\":{},\"jobs\":[]}", true, "");
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+
+    var fake = GatedJournalStreamProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = fake.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const sub = try hub.submit("stream prose in journaled daemon", "web-stream-test");
+    try std.testing.expect(sub.accepted);
+
+    var live_buf: std.ArrayList(u8) = .empty;
+    defer live_buf.deinit(allocator);
+
+    var ticks: usize = 0;
+    while (ticks < 200) : (ticks += 1) {
+        try engine.step();
+        try readHubEventsForTest(allocator, io, peer[1], &live_buf);
+        if (fake.block1_sent.load(.acquire) and std.mem.indexOf(u8, live_buf.items, "First live paragraph.") != null) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(worker.isBusy());
+    try std.testing.expect(std.mem.indexOf(u8, live_buf.items, "\"type\":\"stream_delta\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, live_buf.items, "First live paragraph.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, live_buf.items, "\"role\":\"assistant\"") == null);
+
+    fake.release_block2.store(true, .release);
+    ticks = 0;
+    while (ticks < 200) : (ticks += 1) {
+        try engine.step();
+        try readHubEventsForTest(allocator, io, peer[1], &live_buf);
+        if (fake.block2_sent.load(.acquire) and std.mem.indexOf(u8, live_buf.items, "Second live paragraph.") != null) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(worker.isBusy());
+    try std.testing.expect(std.mem.indexOf(u8, live_buf.items, "Second live paragraph.") != null);
+    try std.testing.expect(std.mem.indexOf(u8, live_buf.items, "\"role\":\"assistant\"") == null);
+
+    fake.release_finish.store(true, .release);
+    ticks = 0;
+    while (ticks < 200) : (ticks += 1) {
+        try engine.step();
+        try readHubEventsForTest(allocator, io, peer[1], &live_buf);
+        if (!worker.isBusy() and std.mem.indexOf(u8, live_buf.items, "\"role\":\"assistant\"") != null) break;
+        io.sleep(.fromMilliseconds(5), .awake) catch {};
+    }
+    try std.testing.expect(!worker.isBusy());
+
+    var assistant_entry_appends: usize = 0;
+    var text_stream_deltas: usize = 0;
+    var lines = std.mem.splitScalar(u8, live_buf.items, '\n');
+    while (lines.next()) |line| {
+        if (line.len == 0) continue;
+        if (std.mem.indexOf(u8, line, "\"type\":\"stream_delta\"") != null and
+            std.mem.indexOf(u8, line, "\"channel\":\"text\"") != null and
+            std.mem.indexOf(u8, line, "\"delta\":\"\"") == null)
+        {
+            text_stream_deltas += 1;
+        }
+        if (std.mem.indexOf(u8, line, "\"type\":\"entry_append\"") != null and
+            std.mem.indexOf(u8, line, "\"role\":\"assistant\"") != null)
+        {
+            assistant_entry_appends += 1;
+            try std.testing.expect(std.mem.indexOf(u8, line, "First live paragraph.\\n\\nSecond live paragraph.\\n\\nFinal tail.") != null);
+        }
+    }
+    try std.testing.expect(text_stream_deltas >= 2);
+    try std.testing.expectEqual(@as(usize, 1), assistant_entry_appends);
+
+    hub.mutex.lockUncancelable(io);
+    defer hub.mutex.unlock(io);
+    try std.testing.expectEqual(@as(usize, 0), hub.streaming_text.items.len);
+    var hub_assistant_entries: usize = 0;
+    for (hub.entries.items) |entry| {
+        if (std.mem.eql(u8, entry.role, "assistant")) hub_assistant_entries += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), hub_assistant_entries);
 }

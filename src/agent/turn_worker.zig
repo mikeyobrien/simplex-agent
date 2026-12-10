@@ -115,6 +115,7 @@ const ActiveTurn = struct {
     claimed_handoffs: std.ArrayList(ClaimedHandoff) = .empty,
     has_initial_user: bool = true,
     scheduled_wake: bool = false,
+    collect_acp_prose: bool = false,
     owned_system_prompt: ?[]u8 = null,
     model_parked_count: usize = 0,
     native_reply_started: bool = false,
@@ -209,17 +210,17 @@ const ActiveTurn = struct {
         if (self.cancelled.load(.acquire)) return false;
 
         self.native_reply_started = self.native_reply_started or chunk.len != 0;
-        self.publishTextDelta(chunk, self.journal == null) catch return false;
+        self.publishTextDelta(chunk) catch return false;
         return !self.cancelled.load(.acquire);
     }
 
     pub fn onAcpMessageDelta(self: *ActiveTurn, chunk: []const u8) void {
         if (self.cancelled.load(.acquire) or chunk.len == 0) return;
 
-        self.publishTextDelta(chunk, true) catch return;
+        self.publishTextDelta(chunk) catch return;
     }
 
-    fn publishTextDelta(self: *ActiveTurn, chunk: []const u8, stream_prose: bool) error{OutOfMemory}!void {
+    fn publishTextDelta(self: *ActiveTurn, chunk: []const u8) error{OutOfMemory}!void {
         var should_notify = false;
         self.mutex.lockUncancelable(self.io);
         {
@@ -232,11 +233,9 @@ const ActiveTurn = struct {
                 self.notified_thinking = false;
                 should_notify = true;
             }
-            if (stream_prose) {
-                if (try self.text_stream.appendAndTakePrefix(self.allocator, chunk)) |prefix| {
-                    try self.appendUiUpdateLocked(.{ .stream_prefix = prefix });
-                    should_notify = true;
-                }
+            if (try self.text_stream.appendAndTakePrefix(self.allocator, chunk)) |prefix| {
+                try self.appendUiUpdateLocked(.{ .stream_prefix = prefix });
+                should_notify = true;
             }
         }
         if (should_notify) {
@@ -1441,6 +1440,7 @@ pub const TurnWorker = struct {
     wake_pipe: WakePipe = .{},
     active: ?*ActiveTurn = null,
     retired: std.ArrayList(*ActiveTurn) = .empty,
+    collect_acp_prose: bool = false,
     test_closing_gate: if (builtin.is_test) ?TestClosingGate else void = if (builtin.is_test) null else {},
 
     pub fn init(allocator: std.mem.Allocator) TurnWorker {
@@ -1606,6 +1606,7 @@ pub const TurnWorker = struct {
             .request_offset = req_offset,
             .has_initial_user = handoff == null,
             .scheduled_wake = scheduled,
+            .collect_acp_prose = self.collect_acp_prose,
             .notify_write_fd = self.wake_pipe.write_fd,
             .test_closing_gate = if (builtin.is_test) self.test_closing_gate else {},
         };
@@ -1946,6 +1947,93 @@ test "publishes completed markdown blocks while turn is still streaming and keep
         app.copyLatest().?,
     );
     try std.testing.expectEqual(@as(usize, 2), session.history.items.len);
+}
+
+test "journaled turn publishes completed markdown blocks while streaming and finalizes into single assistant entry" {
+    const GatedStreamProvider = struct {
+        block1_sent: std.atomic.Value(bool) = .init(false),
+        release_rest: std.atomic.Value(bool) = .init(false),
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{
+                .ptr = self,
+                .vtable = &.{ .complete = completeErased },
+            };
+        }
+
+        fn completeErased(
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+            io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            const sink = request.stream_sink orelse return error.InvalidResponse;
+
+            _ = sink.emit("Journaled block one.\n\nBlock two ");
+            self.block1_sent.store(true, .release);
+
+            while (!self.release_rest.load(.acquire)) {
+                io.sleep(.fromMilliseconds(2), .awake) catch {};
+            }
+
+            _ = sink.emit("finished.");
+            return .{
+                .model = try allocator.dupe(u8, "journal-stream-model"),
+                .text = try allocator.dupe(u8, "Journaled block one.\n\nBlock two finished."),
+            };
+        }
+    };
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+
+    var fake = GatedStreamProvider{};
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachJournal(&app, &journal);
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "stream with journal");
+    try std.testing.expect(try worker.start(io, &session, &app, fake.chatProvider()));
+
+    while (!fake.block1_sent.load(.acquire)) {
+        io.sleep(.fromMilliseconds(2), .awake) catch {};
+    }
+
+    var poll_fds = [1]std.posix.pollfd{.{
+        .fd = worker.wakeFd().?,
+        .events = std.posix.POLL.IN,
+        .revents = 0,
+    }};
+    _ = try std.posix.poll(&poll_fds, 1000);
+    try std.testing.expect(try worker.pollCompletion(&session, &app));
+    try std.testing.expect(worker.isBusy());
+    try std.testing.expect(session.streaming_entry_index != null);
+    try std.testing.expectEqual(@as(usize, 2), app.entryCount());
+    try std.testing.expectEqualStrings("Journaled block one.", app.entryText(1));
+
+    fake.release_rest.store(true, .release);
+    while (worker.isBusy()) {
+        _ = try std.posix.poll(&poll_fds, 1000);
+        _ = try worker.pollCompletion(&session, &app);
+    }
+
+    try std.testing.expectEqual(@as(usize, 3), app.entryCount());
+    try std.testing.expectEqual(app_mod.EntryKind.assistant_prose, app.entries.items[1].kind);
+    try std.testing.expectEqual(app_mod.EntryKind.turn_summary, app.entries.items[2].kind);
+    try std.testing.expectEqualStrings(
+        "Journaled block one.\n\nBlock two finished.",
+        app.entries.items[1].text,
+    );
 }
 
 test "a Bash turn feeds output back to the model and reopens with durable linked records" {
@@ -3470,6 +3558,47 @@ test "TurnWorker runs ACP turns with journal mirroring and hands off delta conte
 
 test {
     _ = acp_turn;
+}
+
+test "headless prose collection keeps optional ACP text from before and after a tool call in the final reply" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try acp_client.writeFakeOptional(tmp.dir, io);
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "adapter.py" });
+    defer allocator.free(script_path);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    var unused_native = provider_mod.ScriptedChatProvider.init(allocator, "gpt-5", &.{});
+    defer unused_native.deinit();
+
+    for ([_]acp_client.Backend{ .claude_sdk, .codex_acp }) |backend| {
+        for ([_]bool{ false, true }) |collect| {
+            try acp_client.configureFakeOptional(&env, backend, script_path, "good");
+            var acp = try acp_client.AcpClient.initOptional(allocator, io, backend, dir_path, &env, null);
+            defer acp.deinit();
+            var app = App.init(allocator);
+            defer app.deinit();
+            var session = Session.init(allocator);
+            defer session.deinit();
+            session.acp = &acp;
+            session.use_acp = true;
+            session.provider_name = backend.name();
+            var worker = TurnWorker.init(allocator);
+            defer worker.deinit();
+            worker.collect_acp_prose = collect;
+
+            typeText(&app, "Summarize the fixture");
+            try std.testing.expect(try worker.start(io, &session, &app, unused_native.chatProvider()));
+            try waitForTestTurn(&worker, &session, &app);
+            const last = session.history.items[session.history.items.len - 1];
+            try std.testing.expectEqual(.assistant, last.role);
+            try std.testing.expectEqualStrings(if (collect) "fixture\n\nturn 1" else "turn 1", last.contentSlice());
+        }
+    }
 }
 
 test "ACP mid-turn message steers concurrently, supports simplex.park with live badge, and blocks turn end until cleared" {

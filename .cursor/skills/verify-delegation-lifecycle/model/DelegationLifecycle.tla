@@ -3,7 +3,7 @@
  * Formal model of Simplex Assistant delegation lifecycle and revision handshake
  * across src/assistant/store.zig and src/assistant/runner.zig.
  *
- * Sync commit: 4f8c12bf92987324e7c42e18e6f4c4032f51ca2e
+ * Sync commit: a78d1dc31029b722abe135d6207c706a4158ee0f
  *
  * Scope: One main-thread delegation job (non-scheduled) manipulated concurrently
  * by up to |Workers| AssistantRunner worker threads, foreground control calls
@@ -29,25 +29,22 @@ VARIABLES
     announced,               \* JobRecord.announced (BOOLEAN)
 
     \* AssistantRunner per-worker ActiveJobSlot & execution phase (src/assistant/runner.zig)
-    workerPc,                \* [Workers -> {"idle", "executing", "after_gates_rev_ok", "in_finish", "exiting"}]
+    workerPc,                \* [Workers -> {"idle", "executing", "after_gates_cancel_ok", "in_finish", "in_evidence", "exiting"}]
     workerRev,               \* [Workers -> {-1} \cup (0..MaxRev)] captured snap.rev
     workerCancelled,         \* [Workers -> BOOLEAN] per-attempt atomic job_cancel flag
 
-    \* Pending delayed cancelActiveJob call inside AssistantRunner.sweepStaleJobs (runner.zig:679-686)
-    staleCancelPending,      \* BOOLEAN: markStaleRunningJobs returned this job_id; cancelActiveJob not yet called
-
-    \* Foreground ReadyHandoff in flight (store.zig:3192-3258)
+    \* Foreground ReadyHandoff in flight (store.zig)
     handoffClaimedRev,       \* -1 when none, else rev captured by claimReadyHandoff
     reportedRev              \* -1 when not reported via finishReadyReport, else rev reported
 
 vars == <<
     jobState, rev, ackRev, resultRev, announced,
     workerPc, workerRev, workerCancelled,
-    staleCancelPending, handoffClaimedRev, reportedRev
+    handoffClaimedRev, reportedRev
 >>
 
 JobStates == {"queued", "running", "needs_you", "ready", "failed", "contact_lost", "handled"}
-WorkerPcs == {"idle", "executing", "after_gates_rev_ok", "in_finish", "exiting"}
+WorkerPcs == {"idle", "executing", "after_gates_cancel_ok", "in_finish", "in_evidence", "exiting"}
 OptRev == {-1} \cup (0..MaxRev)
 
 TypeOK ==
@@ -59,11 +56,10 @@ TypeOK ==
     /\ workerPc \in [Workers -> WorkerPcs]
     /\ workerRev \in [Workers -> OptRev]
     /\ workerCancelled \in [Workers -> BOOLEAN]
-    /\ staleCancelPending \in BOOLEAN
     /\ handoffClaimedRev \in OptRev
     /\ reportedRev \in OptRev
 
-(* Store.createJob (src/assistant/store.zig:1393-1551) for a regular delegation *)
+(* Store.createJob (src/assistant/store.zig) for a regular delegation *)
 Init ==
     /\ jobState = "queued"
     /\ rev = 0
@@ -73,16 +69,33 @@ Init ==
     /\ workerPc = [w \in Workers |-> "idle"]
     /\ workerRev = [w \in Workers |-> -1]
     /\ workerCancelled = [w \in Workers |-> FALSE]
-    /\ staleCancelPending = FALSE
     /\ handoffClaimedRev = -1
     /\ reportedRev = -1
 
 ActiveWorkers == {w \in Workers : workerPc[w] /= "idle"}
 
 (*
- * AssistantRunner.claimWork (runner.zig:554-567)
- *   -> canClaimJob (runner.zig:543-552)
- *   -> Store.claimNextEligible / claimQueued (store.zig:2378-2427)
+ * Store.applyStepOutcome(..., .progress) / reconcileCancelledAttempt
+ * (runner.zig reconcileCancelledAttempt -> store.zig applyStepOutcome / requeueStaleStepLocked).
+ * When jobState = "running":
+ *   - if rev /= workerRev and workerRev \in ackRev..rev: requeueStaleStepLocked -> "queued"
+ *   - if rev = workerRev: .progress -> "queued"
+ * Otherwise (.failed / .handled / .contact_lost / .queued / etc.): discarded (unchanged).
+ *)
+ReconcileRunningToQueued(w) ==
+    IF jobState /= "running"
+    THEN UNCHANGED <<jobState, rev, ackRev, resultRev, announced>>
+    ELSE IF rev /= workerRev[w]
+         THEN IF workerRev[w] >= ackRev /\ workerRev[w] <= rev
+              THEN /\ jobState' = "queued"
+                   /\ UNCHANGED <<rev, ackRev, resultRev, announced>>
+              ELSE UNCHANGED <<jobState, rev, ackRev, resultRev, announced>>
+         ELSE /\ jobState' = "queued"
+              /\ UNCHANGED <<rev, ackRev, resultRev, announced>>
+
+(*
+ * AssistantRunner.claimWork (runner.zig)
+ *   -> canClaimJob -> Store.claimNextEligible / claimQueued (store.zig)
  * Holds active_jobs_mutex and store.mutex.
  *)
 WorkerClaim(w) ==
@@ -94,76 +107,82 @@ WorkerClaim(w) ==
     /\ workerPc' = [workerPc EXCEPT ![w] = "executing"]
     /\ workerRev' = [workerRev EXCEPT ![w] = rev]
     /\ workerCancelled' = [workerCancelled EXCEPT ![w] = FALSE]
-    /\ UNCHANGED <<rev, resultRev, announced, staleCancelPending, handoffClaimedRev, reportedRev>>
+    /\ UNCHANGED <<rev, resultRev, announced, handoffClaimedRev, reportedRev>>
 
 (*
- * runWorkSnapshot safe cancellation/revision check
- * (runner.zig:1745-1748, 1789-1799, 1847-1850, 2038-2043)
- * Checks job_cancel or !isRevCurrent; only calls applyOutcome(.progress) if !isRevCurrent.
- * Note: if job_cancel is TRUE while isRevCurrent is TRUE and !isJobCancelledOrClosed
- * (possible via delayed sweepStaleJobs.cancelActiveJob), the worker returns without applyOutcome.
+ * runWorkSnapshot / executeWorkerToolCalls / handleProviderAttemptError cancellation or revision check:
+ * Checks job_cancel or !isRevCurrent and reconciles via reconcileCancelledAttempt / applyOutcome(.progress).
  *)
 WorkerCheckCancelOrRev(w) ==
     /\ workerPc[w] = "executing"
     /\ (workerCancelled[w] = TRUE \/ rev /= workerRev[w])
-    /\ IF jobState \in {"failed", "handled", "contact_lost"}
-       THEN UNCHANGED <<jobState, rev, ackRev, resultRev, announced>>
-       ELSE IF rev /= workerRev[w]
-            THEN IF jobState = "running" /\ workerRev[w] >= ackRev /\ workerRev[w] <= rev
-                 THEN /\ jobState' = "queued"          \* requeueStaleStepLocked (store.zig:2533-2537, 2608-2625)
-                      /\ UNCHANGED <<rev, ackRev, resultRev, announced>>
-                 ELSE UNCHANGED <<jobState, rev, ackRev, resultRev, announced>>
-            ELSE UNCHANGED <<jobState, rev, ackRev, resultRev, announced>>
+    /\ ReconcileRunningToQueued(w)
     /\ workerPc' = [workerPc EXCEPT ![w] = "exiting"]
-    /\ UNCHANGED <<workerRev, workerCancelled, staleCancelPending, handoffClaimedRev, reportedRev>>
+    /\ UNCHANGED <<workerRev, workerCancelled, handoffClaimedRev, reportedRev>>
 
 (*
- * evaluateCompletionGates (runner.zig:2272) or runAcpAttempt (runner.zig:2123):
- * Checks !store.isRevCurrent(snap.id, snap.rev) BEFORE checking cancelled.load(.acquire)
- * at runner.zig:2276 / 2127. Store mutex is released between the two checks.
+ * evaluateCompletionGates / runAcpAttempt step 1:
+ * Checks cancelled.load(.acquire) BEFORE store.isRevCurrent.
+ * If cancelled, reconciles through reconcileCancelledAttempt and exits.
+ * Otherwise proceeds to check store.isRevCurrent in a separate step.
  *)
-WorkerPassGatesRevCheck(w) ==
+WorkerGatesCheckCancel(w) ==
     /\ workerPc[w] = "executing"
-    /\ rev = workerRev[w]
-    /\ workerPc' = [workerPc EXCEPT ![w] = "after_gates_rev_ok"]
-    /\ UNCHANGED <<jobState, rev, ackRev, resultRev, announced, workerRev, workerCancelled,
-                   staleCancelPending, handoffClaimedRev, reportedRev>>
-
-(*
- * evaluateCompletionGates (runner.zig:2276) / runAcpAttempt (runner.zig:2127):
- * Checks if (cancelled.load(.acquire)) return false; without re-checking isRevCurrent or calling applyOutcome.
- *)
-WorkerAfterGatesCheckCancel(w) ==
-    /\ workerPc[w] = "after_gates_rev_ok"
     /\ IF workerCancelled[w] = TRUE
-       THEN workerPc' = [workerPc EXCEPT ![w] = "exiting"]
-       ELSE workerPc' = [workerPc EXCEPT ![w] = "in_finish"]
-    /\ UNCHANGED <<jobState, rev, ackRev, resultRev, announced, workerRev, workerCancelled,
-                   staleCancelPending, handoffClaimedRev, reportedRev>>
+       THEN /\ ReconcileRunningToQueued(w)
+            /\ workerPc' = [workerPc EXCEPT ![w] = "exiting"]
+       ELSE /\ UNCHANGED <<jobState, rev, ackRev, resultRev, announced>>
+            /\ workerPc' = [workerPc EXCEPT ![w] = "after_gates_cancel_ok"]
+    /\ UNCHANGED <<workerRev, workerCancelled, handoffClaimedRev, reportedRev>>
 
 (*
- * runWorkSnapshot (runner.zig:1847 -> 1855 -> 2246 -> 2328):
- * With zero completion gates, evaluateCompletionGates returns true immediately at runner.zig:2251
- * and enters finishWithEvidence directly after runWorkSnapshot's isRevCurrent check.
+ * evaluateCompletionGates / runAcpAttempt step 2:
+ * Checks !store.isRevCurrent(snap.id, snap.rev) AFTER cancelled.load(.acquire).
+ * Any steer that arrived after step 1 bumped rev before setting cancelled, so
+ * isRevCurrent observes the new rev and reconciles via applyOutcome(.progress).
+ *)
+WorkerAfterGatesCheckRev(w) ==
+    /\ workerPc[w] = "after_gates_cancel_ok"
+    /\ IF rev /= workerRev[w]
+       THEN /\ ReconcileRunningToQueued(w)
+            /\ workerPc' = [workerPc EXCEPT ![w] = "exiting"]
+       ELSE /\ UNCHANGED <<jobState, rev, ackRev, resultRev, announced>>
+            /\ workerPc' = [workerPc EXCEPT ![w] = "in_finish"]
+    /\ UNCHANGED <<workerRev, workerCancelled, handoffClaimedRev, reportedRev>>
+
+(*
+ * runWorkSnapshot with zero completion gates:
+ * evaluateCompletionGates returns true immediately and enters finishWithEvidence.
  *)
 WorkerEnterFinish(w) ==
     /\ workerPc[w] = "executing"
     /\ rev = workerRev[w]
     /\ workerPc' = [workerPc EXCEPT ![w] = "in_finish"]
     /\ UNCHANGED <<jobState, rev, ackRev, resultRev, announced, workerRev, workerCancelled,
-                   staleCancelPending, handoffClaimedRev, reportedRev>>
+                   handoffClaimedRev, reportedRev>>
 
 (*
- * finishWithEvidence (runner.zig:2329-2341)
- *   -> Store.applyStepOutcome(..., .finish_with_evidence) (store.zig:2516-2550)
- * Checks if (cancelled.load(.acquire)) return; (lines 2329, 2335) BEFORE calling applyOutcome.
- * When not cancelled, applies finish_with_evidence under store.mutex.
+ * finishWithEvidence step 1 (before ctx.inspectEvidence):
+ * Checks cancelled.load(.acquire) -> reconcileCancelledAttempt, then !isRevCurrent -> applyOutcome(.progress).
+ *)
+WorkerFinishCheckBeforeEvidence(w) ==
+    /\ workerPc[w] = "in_finish"
+    /\ IF workerCancelled[w] = TRUE \/ rev /= workerRev[w]
+       THEN /\ ReconcileRunningToQueued(w)
+            /\ workerPc' = [workerPc EXCEPT ![w] = "exiting"]
+       ELSE /\ UNCHANGED <<jobState, rev, ackRev, resultRev, announced>>
+            /\ workerPc' = [workerPc EXCEPT ![w] = "in_evidence"]
+    /\ UNCHANGED <<workerRev, workerCancelled, handoffClaimedRev, reportedRev>>
+
+(*
+ * finishWithEvidence step 2 (after ctx.inspectEvidence):
+ * If cancelled.load(.acquire) is true, reconciles via reconcileCancelledAttempt;
+ * otherwise commits .finish_with_evidence under store.mutex (or requeues if stale).
  *)
 WorkerFinishApply(w) ==
-    /\ workerPc[w] = "in_finish"
+    /\ workerPc[w] = "in_evidence"
     /\ IF workerCancelled[w] = TRUE
-       THEN \* runner.zig:2329 / 2335: returns without calling applyOutcome
-            UNCHANGED <<jobState, rev, ackRev, resultRev, announced>>
+       THEN ReconcileRunningToQueued(w)
        ELSE IF jobState /= "running"
             THEN UNCHANGED <<jobState, rev, ackRev, resultRev, announced>>
             ELSE IF rev /= workerRev[w]
@@ -171,17 +190,16 @@ WorkerFinishApply(w) ==
                       THEN /\ jobState' = "queued"     \* requeueStaleStepLocked
                            /\ UNCHANGED <<rev, ackRev, resultRev, announced>>
                       ELSE UNCHANGED <<jobState, rev, ackRev, resultRev, announced>>
-                 ELSE \* finishJobLocked -> applyPreparedResult (store.zig:2722-2787)
+                 ELSE \* finishJobLocked -> applyPreparedResult
                       /\ jobState' = "ready"
                       /\ resultRev' = workerRev[w]     \* revision whose work produced this result
                       /\ announced' = FALSE
                       /\ UNCHANGED <<rev, ackRev>>
     /\ workerPc' = [workerPc EXCEPT ![w] = "exiting"]
-    /\ UNCHANGED <<workerRev, workerCancelled, staleCancelPending, handoffClaimedRev, reportedRev>>
+    /\ UNCHANGED <<workerRev, workerCancelled, handoffClaimedRev, reportedRev>>
 
 (*
- * applyOwnedWorkerOutcome(.question) (runner.zig:2215-2224)
- *   -> Store.applyStepOutcome(..., .question) (store.zig:2551-2556, 2692-2720)
+ * applyOwnedWorkerOutcome(.question) -> Store.applyStepOutcome(..., .question)
  *)
 WorkerAskQuestion(w) ==
     /\ workerPc[w] = "executing"
@@ -196,11 +214,10 @@ WorkerAskQuestion(w) ==
                  /\ announced' = FALSE
                  /\ UNCHANGED <<rev, ackRev, resultRev>>
     /\ workerPc' = [workerPc EXCEPT ![w] = "exiting"]
-    /\ UNCHANGED <<workerRev, workerCancelled, staleCancelPending, handoffClaimedRev, reportedRev>>
+    /\ UNCHANGED <<workerRev, workerCancelled, handoffClaimedRev, reportedRev>>
 
 (*
- * applyOutcome(..., .failed) (runner.zig:1485, 1949, 2032, 2243)
- *   -> Store.applyStepOutcome(..., .failed) (store.zig:2577-2601)
+ * applyOutcome(..., .failed) -> Store.applyStepOutcome(..., .failed)
  *)
 WorkerFail(w) ==
     /\ workerPc[w] = "executing"
@@ -215,10 +232,10 @@ WorkerFail(w) ==
                  /\ announced' = FALSE
                  /\ UNCHANGED <<rev, ackRev, resultRev>>
     /\ workerPc' = [workerPc EXCEPT ![w] = "exiting"]
-    /\ UNCHANGED <<workerRev, workerCancelled, staleCancelPending, handoffClaimedRev, reportedRev>>
+    /\ UNCHANGED <<workerRev, workerCancelled, handoffClaimedRev, reportedRev>>
 
 (*
- * stepQueued defer self.unregisterActiveJob(&job_cancel) (runner.zig:1478, 573-582)
+ * stepQueued defer self.unregisterActiveJob(&job_cancel)
  *)
 WorkerUnregister(w) ==
     /\ workerPc[w] = "exiting"
@@ -226,13 +243,11 @@ WorkerUnregister(w) ==
     /\ workerRev' = [workerRev EXCEPT ![w] = -1]
     /\ workerCancelled' = [workerCancelled EXCEPT ![w] = FALSE]
     /\ UNCHANGED <<jobState, rev, ackRev, resultRev, announced,
-                   staleCancelPending, handoffClaimedRev, reportedRev>>
+                   handoffClaimedRev, reportedRev>>
 
 (*
- * AssistantRunner.steerJobAtRevision (runner.zig:606-618)
- *   -> Store.steer / publishWorkInstruction (store.zig:2854-2985)
- *   -> cancelClosedAttemptsLocked (runner.zig:1244-1249)
- * Holds active_jobs_mutex across both store.steer and cancelClosedAttemptsLocked.
+ * AssistantRunner.steerJobAtRevisionAs -> Store.steerAs -> cancelClosedAttemptsLocked
+ * Holds active_jobs_mutex across both store.steerAs and cancelClosedAttemptsLocked.
  *)
 ForegroundSteer ==
     /\ jobState /= "handled"
@@ -244,12 +259,11 @@ ForegroundSteer ==
                    ELSE jobState                       \* running, queued, needs_you keep their state
     /\ workerCancelled' = [w \in Workers |-> IF workerPc[w] /= "idle" THEN TRUE ELSE workerCancelled[w]]
     /\ UNCHANGED <<ackRev, resultRev, workerPc, workerRev,
-                   staleCancelPending, handoffClaimedRev, reportedRev>>
+                   handoffClaimedRev, reportedRev>>
 
 (*
- * Direct TUI steer via Store.steerAtRevision (src/tui/app.zig:6221, 7971 -> store.zig:2858-2985)
- * without AssistantRunner.cancelClosedAttemptsLocked: bumps rev under store.mutex,
- * leaves workerCancelled unchanged, relying on Store.applyStepOutcome's rev guard.
+ * Direct TUI steer via Store.steerAtRevision without AssistantRunner.cancelClosedAttemptsLocked:
+ * bumps rev under store.mutex, leaves workerCancelled unchanged, relying on Store.applyStepOutcome's rev guard.
  *)
 DirectStoreSteer ==
     /\ jobState /= "handled"
@@ -260,11 +274,10 @@ DirectStoreSteer ==
                    THEN "queued"
                    ELSE jobState
     /\ UNCHANGED <<ackRev, resultRev, workerPc, workerRev, workerCancelled,
-                   staleCancelPending, handoffClaimedRev, reportedRev>>
+                   handoffClaimedRev, reportedRev>>
 
 (*
- * AssistantRunner.approveJob (runner.zig:652-666)
- *   -> Store.answerAtRevision / publishWorkInstruction (store.zig:2887-2985)
+ * AssistantRunner.approveJob -> Store.answerAtGuard / publishWorkInstruction
  *)
 ForegroundAnswer ==
     /\ jobState = "needs_you"
@@ -273,12 +286,11 @@ ForegroundAnswer ==
     /\ jobState' = "queued"
     /\ announced' = FALSE
     /\ UNCHANGED <<ackRev, resultRev, workerPc, workerRev, workerCancelled,
-                   staleCancelPending, handoffClaimedRev, reportedRev>>
+                   handoffClaimedRev, reportedRev>>
 
 (*
- * AssistantRunner.cancelJobUpdate (runner.zig:668-675)
- *   -> Store.cancelJobUpdate (store.zig:2283-2323)
- *   -> cancelClosedAttemptsLocked (runner.zig:1244-1249)
+ * AssistantRunner.cancelJobUpdate -> Store.cancelJobUpdate -> cancelClosedAttemptsLocked
+ * Holds active_jobs_mutex across both store.cancelJobUpdate and cancelClosedAttemptsLocked.
  *)
 ForegroundCancel ==
     /\ jobState /= "handled"
@@ -288,36 +300,26 @@ ForegroundCancel ==
     /\ announced' = TRUE
     /\ workerCancelled' = [w \in Workers |-> IF workerPc[w] /= "idle" THEN TRUE ELSE workerCancelled[w]]
     /\ UNCHANGED <<ackRev, resultRev, workerPc, workerRev,
-                   staleCancelPending, handoffClaimedRev, reportedRev>>
+                   handoffClaimedRev, reportedRev>>
 
 (*
- * AssistantRunner.sweepStaleJobs step 1: Store.markStaleRunningJobs (store.zig:2333-2367).
- * Releases store.mutex before calling cancelActiveJob at runner.zig:685.
+ * AssistantRunner.sweepStaleJobs:
+ * Holds active_jobs_mutex across Store.markStaleRunningJobs and setting cancel_flag
+ * on every active slot matching a stale job_id, preventing a reclaimed worker from
+ * ever receiving a delayed stale cancellation.
  *)
-SweepStaleMark ==
+SweepStale ==
     /\ jobState = "running"
     /\ rev < MaxRev
-    /\ ~staleCancelPending
     /\ rev' = rev + 1
     /\ jobState' = "contact_lost"
     /\ announced' = FALSE
-    /\ staleCancelPending' = TRUE
-    /\ UNCHANGED <<ackRev, resultRev, workerPc, workerRev, workerCancelled,
-                   handoffClaimedRev, reportedRev>>
-
-(*
- * AssistantRunner.sweepStaleJobs step 2: self.cancelActiveJob(id) (runner.zig:584-592, 685).
- * Sets cancel_flag on every slot matching job_id under active_jobs_mutex.
- *)
-SweepStaleCancel ==
-    /\ staleCancelPending
-    /\ staleCancelPending' = FALSE
     /\ workerCancelled' = [w \in Workers |-> IF workerPc[w] /= "idle" THEN TRUE ELSE workerCancelled[w]]
-    /\ UNCHANGED <<jobState, rev, ackRev, resultRev, announced, workerPc, workerRev,
+    /\ UNCHANGED <<ackRev, resultRev, workerPc, workerRev,
                    handoffClaimedRev, reportedRev>>
 
 (*
- * Store.claimReadyHandoff (store.zig:3192-3247) for a ready main-thread delegation.
+ * Store.claimReadyHandoff for a ready main-thread delegation.
  *)
 ForegroundClaimReady ==
     /\ jobState = "ready"
@@ -326,10 +328,10 @@ ForegroundClaimReady ==
     /\ announced' = TRUE
     /\ handoffClaimedRev' = rev
     /\ UNCHANGED <<jobState, rev, ackRev, resultRev, workerPc, workerRev, workerCancelled,
-                   staleCancelPending, reportedRev>>
+                   reportedRev>>
 
 (*
- * Store.finishReadyReport (store.zig:3249-3258).
+ * Store.finishReadyReport:
  * Clears the delegation to handled only if rev matches the claimed handoff and state is still ready.
  *)
 ForegroundFinishReadyReport ==
@@ -339,18 +341,17 @@ ForegroundFinishReadyReport ==
             /\ reportedRev' = handoffClaimedRev
        ELSE /\ UNCHANGED <<jobState, reportedRev>>
     /\ handoffClaimedRev' = -1
-    /\ UNCHANGED <<rev, ackRev, resultRev, announced, workerPc, workerRev, workerCancelled,
-                   staleCancelPending>>
+    /\ UNCHANGED <<rev, ackRev, resultRev, announced, workerPc, workerRev, workerCancelled>>
 
 (*
- * AssistantRunner.doneJob (runner.zig:630-645) -> Store.markHandled (store.zig:3002-3015)
+ * AssistantRunner.doneJob -> Store.markHandled
  *)
 ForegroundDone ==
     /\ jobState \in {"ready", "failed", "contact_lost"}
     /\ jobState' = "handled"
     /\ announced' = TRUE
     /\ UNCHANGED <<rev, ackRev, resultRev, workerPc, workerRev, workerCancelled,
-                   staleCancelPending, handoffClaimedRev, reportedRev>>
+                   handoffClaimedRev, reportedRev>>
 
 (*
  * Terminal / bound stutter so TLC does not flag valid handled end states or
@@ -359,7 +360,6 @@ ForegroundDone ==
 Done ==
     /\ jobState = "handled"
     /\ ActiveWorkers = {}
-    /\ ~staleCancelPending
     /\ handoffClaimedRev = -1
     /\ UNCHANGED vars
 
@@ -367,7 +367,6 @@ BoundReached ==
     /\ rev = MaxRev
     /\ jobState \in {"needs_you", "ready", "failed", "contact_lost"}
     /\ ActiveWorkers = {}
-    /\ ~staleCancelPending
     /\ handoffClaimedRev = -1
     /\ UNCHANGED vars
 
@@ -375,9 +374,10 @@ Next ==
     \/ \E w \in Workers :
         \/ WorkerClaim(w)
         \/ WorkerCheckCancelOrRev(w)
-        \/ WorkerPassGatesRevCheck(w)
-        \/ WorkerAfterGatesCheckCancel(w)
+        \/ WorkerGatesCheckCancel(w)
+        \/ WorkerAfterGatesCheckRev(w)
         \/ WorkerEnterFinish(w)
+        \/ WorkerFinishCheckBeforeEvidence(w)
         \/ WorkerFinishApply(w)
         \/ WorkerAskQuestion(w)
         \/ WorkerFail(w)
@@ -386,8 +386,7 @@ Next ==
     \/ DirectStoreSteer
     \/ ForegroundAnswer
     \/ ForegroundCancel
-    \/ SweepStaleMark
-    \/ SweepStaleCancel
+    \/ SweepStale
     \/ ForegroundClaimReady
     \/ ForegroundFinishReadyReport
     \/ ForegroundDone

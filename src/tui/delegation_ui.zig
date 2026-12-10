@@ -814,7 +814,7 @@ pub fn stateColor(state: JobState) []const u8 {
     return switch (state) {
         .needs_you => pal.number,
         .ready => pal.string,
-        .failed, .contact_lost => pal.negation,
+        .failed, .delivery_blocked, .contact_lost => pal.negation,
         .paused => pal.keyword,
         .running => pal.entity,
         .scheduled, .waiting, .queued, .handled => pal.muted,
@@ -1289,7 +1289,7 @@ fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 
 fn isRecentCanceled(entry: store_mod.WorkEntry) bool {
     if (entry.canceled) return true;
-    const eligible = entry.guard.state == .failed or (entry.guard.state == .handled and !entry.reported);
+    const eligible = entry.guard.state.isFailure() or (entry.guard.state == .handled and !entry.reported);
     if (!eligible) return false;
     return containsAsciiIgnoreCase(entry.context, "cancel") or
         containsAsciiIgnoreCase(entry.context, "dismissed") or
@@ -1313,8 +1313,8 @@ fn recentStatus(entry: store_mod.WorkEntry) RecentStatus {
     if (isRecentCanceled(entry)) {
         return .{ .kind = .canceled, .glyph = "⊘", .label = "Canceled", .accent = pal.muted };
     }
-    if (entry.guard.state == .failed or entry.obligation == .failure) {
-        return .{ .kind = .failed, .glyph = "×", .label = "Failed", .accent = pal.negation };
+    if (entry.guard.state.isFailure() or entry.obligation == .failure) {
+        return .{ .kind = .failed, .glyph = "×", .label = if (entry.guard.state == .delivery_blocked) "Delivery blocked" else "Failed", .accent = pal.negation };
     }
     return .{ .kind = .done, .glyph = "✓", .label = "Succeeded", .accent = pal.string };
 }
@@ -1344,6 +1344,7 @@ pub fn entryStatusLabel(entry: store_mod.WorkEntry) []const u8 {
         .ready => "Completed",
         .handled => if (entry.reported) "Reported" else "Handled",
         .failed => "Failed",
+        .delivery_blocked => "Delivery blocked",
         .needs_you => "Needs you",
         .scheduled => "Scheduled",
     };
@@ -1379,7 +1380,7 @@ fn entryGlyphAndAccent(entry: store_mod.WorkEntry) struct { glyph: []const u8, a
 pub fn stateGlyph(state: JobState) []const u8 {
     return switch (state) {
         .ready, .handled => "✓",
-        .failed, .contact_lost => "×",
+        .failed, .delivery_blocked, .contact_lost => "×",
         .needs_you => "◆",
         .running => "●",
         .scheduled => "◷",

@@ -21,8 +21,9 @@ export const state = (v) => {
   const pc = activePc(v);
   if (v.jobState === "running") {
     if (pc === "idle") return "Running (stranded: no worker)";
-    if (pc === "after_gates_rev_ok") return "Running (after gates rev check)";
+    if (pc === "after_gates_cancel_ok") return "Running (after gates cancel check)";
     if (pc === "in_finish") return "Running (finishing with evidence)";
+    if (pc === "in_evidence") return "Running (inspecting evidence)";
     if (pc === "exiting") return "Running (worker exiting)";
     return "Running";
   }
@@ -33,9 +34,7 @@ export const state = (v) => {
   if (v.jobState === "ready") {
     return v.handoffClaimedRev !== -1 ? "Ready (reporting to user)" : "Ready";
   }
-  if (v.jobState === "contact_lost") {
-    return v.staleCancelPending ? "Contact lost (cancel pending)" : "Contact lost";
-  }
+  if (v.jobState === "contact_lost") return "Contact lost";
   if (v.jobState === "failed") return "Failed";
   return "Handled";
 };
@@ -55,20 +54,32 @@ export const step = (action, from, to) => {
       return "worker claims job";
     case "WorkerCheckCancelOrRev":
       return to.jobState === "queued"
-        ? "worker sees steer and requeues"
-        : "worker exits on cancel";
-    case "WorkerPassGatesRevCheck":
-      return "gates pass rev check";
-    case "WorkerAfterGatesCheckCancel":
-      return to.workerPc[Object.keys(to.workerPc).find((w) => to.workerPc[w] !== "idle")] === "exiting"
-        ? "worker sees cancel after gates and returns"
-        : "gates pass into finish";
+        ? "worker reconciles interrupt and requeues"
+        : "worker exits on closed/cancelled job";
+    case "WorkerGatesCheckCancel":
+      return to.jobState === "queued"
+        ? "worker sees cancel after gates and requeues"
+        : activePc(to) === "exiting"
+          ? "worker exits on cancel after gates"
+          : "gates pass cancel check";
+    case "WorkerAfterGatesCheckRev":
+      return to.jobState === "queued"
+        ? "worker sees steer after gates and requeues"
+        : activePc(to) === "exiting"
+          ? "worker exits on stale rev after gates"
+          : "gates pass into finish";
     case "WorkerEnterFinish":
       return "worker enters finish";
+    case "WorkerFinishCheckBeforeEvidence":
+      return to.jobState === "queued"
+        ? "worker reconciles steer before evidence"
+        : activePc(to) === "exiting"
+          ? "worker exits before evidence"
+          : "worker inspects evidence";
     case "WorkerFinishApply":
       if (to.jobState === "ready") return "worker publishes ready result";
       if (to.jobState === "queued") return "worker requeues stale finish";
-      return "worker returns on cancel before apply";
+      return "worker discards closed finish";
     case "WorkerAskQuestion":
       return to.jobState === "needs_you" ? "worker asks user question" : "worker requeues stale question";
     case "WorkerFail":
@@ -83,10 +94,8 @@ export const step = (action, from, to) => {
       return "user answers question";
     case "ForegroundCancel":
       return "user cancels delegation";
-    case "SweepStaleMark":
-      return "stale sweep marks contact lost";
-    case "SweepStaleCancel":
-      return "stale sweep cancels active slot";
+    case "SweepStale":
+      return "stale sweep marks contact lost and cancels active slot";
     case "ForegroundClaimReady":
       return "foreground claims ready handoff";
     case "ForegroundFinishReadyReport":

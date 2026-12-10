@@ -1406,12 +1406,7 @@ pub fn parseConverseResponse(
 fn parseBedrockStopReason(maybe_val: ?std.json.Value) ?provider_mod.StopReason {
     const val = maybe_val orelse return null;
     if (val != .string) return null;
-    if (std.mem.eql(u8, val.string, "end_turn")) return .end_turn;
-    if (std.mem.eql(u8, val.string, "tool_use")) return .tool_use;
-    if (std.mem.eql(u8, val.string, "max_tokens")) return .max_tokens;
-    if (std.mem.eql(u8, val.string, "content_filtered")) return .content_filtered;
-    if (std.mem.eql(u8, val.string, "guardrail_intervened")) return .guardrail_intervened;
-    return .other;
+    return provider_mod.StopReason.fromBedrock(val.string);
 }
 
 fn parseBedrockUsage(val: std.json.Value) Usage {

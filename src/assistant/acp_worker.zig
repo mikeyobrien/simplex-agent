@@ -8,6 +8,8 @@ const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const Flag = std.atomic.Value(bool);
 
+pub const AcpBackend = acp.Backend;
+
 pub const Backend = struct {
     executable: []const u8,
     binary: []const u8 = "agy",
@@ -22,7 +24,22 @@ pub fn checkBoundary(kind: Boundary.Kind) error{AcpWorkerBoundaryUnavailable}!vo
     }
 }
 
-pub fn preflight(backend: Backend, allocator: Allocator, io: Io, cwd: []const u8, env: ?*const std.process.Environ.Map, model: []const u8, effort: ?[]const u8) !void {
+pub fn checkOptional(backend: AcpBackend, kind: Boundary.Kind, env: ?*const std.process.Environ.Map, effort: bool) !void {
+    if (kind != .readonly) return error.OptionalAcpWorkerBoundaryUnavailable;
+    if (backend == .claude_sdk and effort) return error.OptionalAcpEffortUnavailable;
+    const host = env orelse return error.OptionalAcpNotConfigured;
+    var args: [1][]const u8 = undefined;
+    const launch = acp.backend_mod.launch(backend, host, &args);
+    if (!launch.configured()) return error.OptionalAcpNotConfigured;
+    if (std.mem.trim(u8, host.get(backend.apiKeyName()) orelse "", " \t\r\n").len == 0) return error.OptionalAcpAuthUnavailable;
+}
+
+pub const PreflightOptions = struct {
+    require_advertised_model: bool = false,
+    timeout_ms: i64 = 30_000,
+};
+
+pub fn preflight(backend: Backend, allocator: Allocator, io: Io, cwd: []const u8, env: ?*const std.process.Environ.Map, model: []const u8, effort: ?[]const u8, options: PreflightOptions) !void {
     var token: u8 = 0;
     var client = try acp.AcpClient.init(allocator, io, .{
         .binary = backend.binary,
@@ -33,21 +50,29 @@ pub fn preflight(backend: Backend, allocator: Allocator, io: Io, cwd: []const u8
         .ensure_agent_profile = backend.ensure_profile,
         .worker = .{
             .bridge = .{ .ctx = &token, .onCall = rejectPreflightCall },
-            .deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + 30_000,
+            .deadline_ms = Io.Clock.awake.now(io).toMilliseconds() + options.timeout_ms,
             .advisory_only = true,
         },
     });
     defer client.deinit();
     try client.pinWorkerSelection(model, effort);
     try client.connect();
+    if (options.require_advertised_model) {
+        if (client.available_models.len == 0) return error.WorkerCatalogUnavailable;
+        for (client.available_models) |id| {
+            if (std.mem.eql(u8, model, id)) return;
+        }
+        return error.WorkerModelNotAdvertised;
+    }
 }
 
 fn rejectPreflightCall(_: *anyopaque, allocator: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
-    return .{ .err = .{ .message = try allocator.dupe(u8, "Tools are unavailable during loop preflight") } };
+    return .{ .err = .{ .message = try allocator.dupe(u8, "Tools are unavailable during worker selection") } };
 }
 
 pub const Attempt = struct {
     backend: Backend,
+    optional_backend: ?AcpBackend = null,
     io: Io,
     tools: *ToolContext,
     model: []const u8,
@@ -70,7 +95,15 @@ pub const Attempt = struct {
     };
 
     pub fn run(self: Attempt, allocator: Allocator) !acp.PromptOutcome {
-        try checkBoundary(self.tools.boundary.kind);
+        var detail: ?[]u8 = null;
+        defer if (detail) |msg| allocator.free(msg);
+        return self.runWithDetail(allocator, &detail);
+    }
+
+    pub fn runWithDetail(self: Attempt, allocator: Allocator, detail: *?[]u8) !acp.PromptOutcome {
+        if (self.optional_backend) |backend| {
+            try checkOptional(backend, self.tools.boundary.kind, self.tools.backend.environ_map, self.effort != null);
+        } else try checkBoundary(self.tools.boundary.kind);
         var directory_buf: [std.fs.max_path_bytes]u8 = undefined;
         const directory = self.tools.subdir orelse self.tools.checkout orelse self.tools.backend.workspace orelse Io.Dir.cwd();
         const path_len = try directory.realPath(self.io, &directory_buf);
@@ -81,7 +114,20 @@ pub const Attempt = struct {
             bridge.done.store(true, .release);
             watchdog.join();
         }
-        var client = try acp.AcpClient.init(allocator, self.io, .{
+        const worker: acp.Worker = .{
+            .bridge = .{ .ctx = &bridge, .onCall = Bridge.call },
+            .deadline_ms = self.deadline_ms,
+            .disable_recall = self.tools.disable_recall,
+            .allow_default_model = self.optional_backend == .codex_acp and std.mem.eql(u8, self.model, "default"),
+        };
+        var client = if (self.optional_backend) |backend| try acp.AcpClient.initOptional(
+            allocator,
+            self.io,
+            backend,
+            directory_buf[0..path_len],
+            self.tools.backend.environ_map.?,
+            worker,
+        ) else try acp.AcpClient.init(allocator, self.io, .{
             .binary = self.backend.binary,
             .extra_args = self.backend.args,
             .cwd = directory_buf[0..path_len],
@@ -89,21 +135,26 @@ pub const Attempt = struct {
             .mcp_recall_exe = self.backend.executable,
             .ensure_agent_profile = self.backend.ensure_profile,
             .system_prompt_append = self.system_prompt,
-            .worker = .{
-                .bridge = .{ .ctx = &bridge, .onCall = Bridge.call },
-                .deadline_ms = self.deadline_ms,
-                .disable_recall = self.tools.disable_recall,
-            },
+            .worker = worker,
         });
         defer client.deinit();
         defer bridge.cancelled.store(true, .release);
-        try client.pinWorkerSelection(self.model, self.effort);
+        if (!worker.allow_default_model) {
+            try client.pinWorkerSelection(self.model, self.effort);
+        } else if (self.effort) |effort| {
+            try client.setEffort(effort);
+        }
         if (!bridge.isActive()) return if (bridge.expired()) error.Timeout else error.Cancelled;
         const outcome = client.prompt(allocator, self.prompt, &bridge.cancelled, .{
             .ctx = &bridge,
-            .onPromptSent = Bridge.openTools,
+            .onPromptSent = if (self.optional_backend == null) Bridge.openTools else null,
+            .onToolUpdate = if (self.optional_backend != null) Bridge.reportExternalTool else null,
         }) catch |err| {
-            return if (bridge.expired()) error.Timeout else err;
+            if (bridge.expired()) return error.Timeout;
+            if (self.optional_backend != null) if (client.lastErrorMessage()) |message| {
+                detail.* = try allocator.dupe(u8, message);
+            };
+            return err;
         };
         return outcome;
     }
@@ -117,6 +168,11 @@ const Bridge = struct {
     prompted: Flag = .init(false),
     accepting_actions: bool = false,
     calls: usize = 0,
+
+    fn reportExternalTool(raw: *anyopaque, _: bool, event: @import("../acp/protocol.zig").ToolEvent) void {
+        const self: *Bridge = @ptrCast(@alignCast(raw));
+        if (self.isActive() and event.status.isTerminal()) self.attempt.hooks.report_tool(self.attempt.hooks.ctx, event.title);
+    }
 
     fn openTools(raw: *anyopaque) void {
         const self: *Bridge = @ptrCast(@alignCast(raw));
@@ -329,4 +385,28 @@ test "acp_worker with disable_recall propagates disable-recall env, omits recall
     try std.testing.expect(std.mem.indexOf(u8, list_reply, "recall_read_event") == null);
     try std.testing.expect(std.mem.indexOf(u8, list_reply, "recall_read_turn") == null);
     try std.testing.expect(std.mem.indexOf(u8, list_reply, "recall") == null);
+}
+
+test "optional worker checks separate a missing adapter path from a missing API key" {
+    const allocator = std.testing.allocator;
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try std.testing.expectError(error.OptionalAcpNotConfigured, checkOptional(.claude_sdk, .readonly, null, false));
+    try std.testing.expectError(error.OptionalAcpNotConfigured, checkOptional(.codex_acp, .readonly, &env, false));
+    try env.put("SIMPLEX_CLAUDE_SDK_NODE", "node");
+    try env.put("SIMPLEX_CLAUDE_SDK_BRIDGE", "bridge.mjs");
+    try env.put("ANTHROPIC_API_KEY", "fixture-key");
+    try std.testing.expectError(error.OptionalAcpNotConfigured, checkOptional(.claude_sdk, .readonly, &env, false));
+    try env.put("SIMPLEX_CLAUDE_SDK_NODE", "/nonexistent/node");
+    try env.put("SIMPLEX_CLAUDE_SDK_BRIDGE", "/nonexistent/bridge.mjs");
+    try env.put("ANTHROPIC_API_KEY", " \t");
+    try std.testing.expectError(error.OptionalAcpAuthUnavailable, checkOptional(.claude_sdk, .readonly, &env, false));
+    try env.put("ANTHROPIC_API_KEY", "fixture-key");
+    try checkOptional(.claude_sdk, .readonly, &env, false);
+    try std.testing.expectError(error.OptionalAcpEffortUnavailable, checkOptional(.claude_sdk, .readonly, &env, true));
+    try std.testing.expectError(error.OptionalAcpWorkerBoundaryUnavailable, checkOptional(.claude_sdk, .shared, &env, false));
+    try env.put("SIMPLEX_CODEX_ACP_BIN", "/nonexistent/codex-acp");
+    try std.testing.expectError(error.OptionalAcpAuthUnavailable, checkOptional(.codex_acp, .readonly, &env, false));
+    try env.put("SIMPLEX_CODEX_ACP_API_KEY", "fixture-key");
+    try checkOptional(.codex_acp, .readonly, &env, true);
 }

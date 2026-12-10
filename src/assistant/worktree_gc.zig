@@ -453,7 +453,7 @@ pub fn sweepWorktrees(
         for (s.jobs.items) |*j| {
             const wt = j.boundary.worktreePath();
             if (wt.len == 0) continue;
-            if (j.state.isActive()) {
+            if (j.state.isActive() or j.state == .delivery_blocked) {
                 try active_owned.ensureUnusedCapacity(allocator, 1);
                 active_owned.appendAssumeCapacity(try allocator.dupe(u8, wt));
             }

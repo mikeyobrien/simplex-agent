@@ -86,6 +86,7 @@ pub const SessionUpdate = union(enum) {
     tool_call: ToolEvent,
     tool_call_update: ToolEvent,
     config_options_update: SessionMeta,
+    current_mode_update: []u8,
     other,
 
     pub fn deinit(self: SessionUpdate, allocator: Allocator) void {
@@ -93,6 +94,7 @@ pub const SessionUpdate = union(enum) {
             .agent_message_chunk, .agent_thought_chunk => |t| allocator.free(t),
             .tool_call, .tool_call_update => |ev| ev.deinit(allocator),
             .config_options_update => |meta| meta.deinit(allocator),
+            .current_mode_update => |mode| allocator.free(mode),
             .other => {},
         }
     }
@@ -100,6 +102,7 @@ pub const SessionUpdate = union(enum) {
 
 pub const RpcError = struct {
     code: i64,
+    auth_error: bool = false,
     message: []u8,
 
     pub fn deinit(self: RpcError, allocator: Allocator) void {
@@ -142,6 +145,7 @@ pub const IncomingMessage = union(enum) {
 pub const PromptResponse = struct {
     stop_reason: []u8,
     usage: ?provider_mod.Usage = null,
+    session_closed: bool = false,
 
     pub fn deinit(self: PromptResponse, allocator: Allocator) void {
         allocator.free(self.stop_reason);
@@ -180,7 +184,7 @@ pub fn buildUnsupportedClientRequest(allocator: Allocator, id_json: []const u8) 
     return stdio_rpc.encodeJsonLine(allocator, .{
         .jsonrpc = "2.0",
         .id = stdio_rpc.RawJson{ .raw = id_json },
-        .@"error" = .{ .code = @as(i32, -32601), .message = "Client method unavailable to ACP workers" },
+        .@"error" = .{ .code = @as(i32, -32601), .message = "Client method unavailable in this ACP session" },
     });
 }
 
@@ -373,6 +377,32 @@ pub fn buildPermissionSelectedResponse(
     });
 }
 
+pub const PermissionDenial = union(enum) {
+    selected: []const u8,
+    cancelled,
+};
+
+pub fn selectPermissionDenial(options: std.json.Value) PermissionDenial {
+    if (options != .array) return .cancelled;
+    for (options.array.items) |option| {
+        const id = rejectOptionId(option) orelse continue;
+        if (std.mem.eql(u8, id, "denied")) return .{ .selected = id };
+    }
+    for (options.array.items) |option| {
+        const id = rejectOptionId(option) orelse continue;
+        if (!std.mem.eql(u8, id, "abort") and !std.mem.eql(u8, id, "timed_out")) return .{ .selected = id };
+    }
+    return .cancelled;
+}
+
+fn rejectOptionId(option: std.json.Value) ?[]const u8 {
+    if (option != .object) return null;
+    const kind = getStringField(option.object, "kind") orelse return null;
+    if (!std.mem.eql(u8, kind, "reject_once") and !std.mem.eql(u8, kind, "reject_always")) return null;
+    const id = getStringField(option.object, "optionId") orelse return null;
+    return if (id.len > 0) id else null;
+}
+
 pub fn selectWorkerPermissionOption(allocator: Allocator, params_json: []const u8, session_id: []const u8) !?[]u8 {
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, params_json, .{});
     defer parsed.deinit();
@@ -488,6 +518,7 @@ pub fn parseIncomingLine(allocator: Allocator, line: []const u8) !IncomingMessag
             .id = maybe_id,
             .err = .{
                 .code = code,
+                .auth_error = code == -32000 or isAuthFailure(ev),
                 .message = try allocator.dupe(u8, msg),
             },
         } };
@@ -500,6 +531,39 @@ pub fn parseIncomingLine(allocator: Allocator, line: []const u8) !IncomingMessag
         .id = req_id,
         .result_json = res_json,
     } };
+}
+
+fn isAuthFailure(ev: std.json.Value) bool {
+    if (ev != .object) return false;
+    const data = ev.object.get("data") orelse return false;
+    if (data != .object) return false;
+    const detail = getStringField(data.object, "message") orelse return false;
+    return std.mem.indexOf(u8, detail, "401 Unauthorized") != null or
+        std.mem.indexOf(u8, detail, "Incorrect API key") != null;
+}
+
+pub fn parsePermissionDenied(allocator: Allocator, json: []const u8, session: []const u8) Allocator.Error!?ToolEvent {
+    const root = std.json.parseFromSlice(std.json.Value, allocator, json, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return null,
+    };
+    defer root.deinit();
+    if (root.value != .object) return null;
+    const params = root.value.object;
+    if (!std.mem.eql(u8, getStringField(params, "sessionId") orelse return null, session)) return null;
+    const call = params.get("toolCall") orelse return null;
+    if (call != .object or getStringField(call.object, "toolCallId") == null) return null;
+    var event = try parseToolEvent(allocator, call.object);
+    errdefer event.deinit(allocator);
+    const title = try allocator.dupe(u8, "Permission denied (optional ACP backend)");
+    errdefer allocator.free(title);
+    const output = try allocator.dupe(u8, "Simplex cannot request approval here and denied the adapter's permission request.");
+    allocator.free(event.title);
+    allocator.free(event.output);
+    event.title = title;
+    event.output = output;
+    event.status = .failed;
+    return event;
 }
 
 fn parseSessionUpdate(allocator: Allocator, val: std.json.Value) error{OutOfMemory}!SessionUpdate {
@@ -521,6 +585,9 @@ fn parseSessionUpdate(allocator: Allocator, val: std.json.Value) error{OutOfMemo
     }
     if (std.mem.eql(u8, kind_val.string, "tool_call_update")) {
         return .{ .tool_call_update = try parseToolEvent(allocator, obj) };
+    }
+    if (std.mem.eql(u8, kind_val.string, "current_mode_update")) {
+        if (getStringField(obj, "currentModeId")) |mode| return .{ .current_mode_update = try allocator.dupe(u8, mode) };
     }
     if (std.mem.eql(u8, kind_val.string, "config_option_update")) {
         return .{ .config_options_update = try parseSessionMeta(allocator, obj, "", "") };
@@ -792,7 +859,7 @@ fn parseSessionMeta(allocator: Allocator, obj: std.json.ObjectMap, sid_s: []cons
                 if (std.mem.eql(u8, id_s, "model")) {
                     if (cur_s) |c| current_model = c;
                     try collectSelectValues(allocator, opt.object, &models_list);
-                } else if (std.mem.eql(u8, id_s, "thought_level")) {
+                } else if (std.mem.eql(u8, id_s, "thought_level") or std.mem.eql(u8, id_s, "reasoning_effort")) {
                     current_effort = cur_s;
                     try collectSelectValues(allocator, opt.object, &efforts_list);
                 } else if (std.mem.eql(u8, id_s, "mode")) {
@@ -892,10 +959,15 @@ pub fn parsePromptResult(allocator: Allocator, result_json: []const u8) !PromptR
             }
         }
     }
+    const session_closed = if (obj.get("_meta")) |meta|
+        meta == .object and if (meta.object.get("simplexSessionClosed")) |flag| flag == .bool and flag.bool else false
+    else
+        false;
 
     return .{
         .stop_reason = try allocator.dupe(u8, stop_s),
         .usage = usage,
+        .session_closed = session_closed,
     };
 }
 
@@ -957,6 +1029,24 @@ test "parses agy acp session/new configOptions, streaming updates, permission op
     try std.testing.expectEqual(@as(u64, 27), prompt_res.usage.?.completion_tokens.?);
     try std.testing.expectEqual(@as(u64, 400), prompt_res.usage.?.cached_tokens.?);
     try std.testing.expectEqual(@as(u64, 24), prompt_res.usage.?.reasoning_tokens.?);
+}
+
+test "selectPermissionDenial prefers continuing without the action and never picks abort or timeout" {
+    const cases = [_]struct { options: []const u8, expected: ?[]const u8 }{
+        .{ .options = "[{\"optionId\":\"approved\",\"kind\":\"allow_once\"},{\"optionId\":\"abort\",\"kind\":\"reject_once\"},{\"optionId\":\"denied\",\"kind\":\"reject_once\"}]", .expected = "denied" },
+        .{ .options = "[{\"optionId\":\"abort\",\"kind\":\"reject_once\"},{\"optionId\":\"network-policy-amendment-deny\",\"kind\":\"reject_always\"}]", .expected = "network-policy-amendment-deny" },
+        .{ .options = "[{\"optionId\":\"approved\",\"kind\":\"allow_once\"},{\"optionId\":\"abort\",\"kind\":\"reject_once\"},{\"optionId\":\"timed_out\",\"kind\":\"reject_once\"}]", .expected = null },
+        .{ .options = "[{\"optionId\":\"denied\",\"kind\":\"allow_once\"}]", .expected = null },
+        .{ .options = "{}", .expected = null },
+    };
+    for (cases) |case| {
+        const parsed = try std.json.parseFromSlice(std.json.Value, std.testing.allocator, case.options, .{});
+        defer parsed.deinit();
+        switch (selectPermissionDenial(parsed.value)) {
+            .selected => |id| try std.testing.expectEqualStrings(case.expected orelse return error.TestUnexpectedResult, id),
+            .cancelled => try std.testing.expectEqual(@as(?[]const u8, null), case.expected),
+        }
+    }
 }
 
 test "parseIncomingLine normalizes call_mcp_tool for codemode and recall and buildSessionNewRequest encodes systemPrompt append" {

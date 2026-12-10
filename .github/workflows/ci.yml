@@ -29,5 +29,8 @@ jobs:
       - name: Run tests
         run: zig build test
 
+      - name: Run PWA unit tests
+        run: node --test src/assistant/web_assets/*.test.mjs
+
       - name: Build binary
         run: zig build

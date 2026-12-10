@@ -1,7 +1,3 @@
-/* Simplex Assistant PWA Service Worker
- * Minimal network-first app-shell cache.
- * Strictly NEVER caches /api/*, /ws, or non-GET requests.
- */
 const CACHE_PREFIX = "simplex-shell-";
 const CACHE_NAME = CACHE_PREFIX + "v7";
 const SHELL_ASSETS = [
@@ -49,10 +45,8 @@ self.addEventListener("fetch", (event) => {
     return;
   }
 
-  // Only handle same-origin requests
   if (url.origin !== self.location.origin) return;
 
-  // NEVER intercept or cache API or WebSocket endpoints
   if (url.pathname.startsWith("/api/") || url.pathname === "/api" || url.pathname.startsWith("/ws")) {
     return;
   }
@@ -61,8 +55,6 @@ self.addEventListener("fetch", (event) => {
   const isShell = SHELL_ASSETS.includes(url.pathname);
   if (!isNav && !isShell) return;
 
-  // Query-bearing requests may load the public shell, but neither their request
-  // nor their response (which retains its URL) belongs in persistent storage.
   const canonical = isShell ? url.origin + url.pathname : null;
   event.respondWith(
     fetch(req)

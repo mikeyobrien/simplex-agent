@@ -523,6 +523,57 @@ pub fn inspectChanges(self: *const ToolContext, arena: Allocator, artifacts: []c
     return self.inspectEvidence(arena, artifacts, true);
 }
 
+pub fn verifyDelivery(self: *const ToolContext, arena: Allocator, expect: isolation.DeliveryRequirement, cancelled: *const std.atomic.Value(bool)) !isolation.DeliveryStatus {
+    if (self.boundary.kind != .worktree or self.checkout == null) return .push_unverified;
+    const branch = self.boundary.branchName();
+    if (branch.len == 0) return .push_unverified;
+    const ref = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{branch});
+    const local = try self.deliveryProbe(arena, cancelled, &.{ "git", "rev-parse", "--verify", "HEAD^{commit}" }) orelse return .push_unverified;
+    const head = std.mem.trimEnd(u8, local, "\r\n");
+    if (!isolation.isCommit(head)) return .push_unverified;
+    const remote = try self.deliveryProbe(arena, cancelled, &.{ "git", "ls-remote", "--exit-code", "--refs", "origin", ref }) orelse return .push_unverified;
+    const expected = try std.fmt.allocPrint(arena, "{s}\t{s}", .{ head, ref });
+    if (!std.mem.eql(u8, expected, std.mem.trimEnd(u8, remote, "\r\n"))) return .push_unverified;
+    if (expect == .push) return .verified;
+
+    const origin = try self.deliveryProbe(arena, cancelled, &.{ "git", "remote", "get-url", "origin" }) orelse return .pr_unverified;
+    const repo = std.mem.trimEnd(u8, origin, "\r\n");
+    if (repo.len == 0) return .pr_unverified;
+    const response = try self.deliveryProbe(arena, cancelled, &.{
+        "gh", "pr", "list", "--repo", repo, "--head", branch, "--state", "open", "--json", "headRefName,headRefOid,isCrossRepository",
+    }) orelse return .pr_unverified;
+    const Entry = struct { headRefName: []const u8, headRefOid: []const u8, isCrossRepository: bool };
+    const prs = std.json.parseFromSliceLeaky([]const Entry, arena, response, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .pr_unverified,
+    };
+    for (prs) |pr| {
+        if (!pr.isCrossRepository and std.mem.eql(u8, pr.headRefName, branch) and std.mem.eql(u8, pr.headRefOid, head)) return .verified;
+    }
+    return .pr_unverified;
+}
+
+fn deliveryProbe(self: *const ToolContext, arena: Allocator, cancelled: *const std.atomic.Value(bool), argv: []const []const u8) !?[]const u8 {
+    const backend = self.backend;
+    const prefix = [_][]const u8{ "/bin/sh", "-c", "export GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1; exec \"$@\"", "delivery-probe" };
+    const command = try arena.alloc([]const u8, prefix.len + argv.len);
+    @memcpy(command[0..prefix.len], &prefix);
+    @memcpy(command[prefix.len..], argv);
+    const result = bash.runArgv(backend.allocator, backend.io, command, cancelled, .{
+        .workspace = self.checkout,
+        .environ_map = backend.environ_map,
+        .timeout_ms = 10_000,
+        .idle_timeout_ms = 0,
+        .max_capture_bytes = 64 * 1024,
+    }) catch |err| switch (err) {
+        error.OutOfMemory, error.Cancelled => return err,
+        else => return null,
+    };
+    defer result.deinit(backend.allocator);
+    if (result.exit_code != 0 or result.timed_out or result.stdout_truncated) return null;
+    return try arena.dupe(u8, result.stdout);
+}
+
 pub fn inspectEvidence(self: *const ToolContext, arena: Allocator, artifacts: []const []const u8, collect_changes: bool) ![]const Evidence {
     var evidence: std.ArrayList(Evidence) = .empty;
     if (collect_changes and self.boundary.kind == .worktree) {

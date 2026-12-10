@@ -98,6 +98,7 @@
       case "ready": return "ready";
       case "cancelled": return "cancelled";
       case "failed": return "failed";
+      case "delivery_blocked": return "delivery blocked";
       case "handled": return "handled";
       default: return eff || "";
     }
@@ -2462,7 +2463,7 @@
       const handled = [];
       for (const j of recent) {
         if (isJobCancelled(j)) cancelled.push(j);
-        else if (j.state === "failed") failed.push(j);
+        else if (j.state === "failed" || j.state === "delivery_blocked") failed.push(j);
         else if (j.state === "ready") ready.push(j);
         else handled.push(j);
       }
@@ -3221,9 +3222,13 @@
       return "Scheduled wake";
     }
 
-    // Strip redundant leading TUI prompt/handoff glyphs when rendered as a transcript system event.
+    // Strip redundant leading TUI prompt/handoff glyphs and rewrite TUI-only Ctrl+T hints for the Web PWA.
     // Bare dlg_N linkification is handled safely inside ordinary text nodes by parseInlineNodes().
-    return trimmed.replace(/^[⋔↳]\s+/, "");
+    return trimmed
+      .replace(/^[⋔↳]\s+/, "")
+      .replace(/Press Ctrl\+T to quick-pick or reply:/gi, "Choose an option below or reply:")
+      .replace(/,\s*or press Ctrl\+T to inspect\b/gi, ", or open Work to inspect")
+      .replace(/Press Ctrl\+T to inspect\b/gi, "Open Work to inspect");
   }
 
   function normalizeEntryRole(role, text, attachments, entryMeta) {
@@ -4270,9 +4275,63 @@
       toast: $("toast")
     };
 
+    function syncToastPosition() {
+      if (!els.toast || !els.toast.style || typeof els.toast.style.setProperty !== "function") return;
+      const viewportH = (win.visualViewport && win.visualViewport.height) || win.innerHeight || 0;
+      const viewportW = (win.visualViewport && win.visualViewport.width) || win.innerWidth || 0;
+      let bottomPx = 20;
+      let leftVal = "50%";
+
+      const reviewOpen = Boolean(els.reviewBackdrop && els.reviewBackdrop.classList.contains("open"));
+      if (reviewOpen) {
+        if (els.reviewFooter && typeof els.reviewFooter.getBoundingClientRect === "function") {
+          const rect = els.reviewFooter.getBoundingClientRect();
+          if (rect && rect.height > 0) {
+            const fromBottom = viewportH > 0 ? Math.max(rect.height, viewportH - rect.top) : rect.height;
+            bottomPx = Math.ceil(fromBottom) + 12;
+          }
+        }
+      } else {
+        let obstacleTop = null;
+        if (
+          els.composerDock &&
+          !els.composerDock.classList.contains("hidden") &&
+          typeof els.composerDock.getBoundingClientRect === "function"
+        ) {
+          const rect = els.composerDock.getBoundingClientRect();
+          if (rect && rect.height > 0) {
+            obstacleTop = rect.top;
+            const fromBottom = viewportH > 0 ? Math.max(rect.height, viewportH - rect.top) : rect.height;
+            bottomPx = Math.ceil(fromBottom) + 12;
+          }
+        }
+        if (
+          els.jumpLatestBtn &&
+          els.jumpLatestBtn.classList.contains("visible") &&
+          typeof els.jumpLatestBtn.getBoundingClientRect === "function"
+        ) {
+          const jumpRect = els.jumpLatestBtn.getBoundingClientRect();
+          if (jumpRect && jumpRect.height > 0 && (obstacleTop == null || jumpRect.top < obstacleTop)) {
+            const fromBottom = viewportH > 0 ? (viewportH - jumpRect.top) : (bottomPx + jumpRect.height);
+            bottomPx = Math.max(bottomPx, Math.ceil(fromBottom) + 10);
+          }
+        }
+        if (els.mainPane && typeof els.mainPane.getBoundingClientRect === "function") {
+          const mainRect = els.mainPane.getBoundingClientRect();
+          if (mainRect && mainRect.width > 0 && (viewportW === 0 || mainRect.width < viewportW - 4)) {
+            leftVal = Math.round(mainRect.left + mainRect.width / 2) + "px";
+          }
+        }
+      }
+
+      els.toast.style.setProperty("--toast-bottom", bottomPx + "px");
+      els.toast.style.setProperty("--toast-left", leftVal);
+    }
+
     function showToast(message) {
       if (!els.toast || !message) return;
       els.toast.textContent = message;
+      syncToastPosition();
       els.toast.classList.add("show");
       if (toastTimer) win.clearTimeout(toastTimer);
       toastTimer = win.setTimeout(function () {
@@ -4505,11 +4564,22 @@
       }, delay);
     }
 
+    function isNavigatorOffline() {
+      return Boolean(win.navigator && win.navigator.onLine === false);
+    }
+
+    function handleOffline() {
+      clearAuthProbeTimer();
+      clearReconnectCountdown();
+      closeSocket(false);
+      setConnectionStatus("disconnected");
+    }
+
     async function probeAuthAndReconnect() {
       if (signedOut || authProbeInFlight) return;
       clearAuthProbeTimer();
-      if (win.navigator && win.navigator.onLine === false) {
-        setConnectionStatus("reconnecting");
+      if (isNavigatorOffline()) {
+        handleOffline();
         return;
       }
       authProbeInFlight = true;
@@ -4744,6 +4814,10 @@
     }
 
     function sendOp(payload) {
+      if (isNavigatorOffline()) {
+        if (ws || store.connection !== "disconnected") handleOffline();
+        return false;
+      }
       if (!ws || ws.readyState !== 1) return false;
       try {
         ws.send(JSON.stringify(payload));
@@ -4796,6 +4870,10 @@
     function connectWebSocket() {
       if (signedOut) return;
       clearAuthProbeTimer();
+      if (isNavigatorOffline()) {
+        handleOffline();
+        return;
+      }
       closeSocket(false);
       setConnectionStatus(hasConnectedOnce ? "reconnecting" : "disconnected");
 
@@ -4849,6 +4927,10 @@
         }
         if (signedOut) {
           setConnectionStatus("disconnected");
+          return;
+        }
+        if (isNavigatorOffline()) {
+          handleOffline();
           return;
         }
         if (ev && (ev.code === 1008 || ev.code === 4401 || ev.code === 4001)) {
@@ -5199,8 +5281,8 @@
           if (cancelled) {
             tagEl.textContent = "cancelled";
             tagEl.className = "rail-state-tag state-cancelled";
-          } else if (job.state === "failed") {
-            tagEl.textContent = "failed";
+          } else if (job.state === "failed" || job.state === "delivery_blocked") {
+            tagEl.textContent = stateLabel(job.state, job);
             tagEl.className = "rail-state-tag state-failed";
           } else {
             tagEl.textContent = "";
@@ -8690,6 +8772,9 @@
       } else if (store.activeThread.type === "delegation") {
         renderDelegationStream();
       }
+      if (els.toast && els.toast.classList.contains("show")) {
+        syncToastPosition();
+      }
     }
 
     function bindEvents() {
@@ -9757,9 +9842,15 @@
       if (typeof win.addEventListener === "function") {
         win.addEventListener("resize", function () {
           scheduleMobileViewportSync({ keepBottom: mobileComposerFocused });
+          if (els.toast && els.toast.classList.contains("show")) syncToastPosition();
+        });
+        win.addEventListener("offline", function () {
+          if (!signedOut) {
+            handleOffline();
+          }
         });
         win.addEventListener("online", function () {
-          if (!signedOut && store.connection !== "connected") {
+          if (!signedOut && (store.connection !== "connected" || !ws || ws.readyState !== 1)) {
             authProbeAttempt = 0;
             store.reconnectAttempt = 0;
             probeAuthAndReconnect();
@@ -9800,6 +9891,8 @@
       retryFailedSubmission: retryFailedSubmission,
       openReviewSheet: openReviewSheet,
       closeReviewSheet: closeReviewSheet,
+      probeAuthAndReconnect: probeAuthAndReconnect,
+      showToast: showToast,
       _setSocketForTest: function (sock) { ws = sock; },
       _getReviewStateForTest: function () {
         return {

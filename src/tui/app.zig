@@ -6896,7 +6896,7 @@ pub const App = struct {
         }
 
         const initial_scroll: ScrollState = if (maybe_tr) |tr| switch (tr.state) {
-            .ready, .failed, .handled => .{ .manual = .{ .top = 0, .target = 0 } },
+            .ready, .failed, .delivery_blocked, .handled => .{ .manual = .{ .top = 0, .target = 0 } },
             else => .auto,
         } else .{ .manual = .{ .top = 0, .target = 0 } };
 
@@ -7663,6 +7663,7 @@ pub const App = struct {
             .paused => "Paused",
             .contact_lost => "Contact lost",
             .failed => "Failed",
+            .delivery_blocked => "Delivery blocked",
             .handled => "Handled",
         });
     }
@@ -7783,7 +7784,7 @@ pub const App = struct {
                     chips[chip_count] = .{ .label = "[s] Steer", .style = codeshape.palette.entity, .action = .steer };
                     chip_count += 1;
                 }
-            } else if (thread.state == .failed or thread.state == .paused or thread.state == .contact_lost) {
+            } else if (thread.state.isFailure() or thread.state == .paused or thread.state == .contact_lost) {
                 if (thread.actions.handle) {
                     chips[chip_count] = .{ .label = "[d] Done", .style = codeshape.palette.string, .action = .done };
                     chip_count += 1;

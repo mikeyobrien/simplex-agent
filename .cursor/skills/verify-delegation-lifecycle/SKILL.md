@@ -20,36 +20,36 @@ Read every TLC result with the pstack `/statechart` skill against:
 First check whether the current branch touched any covered files since the last confirmed sync commit:
 
 ```sh
-git diff 4f8c12bf92987324e7c42e18e6f4c4032f51ca2e..HEAD -- src/assistant/store.zig src/assistant/runner.zig src/tui/app.zig
+git diff a78d1dc31029b722abe135d6207c706a4158ee0f..HEAD -- src/assistant/store.zig src/assistant/runner.zig src/tui/app.zig
 ```
 
 Treat your change as in scope if it edits any function below or introduces a new code path that mutates `JobRecord.state`, `JobRecord.rev`, `JobRecord.ack_rev`, `JobRecord.result`, `JobRecord.announced`, `AssistantRunner.active_jobs`, or a worker's `job_cancel` flag.
 
 ### Coverage record
 
-**Sync commit:** `4f8c12bf92987324e7c42e18e6f4c4032f51ca2e`
+**Sync commit:** `a78d1dc31029b722abe135d6207c706a4158ee0f`
 
 | Model action | Covered Zig code | Indivisible boundary in code |
 | --- | --- | --- |
-| `Init` | `src/assistant/store.zig` `Store.createJob` (lines 1393–1551) | Initial `.queued` job at `rev = 0`, `ack_rev = 0`, `announced = false`. |
-| `WorkerClaim(w)` | `src/assistant/runner.zig` `AssistantRunner.claimWork` (554–567), `canClaimJob` (543–552); `src/assistant/store.zig` `Store.claimNextEligible` / `claimQueued` (2378–2427) | `active_jobs_mutex` + `store.mutex` held across active-slot check, `.queued -> .running`, `ack_rev` update, and slot append. |
-| `WorkerCheckCancelOrRev(w)` | `src/assistant/runner.zig` `runWorkSnapshot` (1745–1748, 1789–1799, 1847–1850), `executeWorkerToolCalls` (2038–2043); `src/assistant/store.zig` `applyStepOutcome` / `requeueStaleStepLocked` (2516–2538, 2608–2625) | Worker reads `job_cancel` / `isRevCurrent`; calls `applyOutcome(.progress)` only when `!isRevCurrent`. |
-| `WorkerPassGatesRevCheck(w)` | `src/assistant/runner.zig` `evaluateCompletionGates` (2272), `runAcpAttempt` (2123) | `store.isRevCurrent` acquires and releases `store.mutex` before line 2276 / 2127 reads `cancelled`. |
-| `WorkerAfterGatesCheckCancel(w)` | `src/assistant/runner.zig` `evaluateCompletionGates` (2276), `runAcpAttempt` (2127) | Reads `cancelled.load(.acquire)` and returns without calling `applyOutcome`. |
-| `WorkerEnterFinish(w)` | `src/assistant/runner.zig` `runWorkSnapshot` (1847, 1855) -> `applyPlainReply` (2246) -> `finishWithEvidence` (2325–2328) | Enters `finishWithEvidence` with `gates.len == 0` after `isRevCurrent` succeeded. |
-| `WorkerFinishApply(w)` | `src/assistant/runner.zig` `finishWithEvidence` (2329–2341); `src/assistant/store.zig` `applyStepOutcome(.finish_with_evidence)` / `finishJobLocked` (2516–2550, 2722–2787) | Returns early without `applyOutcome` if `cancelled.load(.acquire)` is true (lines 2329, 2335); otherwise commits `.ready` under `store.mutex` when `rev == captured_rev` or requeues when stale. |
-| `WorkerAskQuestion(w)` | `src/assistant/runner.zig` `applyOwnedWorkerOutcome(.question)` (2215–2224); `src/assistant/store.zig` `applyStepOutcome(.question)` / `askQuestionLocked` (2551–2556, 2692–2720) | Single `store.mutex` call committing `.needs_you` or requeuing stale step. |
-| `WorkerFail(w)` | `src/assistant/runner.zig` `applyOutcome(.failed)` (1485, 1949, 2032, 2243); `src/assistant/store.zig` `applyStepOutcome(.failed)` (2577–2601) | Single `store.mutex` call committing `.failed` or requeuing stale step. |
-| `WorkerUnregister(w)` | `src/assistant/runner.zig` `stepQueued` `defer unregisterActiveJob` (1478, 573–582) | Removes worker slot under `active_jobs_mutex`. |
-| `ForegroundSteer` | `src/assistant/runner.zig` `steerJobAtRevision` (606–618), `cancelClosedAttemptsLocked` (1244–1249); `src/assistant/store.zig` `Store.steer` / `publishWorkInstruction` (2854–2985) | Holds `active_jobs_mutex` across `store.steer` (`rev += 1`, `.running` unchanged, `.ready/.failed/.contact_lost -> .queued`) and setting `cancel_flag = true` on active slots. |
-| `DirectStoreSteer` | `src/tui/app.zig` (6221, 7971); `src/assistant/store.zig` `Store.steerAtRevision` / `publishWorkInstruction` (2858–2985) | Holds `store.mutex` only: bumps `rev` without setting `job_cancel`, relying on `Store.applyStepOutcome` to discard/requeue stale worker completions. |
-| `ForegroundAnswer` | `src/assistant/runner.zig` `approveJob` (652–666); `src/assistant/store.zig` `answerAtRevision` / `publishWorkInstruction` (2887–2985) | Under `store.mutex`: `.needs_you -> .queued`, `rev += 1`. |
-| `ForegroundCancel` | `src/assistant/runner.zig` `cancelJobUpdate` (668–675); `src/assistant/store.zig` `cancelJobUpdate` (2283–2323) | Holds `active_jobs_mutex` across `.failed` + `rev += 1` and `cancelClosedAttemptsLocked`. |
-| `SweepStaleMark` | `src/assistant/runner.zig` `sweepStaleJobs` (679); `src/assistant/store.zig` `markStaleRunningJobs` (2333–2367) | Under `store.mutex` only: `.running -> .contact_lost`, `rev += 1`; releases `store.mutex` before cancelling active slots. |
-| `SweepStaleCancel` | `src/assistant/runner.zig` `sweepStaleJobs` (684–686), `cancelActiveJob` (584–592) | Separate `active_jobs_mutex` acquisition setting `cancel_flag = true` for every slot matching `job_id`. |
-| `ForegroundClaimReady` | `src/assistant/store.zig` `claimReadyHandoff` (3192–3247) | Under `store.mutex`: captures `rev` and sets `announced = true` for a `.ready` job. |
-| `ForegroundFinishReadyReport` | `src/assistant/store.zig` `finishReadyReport` (3249–3258) | Under `store.mutex`: transitions `.ready -> .handled` only if `rev == event.rev` and `announced`. |
-| `ForegroundDone` | `src/assistant/runner.zig` `doneJob` (630–645); `src/assistant/store.zig` `markHandled` (3002–3015) | Under `store.mutex`: transitions `.ready/.failed/.contact_lost -> .handled`. |
+| `Init` | `src/assistant/store.zig` `Store.createJob` (lines 1466–1624) | Initial `.queued` job at `rev = 0`, `ack_rev = 0`, `announced = false`. |
+| `WorkerClaim(w)` | `src/assistant/runner.zig` `AssistantRunner.claimWork` (588–601), `canClaimJob` (577–586); `src/assistant/store.zig` `Store.claimNextEligible` / `claimQueued` (2759–2810) | `active_jobs_mutex` + `store.mutex` held across active-slot check, `.queued -> .running`, `ack_rev` update, and slot append. |
+| `WorkerCheckCancelOrRev(w)` | `src/assistant/runner.zig` `runWorkSnapshot` (2285–2289, 2337–2346, 2394–2398), `handleProviderAttemptError` (2482–2495), `executeWorkerToolCalls` (2616–2624, 2641–2645), `reconcileCancelledAttempt` (3034–3037); `src/assistant/store.zig` `applyStepOutcome` / `requeueStaleStepLocked` (2898–2958, 2990–3007) | Worker reads `job_cancel` / `isRevCurrent`; calls `reconcileCancelledAttempt` / `applyOutcome(.progress)` so a `.running` job is never stranded. |
+| `WorkerGatesCheckCancel(w)` | `src/assistant/runner.zig` `evaluateCompletionGates` (3013–3017), `runAcpAttempt` (2741–2745) | Reads `cancelled.load(.acquire)` BEFORE `store.isRevCurrent`; if cancelled, reconciles through `reconcileCancelledAttempt` and exits. |
+| `WorkerAfterGatesCheckRev(w)` | `src/assistant/runner.zig` `evaluateCompletionGates` (3018–3021), `runAcpAttempt` (2746–2749) | Checks `!store.isRevCurrent(snap.id, snap.rev)` AFTER `cancelled.load(.acquire)` and calls `applyOutcome(.progress)` when stale. |
+| `WorkerEnterFinish(w)` | `src/assistant/runner.zig` `runWorkSnapshot` (2395, 2405) -> `finishWithEvidence` (3075–3078) | Enters `finishWithEvidence` with `gates.len == 0` after `isRevCurrent` succeeded. |
+| `WorkerFinishCheckBeforeEvidence(w)` | `src/assistant/runner.zig` `finishWithEvidence` (3079–3087) | Checks `cancelled.load(.acquire)` -> `reconcileCancelledAttempt` and `!isRevCurrent` -> `applyOutcome(.progress)` before `ctx.inspectEvidence`. |
+| `WorkerFinishApply(w)` | `src/assistant/runner.zig` `finishWithEvidence` (3098–3107); `src/assistant/store.zig` `applyStepOutcome(.finish_with_evidence)` / `finishJobLocked` (2898–2933, 3104–3169) | If `cancelled.load(.acquire)` is true, reconciles via `reconcileCancelledAttempt`; otherwise commits `.ready` under `store.mutex` when `rev == captured_rev` or requeues when stale. |
+| `WorkerAskQuestion(w)` | `src/assistant/runner.zig` `applyOwnedWorkerOutcome(.question)` (2842–2850); `src/assistant/store.zig` `applyStepOutcome(.question)` / `askQuestionLocked` (2934–2938, 3074–3102) | Single `store.mutex` call committing `.needs_you` or requeuing stale step. |
+| `WorkerFail(w)` | `src/assistant/runner.zig` `applyOutcome(.failed)` (2019, 2500, 2630, 2931); `src/assistant/store.zig` `applyStepOutcome(.failed)` (2959–2983) | Single `store.mutex` call committing `.failed` or requeuing stale step. |
+| `WorkerUnregister(w)` | `src/assistant/runner.zig` `stepQueued` `defer unregisterActiveJob` (2009, 676–685) | Removes worker slot under `active_jobs_mutex`. |
+| `ForegroundSteer` | `src/assistant/runner.zig` `steerJobAtRevisionAs` (717–735), `cancelClosedAttemptsLocked` (1606–1611); `src/assistant/store.zig` `Store.steerAs` / `publishWorkInstruction` (3255–3425) | Holds `active_jobs_mutex` across `store.steerAs` (`rev += 1`, `.running` unchanged, `.ready/.failed/.contact_lost -> .queued`) and setting `cancel_flag = true` on active slots. |
+| `DirectStoreSteer` | `src/tui/app.zig` (6343, 8136); `src/assistant/store.zig` `Store.steerAtRevisionAs` / `publishWorkInstruction` (3263–3425) | Holds `store.mutex` only: bumps `rev` without setting `job_cancel`, relying on `Store.applyStepOutcome` to discard/requeue stale worker completions. |
+| `ForegroundAnswer` | `src/assistant/runner.zig` `approveJob` (770–794); `src/assistant/store.zig` `answerAtGuard` / `publishWorkInstruction` (3325–3425) | Under `store.mutex`: `.needs_you -> .queued`, `rev += 1`. |
+| `ForegroundCancel` | `src/assistant/runner.zig` `cancelJobUpdate` (796–807); `src/assistant/store.zig` `cancelJobUpdate` (2664–2704) | Holds `active_jobs_mutex` across `.failed` + `rev += 1` and `cancelClosedAttemptsLocked`. |
+| `SweepStale` | `src/assistant/runner.zig` `sweepStaleJobs` (809–830); `src/assistant/store.zig` `markStaleRunningJobs` (2714–2748) | Holds `active_jobs_mutex` across `markStaleRunningJobs` (`.running -> .contact_lost`, `rev += 1`) and setting `cancel_flag = true` on matching active slots. |
+| `ForegroundClaimReady` | `src/assistant/store.zig` `claimReadyHandoff` (3645–3700) | Under `store.mutex`: captures `rev` and sets `announced = true` for a `.ready` job. |
+| `ForegroundFinishReadyReport` | `src/assistant/store.zig` `finishReadyReport` (3797–3810) | Under `store.mutex`: transitions `.ready -> .handled` only if `rev == event.rev` and `announced`. |
+| `ForegroundDone` | `src/assistant/runner.zig` `doneJob` (747–763); `src/assistant/store.zig` `markHandled` (3442–3455) | Under `store.mutex`: transitions `.ready/.failed/.contact_lost -> .handled`. |
 
 ## Properties verified
 
@@ -71,27 +71,15 @@ Run TLC directly with one command (requires Java 11+; first run downloads and SH
 
 Then read the result with `/statechart` (pointing it at `model/DelegationLifecycle.tla`, `model/DelegationLifecycle.cfg`, and `model/DelegationLifecycle.view.mjs`) to inspect shortest bug paths in plain words or the full state chart.
 
-## Baseline status at sync commit `4f8c12b`
+## Baseline status
 
-At commit `4f8c12bf92987324e7c42e18e6f4c4032f51ca2e`, TLC explores 434 distinct states (`Workers = {w1, w2}`, `MaxRev = 2`, `SYMMETRY WorkerSymmetry`):
+TLC explores 356 distinct states (965 generated, depth 18, `Workers = {w1, w2}`, `MaxRev = 2`, `SYMMETRY WorkerSymmetry`) with **0 errors**:
 
-- **Passing invariants:** `TypeOK`, `SingleActiveWorker`, `AckNeverExceedsRev`, `NoStaleReadyResult`, `NoStaleReadyReportClear`.
-- **Verified open findings (`NoStrandedRunningJob` fails):** TLC finds three real code paths that strand a job in `.running` with zero active workers, all confirmed directly against `src/assistant/runner.zig`:
-  1. **Steer during `finishWithEvidence` (`runner.zig:2329, 2335`):**
-     1. Worker claims `.queued` job at `rev = 0` (`job.state = .running`).
-     2. Worker passes `runWorkSnapshot:1847` `isRevCurrent` and enters `finishWithEvidence` (with `gates.len == 0` or during `inspectEvidence`).
-     3. Foreground calls `steerJob`: `store.steer` increments `rev` to `1` while keeping `job.state = .running`, and sets `job_cancel = true`.
-     4. `finishWithEvidence` hits `if (cancelled.load(.acquire)) return;` and exits without calling `applyOutcome`.
-     5. `stepQueued` unregisters the worker slot; the job is stranded in `.running` (`rev = 1`, `ack_rev = 0`, `active_jobs = {}`).
-  2. **Steer between `isRevCurrent` and `cancelled.load` in `evaluateCompletionGates` (`runner.zig:2272-2276`) or `runAcpAttempt` (`runner.zig:2123-2127`):**
-     1. Worker checks `!store.isRevCurrent(snap.id, snap.rev)` -> current.
-     2. Foreground calls `steerJob`: bumps `rev` (leaving `.running`) and sets `cancelled = true`.
-     3. Worker hits `if (cancelled.load(.acquire)) return` without calling `applyOutcome`, unregisters, and strands the job in `.running`.
-  3. **Delayed `sweepStaleJobs` `cancelActiveJob` hitting a re-claimed worker (`runner.zig:679-686`):**
-     1. Worker 1 claims job at `rev = 0`; `markStaleRunningJobs` marks it `.contact_lost` (`rev = 1`) and releases `store.mutex`.
-     2. Worker 1 unregisters; foreground steers `.contact_lost -> .queued` (`rev = 2`); Worker 2 claims it (`.running`, `rev = 2`).
-     3. Delayed `sweepStaleJobs` calls `cancelActiveJob(id)`, setting `job_cancel = true` on Worker 2's active slot.
-     4. Worker 2 hits `runWorkSnapshot:1745` or `1789`: `job_cancel` is true, `isJobCancelledOrClosed` is false, `isRevCurrent` is true, so it returns without calling `applyOutcome`, unregisters, and strands the job in `.running`.
+- **Passing invariants:** `TypeOK`, `SingleActiveWorker`, `AckNeverExceedsRev`, `NoStaleReadyResult`, `NoStaleReadyReportClear`, `NoStrandedRunningJob`.
+- **Resolved `NoStrandedRunningJob` findings (originally found at `4f8c12b`):**
+  1. **Steer during `finishWithEvidence`:** `finishWithEvidence` now reconciles `cancelled` through `reconcileCancelledAttempt` (and checks `isRevCurrent` before `inspectEvidence`) instead of returning early without calling `applyOutcome`.
+  2. **Steer TOCTOU between `isRevCurrent` and `cancelled.load` in `evaluateCompletionGates` and `runAcpAttempt`:** both now check `cancelled.load(.acquire)` (reconciling via `reconcileCancelledAttempt`) *before* `store.isRevCurrent(snap.id, snap.rev)`, matching the store-before-cancel write ordering in `steerJobAtRevisionAs`.
+  3. **Delayed `sweepStaleJobs` `cancelActiveJob` hitting a re-claimed worker:** `sweepStaleJobs` now holds `active_jobs_mutex` across `store.markStaleRunningJobs` and cancelling matching active slots, matching `steerJobAtRevisionAs` and `cancelJobUpdate`.
 
 ## Judging a failure: real bug vs. modeling error
 

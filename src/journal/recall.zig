@@ -29,6 +29,7 @@ pub const Hit = struct {
     snippet: []u8,
     stdout_blob: ?[]u8 = null,
     stderr_blob: ?[]u8 = null,
+    source: ?[]u8 = null,
 
     pub fn deinit(self: Hit, allocator: Allocator) void {
         allocator.free(self.session_id);
@@ -36,7 +37,13 @@ pub const Hit = struct {
         allocator.free(self.snippet);
         if (self.stdout_blob) |p| allocator.free(p);
         if (self.stderr_blob) |p| allocator.free(p);
+        if (self.source) |s| allocator.free(s);
     }
+};
+
+pub const SearchRoot = struct {
+    dir: Dir,
+    label: ?[]const u8 = null,
 };
 
 pub const LoadedEvent = struct {
@@ -77,6 +84,7 @@ const Candidate = struct {
     timestamp_ms: i64,
     kind: std.meta.Tag(event_log.Event),
     git_branch: ?[]const u8 = null,
+    source: ?[]const u8 = null,
     text: []const u8 = "",
     snippet: []const u8 = "",
     stdout_blob: ?[]const u8 = null,
@@ -103,6 +111,15 @@ pub fn search(
     return searchHybrid(allocator, io, workspace, opts, null);
 }
 
+pub fn searchRoots(
+    allocator: Allocator,
+    io: Io,
+    roots: []const SearchRoot,
+    opts: QueryOptions,
+) ![]Hit {
+    return searchHybridRoots(allocator, io, roots, opts, null);
+}
+
 pub fn searchHybrid(
     allocator: Allocator,
     io: Io,
@@ -110,14 +127,18 @@ pub fn searchHybrid(
     opts: QueryOptions,
     maybe_embedder: ?Embedder,
 ) ![]Hit {
-    if (opts.limit == 0) return allocator.alloc(Hit, 0);
+    const roots = [_]SearchRoot{.{ .dir = workspace }};
+    return searchHybridRoots(allocator, io, &roots, opts, maybe_embedder);
+}
 
-    const session_ids = try event_log.listSessionIds(allocator, io, workspace);
-    defer event_log.freeSessionIds(allocator, session_ids);
-    if (session_ids.len == 0) return allocator.alloc(Hit, 0);
-
-    const sessions_dir = event_log.Log.openSessionsDirReadOnly(io, workspace) catch return allocator.alloc(Hit, 0);
-    defer sessions_dir.close(io);
+pub fn searchHybridRoots(
+    allocator: Allocator,
+    io: Io,
+    roots: []const SearchRoot,
+    opts: QueryOptions,
+    maybe_embedder: ?Embedder,
+) ![]Hit {
+    if (opts.limit == 0 or roots.len == 0) return allocator.alloc(Hit, 0);
 
     var cand_arena = std.heap.ArenaAllocator.init(allocator);
     defer cand_arena.deinit();
@@ -128,11 +149,6 @@ pub fn searchHybrid(
 
     var read_buf: std.ArrayList(u8) = .empty;
     defer read_buf.deinit(allocator);
-
-    const lineage: ?LineageScan = if (opts.lineage_root_id) |root_id|
-        try LineageScan.collect(allocator, ca, io, workspace, sessions_dir, session_ids, root_id, &read_buf, &line_arena)
-    else
-        null;
 
     const trimmed_query = std.mem.trim(u8, opts.query, " \t\r\n");
     const is_recent_only = trimmed_query.len == 0;
@@ -152,61 +168,78 @@ pub fn searchHybrid(
     var total_docs: usize = 0;
     var total_len: usize = 0;
 
-    for (session_ids) |sid| {
-        if (opts.session_id) |only_sid| {
-            if (!std.mem.eql(u8, sid, only_sid)) continue;
-        }
-        if (opts.exclude_session_id) |skip_sid| {
-            if (std.mem.eql(u8, sid, skip_sid)) continue;
-        }
+    for (roots) |root| {
+        const session_ids = try event_log.listSessionIds(allocator, io, root.dir);
+        defer event_log.freeSessionIds(allocator, session_ids);
+        if (session_ids.len == 0) continue;
 
-        const sid_in_arena = try ca.dupe(u8, sid);
-        @memset(sess_df, 0);
-        const start_len = candidates.items.len;
-        const cutoff: ?Candidate = if (is_recent_only and candidates.items.len >= opts.limit)
-            candidates.items[opts.limit - 1]
+        const sessions_dir = event_log.Log.openSessionsDirReadOnly(io, root.dir) catch continue;
+        defer sessions_dir.close(io);
+
+        const source_in_arena: ?[]const u8 = if (root.label) |lbl| try ca.dupe(u8, lbl) else null;
+
+        const lineage: ?LineageScan = if (opts.lineage_root_id) |root_id|
+            try LineageScan.collect(allocator, ca, io, root.dir, sessions_dir, session_ids, root_id, &read_buf, &line_arena)
         else
             null;
 
-        var scan_ctx = SessionScanContext{
-            .ca = ca,
-            .opts = opts,
-            .lineage = if (lineage != null) &lineage.? else null,
-            .sid = sid_in_arena,
-            .is_recent_only = is_recent_only,
-            .need_all_for_dense = need_all_for_dense,
-            .query_tokens = query_tokens.items,
-            .tf_scratch = tf_scratch,
-            .sess_df = sess_df,
-            .candidates = &candidates,
-            .global_cutoff = cutoff,
-        };
+        for (session_ids) |sid| {
+            if (opts.session_id) |only_sid| {
+                if (!std.mem.eql(u8, sid, only_sid)) continue;
+            }
+            if (opts.exclude_session_id) |skip_sid| {
+                if (std.mem.eql(u8, sid, skip_sid)) continue;
+            }
 
-        event_log.Log.scanSessionFile(
-            allocator,
-            io,
-            sessions_dir,
-            sid,
-            &read_buf,
-            &line_arena,
-            &scan_ctx,
-            SessionScanContext.onRecord,
-        ) catch |err| switch (err) {
-            error.OutOfMemory => return err,
-            else => {
-                candidates.shrinkRetainingCapacity(start_len);
-                _ = line_arena.reset(.retain_capacity);
-                continue;
-            },
-        };
+            const sid_in_arena = try ca.dupe(u8, sid);
+            @memset(sess_df, 0);
+            const start_len = candidates.items.len;
+            const cutoff: ?Candidate = if (is_recent_only and candidates.items.len >= opts.limit)
+                candidates.items[opts.limit - 1]
+            else
+                null;
 
-        total_docs += scan_ctx.sess_docs;
-        total_len += scan_ctx.sess_total_len;
-        for (sess_df, 0..) |c, qi| df[qi] += c;
+            var scan_ctx = SessionScanContext{
+                .ca = ca,
+                .opts = opts,
+                .lineage = if (lineage != null) &lineage.? else null,
+                .sid = sid_in_arena,
+                .source = source_in_arena,
+                .is_recent_only = is_recent_only,
+                .need_all_for_dense = need_all_for_dense,
+                .query_tokens = query_tokens.items,
+                .tf_scratch = tf_scratch,
+                .sess_df = sess_df,
+                .candidates = &candidates,
+                .global_cutoff = cutoff,
+            };
 
-        if (is_recent_only and candidates.items.len >= opts.limit) {
-            std.mem.sort(Candidate, candidates.items, {}, compareNewerCandidate);
-            candidates.shrinkRetainingCapacity(opts.limit);
+            event_log.Log.scanSessionFile(
+                allocator,
+                io,
+                sessions_dir,
+                sid,
+                &read_buf,
+                &line_arena,
+                &scan_ctx,
+                SessionScanContext.onRecord,
+            ) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => {
+                    candidates.shrinkRetainingCapacity(start_len);
+                    _ = line_arena.reset(.retain_capacity);
+                    continue;
+                },
+            };
+
+            total_docs += scan_ctx.sess_docs;
+            total_len += scan_ctx.sess_total_len;
+            for (sess_df, 0..) |c, qi| df[qi] += c;
+
+            if (is_recent_only and candidates.items.len >= opts.limit) {
+                std.mem.sort(Candidate, candidates.items, {}, compareNewerCandidate);
+                candidates.shrinkRetainingCapacity(opts.limit);
+            }
         }
     }
 
@@ -331,6 +364,7 @@ const SessionScanContext = struct {
     opts: QueryOptions,
     lineage: ?*const LineageScan,
     sid: []const u8,
+    source: ?[]const u8 = null,
     is_recent_only: bool,
     need_all_for_dense: bool,
     query_tokens: []const []u8,
@@ -433,6 +467,7 @@ const SessionScanContext = struct {
             .timestamp_ms = rec.timestamp_ms,
             .kind = kind,
             .git_branch = self.session_branch,
+            .source = self.source,
             .text = text,
             .snippet = snippet,
             .stdout_blob = stdout_blob,
@@ -612,7 +647,7 @@ fn hasIndexableText(event: event_log.Event) bool {
         .execution_result => |e| std.mem.trim(u8, e.value, " \t\r\n").len > 0,
         .mcp_result => |r| std.mem.trim(u8, r.text, " \t\r\n").len > 0,
         .park_event => |p| if (p.message) |m| m.len > 0 else false,
-        .session_start, .handback_report, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued, .wake_fired, .hook_event => false,
+        .session_start, .handback_report, .external_trigger_goal, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued, .wake_fired, .hook_event => false,
     };
 }
 
@@ -656,7 +691,7 @@ fn scanEventTokens(
         },
         .mcp_result => |r| scanTextTokens(r.text, query_tokens, tf_out),
         .park_event => |p| if (p.message) |m| scanTextTokens(m, query_tokens, tf_out) else 0,
-        .session_start, .handback_report, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued, .wake_fired, .hook_event => 0,
+        .session_start, .handback_report, .external_trigger_goal, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued, .wake_fired, .hook_event => 0,
     };
 }
 
@@ -671,45 +706,24 @@ fn recordTokenSlice(tok: []const u8, query_tokens: []const []u8, tf_out: []usize
 }
 
 fn scanTextTokens(text: []const u8, query_tokens: []const []u8, tf_out: []usize) usize {
-    var count: usize = 0;
-    var i: usize = 0;
-    while (i < text.len) {
-        while (i < text.len and !isIdentChar(text[i])) i += 1;
-        const start = i;
-        while (i < text.len and isIdentChar(text[i])) i += 1;
-        if (i == start) break;
-        const raw = text[start..i];
-        count += recordTokenSlice(raw, query_tokens, tf_out);
+    const Visitor = struct {
+        query_tokens: []const []u8,
+        tf_out: []usize,
+        count: usize = 0,
 
-        var seg_start: usize = 0;
-        var has_subparts = false;
-        var pos: usize = 0;
-        while (pos < raw.len) : (pos += 1) {
-            if (raw[pos] == '_') {
-                if (pos > seg_start) {
-                    count += recordTokenSlice(raw[seg_start..pos], query_tokens, tf_out);
-                    has_subparts = true;
-                }
-                seg_start = pos + 1;
-                continue;
-            }
-            if (pos > seg_start and std.ascii.isUpper(raw[pos]) and std.ascii.isLower(raw[pos - 1])) {
-                count += recordTokenSlice(raw[seg_start..pos], query_tokens, tf_out);
-                has_subparts = true;
-                seg_start = pos;
-            }
+        fn onToken(self: *@This(), tok: []const u8) error{}!void {
+            self.count += recordTokenSlice(tok, self.query_tokens, self.tf_out);
         }
-        if (has_subparts and seg_start < raw.len) {
-            count += recordTokenSlice(raw[seg_start..], query_tokens, tf_out);
-        }
-    }
-    return count;
+    };
+    var visitor: Visitor = .{ .query_tokens = query_tokens, .tf_out = tf_out };
+    visitTextTokens(text, &visitor) catch unreachable;
+    return visitor.count;
 }
 
-fn isIndexableKind(kind: std.meta.Tag(event_log.Event)) bool {
+pub fn isIndexableKind(kind: std.meta.Tag(event_log.Event)) bool {
     return switch (kind) {
         .user_request, .model_reply, .bash_call, .bash_result, .mcp_call, .mcp_result, .execution_result, .park_event => true,
-        .session_start, .handback_report, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued, .wake_fired, .hook_event => false,
+        .session_start, .handback_report, .external_trigger_goal, .execution, .recall_call, .recall_result, .turn_end, .delegation_queued, .wake_fired, .hook_event => false,
     };
 }
 
@@ -743,7 +757,7 @@ pub fn extractDisplayText(allocator: Allocator, event: event_log.Event) error{Ou
     };
 }
 
-fn extractEventText(allocator: Allocator, event: event_log.Event) error{OutOfMemory}![]u8 {
+pub fn extractEventText(allocator: Allocator, event: event_log.Event) error{OutOfMemory}![]u8 {
     return switch (event) {
         .user_request => |r| allocator.dupe(u8, std.mem.trim(u8, r.text, " \t\r\n")),
         .model_reply => |r| blk: {
@@ -787,7 +801,7 @@ fn extractEventText(allocator: Allocator, event: event_log.Event) error{OutOfMem
         .delegation_queued => |e| e.queued.formatLabel(allocator),
         .wake_fired => |e| std.fmt.allocPrint(allocator, "Scheduled wake · {s}", .{e.lineage.delegation_id}),
         .hook_event => |h| std.fmt.allocPrint(allocator, "Hook · {s} ({s})", .{ @tagName(h.trigger), @tagName(h.outcome) }),
-        .session_start, .execution, .recall_call, .recall_result, .turn_end => allocator.dupe(u8, ""),
+        .session_start, .external_trigger_goal, .execution, .recall_call, .recall_result, .turn_end => allocator.dupe(u8, ""),
     };
 }
 
@@ -940,6 +954,8 @@ fn materializeHits(
         errdefer if (stdout_blob) |p| allocator.free(p);
         const stderr_blob: ?[]u8 = if (c.stderr_blob) |p| try allocator.dupe(u8, p) else null;
         errdefer if (stderr_blob) |p| allocator.free(p);
+        const source: ?[]u8 = if (c.source) |s| try allocator.dupe(u8, s) else null;
+        errdefer if (source) |s| allocator.free(s);
 
         try out.append(allocator, .{
             .session_id = sid,
@@ -953,6 +969,7 @@ fn materializeHits(
             .snippet = snippet,
             .stdout_blob = stdout_blob,
             .stderr_blob = stderr_blob,
+            .source = source,
         });
     }
 
@@ -968,21 +985,45 @@ fn isIdentChar(ch: u8) bool {
     return std.ascii.isAlphanumeric(ch) or ch == '_';
 }
 
-fn tokenizeAll(allocator: Allocator, text: []const u8) error{OutOfMemory}!std.ArrayList([]u8) {
-    var tokens: std.ArrayList([]u8) = .empty;
-    errdefer {
-        for (tokens.items) |tok| allocator.free(tok);
-        tokens.deinit(allocator);
+fn matchDottedVersionEnd(text: []const u8, start: usize) ?usize {
+    var pos = start;
+    if (pos >= text.len) return null;
+    if (text[pos] == 'v' or text[pos] == 'V') {
+        pos += 1;
     }
+    const first_digit_start = pos;
+    while (pos < text.len and std.ascii.isDigit(text[pos])) pos += 1;
+    if (pos == first_digit_start) return null;
 
+    var dot_count: usize = 0;
+    while (pos + 1 < text.len and text[pos] == '.' and std.ascii.isDigit(text[pos + 1])) {
+        pos += 1;
+        while (pos < text.len and std.ascii.isDigit(text[pos])) pos += 1;
+        dot_count += 1;
+    }
+    if (dot_count == 0) return null;
+    return pos;
+}
+
+fn visitTextTokens(text: []const u8, visitor: anytype) @TypeOf(visitor.onToken("")) {
     var i: usize = 0;
     while (i < text.len) {
         while (i < text.len and !isIdentChar(text[i])) i += 1;
         const start = i;
+        if (start >= text.len) break;
+        if (matchDottedVersionEnd(text, start)) |end| {
+            const raw = text[start..end];
+            try visitor.onToken(raw);
+            if (raw[0] == 'v' or raw[0] == 'V') {
+                try visitor.onToken(raw[1..]);
+            }
+            i = end;
+            continue;
+        }
         while (i < text.len and isIdentChar(text[i])) i += 1;
         if (i == start) break;
         const raw = text[start..i];
-        try appendLowerToken(allocator, &tokens, raw);
+        try visitor.onToken(raw);
 
         var seg_start: usize = 0;
         var has_subparts = false;
@@ -990,24 +1031,40 @@ fn tokenizeAll(allocator: Allocator, text: []const u8) error{OutOfMemory}!std.Ar
         while (pos < raw.len) : (pos += 1) {
             if (raw[pos] == '_') {
                 if (pos > seg_start) {
-                    try appendLowerToken(allocator, &tokens, raw[seg_start..pos]);
+                    try visitor.onToken(raw[seg_start..pos]);
                     has_subparts = true;
                 }
                 seg_start = pos + 1;
                 continue;
             }
             if (pos > seg_start and std.ascii.isUpper(raw[pos]) and std.ascii.isLower(raw[pos - 1])) {
-                try appendLowerToken(allocator, &tokens, raw[seg_start..pos]);
+                try visitor.onToken(raw[seg_start..pos]);
                 has_subparts = true;
                 seg_start = pos;
             }
         }
         if (has_subparts and seg_start < raw.len) {
-            try appendLowerToken(allocator, &tokens, raw[seg_start..]);
+            try visitor.onToken(raw[seg_start..]);
         }
     }
+}
 
-    return tokens;
+fn tokenizeAll(allocator: Allocator, text: []const u8) error{OutOfMemory}!std.ArrayList([]u8) {
+    const Visitor = struct {
+        allocator: Allocator,
+        tokens: std.ArrayList([]u8) = .empty,
+
+        fn onToken(self: *@This(), tok: []const u8) error{OutOfMemory}!void {
+            try appendLowerToken(self.allocator, &self.tokens, tok);
+        }
+    };
+    var visitor: Visitor = .{ .allocator = allocator };
+    errdefer {
+        for (visitor.tokens.items) |tok| allocator.free(tok);
+        visitor.tokens.deinit(allocator);
+    }
+    try visitTextTokens(text, &visitor);
+    return visitor.tokens;
 }
 
 fn tokenizeUnique(allocator: Allocator, text: []const u8) error{OutOfMemory}!std.ArrayList([]u8) {
@@ -1470,4 +1527,79 @@ test "lineage recall finds prior handoff turns without importing unrelated foreg
         }
     }
     try std.testing.expect(saw_root_prompt and saw_root_reply and saw_fresh and saw_main);
+}
+
+test "dotted version tokenization preserves 0.4.0 and v0.4.0 without single-digit noise while keeping identifier search accurate" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const sample = "Release v0.4.0. Verify 0.4.0 in src/cli.zig and std.mem.eql (v1.2-rc.1)!";
+    var tokens = try tokenizeAll(allocator, sample);
+    defer {
+        for (tokens.items) |t| allocator.free(t);
+        tokens.deinit(allocator);
+    }
+
+    const expected = [_][]const u8{
+        "release", "v0.4.0", "0.4.0", "verify", "0.4.0", "in",
+        "src",     "cli",    "zig",   "and",    "std",   "mem",
+        "eql",     "v1.2",   "1.2",   "rc",     "1",
+    };
+    try std.testing.expectEqual(expected.len, tokens.items.len);
+    for (expected, tokens.items) |exp, actual| {
+        try std.testing.expectEqualStrings(exp, actual);
+    }
+
+    var qtoks = try tokenizeUnique(allocator, "v0.4.0 cli");
+    defer {
+        for (qtoks.items) |t| allocator.free(t);
+        qtoks.deinit(allocator);
+    }
+    const tf = try allocator.alloc(usize, qtoks.items.len);
+    defer allocator.free(tf);
+    @memset(tf, 0);
+    const streamed_count = scanTextTokens(sample, qtoks.items, tf);
+    try std.testing.expectEqual(tokens.items.len, streamed_count);
+    try std.testing.expectEqual(@as(usize, 1), tf[0]);
+    try std.testing.expectEqual(@as(usize, 2), tf[1]);
+    try std.testing.expectEqual(@as(usize, 1), tf[2]);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .model = "m" });
+    defer writer.close();
+
+    const v_tag_off = try writer.append(.{ .user_request = .{ .text = "Shipped v0.4.0 release checklist" } });
+    const bare_ver_off = try writer.append(.{ .user_request = .{ .text = "Bumped manifest to 0.4.0" } });
+    _ = try writer.append(.{ .user_request = .{ .text = "exit 0 after 4 retries and 0 warnings" } });
+    _ = try writer.append(.{ .user_request = .{ .text = "Preparing v0.5.0 roadmap" } });
+    const ident_off = try writer.append(.{ .user_request = .{ .text = "Inspect src/cli.zig std.mem.eql usage" } });
+
+    const bare_hits = try search(allocator, io, tmp.dir, .{ .query = "0.4.0", .limit = 10 });
+    defer {
+        for (bare_hits) |h| h.deinit(allocator);
+        allocator.free(bare_hits);
+    }
+    try std.testing.expectEqual(@as(usize, 2), bare_hits.len);
+    for (bare_hits) |h| {
+        try std.testing.expect(h.offset == v_tag_off or h.offset == bare_ver_off);
+    }
+
+    const v_hits = try search(allocator, io, tmp.dir, .{ .query = "v0.4.0", .limit = 10 });
+    defer {
+        for (v_hits) |h| h.deinit(allocator);
+        allocator.free(v_hits);
+    }
+    try std.testing.expectEqual(@as(usize, 2), v_hits.len);
+    try std.testing.expectEqual(v_tag_off, v_hits[0].offset);
+    try std.testing.expectEqual(bare_ver_off, v_hits[1].offset);
+
+    const ident_hits = try search(allocator, io, tmp.dir, .{ .query = "cli.zig eql", .limit = 5 });
+    defer {
+        for (ident_hits) |h| h.deinit(allocator);
+        allocator.free(ident_hits);
+    }
+    try std.testing.expectEqual(@as(usize, 1), ident_hits.len);
+    try std.testing.expectEqual(ident_off, ident_hits[0].offset);
 }

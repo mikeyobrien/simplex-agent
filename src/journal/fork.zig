@@ -8,6 +8,7 @@ const event_log = @import("event_log.zig");
 
 pub const ForkedEntry = union(enum) {
     user: []u8,
+    external_trigger_goal: []u8,
     user_with_images: struct {
         text: []u8,
         refs: []event_log.ImageRef,
@@ -19,7 +20,7 @@ pub const ForkedEntry = union(enum) {
 
     pub fn deinit(self: ForkedEntry, allocator: Allocator) void {
         switch (self) {
-            .user, .assistant => |text| allocator.free(text),
+            .user, .assistant, .external_trigger_goal => |text| allocator.free(text),
             .handback_report => |report| {
                 allocator.free(report.text);
                 allocator.free(report.session_id);
@@ -53,7 +54,7 @@ const SessionTranscriptScan = struct {
     allocator: Allocator,
     forked_from: ?[]u8 = null,
     session_id: []const u8,
-    saw_user_request: bool = false,
+    saw_conversation_input: bool = false,
     handback_keys: std.ArrayList(event_log.HandbackKey) = .empty,
     advisory_turns: std.AutoHashMapUnmanaged(event_log.Offset, void) = .empty,
     entries: std.ArrayList(ForkedEntry) = .empty,
@@ -127,10 +128,15 @@ const SessionTranscriptScan = struct {
                 }
                 const trimmed = std.mem.trim(u8, req.text, " \t\r\n");
                 if (trimmed.len > 0 or req.images.len != 0) {
-                    self.saw_user_request = true;
+                    self.saw_conversation_input = true;
                     try self.entries.ensureUnusedCapacity(self.allocator, 1);
                     self.entries.appendAssumeCapacity(try self.copyUserRequest(req));
                 }
+            },
+            .external_trigger_goal => |goal| {
+                self.saw_conversation_input = true;
+                try self.entries.ensureUnusedCapacity(self.allocator, 1);
+                self.entries.appendAssumeCapacity(.{ .external_trigger_goal = try self.allocator.dupe(u8, goal.text) });
             },
             .model_reply => |reply| {
                 if (rec.turn_id orelse reply.request) |turn| if (self.advisory_turns.contains(turn)) return;
@@ -198,7 +204,7 @@ fn findLatestConversationSession(
             error.OutOfMemory => return err,
             else => continue,
         };
-        if (scan.saw_user_request or scan.handback_keys.items.len != 0) {
+        if (scan.saw_conversation_input or scan.handback_keys.items.len != 0) {
             return .{ .session_id = ids[idx], .scan = scan };
         }
         scan.deinit();
@@ -421,7 +427,7 @@ pub fn checkStableRollback(allocator: Allocator, io: Io, workspace: Dir) !?ForkS
                     if (event.trigger == .before_turn or event.trigger == .before_turn_end or event.outcome == .capped)
                         return error.IncompatibleForegroundHistory;
                 },
-                .handback_report => return error.IncompatibleForegroundHistory,
+                .handback_report, .external_trigger_goal => return error.IncompatibleForegroundHistory,
                 .model_reply => |reply| {
                     if (reply.handback_keys.len != 0 or reply.fork_text != null) return error.IncompatibleForegroundHistory;
                 },

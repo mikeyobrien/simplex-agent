@@ -241,11 +241,15 @@ pub const Evidence = union(enum) {
     }
 };
 
+pub const DeliveryRequirement = enum { push, pr };
+pub const DeliveryStatus = enum { verified, push_unverified, pr_unverified };
+
 pub const Result = struct {
     rev: u64,
     generation: u64,
     summary: []const u8,
     evidence: []const Evidence,
+    delivery_status: ?DeliveryStatus = null,
 
     pub fn clone(self: Result, allocator: Allocator) Allocator.Error!Result {
         const summary = try allocator.dupe(u8, self.summary);
@@ -260,7 +264,7 @@ pub const Result = struct {
             slot.* = try item.clone(allocator);
             copied += 1;
         }
-        return .{ .rev = self.rev, .generation = self.generation, .summary = summary, .evidence = evidence };
+        return .{ .rev = self.rev, .generation = self.generation, .summary = summary, .evidence = evidence, .delivery_status = self.delivery_status };
     }
 
     pub fn deinit(self: Result, allocator: Allocator) void {
@@ -274,7 +278,7 @@ fn dupeOptional(allocator: Allocator, value: ?[]const u8) Allocator.Error!?[]con
     return if (value) |text| try allocator.dupe(u8, text) else null;
 }
 
-fn isCommit(value: []const u8) bool {
+pub fn isCommit(value: []const u8) bool {
     if (value.len != 40 and value.len != 64) return false;
     for (value) |c| if (!std.ascii.isHex(c)) return false;
     return true;

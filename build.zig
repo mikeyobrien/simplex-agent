@@ -67,7 +67,7 @@ pub fn build(b: *std.Build) void {
     wake_test_options.addOptionPath("executable", executable.getEmittedBin());
     const wake_tests = b.addTest(.{
         .name = "wake-cli-tests",
-        .filters = &.{"wake CLI:"},
+        .filters = &.{ "wake CLI:", "assistant CLI:" },
         .root_module = b.createModule(.{
             .root_source_file = b.path("src/wake_cli_test.zig"),
             .target = target,
@@ -184,7 +184,7 @@ fn addQuickJs(b: *std.Build, module: *std.Build.Module, quickjs: *std.Build.Depe
             "libregexp.c",
             "libunicode.c",
             "quickjs.c",
-            "xsum.c",
+            "dtoa.c",
         },
         .flags = upstream_flags,
     });
