@@ -21,6 +21,14 @@ pub const Backend = enum {
         };
     }
 
+    pub fn launchError(self: Backend) []const u8 {
+        return switch (self) {
+            .agy => unreachable,
+            .claude_sdk => "Could not start the configured Claude SDK bridge. Check that SIMPLEX_CLAUDE_SDK_NODE and SIMPLEX_CLAUDE_SDK_BRIDGE are executable absolute paths and that Node can run the bridge.",
+            .codex_acp => "Could not start the configured Codex ACP adapter. Check that SIMPLEX_CODEX_ACP_BIN is an executable absolute path to Zed codex-acp 0.16.0.",
+        };
+    }
+
     pub fn apiKeyName(self: Backend) []const u8 {
         return switch (self) {
             .agy => unreachable,

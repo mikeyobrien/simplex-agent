@@ -63,6 +63,8 @@ for line in sys.stdin:
             assert Path(p['cwd']) == Path.cwd()
         if flavor == 'auth-failure':
             send(id=mid, error=dict(code=-32000, message='raw secret DO NOT SHOW' if codex else 'Set ANTHROPIC_API_KEY for this fixture.'))
+        elif flavor == 'echo-key':
+            send(id=mid, error=dict(code=-32001, message=f'adapter echoed {flavor}'))
         elif flavor == 'missing-sdk' and not codex:
             send(id=mid, error=dict(code=-32001, message='Install or repair @anthropic-ai/claude-agent-sdk@0.3.337 (including native optional dependencies) next to the bridge.'))
         else:

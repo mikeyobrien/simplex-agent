@@ -5360,7 +5360,7 @@ pub fn main(init: std.process.Init) !u8 {
     session.acp = startup_acp orelse &acp_client;
     session.use_acp = wants_acp;
     if (maybe_assistant_runner) |*runner| {
-        if (!try attachAssistantRunnerWithOptions(allocator, io, runner, &app, &session, &active_provider, model, wants_acp, true)) {
+        if (!try attachAssistantRunnerWithOptions(allocator, io, runner, &app, &session, &active_provider, model, startup_backend == .agy, true)) {
             return 1;
         }
     }

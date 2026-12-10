@@ -1446,7 +1446,7 @@ pub const AssistantRunner = struct {
         defer provider_cfg.deinit(allocator);
         const provider = codemode_mod.parseDelegationModelFilterWithProfiles(args, provider_cfg.provider_profiles) catch {
             return .{ .err = .{
-                .message = try allocator.dupe(u8, "delegate.models({ provider? }) accepts agy, bedrock, chatgpt, openai, or a configured provider alias"),
+                .message = try allocator.dupe(u8, "delegate.models({ provider? }) accepts agy, claude-sdk, codex-acp, bedrock, chatgpt, openai, or a configured provider alias. claude-sdk and codex-acp return no catalog here; use provider/default or /models after selecting that backend."),
                 .is_type_error = true,
             } };
         };
@@ -2119,7 +2119,8 @@ pub const AssistantRunner = struct {
         return switch (err) {
             error.NoWorkerModel => "No foreground model is selected. Use /model <provider/model> or choose an explicit model from delegate.models().",
             error.OptionalAcpWorkerBoundaryUnavailable => "Optional ACP workers only support local read-only delegation; choose isolation: 'read-only' or a native backend.",
-            error.OptionalAcpNotConfigured => "Configure the selected optional ACP adapter and its API key in the Assistant environment.",
+            error.OptionalAcpNotConfigured => "The optional ACP adapter path is not configured. Set absolute SIMPLEX_CLAUDE_SDK_NODE and SIMPLEX_CLAUDE_SDK_BRIDGE, or SIMPLEX_CODEX_ACP_BIN.",
+            error.OptionalAcpAuthUnavailable => "The optional ACP adapter has no API key. Set ANTHROPIC_API_KEY for claude-sdk or SIMPLEX_CODEX_ACP_API_KEY for codex-acp.",
             error.OptionalAcpEffortUnavailable => "Claude SDK workers do not support thinking overrides.",
             error.AcpWorkerBoundaryUnavailable => "agy delegation workers require a local workspace boundary. Specify a native provider/model or a local boundary.",
             error.AcpWorkersUnavailable => "This Assistant cannot launch agy delegation workers. Specify a native provider/model instead.",

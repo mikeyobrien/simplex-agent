@@ -448,7 +448,8 @@ async function loadOfficialSdk() {
 function run() {
   let configDir;
   const environment = () => {
-    if (!process.env.ANTHROPIC_API_KEY?.trim()) throw authError();
+    const apiKey = process.env.ANTHROPIC_API_KEY?.trim() ?? '';
+    if (!apiKey) throw authError();
     configDir ??= mkdtempSync(join(tmpdir(), 'simplex-claude-sdk-'));
     const env = {};
     for (const key of ['PATH', 'HOME', 'USERPROFILE', 'APPDATA', 'LOCALAPPDATA', 'SystemRoot', 'WINDIR', 'TEMP', 'TMP', 'TMPDIR', 'LANG', 'LC_ALL',
@@ -457,7 +458,7 @@ function run() {
     }
     return {
       ...env,
-      ANTHROPIC_API_KEY: process.env.ANTHROPIC_API_KEY,
+      ANTHROPIC_API_KEY: apiKey,
       CLAUDE_CONFIG_DIR: configDir,
       CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
       CLAUDE_CODE_STARTUP_FAILURE_RESULTS: '1',

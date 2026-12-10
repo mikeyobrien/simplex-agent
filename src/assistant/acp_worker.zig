@@ -30,8 +30,8 @@ pub fn checkOptional(backend: AcpBackend, kind: Boundary.Kind, env: ?*const std.
     const host = env orelse return error.OptionalAcpNotConfigured;
     var args: [1][]const u8 = undefined;
     const launch = acp.backend_mod.launch(backend, host, &args);
-    const key_name = backend.apiKeyName();
-    if (!launch.configured() or std.mem.trim(u8, host.get(key_name) orelse "", " \t\r\n").len == 0) return error.OptionalAcpNotConfigured;
+    if (!launch.configured()) return error.OptionalAcpNotConfigured;
+    if (std.mem.trim(u8, host.get(backend.apiKeyName()) orelse "", " \t\r\n").len == 0) return error.OptionalAcpAuthUnavailable;
 }
 
 pub const PreflightOptions = struct {
@@ -385,4 +385,28 @@ test "acp_worker with disable_recall propagates disable-recall env, omits recall
     try std.testing.expect(std.mem.indexOf(u8, list_reply, "recall_read_event") == null);
     try std.testing.expect(std.mem.indexOf(u8, list_reply, "recall_read_turn") == null);
     try std.testing.expect(std.mem.indexOf(u8, list_reply, "recall") == null);
+}
+
+test "optional worker checks separate a missing adapter path from a missing API key" {
+    const allocator = std.testing.allocator;
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try std.testing.expectError(error.OptionalAcpNotConfigured, checkOptional(.claude_sdk, .readonly, null, false));
+    try std.testing.expectError(error.OptionalAcpNotConfigured, checkOptional(.codex_acp, .readonly, &env, false));
+    try env.put("SIMPLEX_CLAUDE_SDK_NODE", "node");
+    try env.put("SIMPLEX_CLAUDE_SDK_BRIDGE", "bridge.mjs");
+    try env.put("ANTHROPIC_API_KEY", "fixture-key");
+    try std.testing.expectError(error.OptionalAcpNotConfigured, checkOptional(.claude_sdk, .readonly, &env, false));
+    try env.put("SIMPLEX_CLAUDE_SDK_NODE", "/nonexistent/node");
+    try env.put("SIMPLEX_CLAUDE_SDK_BRIDGE", "/nonexistent/bridge.mjs");
+    try env.put("ANTHROPIC_API_KEY", " \t");
+    try std.testing.expectError(error.OptionalAcpAuthUnavailable, checkOptional(.claude_sdk, .readonly, &env, false));
+    try env.put("ANTHROPIC_API_KEY", "fixture-key");
+    try checkOptional(.claude_sdk, .readonly, &env, false);
+    try std.testing.expectError(error.OptionalAcpEffortUnavailable, checkOptional(.claude_sdk, .readonly, &env, true));
+    try std.testing.expectError(error.OptionalAcpWorkerBoundaryUnavailable, checkOptional(.claude_sdk, .shared, &env, false));
+    try env.put("SIMPLEX_CODEX_ACP_BIN", "/nonexistent/codex-acp");
+    try std.testing.expectError(error.OptionalAcpAuthUnavailable, checkOptional(.codex_acp, .readonly, &env, false));
+    try env.put("SIMPLEX_CODEX_ACP_API_KEY", "fixture-key");
+    try checkOptional(.codex_acp, .readonly, &env, true);
 }

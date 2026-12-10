@@ -1,6 +1,6 @@
 # Optional Claude SDK and Codex ACP backends
 
-The normal Simplex binary does not install, discover, or download either adapter. Configure absolute adapter paths in the Simplex process environment, then select a qualified model. Set secrets in that environment, not in config, command-line arguments, or project files. Adapters receive only `PATH`, `LANG`, `LC_ALL`, their API key, and these proxy and CA variables when set: `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase forms, `SSL_CERT_FILE`, and `NODE_EXTRA_CA_CERTS`.
+The normal Simplex binary does not install, discover, or download either adapter. Configure absolute adapter paths in the Simplex process environment, then select a qualified model. Set secrets in that environment, not in config, command-line arguments, or project files. A missing or relative adapter path is reported as not configured, before a job starts. A configured path with a blank API key names the missing variable. A path that is set but cannot be executed, or an adapter that exits before the ACP handshake, is reported as a launch failure rather than a missing setting. Adapter error text that contains the API key is not shown. Adapters receive only `PATH`, `LANG`, `LC_ALL`, their API key, and these proxy and CA variables when set: `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY` and their lowercase forms, `SSL_CERT_FILE`, and `NODE_EXTRA_CA_CERTS`.
 
 | Provider | Required software and environment | First selection |
 | --- | --- | --- |

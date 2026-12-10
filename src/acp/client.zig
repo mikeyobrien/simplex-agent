@@ -510,7 +510,7 @@ pub const AcpClient = struct {
         defer self.allocator.free(new_req);
 
         const res_json = self.exchangeSimpleLocked(new_req, new_id, handshake_timeout_ms, cancelled) catch |err| {
-            if (self.backend != .agy and self.last_error_msg == null and err != error.Cancelled) self.setLastErrorLocked(self.backend.capabilityError());
+            self.noteOptionalHandshakeFailure(err);
             return err;
         };
         defer self.allocator.free(res_json);
@@ -642,8 +642,8 @@ pub const AcpClient = struct {
             return error.SpawnFailed;
         }
         const host = self.host_environ orelse return error.SpawnFailed;
-        const key = host.get(key_name) orelse "";
-        if (std.mem.trim(u8, key, " \r\n\t").len == 0) {
+        const key = std.mem.trim(u8, host.get(key_name) orelse "", " \r\n\t");
+        if (key.len == 0) {
             self.setLastErrorLocked(self.backend.authError());
             return error.RpcError;
         }
@@ -720,7 +720,7 @@ pub const AcpClient = struct {
             .bounded_writes = self.worker != null or self.backend != .agy,
             .environ_map = effective_env,
         }) catch {
-            self.setLastErrorLocked(self.backend.setup());
+            self.setLastErrorLocked(if (self.backend == .agy) self.backend.setup() else self.backend.launchError());
             return error.SpawnFailed;
         };
 
@@ -728,7 +728,7 @@ pub const AcpClient = struct {
         const init_req = try protocol.buildInitializeRequest(self.allocator, init_id);
         defer self.allocator.free(init_req);
         const init_res = self.exchangeSimpleLocked(init_req, init_id, handshake_timeout_ms, cancelled) catch |err| {
-            if (self.backend != .agy and self.last_error_msg == null and err != error.Cancelled) self.setLastErrorLocked(self.backend.capabilityError());
+            self.noteOptionalHandshakeFailure(err);
             return err;
         };
         defer self.allocator.free(init_res);
@@ -878,12 +878,29 @@ pub const AcpClient = struct {
         }
     }
 
+    fn noteOptionalHandshakeFailure(self: *AcpClient, err: ClientError) void {
+        if (self.backend == .agy or self.last_error_msg != null or err == error.Cancelled) return;
+        self.setLastErrorLocked(if (err == error.ServerExited or err == error.WriteFailed or err == error.SpawnFailed)
+            self.backend.launchError()
+        else
+            self.backend.capabilityError());
+    }
+
+    fn optionalRpcMessage(self: *const AcpClient, message: []const u8) []const u8 {
+        const host = self.host_environ orelse return message;
+        const key = std.mem.trim(u8, host.get(self.backend.apiKeyName()) orelse "", " \t\r\n");
+        if (key.len >= 8 and std.mem.indexOf(u8, message, key) != null) return self.backend.authError();
+        return message;
+    }
+
     fn setRpcErrorLocked(self: *AcpClient, rpc: protocol.RpcError) void {
         if (self.backend == .codex_acp) {
             self.setLastErrorLocked(if (rpc.auth_error)
                 self.backend.authError()
             else
                 "Codex rejected the ACP request. Verify the pinned adapter, local sandbox, API key and model access.");
+        } else if (self.backend != .agy) {
+            self.setLastErrorLocked(self.optionalRpcMessage(rpc.message));
         } else self.setLastErrorLocked(rpc.message);
     }
 
@@ -2531,17 +2548,59 @@ test "optional adapters reject missing path, auth, protocol and unsafe Codex mod
         defer unconfigured.deinit();
         try std.testing.expectError(error.SpawnFailed, unconfigured.connect());
         try std.testing.expectEqualStrings(backend.setup(), unconfigured.lastErrorMessage().?);
-        for ([_][]const u8{ "", "bad-version", "auth-failure", "bad-mode", "bad-lock", "mode-drift" }) |flavor| {
+        {
+            var missing = std.process.Environ.Map.init(allocator);
+            defer missing.deinit();
+            try missing.put("PATH", "/usr/bin:/bin");
+            switch (backend) {
+                .agy => unreachable,
+                .claude_sdk => {
+                    try missing.put("SIMPLEX_CLAUDE_SDK_NODE", "/nonexistent/simplex-node");
+                    try missing.put("SIMPLEX_CLAUDE_SDK_BRIDGE", "/nonexistent/simplex-bridge.mjs");
+                    try missing.put("ANTHROPIC_API_KEY", "fixture-key");
+                },
+                .codex_acp => {
+                    try missing.put("SIMPLEX_CODEX_ACP_BIN", "/nonexistent/simplex-codex-acp");
+                    try missing.put("SIMPLEX_CODEX_ACP_API_KEY", "fixture-key");
+                },
+            }
+            var absent = try AcpClient.initOptional(allocator, io, backend, cwd, &missing, null);
+            defer absent.deinit();
+            try std.testing.expectError(error.SpawnFailed, absent.connect());
+            try std.testing.expectEqualStrings(backend.launchError(), absent.lastErrorMessage().?);
+            try std.testing.expect(absent.private_home == null);
+
+            switch (backend) {
+                .agy => unreachable,
+                .claude_sdk => try missing.put("SIMPLEX_CLAUDE_SDK_NODE", "/bin/false"),
+                .codex_acp => try missing.put("SIMPLEX_CODEX_ACP_BIN", "/bin/false"),
+            }
+            var exited = try AcpClient.initOptional(allocator, io, backend, cwd, &missing, null);
+            defer exited.deinit();
+            var never_cancel = std.atomic.Value(bool).init(false);
+            if (exited.prompt(allocator, "fixture prompt", &never_cancel, null)) |reply| {
+                reply.deinit(allocator);
+                return error.TestUnexpectedResult;
+            } else |err| {
+                try std.testing.expect(err == error.ServerExited or err == error.WriteFailed);
+            }
+            try std.testing.expectEqualStrings(backend.launchError(), exited.lastErrorMessage().?);
+            try std.testing.expect(std.mem.indexOf(u8, exited.lastErrorMessage().?, "fixture-key") == null);
+            try std.testing.expect(exited.private_home == null);
+        }
+        for ([_][]const u8{ "", "bad-version", "auth-failure", "echo-key", "bad-mode", "bad-lock", "mode-drift" }) |flavor| {
             const mode_case = std.mem.startsWith(u8, flavor, "bad-m") or std.mem.eql(u8, flavor, "bad-lock") or std.mem.eql(u8, flavor, "mode-drift");
             if (mode_case and backend != .codex_acp) continue;
+            if (std.mem.eql(u8, flavor, "echo-key") and backend != .claude_sdk) continue;
             try configureFakeOptional(&env, backend, script, flavor);
             var client = try AcpClient.initOptional(allocator, io, backend, cwd, &env, null);
             defer client.deinit();
             var flag = std.atomic.Value(bool).init(false);
-            const expected = if (flavor.len == 0 or std.mem.eql(u8, flavor, "auth-failure")) error.RpcError else error.WorkerCapabilityUnavailable;
+            const expected = if (flavor.len == 0 or std.mem.eql(u8, flavor, "auth-failure") or std.mem.eql(u8, flavor, "echo-key")) error.RpcError else error.WorkerCapabilityUnavailable;
             try std.testing.expectError(expected, client.prompt(allocator, "fixture prompt", &flag, null));
             const detail = client.lastErrorMessage().?;
             try std.testing.expect(std.mem.indexOf(u8, detail, "raw secret") == null);
+            try std.testing.expect(std.mem.indexOf(u8, detail, "echo-key") == null);
             if (expected == error.RpcError) try std.testing.expect(std.mem.indexOf(u8, detail, if (backend == .codex_acp) "SIMPLEX_CODEX_ACP_API_KEY" else "ANTHROPIC_API_KEY") != null);
             try std.testing.expect(!client.stdio.isOpen() and client.sessionId() == null and client.private_home == null);
         }
