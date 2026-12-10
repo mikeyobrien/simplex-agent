@@ -2419,8 +2419,6 @@ test "daemon model RPC: a dequeued selection returns its actual result after the
 }
 
 test "DaemonEngine with attached journal broadcasts live prose stream_delta chunks and deduplicates final entry_append" {
-    const event_log = @import("../journal/event_log.zig");
-
     const GatedJournalStreamProvider = struct {
         block1_sent: std.atomic.Value(bool) = .init(false),
         release_block2: std.atomic.Value(bool) = .init(false),
