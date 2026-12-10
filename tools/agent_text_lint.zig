@@ -12,7 +12,6 @@ pub fn main(init: std.process.Init) !void {
 
     var failures: usize = 0;
     failures += try checkAgentsMd(gpa, io, cwd);
-    failures += try checkTasksMd(gpa, io, cwd);
     failures += try checkMcpDocs(gpa, io, cwd);
 
     if (failures > 0) {
@@ -83,56 +82,6 @@ fn checkMcpDocs(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir) !usize {
         return 1;
     }
     return 0;
-}
-
-fn checkTasksMd(gpa: std.mem.Allocator, io: std.Io, cwd: std.Io.Dir) !usize {
-    const data = readOptionalFile(gpa, io, cwd, "TASKS.md") catch |err| {
-        std.debug.print("agent-text-lint: failed reading TASKS.md: {s}\n", .{@errorName(err)});
-        return 1;
-    };
-    defer if (data) |bytes| gpa.free(bytes);
-    const body = data orelse return 0;
-
-    var failures: usize = 0;
-    if (!std.mem.startsWith(u8, std.mem.trimStart(u8, body, " \t\r\n"), "# ")) {
-        std.debug.print("agent-text-lint: TASKS.md must start with a `# <milestone>` title\n", .{});
-        failures += 1;
-    }
-    if (std.mem.indexOf(u8, body, "**Done when:**") == null) {
-        std.debug.print("agent-text-lint: TASKS.md must include `**Done when:**`\n", .{});
-        failures += 1;
-    }
-
-    var line_start: usize = 0;
-    var line_no: usize = 1;
-    while (line_start <= body.len) : (line_no += 1) {
-        const rest = body[line_start..];
-        const rel_end = std.mem.indexOfScalar(u8, rest, '\n') orelse rest.len;
-        const line = rest[0..rel_end];
-        const next = line_start + rel_end + 1;
-
-        if (isOpenChecklistItem(line)) {
-            if (std.mem.indexOf(u8, line, "**Check:**") == null and
-                std.mem.indexOf(u8, line, "**Done:**") == null)
-            {
-                std.debug.print(
-                    "agent-text-lint: TASKS.md:{d}: open checklist item needs `**Check:**` or `**Done:**`\n",
-                    .{line_no},
-                );
-                failures += 1;
-            }
-        }
-
-        if (rel_end == rest.len) break;
-        line_start = next;
-    }
-
-    return failures;
-}
-
-fn isOpenChecklistItem(line: []const u8) bool {
-    const trimmed = std.mem.trimStart(u8, line, " \t");
-    return std.mem.startsWith(u8, trimmed, "- [ ] ");
 }
 
 fn readOptionalFile(

@@ -1,6 +1,6 @@
 # Performance Baseline
 
-Recorded before starting the rendering and performance optimizations in [TASKS.md](../TASKS.md).
+Recorded before starting the v0.1/v0.2 rendering and performance optimizations (historical checklist archived in git history; active work is tracked in GitHub Issues).
 
 ## Environment
 

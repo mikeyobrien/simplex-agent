@@ -128,7 +128,7 @@ pub fn build(b: *std.Build) void {
     });
     test_step.dependOn(&b.addRunArtifact(agent_text_lint_tests).step);
 
-    const agent_text_lint_step = b.step("agent-text-lint", "Lint AGENTS.md budget and TASKS.md structure");
+    const agent_text_lint_step = b.step("agent-text-lint", "Lint AGENTS.md budget and doc contracts");
     agent_text_lint_step.dependOn(&agent_text_lint_run.step);
 
     const oom_append_lint_module = b.createModule(.{
