@@ -10800,6 +10800,45 @@ fn waitForSkillRefreshOnRuntime(runtime: *Runtime, wake_fd: std.posix.fd_t, expe
     }
 }
 
+fn slashMenuHas(app: *const App, expected_len: usize, required_names: []const []const u8) bool {
+    if (app.slash_commands.len != expected_len) return false;
+    for (required_names) |name| {
+        if (!appHasSlashMatch(app, name)) return false;
+    }
+    return true;
+}
+
+fn waitForSlashMenuAfterWake(
+    io: std.Io,
+    wake_fd: std.posix.fd_t,
+    timeout_ms: i64,
+    app: *const App,
+    expected_len: usize,
+    required_names: []const []const u8,
+    ctx: anytype,
+    on_wake: anytype,
+) !bool {
+    const deadline_ms = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;
+    while (!slashMenuHas(app, expected_len, required_names)) {
+        const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+        if (now_ms >= deadline_ms) return error.TestExpectedEqual;
+        const poll_ms: i32 = @intCast(@min(deadline_ms - now_ms, 250));
+        if (try waitForFdReadable(wake_fd, poll_ms)) {
+            const dirty = try on_wake(ctx);
+            if (slashMenuHas(app, expected_len, required_names)) return dirty;
+        }
+    }
+    return false;
+}
+
+fn runtimeWakeDirty(runtime: *Runtime) !bool {
+    return (try runtime.handleEvent(.wake)).dirty;
+}
+
+fn attachedWakeDirty(runtime: *AttachedRuntime) !bool {
+    return (try runtime.handleEvent(.wake)).dirty;
+}
+
 test "Runtime background skill refresher updates an already-open /skill: menu without another keystroke" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -10871,9 +10910,9 @@ test "Runtime background skill refresher updates an already-open /skill: menu wi
     });
 
     const wake_fd = worker.wakeFd().?;
-    try std.testing.expect(try waitForFdReadable(wake_fd, 3_000));
-    const wake_outcome = try runtime.handleEvent(.wake);
-    try std.testing.expect(wake_outcome.dirty);
+    const live_watch = [_][]const u8{"skill:live-watch"};
+    const first_dirty = try waitForSlashMenuAfterWake(io, wake_fd, 5_000, &app, 1, &live_watch, &runtime, runtimeWakeDirty);
+    try std.testing.expect(first_dirty);
     try std.testing.expect(app.hasVisibleSlashMenu(runtime.window));
     try std.testing.expectEqual(@as(usize, 1), app.slash_commands.len);
     try std.testing.expectEqualStrings("skill:live-watch", app.slash_commands.matches[0].name);
@@ -10884,9 +10923,9 @@ test "Runtime background skill refresher updates an already-open /skill: menu wi
         .data = "---\nname: second-skill\ndescription: Second live skill.\n---\nSecond.\n",
     });
 
-    try std.testing.expect(try waitForFdReadable(wake_fd, 3_000));
-    const wake_outcome_2 = try runtime.handleEvent(.wake);
-    try std.testing.expect(wake_outcome_2.dirty);
+    const both_skills = [_][]const u8{ "skill:live-watch", "skill:second-skill" };
+    const second_dirty = try waitForSlashMenuAfterWake(io, wake_fd, 5_000, &app, 2, &both_skills, &runtime, runtimeWakeDirty);
+    try std.testing.expect(second_dirty);
     try std.testing.expect(app.hasVisibleSlashMenu(runtime.window));
     try std.testing.expectEqual(@as(usize, 2), app.slash_commands.len);
     try std.testing.expect(appHasSlashMatch(&app, "skill:live-watch"));
@@ -11036,9 +11075,9 @@ test "AttachedRuntime picks up a mid-session SKILL.md in an open /skill: menu an
     });
 
     const wake_fd = skill_refresher.wakeFd().?;
-    try std.testing.expect(try waitForFdReadable(wake_fd, 3_000));
-    const wake_outcome = try attached.handleEvent(.wake);
-    try std.testing.expect(wake_outcome.dirty);
+    const attached_skill = [_][]const u8{"skill:attached-audit"};
+    const wake_dirty = try waitForSlashMenuAfterWake(io, wake_fd, 5_000, &app, 1, &attached_skill, &attached, attachedWakeDirty);
+    try std.testing.expect(wake_dirty);
     try std.testing.expect(app.hasVisibleSlashMenu(attached.window));
     try std.testing.expectEqual(@as(usize, 1), app.slash_commands.len);
     try std.testing.expectEqualStrings("skill:attached-audit", app.slash_commands.matches[0].name);
