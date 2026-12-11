@@ -47,6 +47,26 @@ pub const default_foreground_budget_ms: u64 = 15_000;
 pub const default_max_transient_retries: usize = 3;
 pub const default_transient_retry_base_ms: u64 = 1_000;
 pub const default_provider_idle_timeout_ms: i64 = 120 * 1000;
+pub const default_max_provider_idle_retries: usize = 3;
+pub const provider_idle_timeout_env_key = "SIMPLEX_PROVIDER_IDLE_TIMEOUT_MS";
+
+pub const ProviderIdleTimeoutSetting = struct {
+    ms: i64,
+    rejected: ?[]const u8 = null,
+};
+
+pub fn parseProviderIdleTimeoutMs(raw: ?[]const u8) ProviderIdleTimeoutSetting {
+    const value = raw orelse return .{ .ms = default_provider_idle_timeout_ms };
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    if (trimmed.len == 0) return .{ .ms = default_provider_idle_timeout_ms };
+    const parsed = std.fmt.parseInt(u32, trimmed, 10) catch return .{ .ms = default_provider_idle_timeout_ms, .rejected = value };
+    if (parsed == 0) return .{ .ms = default_provider_idle_timeout_ms, .rejected = value };
+    return .{ .ms = parsed };
+}
+
+pub fn providerIdleTimeoutFromEnv(env: *const std.process.Environ.Map) ProviderIdleTimeoutSetting {
+    return parseProviderIdleTimeoutMs(env.get(provider_idle_timeout_env_key));
+}
 const provider_heartbeat_interval_ms: i64 = 2 * 1000;
 const acp_heartbeat_interval_ms: i64 = 30 * 1000;
 pub const default_stale_contact_ms: i64 = 10 * 60 * 1000;
@@ -114,6 +134,7 @@ pub const RunnerOptions = struct {
     transient_retry_base_ms: u64 = default_transient_retry_base_ms,
     stale_contact_ms: i64 = default_stale_contact_ms,
     provider_idle_timeout_ms: i64 = default_provider_idle_timeout_ms,
+    max_provider_idle_retries: usize = default_max_provider_idle_retries,
     provider_request_timeout_ms: ?i64 = null,
     review_cdp: config_mod.ReviewConfig = .{},
     worktree_gc_enabled: bool = true,
@@ -2423,7 +2444,7 @@ pub const AssistantRunner = struct {
         var cut_off_report: ?[]u8 = null;
         defer if (cut_off_report) |text| self.allocator.free(text);
         var retried_idle_timeout = false;
-        var tool_execution_started = false;
+        var idle_retries: usize = 0;
         var turn_deadline_ms: ?i64 = null;
 
         while (true) {
@@ -2474,7 +2495,7 @@ pub const AssistantRunner = struct {
                     err_detail.slice(),
                     &messages,
                     &retried_idle_timeout,
-                    tool_execution_started,
+                    &idle_retries,
                     &transient_retries,
                     &overflow_compactions,
                 );
@@ -2488,6 +2509,7 @@ pub const AssistantRunner = struct {
                 return;
             }
             transient_retries = 0;
+            retried_idle_timeout = false;
             turn_deadline_ms = null;
             self.recordModelReply(snap, resp);
 
@@ -2553,7 +2575,7 @@ pub const AssistantRunner = struct {
                 continue;
             }
 
-            if (!try self.executeWorkerToolCalls(snap, prepared.kind, &tool_context, resp.tool_calls, job_cancel, &loop_guard, &tool_execution_started, &messages)) {
+            if (!try self.executeWorkerToolCalls(snap, prepared.kind, &tool_context, resp.tool_calls, job_cancel, &loop_guard, &messages)) {
                 return;
             }
         }
@@ -2567,7 +2589,7 @@ pub const AssistantRunner = struct {
         err_detail: []const u8,
         messages: *std.ArrayList(OwnedMessage),
         retried_idle_timeout: *bool,
-        tool_execution_started: bool,
+        idle_retries: *usize,
         transient_retries: *usize,
         overflow_compactions: *usize,
     ) !bool {
@@ -2585,9 +2607,16 @@ pub const AssistantRunner = struct {
             return false;
         }
         if (err == error.WorkerProviderIdleTimeout) {
-            if (!retried_idle_timeout.* and !tool_execution_started) {
+            if (!retried_idle_timeout.* and idle_retries.* < self.opts.max_provider_idle_retries) {
                 retried_idle_timeout.* = true;
-                _ = self.store.appendEvent(snap.id, .status, "Provider stream went idle; retrying once.") catch {};
+                idle_retries.* += 1;
+                const note = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Provider stream went idle after {d} ms; retrying this turn ({d}/{d}).",
+                    .{ self.opts.provider_idle_timeout_ms, idle_retries.*, self.opts.max_provider_idle_retries },
+                );
+                defer self.allocator.free(note);
+                _ = self.store.appendEvent(snap.id, .status, note) catch {};
                 self.signalWake();
                 return true;
             }
@@ -2638,7 +2667,6 @@ pub const AssistantRunner = struct {
         tool_calls: []const provider_mod.ToolCall,
         job_cancel: *std.atomic.Value(bool),
         loop_guard: *turn_policy.LoopGuard,
-        tool_execution_started: *bool,
         messages: *std.ArrayList(OwnedMessage),
     ) !bool {
         var action_state = WorkerActionState.init(self, snap);
@@ -2699,7 +2727,6 @@ pub const AssistantRunner = struct {
                 _ = self.store.heartbeat(snap.id, null) catch {};
             }
 
-            tool_execution_started.* = true;
             const exec_res = tool_context.execute(code, .{
                 .call_id = tc.id,
                 .cancelled = job_cancel,
@@ -4736,7 +4763,7 @@ const TestSseProvider = struct {
     }
 };
 
-test "silent SSE requests time out, retry once, and release the same worker slot" {
+test "silent SSE requests time out, retry once per turn, and release the same worker slot" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var server = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{});
@@ -4769,7 +4796,7 @@ test "silent SSE requests time out, retry once, and release the same worker slot
             try std.testing.expectEqualStrings("Provider request timed out waiting for stream activity.", tr.outcome);
             var retries: usize = 0;
             for (tr.events) |event| {
-                if (std.mem.eql(u8, event.text, "Provider stream went idle; retrying once.")) retries += 1;
+                if (std.mem.startsWith(u8, event.text, "Provider stream went idle")) retries += 1;
             }
             try std.testing.expectEqual(@as(usize, 1), retries);
             break;
@@ -4837,6 +4864,129 @@ test "slow SSE with only partial-line bytes between deltas stays live past the i
         try io.sleep(.fromMilliseconds(10), .awake);
     }
     try serving.await(io);
+}
+
+const StallingToolProvider = struct {
+    const Step = enum { tool, stall, reply };
+
+    steps: []const Step,
+    calls: std.atomic.Value(usize) = .init(0),
+
+    fn chatProvider(self: *StallingToolProvider) ChatProvider {
+        return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+    }
+
+    fn complete(ptr: *anyopaque, allocator: Allocator, io: Io, request: provider_mod.ChatRequest) ChatProvider.Error!provider_mod.ChatResponse {
+        _ = request;
+        const self: *StallingToolProvider = @ptrCast(@alignCast(ptr));
+        const index = self.calls.fetchAdd(1, .acq_rel);
+        const step: Step = if (index < self.steps.len) self.steps[index] else .reply;
+        switch (step) {
+            .stall => {
+                io.sleep(.fromSeconds(30), .awake) catch return error.Cancelled;
+                return error.Unavailable;
+            },
+            .reply => return .{
+                .model = try allocator.dupe(u8, "stall-test"),
+                .text = try allocator.dupe(u8, "Stalls recovered."),
+            },
+            .tool => {
+                const calls = try allocator.alloc(provider_mod.ToolCall, 1);
+                errdefer allocator.free(calls);
+                const id = try std.fmt.allocPrint(allocator, "call_{d}", .{index});
+                errdefer allocator.free(id);
+                const name = try allocator.dupe(u8, "codemode");
+                errdefer allocator.free(name);
+                calls[0] = .{ .id = id, .name = name, .arguments = try allocator.dupe(u8, "{\"code\":\"return 1;\"}") };
+                return .{
+                    .model = try allocator.dupe(u8, "stall-test"),
+                    .text = try allocator.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            },
+        }
+    }
+};
+
+fn runStallingWorker(steps: []const StallingToolProvider.Step, max_idle_retries: usize) !struct { state: store_mod.JobState, outcome: []u8, retries: usize, calls: usize } {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var backend = StallingToolProvider{ .steps = steps };
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = backend.chatProvider(),
+        .workspace = tmp.dir,
+        .max_workers = 1,
+        .provider_idle_timeout_ms = 150,
+        .max_provider_idle_retries = max_idle_retries,
+    });
+    defer runner.deinit();
+    const job = try runner.store.createJob(.{ .title = "Stalls", .goal = "Survive stalls" });
+    defer job.deinit(allocator);
+    try runner.startWorkers();
+    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (true) {
+        const tr = (try runner.store.snapshotTranscript(job.id)).?;
+        defer tr.deinit(allocator);
+        if (tr.state != .queued and tr.state != .running) {
+            var retries: usize = 0;
+            for (tr.events) |event| {
+                if (std.mem.startsWith(u8, event.text, "Provider stream went idle")) retries += 1;
+            }
+            return .{ .state = tr.state, .outcome = try allocator.dupe(u8, tr.outcome), .retries = retries, .calls = backend.calls.load(.acquire) };
+        }
+        if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
+test "provider idle timeout retries each model turn even after tools have run" {
+    const result = try runStallingWorker(&.{ .tool, .stall, .tool, .stall, .reply }, 3);
+    defer std.testing.allocator.free(result.outcome);
+    try std.testing.expectEqual(store_mod.JobState.ready, result.state);
+    try std.testing.expectEqualStrings("Stalls recovered.", result.outcome);
+    try std.testing.expectEqual(@as(usize, 2), result.retries);
+    try std.testing.expectEqual(@as(usize, 5), result.calls);
+}
+
+test "provider idle timeout retries stop at the per-worker cap" {
+    const result = try runStallingWorker(&.{ .tool, .stall, .tool, .stall, .tool, .stall, .reply }, 2);
+    defer std.testing.allocator.free(result.outcome);
+    try std.testing.expectEqual(store_mod.JobState.failed, result.state);
+    try std.testing.expectEqualStrings("Provider request timed out waiting for stream activity.", result.outcome);
+    try std.testing.expectEqual(@as(usize, 2), result.retries);
+    try std.testing.expectEqual(@as(usize, 6), result.calls);
+}
+
+test "provider idle timeout retries only once within a single model turn" {
+    const result = try runStallingWorker(&.{ .tool, .stall, .stall, .reply }, 3);
+    defer std.testing.allocator.free(result.outcome);
+    try std.testing.expectEqual(store_mod.JobState.failed, result.state);
+    try std.testing.expectEqualStrings("Provider request timed out waiting for stream activity.", result.outcome);
+    try std.testing.expectEqual(@as(usize, 1), result.retries);
+    try std.testing.expectEqual(@as(usize, 3), result.calls);
+}
+
+test "SIMPLEX_PROVIDER_IDLE_TIMEOUT_MS parsing accepts positive integers and falls back otherwise" {
+    try std.testing.expectEqual(default_provider_idle_timeout_ms, parseProviderIdleTimeoutMs(null).ms);
+    try std.testing.expect(parseProviderIdleTimeoutMs(null).rejected == null);
+    try std.testing.expectEqual(default_provider_idle_timeout_ms, parseProviderIdleTimeoutMs("  ").ms);
+    try std.testing.expect(parseProviderIdleTimeoutMs("").rejected == null);
+    const ok = parseProviderIdleTimeoutMs(" 300000\n");
+    try std.testing.expectEqual(@as(i64, 300_000), ok.ms);
+    try std.testing.expect(ok.rejected == null);
+    for ([_][]const u8{ "0", "-5", "abc", "12s", "1.5", "99999999999" }) |bad| {
+        const setting = parseProviderIdleTimeoutMs(bad);
+        try std.testing.expectEqual(default_provider_idle_timeout_ms, setting.ms);
+        try std.testing.expectEqualStrings(bad, setting.rejected.?);
+    }
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectEqual(default_provider_idle_timeout_ms, providerIdleTimeoutFromEnv(&env).ms);
+    try env.put(provider_idle_timeout_env_key, "45000");
+    try std.testing.expectEqual(@as(i64, 45_000), providerIdleTimeoutFromEnv(&env).ms);
 }
 
 test "per-job cancelJob aborts an in-flight bash command promptly without hanging" {
