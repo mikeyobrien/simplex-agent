@@ -805,10 +805,14 @@ pub const AssistantRunner = struct {
     }
 
     pub fn cancelJobUpdate(self: *AssistantRunner, id_or_handle: []const u8) !Store.CancelUpdate {
+        return self.cancelJobUpdateWithOptions(id_or_handle, .{});
+    }
+
+    pub fn cancelJobUpdateWithOptions(self: *AssistantRunner, id_or_handle: []const u8, options: Store.CancelOptions) !Store.CancelUpdate {
         const update = blk: {
             self.active_jobs_mutex.lockUncancelable(self.io);
             defer self.active_jobs_mutex.unlock(self.io);
-            const result = try self.store.cancelJobUpdate(id_or_handle);
+            const result = try self.store.cancelJobUpdateWithOptions(id_or_handle, options);
             self.cancelClosedAttemptsLocked(result.id);
             break :blk result;
         };

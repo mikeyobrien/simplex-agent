@@ -582,46 +582,7 @@ pub const Server = struct {
     }
 
     pub fn executeCancelByIdJsonWithActor(self: *Server, id: []const u8, default_actor: SurfaceActor) Allocator.Error![]u8 {
-        const update = self.runner.cancelJobUpdate(id) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
-            error.DelegationUnavailable => return encodeError(self.allocator, "not_found", "Delegation not found."),
-            error.JobClosed => return encodeError(self.allocator, "already_closed", "Delegation is already closed."),
-            else => return encodeError(self.allocator, "cancel_failed", runner_mod.delegationErrorName(err)),
-        };
-        defer self.runner.allocator.free(update.id);
-
-        const actor = try self.resolveSurfaceActor(null, null, default_actor);
-        defer actor.deinit(self.allocator);
-        const numeric_id = parseNumericIdFromDelegationId(update.id);
-        var handle_buf: [32]u8 = undefined;
-        const handle: []const u8 = if (numeric_id > 0)
-            std.fmt.bufPrint(&handle_buf, "#{d}", .{numeric_id}) catch update.id
-        else
-            update.id;
-        const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
-        self.notifyWorkUpdateWithResolution(.{
-            .delegation_id = update.id,
-            .numeric_id = numeric_id,
-            .handle = handle,
-            .action = "cancelled",
-            .client_id = actor.client_id,
-            .surface_kind = actor.surface_kind,
-            .surface_label = actor.surface_label,
-            .resolved_at_ms = now_ms,
-        });
-
-        return stdio_rpc.encodeJsonLine(self.allocator, .{
-            .ok = true,
-            .op = "cancel",
-            .id = update.id,
-            .state = @tagName(update.state),
-            .resolved_by = .{
-                .client_id = actor.client_id,
-                .surface_kind = actor.surface_kind,
-                .surface_label = actor.surface_label,
-            },
-        });
+        return self.cancelWithActor(id, .{}, null, null, default_actor);
     }
 
     pub fn executeWakeControlJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
@@ -2140,16 +2101,36 @@ pub const Server = struct {
         const id = getRequiredString(obj, "id") orelse {
             return encodeError(self.allocator, "invalid_request", "cancel requires a non-empty string 'id'.");
         };
-        const update = self.runner.cancelJobUpdate(id) catch |err| switch (err) {
+        const unless_needs_you = if (obj.get("unless_needs_you")) |val| blk: {
+            if (val != .bool) return encodeError(self.allocator, "invalid_request", "cancel 'unless_needs_you' must be a boolean.");
+            break :blk val.bool;
+        } else false;
+        const expected_rev = parseOptionalCancelRevision(obj) catch {
+            return encodeError(self.allocator, "invalid_request", "cancel 'expected_rev' must be an unsigned 64-bit integer.");
+        };
+        return self.cancelWithActor(id, .{ .unless_needs_you = unless_needs_you, .expected_rev = expected_rev }, obj, subscriber_id_opt, default_actor);
+    }
+
+    fn cancelWithActor(
+        self: *Server,
+        id: []const u8,
+        options: store_mod.Store.CancelOptions,
+        obj_opt: ?std.json.ObjectMap,
+        subscriber_id_opt: ?u64,
+        default_actor: SurfaceActor,
+    ) Allocator.Error![]u8 {
+        const update = self.runner.cancelJobUpdateWithOptions(id, options) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
             error.DelegationUnavailable => return encodeError(self.allocator, "not_found", "Delegation not found."),
             error.JobClosed => return encodeError(self.allocator, "already_closed", "Delegation is already closed."),
+            error.NeedsYouProtected => return encodeError(self.allocator, "needs_you_protected", "Job is awaiting a human decision and cannot be cancelled with unless_needs_you"),
+            error.RevConflict => return encodeError(self.allocator, "rev_conflict", "Job revision does not match expected_rev"),
             else => return encodeError(self.allocator, "cancel_failed", runner_mod.delegationErrorName(err)),
         };
         defer self.runner.allocator.free(update.id);
 
-        const actor = try self.resolveSurfaceActor(obj, subscriber_id_opt, default_actor);
+        const actor = try self.resolveSurfaceActor(obj_opt, subscriber_id_opt, default_actor);
         defer actor.deinit(self.allocator);
         const numeric_id = parseNumericIdFromDelegationId(update.id);
         var handle_buf: [32]u8 = undefined;
@@ -2789,6 +2770,16 @@ fn isErrorJsonLine(line: []const u8) bool {
     return std.mem.indexOf(u8, line, "\"ok\":false") != null;
 }
 
+fn parseOptionalCancelRevision(obj: std.json.ObjectMap) error{InvalidRevision}!?u64 {
+    const value = obj.get("expected_rev") orelse return null;
+    return switch (value) {
+        .null => null,
+        .integer => std.math.cast(u64, value.integer) orelse return error.InvalidRevision,
+        .number_string => std.fmt.parseUnsigned(u64, value.number_string, 10) catch return error.InvalidRevision,
+        else => error.InvalidRevision,
+    };
+}
+
 fn encodeError(allocator: Allocator, code: []const u8, message: []const u8) Allocator.Error![]u8 {
     return stdio_rpc.encodeJsonLine(allocator, .{
         .ok = false,
@@ -3349,6 +3340,50 @@ test "control socket status, approve, and cancel enforce live counts, revision g
     }
 
     {
+        const protected = try sendRequest(allocator, io, sock_path, .{
+            .op = "cancel",
+            .id = needs_ref.id,
+            .unless_needs_you = true,
+        });
+        defer allocator.free(protected);
+        try std.testing.expectEqualStrings(
+            "{\"ok\":false,\"error\":\"needs_you_protected\",\"message\":\"Job is awaiting a human decision and cannot be cancelled with unless_needs_you\"}",
+            protected,
+        );
+
+        const conflict = try sendRequest(allocator, io, sock_path, .{
+            .op = "cancel",
+            .id = running.id,
+            .expected_rev = std.math.maxInt(u64),
+        });
+        defer allocator.free(conflict);
+        try std.testing.expectEqualStrings(
+            "{\"ok\":false,\"error\":\"rev_conflict\",\"message\":\"Job revision does not match expected_rev\"}",
+            conflict,
+        );
+
+        const invalid_guards = [_][]const u8{
+            "\"unless_needs_you\":\"true\"",
+            "\"expected_rev\":-1",
+            "\"expected_rev\":1.5",
+            "\"expected_rev\":\"0\"",
+            "\"expected_rev\":18446744073709551616",
+        };
+        for (invalid_guards) |guard| {
+            const request = try std.fmt.allocPrint(allocator, "{{\"op\":\"cancel\",\"id\":\"{s}\",{s}}}\n", .{ running.id, guard });
+            defer allocator.free(request);
+            const response = try sendRawRequest(allocator, io, sock_path, request, client_timeout_ms);
+            defer allocator.free(response);
+            try std.testing.expect(std.mem.indexOf(u8, response, "\"error\":\"invalid_request\"") != null);
+        }
+
+        const unchanged = (try runner.store.snapshotTranscript(running.id)).?;
+        defer unchanged.deinit(allocator);
+        try std.testing.expectEqual(.running, unchanged.state);
+        try std.testing.expectEqual(running.rev, unchanged.rev);
+    }
+
+    {
         const stale_resp = try sendRequest(allocator, io, sock_path, .{
             .op = "approve",
             .id = needs_ref.id,
@@ -3391,6 +3426,8 @@ test "control socket status, approve, and cancel enforce live counts, revision g
         const cancel_q = try sendRequest(allocator, io, sock_path, .{
             .op = "cancel",
             .id = active_queued_ref.id,
+            .unless_needs_you = true,
+            .expected_rev = running.rev,
         });
         defer allocator.free(cancel_q);
         try std.testing.expect(std.mem.indexOf(u8, cancel_q, "\"ok\":true") != null);

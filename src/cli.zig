@@ -31,7 +31,7 @@ const cli_help_text =
     \\  simplex-agent assistant status [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--source <name>] [--payload <text>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
-    \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant cancel <id> [--unless-needs-you] [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [--web] [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
     \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--tailscale] [--json]
     \\  simplex-agent assistant upgrade [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
@@ -483,10 +483,13 @@ pub const assistant_control_usage =
     \\  simplex-agent assistant status [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--payload <text>] [--isolation <readonly|worktree>] [--expect <push|pr>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
-    \\  simplex-agent assistant cancel <id> [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant cancel <id> [--unless-needs-you] [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant gc [--dry-run] [--no-fetch] [--include-local-merged] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--tailscale] [--json]
     \\  simplex-agent assistant stop [--assistant-dir <dir>] [--json]
+    \\
+    \\Cancel guards require a daemon that supports them. --unless-needs-you protects pending human decisions;
+    \\--rev <n> requires the job's current revision to match.
     \\
 ;
 
@@ -507,6 +510,7 @@ pub const AssistantControlFlags = struct {
     id: ?[]const u8 = null,
     answer: ?[]const u8 = null,
     rev: ?u64 = null,
+    unless_needs_you: bool = false,
     bin: ?[]const u8 = null,
     wait_idle_ms: ?u64 = null,
     force: bool = false,
@@ -577,8 +581,11 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
             if (flags.action != .trigger or flags.expect != null or
                 (!std.mem.eql(u8, expect, "push") and !std.mem.eql(u8, expect, "pr"))) return null;
             flags.expect = expect;
+        } else if (std.mem.eql(u8, arg, "--unless-needs-you")) {
+            if (flags.action != .cancel) return null;
+            flags.unless_needs_you = true;
         } else if (consumeFlagValue(args, &i, "--rev")) |raw_rev| {
-            if (flags.action != .approve or flags.rev != null) return null;
+            if ((flags.action != .approve and flags.action != .cancel) or flags.rev != null) return null;
             flags.rev = std.fmt.parseInt(u64, std.mem.trim(u8, raw_rev, " \t\r\n"), 10) catch return null;
         } else if (consumeFlagValue(args, &i, "--bin")) |bin| {
             if (flags.action != .upgrade or flags.bin != null or std.mem.trim(u8, bin, " \t\r\n").len == 0) return null;
@@ -3310,6 +3317,19 @@ test "parseCliCommand and parseAssistantControlFlags route assistant control sub
     try std.testing.expectEqual(@FieldType(AssistantControlFlags, "action").cancel, cancel_flags.action);
     try std.testing.expectEqualStrings("#7", cancel_flags.id.?);
     try std.testing.expectEqualStrings("/tmp/b", cancel_flags.assistant_dir.?);
+    try std.testing.expect(!cancel_flags.unless_needs_you);
+    try std.testing.expectEqual(@as(?u64, null), cancel_flags.rev);
+
+    const guarded_cancel = [_][:0]const u8{ "simplex-agent", "assistant", "cancel", "dlg_1", "--unless-needs-you", "--rev", "3", "--json" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&guarded_cancel));
+    const guarded_flags = parseAssistantControlFlags(guarded_cancel[2..]).?;
+    try std.testing.expectEqual(@FieldType(AssistantControlFlags, "action").cancel, guarded_flags.action);
+    try std.testing.expectEqualStrings("dlg_1", guarded_flags.id.?);
+    try std.testing.expect(guarded_flags.unless_needs_you);
+    try std.testing.expectEqual(@as(?u64, 3), guarded_flags.rev);
+    try std.testing.expect(guarded_flags.json);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "approve", "dlg_1", "yes", "--unless-needs-you" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "cancel", "dlg_1", "--rev", "-1" }) == null);
 
     const emit_args = [_][:0]const u8{ "simplex-agent", "assistant", "emit", "event" };
     try std.testing.expectEqual(CliCommand.invalid_assistant_args, parseCliCommand(&emit_args));

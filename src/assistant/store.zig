@@ -137,6 +137,10 @@ pub const JobState = enum {
         return self == .failed or self == .delivery_blocked;
     }
 
+    fn rollsUpChildren(self: JobState) bool {
+        return self != .handled and !self.isFailure();
+    }
+
     pub fn shortLabel(self: JobState) []const u8 {
         return switch (self) {
             .scheduled => "scheduled",
@@ -2675,12 +2679,21 @@ pub const Store = struct {
 
     pub const CancelUpdate = struct { id: []u8, state: JobState };
 
+    pub const CancelOptions = struct {
+        unless_needs_you: bool = false,
+        expected_rev: ?u64 = null,
+    };
+
     pub fn cancelJob(self: *Store, id_or_handle: []const u8) ![]u8 {
         const update = try self.cancelJobUpdate(id_or_handle);
         return update.id;
     }
 
     pub fn cancelJobUpdate(self: *Store, id_or_handle: []const u8) !CancelUpdate {
+        return self.cancelJobUpdateWithOptions(id_or_handle, .{});
+    }
+
+    pub fn cancelJobUpdateWithOptions(self: *Store, id_or_handle: []const u8, options: CancelOptions) !CancelUpdate {
         if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -2688,6 +2701,9 @@ pub const Store = struct {
         const idx = self.findJobIndexLocked(id_or_handle) orelse return error.DelegationUnavailable;
         const j = &self.jobs.items[idx];
         if (!j.authorized) return error.DelegationUnavailable;
+        if (options.unless_needs_you and (j.state == .needs_you or
+            (j.state.rollsUpChildren() and self.hasNeedsYouChildLocked(j.id)))) return error.NeedsYouProtected;
+        if (options.expected_rev) |rev| if (j.rev != rev) return error.RevConflict;
         if (j.state == .handled) return error.JobClosed;
 
         const now_ms = self.nowMs();
@@ -2721,6 +2737,15 @@ pub const Store = struct {
         try self.persistJobStateLocked(j);
         self.bumpVersion();
         return .{ .id = try self.allocator.dupe(u8, j.id), .state = j.state };
+    }
+
+    fn hasNeedsYouChildLocked(self: *const Store, parent_id: []const u8) bool {
+        for (self.jobs.items) |*child| {
+            if (!child.authorized or child.state != .needs_you) continue;
+            const pid = child.parent_id orelse continue;
+            if (std.mem.eql(u8, pid, parent_id)) return true;
+        }
+        return false;
     }
 
     pub fn isJobCancelledOrClosed(self: *Store, job_id: []const u8) bool {
@@ -4245,7 +4270,7 @@ pub const Store = struct {
                 });
             }
 
-            const effective_state: JobState = if (all_jobs or j.state.isFailure())
+            const effective_state: JobState = if (all_jobs or !j.state.rollsUpChildren())
                 j.state
             else if (c_needs > 0)
                 .needs_you
@@ -6012,6 +6037,101 @@ test "split children replay the same pinned model and effort as the parent" {
         try std.testing.expectEqualStrings("openai/vendor/pinned", child.model_name);
         try std.testing.expectEqual(.medium, child.reasoning_effort);
     }
+}
+
+test "conditional cancel preserves a decision that opens without a revision change" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.open(allocator, io, tmp.dir);
+    defer store.deinit();
+
+    const job = try store.createJob(.{ .goal = "Choose a rollout" });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    const choices: []const []const u8 = &.{ "Canary", "Hold" };
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(claimed.id, claimed.rev, .{
+        .question_with_choices = .{ .text = "Which rollout?", .choices = choices },
+    }));
+
+    var before = try store.workProjection();
+    defer before.deinit();
+    const guard = before.find(job.id).?.guard;
+    try std.testing.expectEqual(claimed.rev, guard.rev);
+    try std.testing.expect(guard.decision_seq > 0);
+    const journal_before = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
+    defer allocator.free(journal_before);
+
+    try std.testing.expectError(error.NeedsYouProtected, store.cancelJobUpdateWithOptions(job.id, .{
+        .unless_needs_you = true,
+        .expected_rev = claimed.rev,
+    }));
+    try std.testing.expectError(error.RevConflict, store.cancelJobUpdateWithOptions(job.id, .{ .expected_rev = claimed.rev + 1 }));
+
+    var after = try store.workProjection();
+    defer after.deinit();
+    try std.testing.expectEqual(guard, after.find(job.id).?.guard);
+    const transcript = (try store.snapshotTranscript(job.id)).?;
+    defer transcript.deinit(allocator);
+    try std.testing.expectEqual(.needs_you, transcript.state);
+    try std.testing.expectEqualStrings("Which rollout?", transcript.blocker_text);
+    try std.testing.expectEqual(choices.len, transcript.question_choices.len);
+    for (choices, transcript.question_choices) |want, got| try std.testing.expectEqualStrings(want, got);
+    const journal_after = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
+    defer allocator.free(journal_after);
+    try std.testing.expectEqualSlices(u8, journal_before, journal_after);
+
+    const cancelled = try store.cancelJobUpdate(job.id);
+    defer allocator.free(cancelled.id);
+    try std.testing.expectEqual(.failed, cancelled.state);
+}
+
+test "conditional cancel protects overdue wakes and their parent rollup" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var store = try Store.openWithClock(allocator, io, tmp.dir, 10_000);
+    defer store.deinit();
+
+    const parent = try store.createJob(.{ .goal = "Parent work" });
+    defer parent.deinit(allocator);
+    const child = try store.createJob(.{
+        .goal = "Follow up later",
+        .parent_id = parent.id,
+        .workflow = .{ .wake = .{ .trigger = .{ .run_after_ms = 20_000 }, .missed_policy = .ask } },
+    });
+    defer child.deinit(allocator);
+    store.now_ms_override = 140_000;
+    try std.testing.expect(try store.recordWorkflowEvent(child.id, 0, .{ .wake_overdue = .{ .overdue_ms = 120_000 } }));
+
+    const summary = try store.summarySnapshot();
+    defer summary.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), summary.requests.len);
+    try std.testing.expectEqual(.queued, summary.requests[0].own_state);
+    try std.testing.expectEqual(.needs_you, summary.requests[0].effective_state);
+    const journal_before = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
+    defer allocator.free(journal_before);
+
+    for ([_][]const u8{ parent.id, child.id }) |id| {
+        try std.testing.expectError(error.NeedsYouProtected, store.cancelJobUpdateWithOptions(id, .{ .unless_needs_you = true }));
+    }
+    var projection = try store.workProjection();
+    defer projection.deinit();
+    try std.testing.expectEqual(.queued, projection.find(parent.id).?.guard.state);
+    const wake = projection.find(child.id).?;
+    try std.testing.expectEqual(.needs_you, wake.guard.state);
+    try std.testing.expectEqual(.overdue_wake, wake.obligation.?);
+    try std.testing.expectEqual(@as(?i64, 120_000), wake.overdue_ms);
+    const journal_after = try tmp.dir.readFileAlloc(io, store_file_name, allocator, .limited(64 * 1024));
+    defer allocator.free(journal_after);
+    try std.testing.expectEqualSlices(u8, journal_before, journal_after);
+
+    const cancelled = try store.cancelJobUpdate(child.id);
+    defer allocator.free(cancelled.id);
+    try std.testing.expectEqual(.handled, cancelled.state);
 }
 
 test "a versionless journal is rejected without translation or truncation" {
