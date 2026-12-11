@@ -2911,9 +2911,11 @@ test "attach client reconciles submit ack to single row and restores composer on
 
     const ControllableSubmit = struct {
         accept: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
-        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const u8) bool {
+        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const daemon_hub_mod.UploadedAttachmentView, _: []const u8, commit: daemon_hub_mod.SubmitCommit) daemon_hub_mod.SubmitError!bool {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.accept.load(.acquire);
+            if (!self.accept.load(.acquire)) return false;
+            try commit.persist();
+            return true;
         }
     };
     var cb: ControllableSubmit = .{};
@@ -3095,9 +3097,11 @@ test "submit nack while composer has a new draft preserves draft B and retains r
 
     const ControllableSubmit = struct {
         accept: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const u8) bool {
+        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const daemon_hub_mod.UploadedAttachmentView, _: []const u8, commit: daemon_hub_mod.SubmitCommit) daemon_hub_mod.SubmitError!bool {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            return self.accept.load(.acquire);
+            if (!self.accept.load(.acquire)) return false;
+            try commit.persist();
+            return true;
         }
     };
     var cb: ControllableSubmit = .{};

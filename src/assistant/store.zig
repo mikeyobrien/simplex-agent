@@ -1,6 +1,7 @@
 const ToolContext = @import("tool_context.zig");
 const std = @import("std");
 const instructions = @import("../instructions.zig");
+const idempotency = @import("idempotency.zig");
 const record_codec = @import("../journal/record_codec.zig");
 const ReasoningEffort = @import("../providers/provider.zig").ReasoningEffort;
 pub const isolation = @import("isolation.zig");
@@ -300,6 +301,7 @@ pub const CreateJobOptions = struct {
     workflow: WorkflowSpec = .{},
     timer: ?WakeTrigger.Timer = null,
     parent_rev: ?u64 = null,
+    trigger_identity: ?idempotency.Identity = null,
 };
 
 pub const ChildSpec = struct {
@@ -797,6 +799,7 @@ const JobRecord = struct {
     announced: bool = false,
     acp_prompt_fence_rev: ?u64 = null,
     authorized: bool = true,
+    trigger_identity: ?idempotency.Identity = null,
     waiting_reason: []u8,
     blocker_text: []u8,
     question_choices: [][]u8 = &.{},
@@ -1114,6 +1117,8 @@ pub const Store = struct {
     allow_remote_actions: bool = false,
     mutex: Io.Mutex = .init,
     jobs: std.ArrayList(JobRecord) = .empty,
+    submit_receipts: SubmitReceipts = .empty,
+    last_submit_receipt: ?idempotency.SubmitReceipt = null,
     next_numeric_id: u64 = 1,
     version: std.atomic.Value(u64) = std.atomic.Value(u64).init(1),
     journal_write_failed: bool = false,
@@ -1125,6 +1130,14 @@ pub const Store = struct {
     now_ms_override: ?i64 = null,
     settlement_order: u64 = 0,
     scheduler_notify_fd: std.posix.fd_t = -1,
+
+    const SubmissionRecord = struct {
+        schema: u32 = extended_work_schema,
+        record: []const u8 = "foreground_submit",
+        identity: idempotency.Identity,
+        receipt: idempotency.SubmitReceipt,
+    };
+    const SubmitReceipts = std.AutoHashMapUnmanaged(idempotency.Digest, SubmissionRecord);
 
     pub fn initInMemory(allocator: Allocator, io: Io) Store {
         return .{
@@ -1293,6 +1306,8 @@ pub const Store = struct {
             return false;
         }
         std.mem.swap(std.ArrayList(JobRecord), &self.jobs, &replay.jobs);
+        std.mem.swap(SubmitReceipts, &self.submit_receipts, &replay.submit_receipts);
+        self.last_submit_receipt = replay.last_submit_receipt;
         self.next_numeric_id = replay.next_numeric_id;
         self.had_clean_shutdown = replay.had_clean_shutdown;
         self.settlement_order = replay.settlement_order;
@@ -1351,6 +1366,7 @@ pub const Store = struct {
         self.lock_file = null;
         for (self.jobs.items) |*j| j.deinit(self.allocator);
         self.jobs.deinit(self.allocator);
+        self.submit_receipts.deinit(self.allocator);
     }
 
     pub fn currentVersion(self: *const Store) u64 {
@@ -1482,6 +1498,52 @@ pub const Store = struct {
         if (!job.authorized) return null;
         const root = &self.jobs.items[self.findJobIndexLocked(job.rootId()) orelse return null];
         return self.lineageBudgetLocked(root, self.nowMs());
+    }
+
+    pub fn findExternalTrigger(self: *Store, identity: idempotency.Identity) (Allocator.Error || error{IdempotencyConflict})!?AuthorizedRef {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        for (self.jobs.items) |job| {
+            const saved = job.trigger_identity orelse continue;
+            if (!std.mem.eql(u8, &identity.key, &saved.key)) continue;
+            try identity.check(saved.request);
+            const id = try self.allocator.dupe(u8, job.id);
+            errdefer self.allocator.free(id);
+            return .{
+                .id = id,
+                .numeric_id = job.numeric_id,
+                .title = try self.allocator.dupe(u8, job.title),
+                .state = job.state,
+            };
+        }
+        return null;
+    }
+
+    pub fn findSubmitReceipt(self: *Store, identity: idempotency.Identity) error{IdempotencyConflict}!?idempotency.SubmitReceipt {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const saved = self.submit_receipts.get(identity.key) orelse return null;
+        try identity.check(saved.identity.request);
+        return saved.receipt;
+    }
+
+    pub fn lastSubmitReceipt(self: *Store) ?idempotency.SubmitReceipt {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.last_submit_receipt;
+    }
+
+    pub fn persistSubmitReceipt(self: *Store, identity: idempotency.Identity, receipt: idempotency.SubmitReceipt) !void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
+        if (self.submit_receipts.contains(identity.key)) return error.DuplicateSubmitReceipt;
+        try self.submit_receipts.ensureUnusedCapacity(self.allocator, 1);
+        const record: SubmissionRecord = .{ .identity = identity, .receipt = receipt };
+        try self.appendRecordLocked(record);
+        self.submit_receipts.putAssumeCapacityNoClobber(identity.key, record);
+        self.last_submit_receipt = receipt;
     }
 
     pub fn createJob(self: *Store, opts: CreateJobOptions) !AuthorizedRef {
@@ -1634,6 +1696,7 @@ pub const Store = struct {
             .boundary = boundary,
             .model_name = model_name,
             .reasoning_effort = opts.reasoning_effort,
+            .trigger_identity = opts.trigger_identity,
             .created_at_ms = now_ms,
             .updated_at_ms = now_ms,
             .last_contact_ms = now_ms,
@@ -4597,6 +4660,7 @@ pub const Store = struct {
         model_name: []const u8,
         reasoning_effort: ?ReasoningEffort,
         created_at_ms: i64,
+        trigger_identity: ?idempotency.Identity,
     };
 
     fn jobSchema(j: *const JobRecord) u32 {
@@ -4638,6 +4702,7 @@ pub const Store = struct {
             .model_name = j.model_name,
             .reasoning_effort = j.reasoning_effort,
             .created_at_ms = j.created_at_ms,
+            .trigger_identity = j.trigger_identity,
         };
     }
 
@@ -4850,6 +4915,16 @@ pub const Store = struct {
         if (version >= extended_work_schema) {
             self.has_extended_work_schema = true;
             if (std.mem.eql(u8, rec_kind, "extended_work")) return;
+        }
+        if (std.mem.eql(u8, rec_kind, "foreground_submit")) {
+            const identity = try parseField(idempotency.Identity, self.allocator, obj, "identity");
+            defer identity.deinit();
+            const receipt = try parseField(idempotency.SubmitReceipt, self.allocator, obj, "receipt");
+            defer receipt.deinit();
+            if (!receipt.value.accepted or receipt.value.entry_id == 0 or self.submit_receipts.contains(identity.value.key)) return error.CorruptDelegationStore;
+            try self.submit_receipts.put(self.allocator, identity.value.key, .{ .identity = identity.value, .receipt = receipt.value });
+            self.last_submit_receipt = receipt.value;
+            return;
         }
         if (std.mem.eql(u8, rec_kind, "shutdown_clean")) {
             self.had_clean_shutdown = true;
@@ -5107,6 +5182,11 @@ pub const Store = struct {
         rec.workflow = try workflow.clone(self.allocator);
         rec.reschedules = reschedules;
         rec.iterations = iterations;
+        if (obj.contains("trigger_identity")) {
+            const identity = try parseField(?idempotency.Identity, self.allocator, obj, "trigger_identity");
+            defer identity.deinit();
+            rec.trigger_identity = identity.value;
+        }
         if (jobSchema(&rec) >= extended_work_schema) self.needs_extended_work_schema = true;
         rec.target = if (target.value) |value| try value.clone(self.allocator) else null;
         rec.boundary = try isolation.Boundary.init(boundary.value, self.allocator);

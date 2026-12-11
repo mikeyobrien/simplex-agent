@@ -557,7 +557,6 @@ pub const DaemonEngine = struct {
         self.runner.setDaemonCallbacks(.{
             .ctx = self,
             .on_submit = onSubmitCallback,
-            .on_submit_with_attachments = onSubmitWithAttachmentsCallback,
             .on_cancel_turn = onCancelTurnCallback,
             .on_deepen_start = onDeepenStartCallback,
             .on_deepen_cancel = onDeepenCancelCallback,
@@ -661,44 +660,35 @@ pub const DaemonEngine = struct {
         _ = std.posix.poll(pfds[0..count], timeout_ms) catch 0;
     }
 
-    fn onSubmitCallback(ctx: *anyopaque, prompt: []const u8, client_id: []const u8) bool {
-        return onSubmitWithAttachmentsCallback(ctx, prompt, &.{}, client_id);
-    }
-
-    fn onSubmitWithAttachmentsCallback(
+    fn onSubmitCallback(
         ctx: *anyopaque,
         prompt: []const u8,
         attachments: []const daemon_hub_mod.UploadedAttachmentView,
         client_id: []const u8,
-    ) bool {
+        commit: daemon_hub_mod.SubmitCommit,
+    ) daemon_hub_mod.SubmitError!bool {
         const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
         if (self.shouldStop()) return false;
-        const prompt_copy = self.allocator.dupe(u8, prompt) catch return false;
-        const client_copy = self.allocator.dupe(u8, client_id) catch {
-            self.allocator.free(prompt_copy);
-            return false;
-        };
-        const att_copies = daemon_hub_mod.cloneAttachments(self.allocator, attachments) catch {
-            self.allocator.free(prompt_copy);
-            self.allocator.free(client_copy);
-            return false;
-        };
+        const prompt_copy = try self.allocator.dupe(u8, prompt);
+        errdefer self.allocator.free(prompt_copy);
+        const client_copy = try self.allocator.dupe(u8, client_id);
+        errdefer self.allocator.free(client_copy);
+        const att_copies = try daemon_hub_mod.cloneAttachments(self.allocator, attachments);
+        errdefer daemon_hub_mod.freeAttachments(self.allocator, att_copies);
 
         self.cmd_mutex.lockUncancelable(self.io);
-        self.pending_cmds.append(self.allocator, .{
-            .submit = .{
-                .prompt = prompt_copy,
-                .attachments = att_copies,
-                .client_id = client_copy,
-            },
-        }) catch {
-            self.cmd_mutex.unlock(self.io);
-            self.allocator.free(prompt_copy);
-            self.allocator.free(client_copy);
-            daemon_hub_mod.freeAttachments(self.allocator, att_copies);
-            return false;
-        };
-        self.cmd_mutex.unlock(self.io);
+        {
+            defer self.cmd_mutex.unlock(self.io);
+            try self.pending_cmds.ensureUnusedCapacity(self.allocator, 1);
+            try commit.persist();
+            self.pending_cmds.appendAssumeCapacity(.{
+                .submit = .{
+                    .prompt = prompt_copy,
+                    .attachments = att_copies,
+                    .client_id = client_copy,
+                },
+            });
+        }
         self.command_pipe.notify();
         return true;
     }
@@ -2571,4 +2561,161 @@ test "DaemonEngine with attached journal broadcasts live prose stream_delta chun
         if (std.mem.eql(u8, entry.role, "assistant")) hub_assistant_entries += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), hub_assistant_entries);
+}
+
+test "keyed foreground submit replays the original receipt after daemon restart and transcript eviction" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const control_socket = @import("control_socket.zig");
+    const Attachment = struct {
+        id: []const u8 = "0123456789abcdef",
+        name: ?[]const u8 = null,
+    };
+    const upload_file = "uploads/0123456789abcdef-example.txt";
+    const Request = struct {
+        op: []const u8 = "submit",
+        text: []const u8 = "Remember this request",
+        client_id: []const u8 = "test-pane",
+        submission_id: ?[]const u8 = "lost-reply",
+        attachments: []const Attachment = &.{.{}},
+    };
+    const Client = struct {
+        fn call(path: []const u8, req: Request) !daemon_hub_mod.SubmitResult {
+            const line = try control_socket.sendRequest(allocator, io, path, req);
+            defer allocator.free(line);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            if (!obj.get("ok").?.bool) {
+                const code = obj.get("error").?.string;
+                if (std.mem.eql(u8, code, "internal_error")) return error.Unavailable;
+                try std.testing.expectEqualStrings("idempotency_conflict", code);
+                return error.KeyConflict;
+            }
+            return .{
+                .accepted = obj.get("accepted").?.bool,
+                .seq = @intCast(obj.get("seq").?.integer),
+                .draft_rev = @intCast(obj.get("draft_rev").?.integer),
+                .entry_id = @intCast(obj.get("entry_id").?.integer),
+            };
+        }
+        fn race(path: []const u8, result: *anyerror!daemon_hub_mod.SubmitResult) void {
+            result.* = call(path, .{});
+        }
+        fn waitFor(sub: *control_socket.Subscription, event_type: []const u8) !std.json.Parsed(std.json.Value) {
+            while (true) {
+                const line = try sub.nextEvent(2000);
+                defer allocator.free(line);
+                var parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{ .allocate = .alloc_always });
+                if (std.mem.eql(u8, parsed.value.object.get("type").?.string, event_type)) return parsed;
+                parsed.deinit();
+            }
+        }
+    };
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "uploads");
+    try tmp.dir.writeFile(io, .{ .sub_path = upload_file, .data = "fixture" });
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "fake/foreground", &.{.{ .reply = "received" }});
+    defer provider.deinit();
+    var original: daemon_hub_mod.SubmitResult = undefined;
+
+    for (0..2) |startup| {
+        var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+        defer runner.deinit();
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+        try runner.startControlSocketDeferred();
+        var engine = DaemonEngine.init(allocator, io, .{
+            .runner = &runner,
+            .session = &session,
+            .worker = &worker,
+            .app = &app,
+            .provider = provider.chatProvider(),
+        });
+        defer engine.deinit();
+        defer runner.stopControlSocket();
+        try engine.attachToRunner();
+        try runner.bindControlSocket();
+        const path = runner.controlSocketPath().?;
+        if (startup == 0) {
+            {
+                var sub = try control_socket.Subscription.connect(allocator, io, path, "test-pane");
+                defer sub.close();
+                (try Client.waitFor(&sub, "snapshot")).deinit();
+                try sub.sendCommand(Request{});
+                var retried: anyerror!daemon_hub_mod.SubmitResult = undefined;
+                const thread = try std.Thread.spawn(.{}, Client.race, .{ path, &retried });
+                const entry = Client.waitFor(&sub, "entry_append");
+                thread.join();
+                const accepted_entry = try entry;
+                defer accepted_entry.deinit();
+                original = try retried;
+                try std.testing.expect(original.accepted);
+                try std.testing.expectEqual(original.entry_id, @as(u64, @intCast(accepted_entry.value.object.get("entry").?.object.get("id").?.integer)));
+            }
+            try std.testing.expectEqual(original, try Client.call(path, .{}));
+            try engine.step();
+            for (0..400) |_| {
+                if (!worker.isBusy()) break;
+                try io.sleep(.fromMilliseconds(5), .awake);
+                try engine.step();
+            }
+            try std.testing.expect(!worker.isBusy());
+            try std.testing.expectEqual(@as(usize, 1), provider.recordedCount());
+
+            for (0..daemon_hub_mod.max_transcript_entries) |index| {
+                const key = try std.fmt.allocPrint(allocator, "filler-{d}", .{index});
+                defer allocator.free(key);
+                try std.testing.expect((try Client.call(path, .{ .text = "/model", .submission_id = key, .attachments = &.{} })).accepted);
+            }
+            try std.testing.expectEqual(original, try Client.call(path, .{}));
+            try tmp.dir.deleteFile(io, upload_file);
+            try std.testing.expectEqual(original, try Client.call(path, .{}));
+        } else {
+            try std.testing.expectEqual(original, try Client.call(path, .{}));
+            try std.testing.expectError(error.KeyConflict, Client.call(path, .{ .text = "Changed payload" }));
+            try std.testing.expectError(error.KeyConflict, Client.call(path, .{ .attachments = &.{.{ .name = "changed.txt" }} }));
+            var sub = try control_socket.Subscription.connect(allocator, io, path, "test-pane");
+            defer sub.close();
+            (try Client.waitFor(&sub, "snapshot")).deinit();
+            try sub.sendCommand(Request{});
+            const ack = try Client.waitFor(&sub, "submit_ack");
+            defer ack.deinit();
+            const fields = ack.value.object;
+            try std.testing.expectEqual(original, daemon_hub_mod.SubmitResult{
+                .accepted = fields.get("accepted").?.bool,
+                .entry_id = @intCast(fields.get("entry_id").?.integer),
+                .seq = @intCast(fields.get("seq").?.integer),
+                .draft_rev = @intCast(fields.get("draft_rev").?.integer),
+            });
+            try sub.sendCommand(Request{ .text = "Changed payload" });
+            const nack = try Client.waitFor(&sub, "submit_nack");
+            defer nack.deinit();
+            try std.testing.expectEqualStrings("idempotency_conflict", nack.value.object.get("code").?.string);
+        }
+        try engine.step();
+        try std.testing.expect(!worker.isBusy());
+        try std.testing.expectEqual(@as(usize, 1), provider.recordedCount());
+        if (startup == 1) {
+            runner.store.mutex.lockUncancelable(io);
+            runner.store.journal_write_failed = true;
+            runner.store.mutex.unlock(io);
+            try std.testing.expectError(error.Unavailable, Client.call(path, .{ .submission_id = "will-not-commit", .attachments = &.{} }));
+            try engine.step();
+            try std.testing.expect(!worker.isBusy());
+            try std.testing.expectEqual(@as(usize, 1), provider.recordedCount());
+            runner.store.mutex.lockUncancelable(io);
+            runner.store.journal_write_failed = false;
+            runner.store.mutex.unlock(io);
+            const other = try Client.call(path, .{ .client_id = "other-pane", .attachments = &.{} });
+            try std.testing.expect(other.accepted and other.entry_id != original.entry_id);
+            const unkeyed = try Client.call(path, .{ .submission_id = null, .attachments = &.{} });
+            try std.testing.expect(unkeyed.entry_id != (try Client.call(path, .{ .submission_id = "", .attachments = &.{} })).entry_id);
+        }
+    }
 }

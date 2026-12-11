@@ -29,7 +29,7 @@ const cli_help_text =
     \\  simplex-agent assistant --max-workers <n>  Override each Assistant worker budget (positive integer)
     \\  simplex-agent assistant --assistant-dir <path>  Override the Assistant state directory
     \\  simplex-agent assistant status [--assistant-dir <dir>] [--json]
-    \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--source <name>] [--payload <text>] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--source <name>] [--idempotency-key <key>] [--payload <text>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--unless-needs-you] [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [--web] [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
@@ -481,7 +481,7 @@ pub fn parseAssistantDaemonFlags(args: []const [:0]const u8) ?AssistantDaemonFla
 pub const assistant_control_usage =
     \\Usage:
     \\  simplex-agent assistant status [--assistant-dir <dir>] [--json]
-    \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--payload <text>] [--isolation <readonly|worktree>] [--expect <push|pr>] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--idempotency-key <key>] [--payload <text>] [--isolation <readonly|worktree>] [--expect <push|pr>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--unless-needs-you] [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant gc [--dry-run] [--no-fetch] [--include-local-merged] [--assistant-dir <dir>] [--json]
@@ -502,6 +502,7 @@ pub const AssistantControlFlags = struct {
     space: ?[]const u8 = null,
     cwd: ?[]const u8 = null,
     source: ?[]const u8 = null,
+    idempotency_key: ?[]const u8 = null,
     payload: ?[]const u8 = null,
     isolation: ?[]const u8 = null,
     model: ?[]const u8 = null,
@@ -565,6 +566,9 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         } else if (consumeFlagValue(args, &i, "--source")) |source| {
             if (flags.action != .trigger or flags.source != null) return null;
             flags.source = source;
+        } else if (consumeFlagValue(args, &i, "--idempotency-key")) |key| {
+            if (flags.action != .trigger or flags.idempotency_key != null or key.len == 0 or key.len > 128) return null;
+            flags.idempotency_key = key;
         } else if (consumeFlagValue(args, &i, "--payload")) |payload| {
             if (flags.action != .trigger or flags.payload != null) return null;
             flags.payload = payload;
@@ -4112,4 +4116,12 @@ test "recall CLI supports help, search, event, turn, and workspace/assistant/dir
         defer parsed.deinit();
         try std.testing.expectEqual(@as(usize, 2), parsed.value.array.items.len);
     }
+}
+
+test "assistant trigger accepts an explicit idempotency key only on trigger" {
+    const flags = parseAssistantControlFlags(&.{ "trigger", "--goal", "Check docs", "--idempotency-key=event-1" }).?;
+    try std.testing.expectEqualStrings("event-1", flags.idempotency_key.?);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "trigger", "--goal", "Check docs", "--idempotency-key", "" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "trigger", "--goal", "Check docs", "--idempotency-key=a", "--idempotency-key=b" }) == null);
+    try std.testing.expect(parseAssistantControlFlags(&.{ "status", "--idempotency-key=a" }) == null);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const idempotency = @import("idempotency.zig");
 const daemon_hub = @import("daemon_hub.zig");
 const places_mod = @import("places.zig");
 const runner_mod = @import("runner.zig");
@@ -372,6 +373,7 @@ pub const Server = struct {
         const dir_path = std.fs.path.dirname(owned_abs) orelse "";
         const hub = try daemon_hub.SurfaceHub.start(allocator, io, dir_path);
         errdefer hub.stop();
+        hub.setSubmitStore(&runner.store);
 
         const self = try allocator.create(Server);
         errdefer allocator.destroy(self);
@@ -1016,299 +1018,153 @@ pub const Server = struct {
         });
     }
 
+    const idempotency_conflict_message = "This idempotency key was already used for a different request.";
+
+    const SubmitAttachment = struct {
+        id: []const u8,
+        name: ?[]const u8,
+        mime: ?[]const u8,
+        is_image: bool,
+    };
+
     const ParsedSubmit = struct {
         text: []const u8,
         client_id: []const u8,
         submission_id: ?[]const u8,
-        attachments: []daemon_hub.UploadedAttachment = &.{},
+        attachments: [daemon_hub.max_submit_attachments]SubmitAttachment = undefined,
+        attachment_count: usize = 0,
 
-        fn deinit(self: ParsedSubmit, allocator: Allocator) void {
-            daemon_hub.freeAttachments(allocator, self.attachments);
+        fn attachmentSlice(self: *const ParsedSubmit) []const SubmitAttachment {
+            return self.attachments[0..self.attachment_count];
         }
     };
 
-    const SubmitParseOutcome = union(enum) {
-        ok: ParsedSubmit,
-        err: struct {
-            submission_id: ?[]const u8,
-            message: []const u8,
-        },
+    const SubmitFailure = struct { submission_id: ?[]const u8, message: []const u8 };
+    const SubmitParseOutcome = union(enum) { ok: ParsedSubmit, err: SubmitFailure };
+    const SubmitOutcome = union(enum) {
+        result: daemon_hub.SubmitResult,
+        missing_upload,
     };
 
-    fn parseSubmitAttachments(
-        self: *Server,
-        obj: std.json.ObjectMap,
-        submission_id: ?[]const u8,
-    ) Allocator.Error!union(enum) {
-        ok: []daemon_hub.UploadedAttachment,
-        err: struct { submission_id: ?[]const u8, message: []const u8 },
-    } {
-        const raw_val = obj.get("attachments") orelse return .{ .ok = &.{} };
-        if (raw_val == .null) return .{ .ok = &.{} };
-        if (raw_val != .array) {
-            return .{ .err = .{
-                .submission_id = submission_id,
-                .message = "submit 'attachments' must be an array.",
-            } };
-        }
-        const items = raw_val.array.items;
-        if (items.len == 0) return .{ .ok = &.{} };
-        if (items.len > daemon_hub.max_submit_attachments) {
-            return .{ .err = .{
-                .submission_id = submission_id,
-                .message = "submit 'attachments' exceeds maximum allowed count (16).",
-            } };
-        }
-
-        const assistant_dir = self.hub.assistantDirPath();
-        var list: std.ArrayList(daemon_hub.UploadedAttachment) = .empty;
-        errdefer {
-            for (list.items) |att| att.deinit(self.allocator);
-            list.deinit(self.allocator);
-        }
-
-        for (items) |item| {
-            if (item != .object) {
-                for (list.items) |att| att.deinit(self.allocator);
-                list.deinit(self.allocator);
-                return .{ .err = .{
-                    .submission_id = submission_id,
-                    .message = "Each submit attachment must be a JSON object.",
-                } };
-            }
-            const aobj = item.object;
-            const id_val = aobj.get("id") orelse {
-                for (list.items) |att| att.deinit(self.allocator);
-                list.deinit(self.allocator);
-                return .{ .err = .{
-                    .submission_id = submission_id,
-                    .message = "Attachment requires a valid string 'id'.",
-                } };
-            };
-            if (id_val != .string or !daemon_hub.isValidUploadId(id_val.string)) {
-                for (list.items) |att| att.deinit(self.allocator);
-                list.deinit(self.allocator);
-                return .{ .err = .{
-                    .submission_id = submission_id,
-                    .message = "Attachment 'id' is invalid.",
-                } };
-            }
-            const resolved_opt = try daemon_hub.resolveUploadById(self.allocator, self.io, assistant_dir, id_val.string);
-            const resolved = resolved_opt orelse {
-                for (list.items) |att| att.deinit(self.allocator);
-                list.deinit(self.allocator);
-                return .{ .err = .{
-                    .submission_id = submission_id,
-                    .message = "Attachment upload was not found.",
-                } };
-            };
-            defer resolved.deinit(self.allocator);
-
-            const name_raw = parseOptionalString(aobj, "name") catch {
-                for (list.items) |att| att.deinit(self.allocator);
-                list.deinit(self.allocator);
-                return .{ .err = .{
-                    .submission_id = submission_id,
-                    .message = "Attachment 'name' must be a string without NUL bytes.",
-                } };
-            };
-            const effective_name = if (name_raw) |n| (if (n.len > 0 and n.len <= 255 and std.mem.indexOfAny(u8, n, "\r\n") == null) n else resolved.name) else resolved.name;
-
-            const mime_raw = parseOptionalString(aobj, "mime") catch {
-                for (list.items) |att| att.deinit(self.allocator);
-                list.deinit(self.allocator);
-                return .{ .err = .{
-                    .submission_id = submission_id,
-                    .message = "Attachment 'mime' must be a string without NUL bytes.",
-                } };
-            };
-            const effective_mime = if (mime_raw) |m| (if (m.len > 0 and m.len <= 128 and std.mem.indexOfAny(u8, m, "\r\n") == null) m else "application/octet-stream") else "application/octet-stream";
-
-            const is_image = if (aobj.get("is_image")) |v| (v == .bool and v.bool) else false;
-
-            const id_copy = try self.allocator.dupe(u8, id_val.string);
-            errdefer self.allocator.free(id_copy);
-            const name_copy = try self.allocator.dupe(u8, effective_name);
-            errdefer self.allocator.free(name_copy);
-            const mime_copy = try self.allocator.dupe(u8, effective_mime);
-            errdefer self.allocator.free(mime_copy);
-            const path_copy = try self.allocator.dupe(u8, resolved.path);
-            errdefer self.allocator.free(path_copy);
-            const url_copy = try std.fmt.allocPrint(self.allocator, "/api/uploads/{s}", .{id_val.string});
-            errdefer self.allocator.free(url_copy);
-
-            try list.append(self.allocator, .{
-                .id = id_copy,
-                .name = name_copy,
-                .mime = mime_copy,
-                .size = resolved.size,
-                .path = path_copy,
-                .url = url_copy,
-                .is_image = is_image,
-            });
-        }
-
-        return .{ .ok = try list.toOwnedSlice(self.allocator) };
-    }
-
-    fn parseSubmitRequest(self: *Server, obj: std.json.ObjectMap, default_client_id: []const u8) Allocator.Error!SubmitParseOutcome {
-        const parsed_sid = parseOptionalString(obj, "submission_id") catch {
-            return .{ .err = .{
-                .submission_id = null,
-                .message = "submit 'submission_id' must be a string without NUL bytes.",
-            } };
-        };
+    fn parseSubmitRequest(obj: std.json.ObjectMap, default_client_id: []const u8) SubmitParseOutcome {
+        const parsed_sid = parseOptionalString(obj, "submission_id") catch
+            return .{ .err = .{ .submission_id = null, .message = "submit 'submission_id' must be a string without NUL bytes." } };
         if (parsed_sid) |sid| {
-            if (sid.len > daemon_hub.max_submission_id_bytes) {
-                return .{ .err = .{
-                    .submission_id = null,
-                    .message = "submit 'submission_id' exceeds maximum length.",
-                } };
-            }
+            if (sid.len > daemon_hub.max_submission_id_bytes) return .{ .err = .{ .submission_id = null, .message = "submit 'submission_id' exceeds maximum length." } };
         }
-        const submission_id: ?[]const u8 = if (parsed_sid) |sid| (if (sid.len > 0) sid else null) else null;
-
-        const attachments = switch (try self.parseSubmitAttachments(obj, submission_id)) {
-            .ok => |atts| atts,
-            .err => |failure| return .{ .err = .{
-                .submission_id = failure.submission_id,
-                .message = failure.message,
-            } },
-        };
-        errdefer daemon_hub.freeAttachments(self.allocator, attachments);
-
-        const text_str: []const u8 = blk: {
-            const text_val = obj.get("text") orelse {
-                if (attachments.len > 0) break :blk "";
-                daemon_hub.freeAttachments(self.allocator, attachments);
-                return .{ .err = .{
-                    .submission_id = submission_id,
-                    .message = "submit requires a non-empty string 'text'.",
-                } };
-            };
-            if (text_val == .null and attachments.len > 0) break :blk "";
-            if (text_val != .string) {
-                daemon_hub.freeAttachments(self.allocator, attachments);
-                return .{ .err = .{
-                    .submission_id = submission_id,
-                    .message = "submit requires a non-empty string 'text'.",
-                } };
-            }
-            if (attachments.len > 0) {
-                if (std.mem.indexOfScalar(u8, text_val.string, 0) != null) {
-                    daemon_hub.freeAttachments(self.allocator, attachments);
-                    return .{ .err = .{
-                        .submission_id = submission_id,
-                        .message = "submit 'text' must be a string without NUL bytes.",
-                    } };
-                }
-                if (text_val.string.len > daemon_hub.max_draft_bytes) {
-                    daemon_hub.freeAttachments(self.allocator, attachments);
-                    return .{ .err = .{
-                        .submission_id = submission_id,
-                        .message = "submit 'text' exceeds maximum allowed length (64 KiB).",
-                    } };
-                }
-            } else {
-                validateSubmitText(text_val.string) catch |err| {
-                    daemon_hub.freeAttachments(self.allocator, attachments);
-                    return switch (err) {
-                        error.EmptySubmit => .{ .err = .{
-                            .submission_id = submission_id,
-                            .message = "submit requires a non-empty string 'text'.",
-                        } },
-                        error.InvalidSubmitNul => .{ .err = .{
-                            .submission_id = submission_id,
-                            .message = "submit 'text' must be a string without NUL bytes.",
-                        } },
-                        error.SubmitTooLong => .{ .err = .{
-                            .submission_id = submission_id,
-                            .message = "submit 'text' exceeds maximum allowed length (64 KiB).",
-                        } },
-                    };
-                };
-            }
-            break :blk text_val.string;
-        };
-
-        const parsed_client = parseOptionalString(obj, "client_id") catch {
-            daemon_hub.freeAttachments(self.allocator, attachments);
-            return .{ .err = .{
-                .submission_id = submission_id,
-                .message = "submit 'client_id' must be a string without NUL bytes.",
-            } };
-        };
-        const client_id = parsed_client orelse default_client_id;
-        if (client_id.len > daemon_hub.max_client_id_bytes) {
-            daemon_hub.freeAttachments(self.allocator, attachments);
-            return .{ .err = .{
-                .submission_id = submission_id,
-                .message = "submit 'client_id' exceeds maximum length.",
-            } };
-        }
-
-        return .{ .ok = .{
-            .text = text_str,
-            .client_id = client_id,
-            .submission_id = submission_id,
-            .attachments = attachments,
+        const sid = if (parsed_sid) |id| (if (id.len > 0) id else null) else null;
+        const parsed_client = parseOptionalString(obj, "client_id") catch return .{ .err = .{
+            .submission_id = sid,
+            .message = "submit 'client_id' must be a string without NUL bytes.",
         } };
+        const client_id = parsed_client orelse default_client_id;
+        if (client_id.len > daemon_hub.max_client_id_bytes) return .{ .err = .{ .submission_id = sid, .message = "submit 'client_id' exceeds maximum length." } };
+
+        var req: ParsedSubmit = .{ .text = "", .client_id = client_id, .submission_id = sid };
+        if (obj.get("attachments")) |raw| {
+            if (raw != .null) {
+                if (raw != .array) return .{ .err = .{ .submission_id = sid, .message = "submit 'attachments' must be an array." } };
+                if (raw.array.items.len > req.attachments.len) return .{ .err = .{ .submission_id = sid, .message = "submit 'attachments' exceeds maximum allowed count (16)." } };
+                for (raw.array.items) |item| {
+                    if (item != .object) return .{ .err = .{ .submission_id = sid, .message = "Each submit attachment must be a JSON object." } };
+                    const aobj = item.object;
+                    const id = getRequiredString(aobj, "id") orelse return .{ .err = .{ .submission_id = sid, .message = "Attachment requires a valid string 'id'." } };
+                    if (!daemon_hub.isValidUploadId(id)) return .{ .err = .{ .submission_id = sid, .message = "Attachment 'id' is invalid." } };
+                    const name = parseOptionalString(aobj, "name") catch return .{ .err = .{ .submission_id = sid, .message = "Attachment 'name' must be a string without NUL bytes." } };
+                    const mime = parseOptionalString(aobj, "mime") catch return .{ .err = .{ .submission_id = sid, .message = "Attachment 'mime' must be a string without NUL bytes." } };
+                    req.attachments[req.attachment_count] = .{
+                        .id = id,
+                        .name = if (name) |n| (if (n.len > 0 and n.len <= 255 and std.mem.indexOfAny(u8, n, "\r\n") == null) n else null) else null,
+                        .mime = if (mime) |m| (if (m.len > 0 and m.len <= 128 and std.mem.indexOfAny(u8, m, "\r\n") == null) m else null) else null,
+                        .is_image = if (aobj.get("is_image")) |v| v == .bool and v.bool else false,
+                    };
+                    req.attachment_count += 1;
+                }
+            }
+        }
+        const text = obj.get("text") orelse .null;
+        if (text == .string) {
+            req.text = text.string;
+        } else if (text != .null or req.attachment_count == 0) {
+            return .{ .err = .{ .submission_id = sid, .message = "submit requires a non-empty string 'text'." } };
+        }
+        if (req.attachment_count == 0 and std.mem.trim(u8, req.text, " \t\r\n").len == 0) return .{ .err = .{ .submission_id = sid, .message = "submit requires a non-empty string 'text'." } };
+        if (std.mem.indexOfScalar(u8, req.text, 0) != null) return .{ .err = .{ .submission_id = sid, .message = "submit 'text' must be a string without NUL bytes." } };
+        if (req.text.len > daemon_hub.max_draft_bytes) return .{ .err = .{ .submission_id = sid, .message = "submit 'text' exceeds maximum allowed length (64 KiB)." } };
+        return .{ .ok = req };
     }
 
-    fn handleSubscriberSubmit(
-        self: *Server,
-        subscriber_id: u64,
-        obj: std.json.ObjectMap,
-        default_client_id: []const u8,
-    ) void {
-        const outcome = self.parseSubmitRequest(obj, default_client_id) catch {
-            self.hub.sendSubmitNack(subscriber_id, null, "internal_error", "Daemon failed to parse message.") catch {};
-            return;
-        };
-        const req = switch (outcome) {
+    fn submitParsed(self: *Server, req: *const ParsedSubmit) daemon_hub.SubmitError!SubmitOutcome {
+        const identity: ?idempotency.Identity = if (req.submission_id) |sid| .{
+            .key = try idempotency.fingerprint(self.allocator, .{ req.client_id, sid }),
+            .request = try idempotency.fingerprint(self.allocator, .{ req.text, req.attachmentSlice() }),
+        } else null;
+        if (identity) |key| if (try self.hub.findSubmitReceipt(key)) |receipt| return .{ .result = receipt };
+        var owned: [daemon_hub.max_submit_attachments]daemon_hub.ResolvedUpload = undefined;
+        var views: [daemon_hub.max_submit_attachments]daemon_hub.UploadedAttachmentView = undefined;
+        var resolved_count: usize = 0;
+        var url_buf: [daemon_hub.max_submit_attachments]["/api/uploads/".len + daemon_hub.max_upload_id_bytes]u8 = undefined;
+        defer for (owned[0..resolved_count]) |upload| upload.deinit(self.allocator);
+        for (req.attachmentSlice(), 0..) |att, i| {
+            const upload = (try daemon_hub.resolveUploadById(self.allocator, self.io, self.hub.assistantDirPath(), att.id)) orelse {
+                if (identity) |key| if (try self.hub.findSubmitReceipt(key)) |receipt| return .{ .result = receipt };
+                return .missing_upload;
+            };
+            owned[i] = upload;
+            resolved_count += 1;
+            views[i] = .{
+                .id = att.id,
+                .name = att.name orelse upload.name,
+                .mime = att.mime orelse "application/octet-stream",
+                .size = upload.size,
+                .path = upload.path,
+                .url = std.fmt.bufPrint(&url_buf[i], "/api/uploads/{s}", .{att.id}) catch unreachable,
+                .is_image = att.is_image,
+            };
+        }
+        return .{ .result = try self.hub.submitWithIdentity(req.text, req.client_id, req.submission_id, views[0..resolved_count], identity) };
+    }
+
+    fn handleSubscriberSubmit(self: *Server, subscriber_id: u64, obj: std.json.ObjectMap, default_client_id: []const u8) void {
+        const req = switch (parseSubmitRequest(obj, default_client_id)) {
             .ok => |parsed| parsed,
             .err => |failure| {
                 self.hub.sendSubmitNack(subscriber_id, failure.submission_id, "invalid_request", failure.message) catch {};
                 return;
             },
         };
-        defer req.deinit(self.allocator);
-
-        var view_buf: [daemon_hub.max_submit_attachments]daemon_hub.UploadedAttachmentView = undefined;
-        for (req.attachments, 0..) |att, i| {
-            view_buf[i] = daemon_hub.UploadedAttachmentView.fromOwned(att);
-        }
-        const views = view_buf[0..req.attachments.len];
-
-        const submitted = self.hub.submitWithAttachments(req.text, req.client_id, req.submission_id, views) catch {
-            self.hub.sendSubmitNack(subscriber_id, req.submission_id, "internal_error", "Daemon failed to accept message.") catch {};
+        const outcome = self.submitParsed(&req) catch |err| {
+            if (err == error.IdempotencyConflict) {
+                self.hub.sendSubmitNack(subscriber_id, req.submission_id, "idempotency_conflict", idempotency_conflict_message) catch {};
+            } else {
+                self.hub.sendSubmitNack(subscriber_id, req.submission_id, "internal_error", "Daemon failed to accept message.") catch {};
+            }
             return;
         };
-        if (!submitted.accepted) {
-            self.hub.sendSubmitNack(subscriber_id, req.submission_id, "rejected", "Daemon could not accept message.") catch {};
-            return;
+        switch (outcome) {
+            .missing_upload => self.hub.sendSubmitNack(subscriber_id, req.submission_id, "invalid_request", "Attachment upload was not found.") catch {},
+            .result => |submitted| if (submitted.accepted) {
+                self.hub.sendSubmitAck(subscriber_id, req.submission_id, submitted) catch {};
+            } else {
+                self.hub.sendSubmitNack(subscriber_id, req.submission_id, "rejected", "Daemon could not accept message.") catch {};
+            },
         }
-        self.hub.sendSubmitAck(subscriber_id, req.submission_id, submitted) catch {};
     }
 
-    fn handleSubmit(
-        self: *Server,
-        obj: std.json.ObjectMap,
-        default_client_id: []const u8,
-    ) Allocator.Error![]u8 {
-        const req = switch (try self.parseSubmitRequest(obj, default_client_id)) {
+    fn handleSubmit(self: *Server, obj: std.json.ObjectMap, default_client_id: []const u8) Allocator.Error![]u8 {
+        const req = switch (parseSubmitRequest(obj, default_client_id)) {
             .ok => |parsed| parsed,
             .err => |failure| return encodeError(self.allocator, "invalid_request", failure.message),
         };
-        defer req.deinit(self.allocator);
-
-        var view_buf: [daemon_hub.max_submit_attachments]daemon_hub.UploadedAttachmentView = undefined;
-        for (req.attachments, 0..) |att, i| {
-            view_buf[i] = daemon_hub.UploadedAttachmentView.fromOwned(att);
-        }
-        const views = view_buf[0..req.attachments.len];
-
-        const submitted = try self.hub.submitWithAttachments(req.text, req.client_id, req.submission_id, views);
+        const outcome = self.submitParsed(&req) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            error.IdempotencyConflict => return encodeError(self.allocator, "idempotency_conflict", idempotency_conflict_message),
+            error.ReceiptUnavailable => return encodeError(self.allocator, "internal_error", "Daemon failed to accept message."),
+        };
+        const submitted = switch (outcome) {
+            .result => |receipt| receipt,
+            .missing_upload => return encodeError(self.allocator, "invalid_request", "Attachment upload was not found."),
+        };
         return stdio_rpc.encodeJsonLine(self.allocator, .{
             .ok = true,
             .op = "submit",
@@ -1880,9 +1736,19 @@ pub const Server = struct {
         if (expect != null and isolation != .worktree) {
             return encodeError(self.allocator, "invalid_request", "trigger 'expect' requires worktree isolation.");
         }
+        const idempotency_key = parseOptionalString(obj, "idempotency_key") catch {
+            return encodeError(self.allocator, "invalid_request", "trigger 'idempotency_key' must be a string without NUL bytes.");
+        };
+        if (idempotency_key) |key| {
+            if (key.len == 0 or key.len > daemon_hub.max_submission_id_bytes) {
+                return encodeError(self.allocator, "invalid_request", "trigger 'idempotency_key' must be 1 to 128 bytes.");
+            }
+        }
+
         var owned_payload: ?[]u8 = null;
         defer if (owned_payload) |p| self.allocator.free(p);
         var payload_slice: ?[]const u8 = null;
+        var structured_payload = false;
         if (obj.get("payload")) |pv| {
             switch (pv) {
                 .null => {},
@@ -1893,19 +1759,24 @@ pub const Server = struct {
                     payload_slice = s;
                 },
                 else => {
-                    owned_payload = try std.json.Stringify.valueAlloc(self.allocator, pv, .{});
+                    var value = pv;
+                    if (idempotency_key != null) sortPayloadObjectKeys(&value);
+                    owned_payload = try std.json.Stringify.valueAlloc(self.allocator, value, .{});
+                    structured_payload = true;
                     payload_slice = owned_payload.?;
                 },
             }
         }
 
         const created = self.runner.createExternalTrigger(.{
+            .idempotency_key = idempotency_key,
             .goal = goal,
             .title = title,
             .space = space orelse place,
             .cwd = cwd,
             .source = source,
             .payload = payload_slice,
+            .structured_payload = structured_payload,
             .isolation = isolation,
             .model = model,
             .thinking = thinking,
@@ -1914,6 +1785,7 @@ pub const Server = struct {
             error.OutOfMemory => return error.OutOfMemory,
             error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
             error.UnsafeTriggerIsolation => return encodeError(self.allocator, "unsafe_isolation", "External triggers only allow 'readonly' or 'worktree' isolation."),
+            error.IdempotencyConflict => return encodeError(self.allocator, "idempotency_conflict", idempotency_conflict_message),
             error.EmptyTriggerGoal => return encodeError(self.allocator, "invalid_request", "trigger 'goal' must not be empty."),
             error.ConflictingTriggerTarget => return encodeError(self.allocator, "invalid_request", "Specify at most one of 'space', 'place', or 'cwd'."),
             error.InvalidWorkerModel => return encodeError(self.allocator, "invalid_model", "Model must be an exact provider/id from the model catalog."),
@@ -2751,6 +2623,24 @@ fn parseSafeTriggerIsolation(val: std.json.Value) ?store_mod.IsolationMode {
     return null;
 }
 
+fn sortPayloadObjectKeys(value: *std.json.Value) void {
+    const Context = struct {
+        keys: []const []const u8,
+
+        pub fn lessThan(self: @This(), a: usize, b: usize) bool {
+            return std.mem.lessThan(u8, self.keys[a], self.keys[b]);
+        }
+    };
+    switch (value.*) {
+        .array => |*array| for (array.items) |*item| sortPayloadObjectKeys(item),
+        .object => |*obj| {
+            obj.sortUnstable(Context{ .keys = obj.keys() });
+            for (obj.values()) |*item| sortPayloadObjectKeys(item);
+        },
+        else => {},
+    }
+}
+
 fn getRequiredString(obj: std.json.ObjectMap, key: []const u8) ?[]const u8 {
     const val = obj.get(key) orelse return null;
     if (val != .string) return null;
@@ -3549,7 +3439,8 @@ test "multi-surface subscribe mirrors snapshots, live drafts, submit, cancel_tur
             self.submitted_by.deinit(alloc);
         }
 
-        fn onSubmit(ctx: *anyopaque, prompt: []const u8, client_id: []const u8) bool {
+        fn onSubmit(ctx: *anyopaque, prompt: []const u8, _: []const daemon_hub.UploadedAttachmentView, client_id: []const u8, commit: daemon_hub.SubmitCommit) daemon_hub.SubmitError!bool {
+            try commit.persist();
             const self: *@This() = @ptrCast(@alignCast(ctx));
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
@@ -3888,7 +3779,7 @@ test "control socket submit rejection reports accepted=false on RPC, sends submi
 
     const RejectingCallbacks = struct {
         calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const u8) bool {
+        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const daemon_hub.UploadedAttachmentView, _: []const u8, _: daemon_hub.SubmitCommit) daemon_hub.SubmitError!bool {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             _ = self.calls.fetchAdd(1, .acq_rel);
             return false;
@@ -4256,5 +4147,94 @@ test "socket trigger pins catalog models per job without changing the foreground
         defer tr.deinit(allocator);
         try std.testing.expectEqualStrings(expected.model, tr.model_name);
         try std.testing.expectEqualStrings(expected.effort, tr.reasoning_effort);
+    }
+}
+
+test "keyed trigger returns one job across concurrent retry and restart" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Request = struct {
+        op: []const u8 = "trigger",
+        source: []const u8 = "webhook",
+        goal: []const u8 = "Check docs",
+        payload: std.json.Value = .{ .string = "event A" },
+        idempotency_key: ?[]const u8 = "delivery-1",
+    };
+    const Client = struct {
+        fn call(path: []const u8, req: Request) !i64 {
+            const line = try sendRequest(allocator, io, path, req);
+            defer allocator.free(line);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, line, .{});
+            defer parsed.deinit();
+            const obj = parsed.value.object;
+            if (!obj.get("ok").?.bool) {
+                try std.testing.expectEqualStrings("idempotency_conflict", obj.get("error").?.string);
+                return error.KeyConflict;
+            }
+            return obj.get("numeric_id").?.integer;
+        }
+        fn race(path: []const u8, result: *anyerror!i64) void {
+            result.* = call(path, .{});
+        }
+        fn sendWithoutReadingReply(path: []const u8) !void {
+            const connect_path = try resolveSocketAddrPath(allocator, io, path);
+            defer allocator.free(connect_path);
+            const addr = try Io.net.UnixAddress.init(connect_path);
+            const stream = try addr.connect(io);
+            const fd = stream.socket.handle;
+            defer _ = std.c.close(fd);
+            const wire = try stdio_rpc.encodeJsonLine(allocator, Request{});
+            defer allocator.free(wire);
+            try std.testing.expect(writeBoundedBytes(io, fd, wire, 2000));
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "fake/worker", &.{ .{ .reply = "done" }, .{ .reply = "done" }, .{ .reply = "done" }, .{ .reply = "done" } });
+    defer provider.deinit();
+    var original: i64 = 0;
+    for (0..2) |startup| {
+        var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{ .workspace = tmp.dir, .provider = provider.chatProvider() });
+        defer runner.deinit();
+        var journal = try event_log.SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{});
+        defer journal.close();
+        try runner.startControlSocket();
+        defer runner.stopControlSocket();
+        runner.surfaceHub().?.setTranscriptJournal(&journal);
+        const path = runner.controlSocketPath().?;
+        if (startup == 0) {
+            try Client.sendWithoutReadingReply(path);
+            var a: anyerror!i64 = undefined;
+            const thread = try std.Thread.spawn(.{}, Client.race, .{ path, &a });
+            const b = Client.call(path, .{});
+            thread.join();
+            original = try a;
+            try std.testing.expectEqual(@as(i64, 1), original);
+            try std.testing.expectEqual(original, try b);
+            try std.testing.expect(try runner.stepOnce());
+            const hub_json = try runner.surfaceHub().?.encodeSnapshotJson(allocator, "[]", true);
+            defer allocator.free(hub_json);
+            const snapshot = try std.json.parseFromSlice(std.json.Value, allocator, hub_json, .{});
+            defer snapshot.deinit();
+            try std.testing.expectEqual(@as(usize, 1), snapshot.value.object.get("entries").?.array.items.len);
+        } else {
+            try std.testing.expectEqual(original, try Client.call(path, .{}));
+            try std.testing.expectError(error.KeyConflict, Client.call(path, .{ .payload = .{ .string = "event B" } }));
+        }
+        try std.testing.expect(!try runner.stepOnce());
+        try std.testing.expectEqual(@as(usize, 1), provider.recordedCount());
+        if (startup == 1) {
+            try std.testing.expect(original != try Client.call(path, .{ .source = "other-webhook" }));
+            const nested = try std.json.parseFromSlice(std.json.Value, allocator, "{\"b\":{\"z\":2,\"a\":1},\"a\":3}", .{});
+            defer nested.deinit();
+            const reordered = try std.json.parseFromSlice(std.json.Value, allocator, "{\"a\":3,\"b\":{\"a\":1,\"z\":2}}", .{});
+            defer reordered.deinit();
+            const nested_id = try Client.call(path, .{ .idempotency_key = "nested", .payload = nested.value });
+            try std.testing.expectEqual(nested_id, try Client.call(path, .{ .idempotency_key = "nested", .payload = reordered.value }));
+            try std.testing.expectError(error.KeyConflict, Client.call(path, .{ .idempotency_key = "nested", .payload = .{ .string = "{\"a\":3,\"b\":{\"a\":1,\"z\":2}}" } }));
+            const unkeyed = try Client.call(path, .{ .idempotency_key = null });
+            try std.testing.expect(unkeyed != try Client.call(path, .{ .idempotency_key = null }));
+        }
     }
 }

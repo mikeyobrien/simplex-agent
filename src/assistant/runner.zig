@@ -1,4 +1,5 @@
 const std = @import("std");
+const idempotency = @import("idempotency.zig");
 const chat_mod = @import("../agent/chat.zig");
 const cli_mod = @import("../cli.zig");
 const config_mod = @import("../config.zig");
@@ -525,6 +526,7 @@ pub const AssistantRunner = struct {
     threads: std.ArrayList(std.Thread) = .empty,
     running_threads: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     active_jobs_mutex: Io.Mutex = .init,
+    keyed_trigger_mutex: Io.Mutex = .init,
     active_jobs: std.ArrayList(ActiveJobSlot) = .empty,
     selection_mutex: Io.Mutex = .init,
     native_selection: Selection = .{},
@@ -2045,10 +2047,12 @@ pub const AssistantRunner = struct {
         cwd: ?[]const u8 = null,
         source: ?[]const u8 = null,
         payload: ?[]const u8 = null,
+        structured_payload: bool = false,
         isolation: store_mod.IsolationMode = .readonly,
         model: ?[]const u8 = null,
         thinking: ?[]const u8 = null,
         expect: ?store_mod.isolation.DeliveryRequirement = null,
+        idempotency_key: ?[]const u8 = null,
     };
 
     pub fn createExternalTrigger(self: *AssistantRunner, options: ExternalTriggerOptions, hub: *daemon_hub_mod.SurfaceHub) !store_mod.AuthorizedRef {
@@ -2059,6 +2063,19 @@ pub const AssistantRunner = struct {
         if (options.space != null and options.cwd != null) {
             return error.ConflictingTriggerTarget;
         }
+
+        const identity: ?idempotency.Identity = if (options.idempotency_key) |key| blk: {
+            var request = options;
+            request.idempotency_key = null;
+            request.source = request.source orelse "external";
+            break :blk .{
+                .key = try idempotency.fingerprint(self.allocator, .{ request.source.?, key }),
+                .request = try idempotency.fingerprint(self.allocator, request),
+            };
+        } else null;
+        if (identity != null) self.keyed_trigger_mutex.lockUncancelable(self.io);
+        defer if (identity != null) self.keyed_trigger_mutex.unlock(self.io);
+        if (identity) |key| if (try self.store.findExternalTrigger(key)) |existing| return existing;
 
         const clean_goal = try store_mod.sanitizePublicText(self.allocator, options.goal);
         defer self.allocator.free(clean_goal);
@@ -2098,6 +2115,7 @@ pub const AssistantRunner = struct {
         return self.createJobWithOverrides(.{
             .title = options.title,
             .goal = trimmed_goal,
+            .trigger_identity = identity,
             .cwd = target_cwd,
             .isolation = options.isolation,
             .boundary = .{ .kind = options.isolation },

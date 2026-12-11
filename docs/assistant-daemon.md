@@ -38,7 +38,7 @@ All traffic on `control.sock` uses newline-delimited JSON (NDJSON, max 256 KiB p
 ### One-Shot RPC Operations
 
 - `{"op":"status"}` — returns a one-line `summary`, delegation counts, open jobs, the daemon’s default model, and scheduler ownership.
-- `{"op":"trigger","goal":"...", ...}` — wakes a target Space/path with strictly advisory authority. Isolation defaults to advisory `readonly` when omitted (unlike `delegate.start`, which defaults to `shared`). Pass `--isolation worktree` on the CLI or `"isolation":"worktree"` in the RPC for jobs that should edit or commit in a separate Git checkout. Optional `model` (exact `provider/id`) and `thinking` pin the worker selection for that job; see [worker model overrides](assistant-and-isolation.md#5-worker-model-inheritance--overrides). On acceptance the conversation transcript records a user-side `source: goal` row (default source: `external`), followed by the standard `Work #N` notice when the result is ready for review. The trigger does not submit a foreground prompt, clear the composer, or display the payload. The goal row survives a daemon restart and is not added to foreground model history.
+- `{"op":"trigger","goal":"...", ...}` — wakes a target Space/path with strictly advisory authority. Isolation defaults to advisory `readonly` when omitted (unlike `delegate.start`, which defaults to `shared`). Pass `--isolation worktree` on the CLI or `"isolation":"worktree"` in the RPC for jobs that should edit or commit in a separate Git checkout. Optional `model` (exact `provider/id`) and `thinking` pin the worker selection for that job; see [worker model overrides](assistant-and-isolation.md#5-worker-model-inheritance--overrides). On acceptance the conversation transcript records a user-side `source: goal` row (default source: `external`), followed by the standard `Work #N` notice when the result is ready for review. The trigger does not submit a foreground prompt, clear the composer, or display the payload. The goal row survives a daemon restart and is not added to foreground model history. For retriable deliveries, send `idempotency_key` (CLI: `--idempotency-key`, 1–128 bytes) with a stable `source` (default `external`). Repeating the same request with the same source and key returns the existing job, including its current state. Reusing the key with a different request returns `idempotency_conflict`. Omitting the key always creates a new job.
 - `{"op":"approve","id":"...","answer":"...","rev":N}` — answers a `needs_you` blocker with optimistic revision check.
 - `{"op":"cancel","id":"..."}` — cancels an active delegation.
 
@@ -138,13 +138,13 @@ Synchronizes composer text and cursor position across all attached surfaces in n
 Submits a user prompt or slash command from any attached surface into the single foreground turn loop:
 
 ```json
-{"op":"submit","text":"check the CI failures","client_id":"phone"}
+{"op":"submit","text":"check the CI failures","client_id":"phone","submission_id":"my-request-123"}
 ```
 
 - Atomically clears the shared composer draft (`text=""`, `cursor=0`, `rev += 1`) and appends a `user` transcript entry under the `SurfaceHub` lock.
 - Broadcasts `draft_update` (cleared draft) followed by `entry_append` in strict `seq` order to all subscribers.
-- Invokes the daemon's foreground submit callback outside the hub lock (handling `/shutdown` as a clean daemon stop).
-- Returns `{"ok":true,"op":"submit","accepted":true,"seq":N,"draft_rev":R,"entry_id":I}`.
+- Enqueues the prompt or slash command for the daemon (handling `/shutdown` as a clean daemon stop).
+- Returns `{"ok":true,"op":"submit","accepted":true,"seq":N,"draft_rev":R,"entry_id":I}`. With a nonempty `submission_id`, the daemon persists the receipt before dispatch. Retry with the same `client_id`, `submission_id`, text, and attachments to get the original receipt without another foreground turn or draft update. A different request for that caller and key returns `idempotency_conflict` (a `submit_nack` on a subscription). Omitted or empty `submission_id` remains unkeyed. An acceptance receipt is not a completion guarantee: the daemon does not replay interrupted foreground work on restart.
 
 #### Model listing and selection
 

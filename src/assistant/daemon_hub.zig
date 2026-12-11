@@ -1,5 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const idempotency = @import("idempotency.zig");
+const Store = @import("store.zig").Store;
 const event_log = @import("../journal/event_log.zig");
 const provider_mod = @import("../providers/provider.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
@@ -158,8 +160,10 @@ pub fn freeAttachments(allocator: Allocator, items: []const UploadedAttachment) 
     allocator.free(items);
 }
 
+pub const max_upload_id_bytes = 64;
+
 pub fn isValidUploadId(id: []const u8) bool {
-    if (id.len == 0 or id.len > 64) return false;
+    if (id.len == 0 or id.len > max_upload_id_bytes) return false;
     for (id) |c| {
         if (!std.ascii.isAlphanumeric(c)) return false;
     }
@@ -383,8 +387,7 @@ pub const ModelSelectionResult = struct {
 
 pub const Callbacks = struct {
     ctx: ?*anyopaque = null,
-    on_submit: ?*const fn (ctx: *anyopaque, prompt: []const u8, client_id: []const u8) bool = null,
-    on_submit_with_attachments: ?*const fn (ctx: *anyopaque, prompt: []const u8, attachments: []const UploadedAttachmentView, client_id: []const u8) bool = null,
+    on_submit: ?*const fn (ctx: *anyopaque, prompt: []const u8, attachments: []const UploadedAttachmentView, client_id: []const u8, commit: SubmitCommit) SubmitError!bool = null,
     on_cancel_turn: ?*const fn (ctx: *anyopaque, client_id: []const u8) bool = null,
     on_deepen_start: ?*const fn (ctx: *anyopaque, draft: []const u8, draft_rev: u64, client_id: []const u8) bool = null,
     on_deepen_cancel: ?*const fn (ctx: *anyopaque, client_id: []const u8) bool = null,
@@ -514,11 +517,20 @@ pub const DraftUpdateResult = struct {
     }
 };
 
-pub const SubmitResult = struct {
-    accepted: bool,
-    seq: u64,
-    draft_rev: u64,
-    entry_id: u64,
+pub const SubmitResult = idempotency.SubmitReceipt;
+pub const SubmitError = Allocator.Error || error{ IdempotencyConflict, ReceiptUnavailable };
+
+pub const SubmitCommit = struct {
+    store: *Store,
+    identity: ?idempotency.Identity,
+    receipt: SubmitResult,
+
+    pub fn persist(self: SubmitCommit) SubmitError!void {
+        if (self.identity) |identity| self.store.persistSubmitReceipt(identity, self.receipt) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.ReceiptUnavailable,
+        };
+    }
 };
 
 pub const CancelTurnResult = struct {
@@ -569,19 +581,6 @@ const OutboundChunk = struct {
     offset: usize = 0,
     coalesce: CoalesceKind = .none,
 };
-
-const RecentSubmission = struct {
-    client_id: []u8,
-    submission_id: []u8,
-    result: SubmitResult,
-
-    fn deinit(self: RecentSubmission, allocator: Allocator) void {
-        allocator.free(self.client_id);
-        allocator.free(self.submission_id);
-    }
-};
-
-const max_recent_submissions: usize = 64;
 
 const InboundCommand = struct {
     subscriber_id: u64,
@@ -856,7 +855,8 @@ pub const SurfaceHub = struct {
     deepen_tool_count: usize = 0,
     deepen_undo: ?DeepenUndoState = null,
     subscribers: std.ArrayList(Subscriber) = .empty,
-    recent_submissions: std.ArrayList(RecentSubmission) = .empty,
+    transient_store: Store,
+    submit_store: ?*Store = null,
     callbacks: Callbacks = .{},
     inline_handler: ?InlineHandler = null,
 
@@ -893,6 +893,7 @@ pub const SurfaceHub = struct {
             .daemon_pid = @intCast(std.c.getpid()),
             .daemon_epoch = epoch,
             .assistant_dir_path = dir_copy,
+            .transient_store = Store.initInMemory(allocator, io),
             .model_label = model_copy,
             .effort_label = effort_copy,
             .layout_mode = layout_copy,
@@ -928,8 +929,7 @@ pub const SurfaceHub = struct {
         for (self.entries.items) |entry| entry.deinit(allocator);
         self.entries.deinit(allocator);
         if (self.journal_anchor) |anchor| anchor.deinit(allocator);
-        for (self.recent_submissions.items) |rec| rec.deinit(allocator);
-        self.recent_submissions.deinit(allocator);
+        self.transient_store.deinit();
         self.streaming_text.deinit(allocator);
         self.streaming_reasoning.deinit(allocator);
         self.draft.deinit(allocator);
@@ -1663,8 +1663,26 @@ pub const SurfaceHub = struct {
         return result;
     }
 
-    pub fn submit(self: *SurfaceHub, text: []const u8, client_id: []const u8) Allocator.Error!SubmitResult {
-        return self.submitWithAttachments(text, client_id, null, &.{});
+    pub fn setSubmitStore(self: *SurfaceHub, store: *Store) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.submit_store = store;
+        if (store.lastSubmitReceipt()) |receipt| {
+            self.seq = @max(self.seq, receipt.seq);
+            self.draft.rev = @max(self.draft.rev, receipt.draft_rev);
+            self.next_entry_id = @max(self.next_entry_id, receipt.entry_id + 1);
+        }
+    }
+
+    pub fn findSubmitReceipt(self: *SurfaceHub, identity: idempotency.Identity) error{IdempotencyConflict}!?SubmitResult {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const store = self.submit_store orelse &self.transient_store;
+        return store.findSubmitReceipt(identity);
+    }
+
+    pub fn submit(self: *SurfaceHub, text: []const u8, client_id: []const u8) SubmitError!SubmitResult {
+        return self.submitWithIdentity(text, client_id, null, &.{}, null);
     }
 
     pub fn submitWithId(
@@ -1672,7 +1690,7 @@ pub const SurfaceHub = struct {
         text: []const u8,
         client_id: []const u8,
         submission_id: ?[]const u8,
-    ) Allocator.Error!SubmitResult {
+    ) SubmitError!SubmitResult {
         return self.submitWithAttachments(text, client_id, submission_id, &.{});
     }
 
@@ -1682,7 +1700,22 @@ pub const SurfaceHub = struct {
         client_id: []const u8,
         submission_id: ?[]const u8,
         attachments: []const UploadedAttachmentView,
-    ) Allocator.Error!SubmitResult {
+    ) SubmitError!SubmitResult {
+        const identity: ?idempotency.Identity = if (submission_id) |sid| (if (sid.len != 0) .{
+            .key = try idempotency.fingerprint(self.allocator, .{ client_id, sid }),
+            .request = try idempotency.fingerprint(self.allocator, .{ text, attachments }),
+        } else null) else null;
+        return self.submitWithIdentity(text, client_id, submission_id, attachments, identity);
+    }
+
+    pub fn submitWithIdentity(
+        self: *SurfaceHub,
+        text: []const u8,
+        client_id: []const u8,
+        submission_id: ?[]const u8,
+        attachments: []const UploadedAttachmentView,
+        identity: ?idempotency.Identity,
+    ) SubmitError!SubmitResult {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
 
         self.mutex.lockUncancelable(self.io);
@@ -1690,15 +1723,8 @@ pub const SurfaceHub = struct {
         const result: SubmitResult = blk: {
             defer self.mutex.unlock(self.io);
 
-            if (submission_id) |sid| {
-                if (sid.len > 0) {
-                    for (self.recent_submissions.items) |rec| {
-                        if (std.mem.eql(u8, rec.client_id, client_id) and std.mem.eql(u8, rec.submission_id, sid)) {
-                            break :blk rec.result;
-                        }
-                    }
-                }
-            }
+            const store = self.submit_store orelse &self.transient_store;
+            if (identity) |key| if (try store.findSubmitReceipt(key)) |saved| break :blk saved;
 
             var committed = false;
             const empty_draft = try self.allocator.dupe(u8, "");
@@ -1715,15 +1741,6 @@ pub const SurfaceHub = struct {
             };
             const entry_attachments = try cloneAttachments(self.allocator, attachments);
             defer if (!committed) freeAttachments(self.allocator, entry_attachments);
-
-            const rec_client: ?[]u8 = if (entry_sid != null) try self.allocator.dupe(u8, client_id) else null;
-            defer if (!committed) {
-                if (rec_client) |c| self.allocator.free(c);
-            };
-            const rec_sid: ?[]u8 = if (entry_sid) |sid| try self.allocator.dupe(u8, sid) else null;
-            defer if (!committed) {
-                if (rec_sid) |s| self.allocator.free(s);
-            };
 
             const clears_undo = self.deepen_undo != null;
             const next_draft_rev = self.draft.rev + 1;
@@ -1774,31 +1791,24 @@ pub const SurfaceHub = struct {
             defer if (deepen_event) |line| self.allocator.free(line);
 
             try self.entries.ensureUnusedCapacity(self.allocator, 1);
-            if (rec_sid != null) {
-                try self.recent_submissions.ensureUnusedCapacity(self.allocator, 1);
-            }
 
-            if (self.callbacks.ctx) |ctx| {
-                if (self.callbacks.on_submit_with_attachments) |on_submit_att| {
-                    if (!on_submit_att(ctx, text, attachments, client_id)) {
-                        break :blk .{
-                            .accepted = false,
-                            .seq = self.seq,
-                            .draft_rev = self.draft.rev,
-                            .entry_id = 0,
-                        };
-                    }
-                } else if (self.callbacks.on_submit) |on_submit| {
-                    if (!on_submit(ctx, text, client_id)) {
-                        break :blk .{
-                            .accepted = false,
-                            .seq = self.seq,
-                            .draft_rev = self.draft.rev,
-                            .entry_id = 0,
-                        };
-                    }
+            const out: SubmitResult = .{
+                .accepted = true,
+                .seq = final_seq,
+                .draft_rev = next_draft_rev,
+                .entry_id = entry_id,
+            };
+            const commit: SubmitCommit = .{ .store = store, .identity = identity, .receipt = out };
+            if (self.callbacks.ctx != null and self.callbacks.on_submit != null) {
+                if (!try self.callbacks.on_submit.?(self.callbacks.ctx.?, text, attachments, client_id, commit)) {
+                    break :blk .{
+                        .accepted = false,
+                        .seq = self.seq,
+                        .draft_rev = self.draft.rev,
+                        .entry_id = 0,
+                    };
                 }
-            }
+            } else try commit.persist();
 
             committed = true;
             self.allocator.free(self.draft.text);
@@ -1825,32 +1835,6 @@ pub const SurfaceHub = struct {
                 .attachments = entry_attachments,
             });
             self.trimEntriesLocked();
-
-            const out: SubmitResult = .{
-                .accepted = true,
-                .seq = final_seq,
-                .draft_rev = next_draft_rev,
-                .entry_id = entry_id,
-            };
-
-            if (rec_client) |rc| {
-                if (rec_sid) |rs| {
-                    if (self.recent_submissions.items.len >= max_recent_submissions) {
-                        self.recent_submissions.items[0].deinit(self.allocator);
-                        std.mem.copyForwards(
-                            RecentSubmission,
-                            self.recent_submissions.items[0 .. self.recent_submissions.items.len - 1],
-                            self.recent_submissions.items[1..],
-                        );
-                        self.recent_submissions.items.len -= 1;
-                    }
-                    self.recent_submissions.appendAssumeCapacity(.{
-                        .client_id = rc,
-                        .submission_id = rs,
-                        .result = out,
-                    });
-                }
-            }
 
             self.seq = final_seq;
             self.broadcastCoalescedLocked(draft_event, .draft_update);
@@ -4441,7 +4425,7 @@ test "surface hub rejecting on_submit preserves draft, broadcasts no user entry,
 
     const RejectSpy = struct {
         calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const u8) bool {
+        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const UploadedAttachmentView, _: []const u8, _: SubmitCommit) SubmitError!bool {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             _ = self.calls.fetchAdd(1, .acq_rel);
             return false;
@@ -4525,7 +4509,8 @@ test "surface hub submitWithAttachments preserves attachments in entry_append, s
         called: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
-        fn onSubmitAtt(ctx: *anyopaque, prompt: []const u8, atts: []const UploadedAttachmentView, _: []const u8) bool {
+        fn onSubmitAtt(ctx: *anyopaque, prompt: []const u8, atts: []const UploadedAttachmentView, _: []const u8, commit: SubmitCommit) SubmitError!bool {
+            try commit.persist();
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (prompt.len == 0 and atts.len == 1 and atts[0].is_image) {
                 self.count.store(atts.len, .release);
@@ -4540,7 +4525,7 @@ test "surface hub submitWithAttachments preserves attachments in entry_append, s
     defer hub.stop();
     hub.setCallbacks(.{
         .ctx = &spy,
-        .on_submit_with_attachments = AttSpy.onSubmitAtt,
+        .on_submit = AttSpy.onSubmitAtt,
     });
 
     const atts = [_]UploadedAttachmentView{.{

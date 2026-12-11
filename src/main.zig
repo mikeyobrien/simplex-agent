@@ -2810,6 +2810,7 @@ fn runAssistantControlCommand(
             .space = flags.space,
             .cwd = flags.cwd,
             .source = flags.source,
+            .idempotency_key = flags.idempotency_key,
             .payload = flags.payload,
             .isolation = flags.isolation,
             .model = flags.model,
