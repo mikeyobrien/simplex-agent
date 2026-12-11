@@ -2825,6 +2825,8 @@ fn runAssistantControlCommand(
         .cancel => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "cancel",
             .id = flags.id.?,
+            .unless_needs_you = if (flags.unless_needs_you) @as(?bool, true) else null,
+            .expected_rev = flags.rev,
         }),
         .stop => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "shutdown",
