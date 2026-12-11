@@ -3436,8 +3436,9 @@ test "web server mirrors SurfaceHub events over WS and enforces approval guards 
 
     const SubmitRecorder = struct {
         called: std.atomic.Value(bool) = .init(false),
-        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const u8) bool {
+        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const daemon_hub.UploadedAttachmentView, _: []const u8, commit: daemon_hub.SubmitCommit) daemon_hub.SubmitError!bool {
             const self: *@This() = @ptrCast(@alignCast(ctx));
+            try commit.persist();
             self.called.store(true, .release);
             return true;
         }
