@@ -6,6 +6,7 @@ const clipboard_mod = @import("clipboard.zig");
 const codeshape = @import("../codeshape/codeshape.zig");
 const composer_mod = @import("composer.zig");
 const DelegationQueued = @import("../assistant/queued.zig").Queued;
+const inline_answer = @import("inline_answer.zig");
 const side_rail = @import("side_rail.zig");
 const delegation_ui = @import("delegation_ui.zig");
 const assistant_store_mod = @import("../assistant/store.zig");
@@ -150,6 +151,7 @@ pub const Layout = struct {
     history_rows: usize,
     first_message_row: usize,
     work_row: ?usize = null,
+    answer_rows: usize = 0,
     slash_rows: usize = 0,
     separator_row: ?usize,
     prompt_start_row: usize,
@@ -656,6 +658,10 @@ pub const App = struct {
     rail: side_rail.State = .{},
     work_wall_ms: i64 = 0,
     active_thread: ?DelegationThread = null,
+    answer_panel: inline_answer.Panel = .{},
+    answer_view: ?inline_answer.View = null,
+    away: bool = false,
+    away_guards: std.AutoHashMapUnmanaged(u64, assistant_store_mod.WorkGuard) = .empty,
     work_row_text: ?[]u8 = null,
     work_row_width: usize = 0,
     work_cue_revision: u64 = 0,
@@ -694,6 +700,9 @@ pub const App = struct {
         self.clearWorkUndo();
         self.clearWorkProjection();
         self.places_catalog.deinit(self.allocator);
+        self.answer_panel.note.deinit(self.allocator);
+        if (self.answer_view) |*view| view.deinit();
+        self.away_guards.deinit(self.allocator);
         if (self.work_row_text) |wr| self.allocator.free(wr);
         if (self.cwd_path) |path| self.allocator.free(path);
         if (self.home_dir) |home| self.allocator.free(home);
@@ -1298,7 +1307,7 @@ pub const App = struct {
     }
 
     pub fn shouldHideCursor(self: *const App) bool {
-        return !self.overlay.isActive() and self.active_thread != null and !self.activeThreadAcceptsText();
+        return !self.overlay.isActive() and (self.answer_panel.focused or (self.active_thread != null and !self.activeThreadAcceptsText()));
     }
 
     pub fn activeThreadId(self: *const App) ?[]const u8 {
@@ -1474,6 +1483,29 @@ pub const App = struct {
         }
 
         const dock = self.workDock(window.cols);
+        if (action == .press and self.active_thread == null) {
+            const layout = self.layoutFor(window);
+            const panel_start = (layout.separator_row orelse 0) - layout.answer_rows;
+            if (layout.answer_rows > 0 and row >= panel_start and row < layout.separator_row.? and col >= dock.chatOffset()) {
+                if (layout.answer_rows == 1) {
+                    if (self.answer_panel.focused) self.leaveAnswer() else self.openWorkList(window) catch return false;
+                    return true;
+                }
+                const offset = row - panel_start;
+                const view = &self.answer_view.?;
+                if (self.answer_panel.current(self.work_projection)) |entry| {
+                    if (offset >= view.choices_start and offset < view.choices_end) {
+                        self.answer_panel.pick(entry, offset - view.choices_start);
+                    } else if (!self.answer_panel.focused) self.answer_panel.focus(entry);
+                    self.work_cue_revision += 1;
+                }
+                return true;
+            }
+            if (self.answer_panel.focused) {
+                self.leaveAnswer();
+                if (col >= dock.chatOffset() and row >= layout.prompt_start_row) return true;
+            }
+        }
         if (self.rail.resizing) {
             if (dock.cols == 0) {
                 self.rail.resizing = false;
@@ -2080,6 +2112,9 @@ pub const App = struct {
     }
 
     fn entryVisible(self: *const App, entry: *const Entry) bool {
+        if (self.assistant_mode and self.delegation_store != null and entry.kind == .literal and
+            std.mem.startsWith(u8, entry.text, "Worker #") and std.mem.endsWith(u8, entry.text, " <your decision>") and
+            std.mem.indexOf(u8, entry.text, " needs your decision:\n") != null) return false;
         return switch (entry.kind) {
             .assistant_reasoning => self.show_reasoning,
             .tool_card => if (entry.tool_card) |*card| self.show_tools or !card.isNested() else true,
@@ -3232,6 +3267,16 @@ pub const App = struct {
         if (row >= layout.prompt_start_row) return self.promptRowLineInFrame(geom, row - layout.prompt_start_row);
         if (layout.separator_row) |separator_row| {
             if (row == separator_row) return self.separatorLineWithScroll(window.cols, geom.rows_below_viewport);
+        }
+        if (layout.answer_rows > 0) {
+            const start = layout.separator_row.? - layout.answer_rows;
+            if (row >= start) {
+                if (layout.answer_rows == 1 and self.answer_view.?.rows.items.len > 1) {
+                    const hint = if (self.answer_panel.focused) "Esc Chat · Ctrl+T Work" else "Ctrl+T Work · Needs you";
+                    return hint[0..codeshape.nextColumnEnd(hint, window.cols)];
+                }
+                return self.answer_view.?.rows.items[row - start];
+            }
         }
         if (layout.work_row) |work_row| {
             if (row == work_row) return self.work_row_text orelse "";
@@ -4596,7 +4641,7 @@ pub const App = struct {
     pub fn appendNotice(self: *App, text: []const u8) error{OutOfMemory}!void {
         const entry_index = self.entries.items.len;
         try self.appendEntry(.literal, text);
-        self.anchorAutoScrollAt(entry_index);
+        if (self.entryVisible(&self.entries.items[entry_index])) self.anchorAutoScrollAt(entry_index);
     }
 
     pub fn appendHandoffSent(self: *App, id: []const u8, title: []const u8) error{OutOfMemory}!void {
@@ -5025,9 +5070,15 @@ pub const App = struct {
         }
 
         const separator_row = prompt_start_row - 1;
-        const work_row: ?usize = if (dock.mode == .hidden and self.work_row_text != null and separator_row >= 1) separator_row - 1 else null;
-        const menu_end = work_row orelse separator_row;
-        const menu_rows = if (self.hasCurrentSlashMenu()) menuRowCount(self.slash_commands.len, menu_end -| 1) else 0;
+        const answer_rows: usize = if (self.answer_view != null and separator_row > 0 and (!self.hasCurrentSlashMenu() or self.answer_panel.focused)) blk: {
+            const count = self.answer_view.?.rows.items.len;
+            break :blk if (count < separator_row and window.cols >= 22) count else 1;
+        } else 0;
+        const panel_start = separator_row - answer_rows;
+        const show_work = answer_rows == 0 or (self.work_projection != null and self.work_projection.?.entries.len > 1);
+        const work_row: ?usize = if (show_work and dock.mode == .hidden and self.work_row_text != null and panel_start > 0) panel_start - 1 else null;
+        const menu_end = work_row orelse panel_start;
+        const menu_rows = if (answer_rows == 0 and self.hasCurrentSlashMenu()) menuRowCount(self.slash_commands.len, menu_end -| 1) else 0;
         const content_rows = menu_end - menu_rows;
         const total_visual_rows = self.rendered_rows.items.len;
         const spare_rows = content_rows -| total_visual_rows;
@@ -5045,6 +5096,7 @@ pub const App = struct {
             .history_rows = history_rows,
             .first_message_row = header_rows + history_rows - visible_rows,
             .work_row = work_row,
+            .answer_rows = answer_rows,
             .slash_rows = menu_rows,
             .separator_row = separator_row,
             .prompt_start_row = prompt_start_row,
@@ -5093,6 +5145,7 @@ pub const App = struct {
             _ = self.dismissSlashMenu();
             self.assistant_mode = enabled;
             if (!enabled) {
+                self.leaveAnswer();
                 if (self.active_thread) |*thread| thread.deinit(self.allocator);
                 self.active_thread = null;
                 self.rail.selected = null;
@@ -5106,6 +5159,9 @@ pub const App = struct {
 
     pub fn attachDelegationStore(self: *App, store: ?*assistant_store_mod.Store) void {
         self.clearWorkProjection();
+        self.leaveAnswer();
+        self.answer_panel.answered = null;
+        self.away = false;
         self.clearWorkUndo();
         if (self.active_thread) |*thread| thread.deinit(self.allocator);
         self.active_thread = null;
@@ -5383,12 +5439,127 @@ pub const App = struct {
     }
 
     fn updateWorkCue(self: *App, width: usize) error{OutOfMemory}!bool {
+        const changed = try self.updateWorkRow(width);
+        const panel = &self.answer_panel;
+        const entry = if (self.assistant_mode) panel.current(self.work_projection) else null;
+        if (entry == null and !panel.focused) {
+            if (self.answer_view) |*old| {
+                old.deinit();
+                self.answer_view = null;
+                self.work_cue_revision += 1;
+                return true;
+            }
+            return changed;
+        }
+        const cols = self.chatWindow(.{ .cols = width }).cols;
+        if (self.answer_view) |*view| {
+            if (view.width == cols and view.color == self.color and view.revision == self.work_cue_revision) return changed;
+        }
+        const next = try inline_answer.View.build(self.allocator, panel, entry, cols, self.color, self.work_cue_revision);
+        if (self.answer_view) |*old| old.deinit();
+        self.answer_view = next;
+        return true;
+    }
+
+    pub fn leaveAnswer(self: *App) void {
+        self.answer_panel.leave();
+        self.work_cue_revision += 1;
+    }
+
+    pub fn focusAnswer(self: *App, window: Window) !bool {
+        if (!self.assistant_mode or self.hasCurrentSlashMenu() or self.composer.paste_active) return false;
+        _ = try self.updateWorkCue(window.cols);
+        if (self.layoutFor(window).answer_rows <= 1) return false;
+        const panel = &self.answer_panel;
+        const entry = panel.current(self.work_projection) orelse return false;
+        if (panel.focused) {
+            if (entry.question_choices.len != 0) panel.editing = false;
+        } else panel.focus(entry);
+        self.work_cue_revision += 1;
+        return true;
+    }
+
+    pub fn submitAnswer(self: *App, window: Window) !bool {
+        const panel = &self.answer_panel;
+        if (!panel.focused or panel.pasting) return false;
+        _ = try self.updateWorkCue(window.cols);
+        const entry = panel.current(self.work_projection) orelse return false;
+        if (self.layoutFor(window).answer_rows <= 1) return false;
+        const a = self.allocator;
+        const answer = try panel.answer(a, entry) orelse return false;
+        defer a.free(answer);
+        const choice = if (panel.selected) |i| entry.question_choices[i] else "";
+        const clean = try delegation_ui.singleLineClean(a, choice);
+        defer a.free(clean);
+        const short = try delegation_ui.truncateToCols(a, clean, 48);
+        defer a.free(short);
+        const message = try std.fmt.allocPrint(a, "✓ #{d}{s}{s} · Answered", .{ entry.numeric_id, if (short.len > 0) " · " else "", short });
+        defer a.free(message);
+        self.sendAnswer(entry, answer) catch |err| {
+            panel.failure = switch (err) {
+                error.StaleWorkTarget, error.DelegationUnavailable, error.StaleRevision => "Question changed · Esc Chat",
+                else => "Send failed · Enter Retry · Esc Chat",
+            };
+            self.work_cue_revision += 1;
+            return false;
+        };
+        panel.answered = panel.target;
+        self.leaveAnswer();
+        try self.appendEntry(.literal, message);
+        return true;
+    }
+
+    fn sendAnswer(self: *App, entry: assistant_store_mod.WorkEntry, answer: []const u8) !void {
+        if (self.work_action_bridge) |bridge| {
+            const message = try bridge.answer(bridge.ctx, self.allocator, entry.id, entry.guard.rev, answer);
+            self.allocator.free(message);
+        } else {
+            const store = self.delegation_store orelse return error.DelegationUnavailable;
+            const receipt = try store.answerDecision(entry.id, entry.guard, answer);
+            receipt.deinit(self.allocator);
+        }
+    }
+
+    pub fn terminalFocus(self: *App, focused: bool) !bool {
+        if (!self.assistant_mode or focused != self.away) return false;
+        try self.refreshWorkProjection();
+        const projection = self.work_projection orelse return false;
+        self.away = !focused;
+        if (!focused) {
+            self.away_guards.clearRetainingCapacity();
+            for (projection.entries) |entry| try self.away_guards.put(self.allocator, entry.numeric_id, entry.guard);
+            return false;
+        }
+        defer self.away_guards.clearRetainingCapacity();
+        var ready: usize = 0;
+        var needs: usize = 0;
+        for (projection.entries) |entry| {
+            if (self.away_guards.get(entry.numeric_id)) |prior| {
+                if (prior.state == entry.guard.state and prior.decision_seq == entry.guard.decision_seq) continue;
+            }
+            if (entry.guard.state == .ready or entry.guard.state == .handled) {
+                ready += 1;
+            } else if (entry.obligation != null) needs += 1;
+        }
+        if (ready + needs == 0) return false;
+        var buf: [128]u8 = undefined;
+        const summary = if (needs == 0)
+            std.fmt.bufPrint(&buf, "While away · {d} finished", .{ready}) catch unreachable
+        else if (ready == 0)
+            std.fmt.bufPrint(&buf, "While away · {d} pending", .{needs}) catch unreachable
+        else
+            std.fmt.bufPrint(&buf, "While away · {d} finished · {d} pending", .{ ready, needs }) catch unreachable;
+        try self.appendEntry(.literal, summary);
+        return true;
+    }
+
+    fn updateWorkRow(self: *App, width: usize) error{OutOfMemory}!bool {
         try self.refreshWorkProjection();
         const version = if (self.work_projection) |projection| projection.version else 0;
         const thread_stale = if (self.active_thread) |thread| thread.rendered_store_version != version else false;
         if (self.work_row_store_version == version and self.work_row_width == width and !thread_stale) return false;
         const version_changed = self.work_row_store_version != version or thread_stale;
-        const rail_changed = version_changed and self.workDock(width).mode != .hidden;
+        const rail_changed = version_changed and (self.workDock(width).mode != .hidden or self.answer_view != null);
         const overlay_changed = version_changed and self.hasOverlay();
         const thread_changed = version_changed and self.active_thread != null;
         const next = if (self.work_projection) |projection| try delegation_ui.formatWorkCueAt(self.allocator, projection, width, self.color, self.work_wall_ms) else null;
@@ -12225,4 +12396,55 @@ test "opt-in Ctrl+O tool step folding collapses >=3 completed tool cards while k
     try std.testing.expect(app.toggleToolsExpandedInWindow(window));
     try std.testing.expect(!app.tools_expanded);
     try std.testing.expect(!app.tools_folded);
+}
+
+test "clicking a choice beside the rail never answers a replacement question, even after resizing" {
+    const allocator = std.testing.allocator;
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    const ref = try store.createJob(.{ .title = "Review", .goal = "Choose a release" });
+    defer ref.deinit(allocator);
+    const job = (try store.claimNextQueued()).?;
+    defer job.deinit(allocator);
+    _ = try store.applyStepOutcome(job.id, job.rev, .{ .question_with_choices = .{
+        .text = "Choose a release",
+        .choices = &.{ "Staging", "Production" },
+    } });
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    app.setComposerDraftAndCursor("draft", 2);
+    const wide: Window = .{ .cols = 132, .rows = 18 };
+    const tiny: Window = .{ .cols = 30, .rows = 6 };
+    try app.prepareLayout(wide.cols);
+    const dock = app.workDock(wide.cols);
+    try std.testing.expect(dock.chatOffset() > 0);
+    for (0..wide.rows) |row| {
+        if (std.mem.find(u8, app.rowText(wide, row), "Staging") == null) continue;
+        try std.testing.expect(app.handleMouse(wide, .press, row, dock.chatOffset() + 5));
+        break;
+    } else return error.ChoiceNotVisible;
+    try std.testing.expect(app.shouldHideCursor());
+    try std.testing.expect(!try app.submitAnswer(tiny));
+    const projection = app.work_projection.?;
+    const other = try store.answerDecision(ref.id, projection.find(ref.id).?.guard, "Production");
+    defer other.deinit(allocator);
+    const next = (try store.claimNextQueued()).?;
+    defer next.deinit(allocator);
+    _ = try store.applyStepOutcome(next.id, next.rev, .{ .question = "Which region?" });
+    try std.testing.expect(!try app.submitAnswer(wide));
+    const snap = (try store.snapshotTranscript(ref.id)).?;
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(.needs_you, snap.state);
+    try std.testing.expectEqual(@as(usize, 0), app.entryCount());
+    app.leaveAnswer();
+    try std.testing.expect(try app.focusAnswer(wide));
+    try app.answer_panel.insert(allocator, "London");
+    try std.testing.expect(try app.submitAnswer(wide));
+    const done = (try store.snapshotTranscript(ref.id)).?;
+    defer done.deinit(allocator);
+    try std.testing.expectEqualStrings("London", done.events[done.events.len - 1].text);
+    try std.testing.expectEqualStrings("draft", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 2), app.composer.cursor);
 }

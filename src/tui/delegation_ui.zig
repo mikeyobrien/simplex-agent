@@ -1430,7 +1430,7 @@ fn formatCompactAge(allocator: Allocator, entry: store_mod.WorkEntry, now_ms: i6
     return formatElapsedCompact(allocator, ts, now_ms);
 }
 
-fn singleLineClean(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
+pub fn singleLineClean(allocator: Allocator, text: []const u8) Allocator.Error![]u8 {
     const safe = try store_mod.sanitizePublicText(allocator, text);
     defer allocator.free(safe);
     var out: std.ArrayList(u8) = .empty;

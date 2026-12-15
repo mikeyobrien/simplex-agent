@@ -851,11 +851,12 @@ const Runtime = struct {
     fn handleEvent(self: *Runtime, event: terminal_mod.Event) !LoopOutcome {
         var outcome = LoopOutcome{};
         const disarms_exit = switch (event) {
-            .ctrl_c, .escape, .tick, .resized, .wake, .ignored => false,
+            .ctrl_c, .escape, .tick, .resized, .wake, .focus_in, .focus_out, .ignored => false,
             else => true,
         };
         if (disarms_exit and self.disarmExit()) outcome.dirty = true;
 
+        if (try dispatchAnswerEvent(self, event, &outcome)) return outcome;
         if (self.app.hasOverlay() and try self.handleOverlayEvent(event, &outcome)) {
             return outcome;
         }
@@ -901,6 +902,7 @@ const Runtime = struct {
                 try self.app.openWorkList(self.window);
                 outcome.dirty = true;
             },
+            .focus_answer, .focus_in, .focus_out => {},
             .focus_next_link => if (self.app.cycleFocusedLink(self.window, true)) {
                 outcome.dirty = true;
             },
@@ -3845,19 +3847,69 @@ fn dispatchOverlayEvent(runtime: anytype, event: terminal_mod.Event, outcome: *L
     }
 }
 
+fn dispatchAnswerEvent(runtime: anytype, event: terminal_mod.Event, outcome: *LoopOutcome) !bool {
+    const app = runtime.app;
+    if (event == .focus_in or event == .focus_out) {
+        if (event == .focus_in and app.away) {
+            if (@hasField(@TypeOf(runtime.*), "observer_store")) {
+                _ = runtime.observer_store.refreshObserver() catch false;
+            }
+            if (app.refreshDelegations(runtime.nowMs())) outcome.dirty = true;
+        }
+        if (try app.terminalFocus(event == .focus_in)) outcome.dirty = true;
+        return true;
+    }
+    if (app.hasOverlay() or app.hasActiveThread()) return false;
+    const panel = &app.answer_panel;
+    if (event == .focus_answer) {
+        if (try app.focusAnswer(runtime.window)) outcome.dirty = true;
+        return true;
+    }
+    if (!panel.focused) return false;
+    switch (event) {
+        .wake, .tick, .resized, .mouse, .wheel, .scroll, .toggle_work_rail, .toggle_tools => return false,
+        .open_work_list, .escape, .ctrl_c => {
+            app.leaveAnswer();
+            outcome.dirty = true;
+            return event != .open_work_list;
+        },
+        .paste_start => panel.pasting = true,
+        .paste_end => panel.pasting = false,
+        .submit => {
+            if (try app.submitAnswer(runtime.window)) refreshAfterWorkAction(runtime, outcome);
+        },
+        .paste_clipboard => {
+            if (panel.editing) {
+                if (clipboard_mod.readText(runtime.allocator, runtime.io, 8192)) |text| {
+                    defer runtime.allocator.free(text);
+                    try panel.insert(runtime.allocator, text);
+                }
+            }
+        },
+        else => {
+            if (panel.current(app.work_projection)) |entry| try panel.input(runtime.allocator, entry, event);
+        },
+    }
+    app.work_cue_revision += 1;
+    outcome.dirty = true;
+    return true;
+}
+
+fn refreshAfterWorkAction(runtime: anytype, outcome: *LoopOutcome) void {
+    if (@hasField(@TypeOf(runtime.*), "assistant_runner")) {
+        if (runtime.assistant_runner) |runner| runner.signalWake();
+    }
+    if (@hasField(@TypeOf(runtime.*), "observer_store")) {
+        _ = runtime.observer_store.refreshObserver() catch false;
+    }
+    if (runtime.app.refreshDelegations(runtime.nowMs())) outcome.dirty = true;
+}
+
 fn applyThreadKey(runtime: anytype, key: app_mod.OverlayKey, outcome: *LoopOutcome) !void {
     const res = try runtime.app.handleThreadKey(runtime.window, key);
     flushPendingYank(runtime, outcome);
     if (res.dirty) outcome.dirty = true;
-    if (res.mutated_store) {
-        if (@hasField(@TypeOf(runtime.*), "assistant_runner")) {
-            if (runtime.assistant_runner) |runner| runner.signalWake();
-        }
-        if (@hasField(@TypeOf(runtime.*), "observer_store")) {
-            _ = runtime.observer_store.refreshObserver() catch false;
-            if (runtime.app.refreshDelegations(runtime.nowMs())) outcome.dirty = true;
-        }
-    }
+    if (res.mutated_store) refreshAfterWorkAction(runtime, outcome);
 }
 
 fn dispatchThreadEvent(runtime: anytype, event: terminal_mod.Event, outcome: *LoopOutcome) !bool {
@@ -4492,11 +4544,12 @@ const AttachedRuntime = struct {
     fn handleEvent(self: *AttachedRuntime, event: terminal_mod.Event) !LoopOutcome {
         var outcome = LoopOutcome{};
         const disarms_exit = switch (event) {
-            .ctrl_c, .escape, .tick, .resized, .wake, .ignored => false,
+            .ctrl_c, .escape, .tick, .resized, .wake, .focus_in, .focus_out, .ignored => false,
             else => true,
         };
         if (disarms_exit and self.disarmExit()) outcome.dirty = true;
 
+        if (try dispatchAnswerEvent(self, event, &outcome)) return outcome;
         if (self.app.hasOverlay() and try self.handleOverlayEvent(event, &outcome)) {
             return outcome;
         }
@@ -4620,6 +4673,7 @@ const AttachedRuntime = struct {
                 try self.app.openWorkList(self.window);
                 outcome.dirty = true;
             },
+            .focus_answer, .focus_in, .focus_out => {},
             .focus_next_link => if (self.app.cycleFocusedLink(self.window, true)) {
                 outcome.dirty = true;
             },
@@ -8020,6 +8074,85 @@ test "image paste preserves normal text and submits clipboard and path attachmen
     try std.testing.expectEqualStrings(jpeg, restored.attachments[1].bytes);
 }
 
+test "an inline choice waits for confirmation and sends the note without editing the chat draft" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var store = assistant_store_mod.Store.initInMemory(allocator, io);
+    defer store.deinit();
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "foreground", &.{});
+    defer provider.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 20, .cols = 72 },
+        .last_spinner_ms = 0,
+    };
+    app.setComposerDraftAndCursor("What about macOS?", 5);
+    _ = try runtime.handleEvent(.focus_out);
+    const ref = try store.createJob(.{ .title = "Sign-in links", .goal = "Review expiry" });
+    defer ref.deinit(allocator);
+    const job = (try store.claimNextQueued()).?;
+    defer job.deinit(allocator);
+    _ = try store.applyStepOutcome(job.id, job.rev, .{ .question_with_choices = .{
+        .text = "Keep existing links working for 30 days?",
+        .choices = &.{ "Keep for 30 days", "Expire immediately" },
+    } });
+    _ = try runtime.handleEvent(.focus_in);
+    _ = try runtime.handleEvent(.focus_in);
+    try std.testing.expectEqual(@as(usize, 1), app.entryCount());
+    const frame = try screen.renderFrame(&app, runtime.window);
+    for ([_][]const u8{ "While away", "#1 Sign-in links", "Needs you", "Keep existing links", "Expire immediately", "Alt+A Answer" }) |part| {
+        try std.testing.expect(std.mem.find(u8, frame, part) != null);
+    }
+    _ = try runtime.handleEvent(.{ .char = '2' });
+    try std.testing.expectEqualStrings("What 2about macOS?", app.pendingText());
+    _ = try runtime.handleEvent(.focus_answer);
+    _ = try runtime.handleEvent(.paste_start);
+    _ = try runtime.handleEvent(.{ .char = '2' });
+    _ = try runtime.handleEvent(.paste_end);
+    _ = try runtime.handleEvent(.submit);
+    _ = try runtime.handleEvent(.{ .char = '2' });
+    _ = try runtime.handleEvent(.escape);
+    try std.testing.expectEqualStrings("What 2about macOS?", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 6), app.composer.cursor);
+    _ = try runtime.handleEvent(.focus_answer);
+    _ = try runtime.handleEvent(.{ .char = '1' });
+    {
+        const pending = (try store.snapshotTranscript(ref.id)).?;
+        defer pending.deinit(allocator);
+        try std.testing.expectEqual(.needs_you, pending.state);
+    }
+    _ = try runtime.handleEvent(.{ .char = 'n' });
+    for ("Only v2") |byte| _ = try runtime.handleEvent(.{ .char = byte });
+    const selected = try screen.renderFrame(&app, runtime.window);
+    try std.testing.expect(std.mem.find(u8, selected, "› 1  Keep for 30 days") != null);
+    try std.testing.expect(std.mem.find(u8, selected, "Only v2") != null);
+    _ = try runtime.handleEvent(.submit);
+    const answered = (try store.snapshotTranscript(ref.id)).?;
+    defer answered.deinit(allocator);
+    try std.testing.expectEqual(.queued, answered.state);
+    try std.testing.expectEqualStrings("Keep for 30 days: Only v2", answered.events[answered.events.len - 1].text);
+    try std.testing.expectEqualStrings("✓ #1 · Keep for 30 days · Answered", app.copyLatest().?);
+    try std.testing.expectEqualStrings("What 2about macOS?", app.pendingText());
+    try std.testing.expectEqual(@as(usize, 6), app.composer.cursor);
+    try std.testing.expectEqual(@as(usize, 0), provider.recorded_requests.items.len);
+}
+
 test "Assistant rail clicks preserve the composer, select Work, and open guarded actions" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -8091,7 +8224,9 @@ test "Assistant rail clicks preserve the composer, select Work, and open guarded
     try std.testing.expect(app.hasActiveThread());
     try std.testing.expectEqualStrings(job.id, app.activeThreadId().?);
     try std.testing.expect(std.mem.find(u8, opened, "← Main chat") != null);
-    try std.testing.expect(std.mem.find(u8, opened, "Which platform?") != null);
+    const opened_text = try codeshape_mod.stripAnsi(allocator, opened);
+    defer allocator.free(opened_text);
+    try std.testing.expect(std.mem.find(u8, opened_text, "Which platform?") != null);
     try std.testing.expect(std.mem.find(u8, opened, "[a] Answer") != null);
     try std.testing.expect(std.mem.find(u8, opened, "draft stays put") == null);
     try std.testing.expect((try runtime.handleEvent(.{ .mouse = .{ .kind = .press, .row = 0, .col = 3 } })).dirty);

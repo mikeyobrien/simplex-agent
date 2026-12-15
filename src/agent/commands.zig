@@ -388,6 +388,7 @@ fn commandHelp(comptime assistant: bool) []const u8 {
         \\  / at start, Up / Down, Tab / Enter       Pick a command; Tab completes, Enter runs it
         \\  Up / Down, Ctrl+P / Ctrl+N               Browse prompt history (or move across prompt lines)
         \\  End / Option+Down / click separator      Jump to bottom and follow live output
+        \\  Alt+A, 1–8, N, Enter                     Focus worker question, select, add note, send
         \\  Ctrl+T / click Work row                  Open delegation work list (Assistant mode)
         \\  Ctrl+B                                   Pin or collapse the Work rail (Assistant mode)
         \\  Alt+N / Alt+P, Enter                     Focus and open inline delegation links

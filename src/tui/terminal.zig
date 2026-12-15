@@ -84,6 +84,9 @@ pub const Event = union(enum) {
     undo_deepen,
     open_work_list,
     toggle_work_rail,
+    focus_answer,
+    focus_in,
+    focus_out,
     focus_next_link,
     focus_prev_link,
     paste_start,
@@ -446,6 +449,7 @@ fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *b
     if (lead == key.backspace_del or lead == key.backspace_bs) return .delete_word_backward;
     if (lead == '<') return .{ .scroll = .top };
     if (lead == '>') return .{ .scroll = .bottom };
+    if (lead == 'a' or lead == 'A') return .focus_answer;
     if (lead == 'n' or lead == 'N') return .focus_next_link;
     if (lead == 'p' or lead == 'P') return .focus_prev_link;
 
@@ -499,6 +503,8 @@ fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *b
 pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
     if (params.len == 0) {
         return switch (final_byte) {
+            'I' => .focus_in,
+            'O' => .focus_out,
             'A' => .cursor_up,
             'B' => .cursor_down,
             'C' => .cursor_right,
@@ -520,6 +526,7 @@ pub fn parseCsiEvent(params: []const u8, final_byte: u8) ?Event {
         if (std.mem.eql(u8, params, "5")) return .{ .scroll = .up_page };
         if (std.mem.eql(u8, params, "6")) return .{ .scroll = .down_page };
         if (std.mem.eql(u8, params, "27;2;13") or std.mem.eql(u8, params, "27;3;13")) return .{ .char = '\n' };
+        if (std.mem.eql(u8, params, "27;3;97") or std.mem.eql(u8, params, "27;3;65")) return .focus_answer;
         if (std.mem.eql(u8, params, "27;5;97") or std.mem.eql(u8, params, "27;5;65")) return .cursor_home;
         if (std.mem.eql(u8, params, "27;5;98") or std.mem.eql(u8, params, "27;5;66")) return .toggle_work_rail;
         if (std.mem.eql(u8, params, "27;5;99") or std.mem.eql(u8, params, "27;5;67")) return .ctrl_c;
@@ -633,6 +640,7 @@ fn parseCsiUEvent(params: []const u8) ?Event {
     const has_super = (mods & 8) != 0;
     if (mods == 0 and repeat and (codepoint == 'd' or codepoint == 'u')) return .{ .repeated_work_key = @intCast(codepoint) };
 
+    if (has_alt and !has_ctrl and !has_super and (codepoint == 'a' or codepoint == 'A')) return if (repeat) null else .focus_answer;
     if (has_ctrl and (codepoint == 'a' or codepoint == 'A')) return .cursor_home;
     if (has_ctrl and (codepoint == 'b' or codepoint == 'B')) return if (repeat) null else .toggle_work_rail;
     if (has_ctrl and (codepoint == 'c' or codepoint == 'C')) return .ctrl_c;
@@ -1030,4 +1038,15 @@ test "modifyOtherKeys decodes Ctrl+A/E/U/V/W for draft editing" {
     try std.testing.expectEqual(Event.paste_clipboard, parseCsiEvent("27;5;86", '~').?);
     try std.testing.expectEqual(Event.delete_word, parseCsiEvent("27;5;119", '~').?);
     try std.testing.expectEqual(Event.delete_word, parseCsiEvent("27;5;87", '~').?);
+}
+
+test "Alt+A focuses the answer across terminal protocols and focus reports stay distinct from text" {
+    var term = Terminal.initTestBuffered("\x1ba\x1b[O\x1b[Ia");
+    try std.testing.expectEqual(Event.focus_answer, term.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event.focus_out, term.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(Event.focus_in, term.tryNextBufferedEvent().?);
+    try std.testing.expectEqual(@as(u8, 'a'), term.tryNextBufferedEvent().?.char);
+    try std.testing.expectEqual(Event.focus_answer, parseCsiEvent("97;3", 'u').?);
+    try std.testing.expectEqual(Event.focus_answer, parseCsiEvent("27;3;97", '~').?);
+    try std.testing.expect(parseCsiEvent("97;3:2", 'u') == null);
 }
