@@ -4,6 +4,7 @@ const image = @import("image.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const acp_client_mod = @import("acp/client.zig");
+const AcpBackend = acp_client_mod.Backend;
 const acp_event_bus_mod = @import("acp/event_bus.zig");
 const acp_protocol_mod = @import("acp/protocol.zig");
 const annotations_mod = @import("tui/annotations.zig");
@@ -150,6 +151,18 @@ fn writeStderrLine(io: std.Io, line: []const u8) !void {
     try writer.interface.writeAll(line);
     try writer.interface.writeByte('\n');
     try writer.interface.flush();
+}
+
+fn resolveProviderIdleTimeoutMs(io: std.Io, environ_map: *const std.process.Environ.Map) i64 {
+    const setting = assistant_runner_mod.providerIdleTimeoutFromEnv(environ_map);
+    if (setting.rejected) |raw| {
+        printStderr(io, "Ignoring {s}=\"{s}\": expected a positive integer of milliseconds; using the default {d} ms.\n", .{
+            assistant_runner_mod.provider_idle_timeout_env_key,
+            raw,
+            assistant_runner_mod.default_provider_idle_timeout_ms,
+        }) catch {};
+    }
+    return setting.ms;
 }
 
 fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
@@ -597,6 +610,7 @@ const Runtime = struct {
     provider: provider_mod.ChatProvider,
     active_provider: ?*ActiveProvider = null,
     acp_client: ?*acp_client_mod.AcpClient = null,
+    optional_acp: ?*OptionalAcpClients = null,
     loaded_config: ?*const config_mod.LoadedConfig = null,
     region_override: ?[]const u8 = null,
     auth_path: ?[]const u8 = null,
@@ -1016,7 +1030,7 @@ const Runtime = struct {
         if (restore.had_effort) {
             self.session.reasoning_effort = restore.previous_effort;
             const target_label: ?[]const u8 = restore.previous_acp_effort orelse if (restore.previous_effort) |eff| eff.name() else null;
-            if (self.acp_client) |acp| {
+            if (self.session.acp) |acp| {
                 if (target_label) |label| {
                     acp.setEffort(label) catch {};
                 }
@@ -1025,7 +1039,7 @@ const Runtime = struct {
                 if (!self.session.use_acp) runner.publishNativeEffort(self.session.reasoning_effort);
             }
             if (self.session.use_acp) {
-                if (self.acp_client) |acp| {
+                if (self.session.acp) |acp| {
                     self.app.setEffortLabel(acp.effortName() orelse target_label);
                 } else {
                     self.app.setEffortLabel(target_label);
@@ -1064,7 +1078,7 @@ const Runtime = struct {
             self.session.model_name = model_label;
             try self.app.setModelLabel(model_label);
             if (self.session.use_acp) {
-                if (self.acp_client) |acp| self.app.setEffortLabel(acp.effortName());
+                if (self.session.acp) |acp| self.app.setEffortLabel(acp.effortName());
             }
             outcome.dirty = true;
         }
@@ -1567,6 +1581,7 @@ const Runtime = struct {
             .set_provider = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setProviderErased } else null,
             .set_model = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setModelErased } else null,
             .list_models = if (has_provider_ctl) .{ .ctx = self, .list = Runtime.listModelsErased } else null,
+            .acp_clients = .{ .ctx = self, .find = Runtime.findAcpClientErased },
             .set_config = if (self.config_store) |s| .{ .ctx = s, .set = ConfigStore.setErased } else null,
             .run_login = if (self.auth_path != null and self.environ_map != null) .{ .ctx = self, .run = Runtime.runLoginErased } else null,
             .stats_registry_path = self.stats_registry_path,
@@ -1680,14 +1695,14 @@ const Runtime = struct {
     }
 
     fn currentProviderName(self: *const Runtime) []const u8 {
-        if (self.session.use_acp) return "agy";
+        if (self.session.use_acp) return self.session.provider_name orelse "agy";
         if (self.active_provider) |p| return p.providerName();
         return "custom";
     }
 
     fn currentModelName(self: *const Runtime) []const u8 {
         if (self.session.use_acp) {
-            if (self.acp_client) |acp| return acp.modelName();
+            if (self.session.acp) |acp| return acp.modelName();
             return "agy";
         }
         if (self.active_provider) |p| return p.displayModelLabel();
@@ -1711,18 +1726,18 @@ const Runtime = struct {
         };
     }
 
+    fn findAcpClientErased(ctx: *anyopaque, backend: AcpBackend) ?*const acp_client_mod.AcpClient {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        return selectAcpClient(backend, self.acp_client, self.optional_acp);
+    }
+
     fn setModelErased(ctx: *anyopaque, model: config_mod.ModelRef) anyerror!void {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
-        if (model.provider == .agy) {
-            const acp = self.acp_client orelse return error.Unavailable;
-            try acp.connect();
-            try acp.setModel(model.model);
-            if (self.assistant_runner) |runner| runner.useAcpSelection();
-            self.session.use_acp = true;
-            self.session.provider_name = "agy";
-            self.session.model_name = acp.modelName();
-            self.session.context_window_tokens = null;
-            if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
+        if (model.provider.acpBackend()) |backend| {
+            try checkAssistantForeground(self.assistant_runner, backend);
+            const acp = selectAcpClient(backend, self.acp_client, self.optional_acp) orelse return error.Unavailable;
+            try selectForegroundAcp(acp, model.model);
+            activateAcp(self.session, self.app, self.assistant_runner, acp);
         } else {
             const active = self.active_provider orelse return error.Unavailable;
             if (std.mem.eql(u8, active.providerName(), model.providerName())) {
@@ -1743,7 +1758,7 @@ const Runtime = struct {
             }
             self.session.context_window_tokens = active.max_context_tokens;
             if (self.assistant_runner) |runner| try runner.publishNativeSelection(model, self.session.reasoning_effort);
-            self.session.use_acp = false;
+            deactivateAcp(self.session, self.acp_client);
             self.session.provider_name = active.providerName();
             self.session.model_name = self.currentModelName();
             self.app.setEffortLabel(if (self.session.reasoning_effort) |eff| eff.name() else null);
@@ -1753,15 +1768,11 @@ const Runtime = struct {
 
     fn setProviderErased(ctx: *anyopaque, alias: []const u8) anyerror!void {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
-        if (std.ascii.eqlIgnoreCase(alias, "agy")) {
-            const acp = self.acp_client orelse return error.Unavailable;
-            try acp.connect();
-            if (self.assistant_runner) |runner| runner.useAcpSelection();
-            self.session.use_acp = true;
-            self.session.provider_name = "agy";
-            self.session.model_name = acp.modelName();
-            self.session.context_window_tokens = null;
-            if (acp.effortName()) |eff| self.app.setEffortLabel(eff);
+        if ((config_mod.ModelRef.Provider.parse(alias) orelse config_mod.ModelRef.Provider.profile).acpBackend()) |backend| {
+            try checkAssistantForeground(self.assistant_runner, backend);
+            const acp = selectAcpClient(backend, self.acp_client, self.optional_acp) orelse return error.Unavailable;
+            try selectForegroundAcp(acp, "");
+            activateAcp(self.session, self.app, self.assistant_runner, acp);
         } else {
             const active = self.active_provider orelse return error.Unavailable;
             const env = self.environ_map orelse return error.Unavailable;
@@ -1784,7 +1795,7 @@ const Runtime = struct {
             }
             self.session.context_window_tokens = active.max_context_tokens;
             if (self.assistant_runner) |runner| try runner.publishNativeSelection(active.modelRef(), self.session.reasoning_effort);
-            self.session.use_acp = false;
+            deactivateAcp(self.session, self.acp_client);
             self.session.provider_name = active.providerName();
             self.session.model_name = self.currentModelName();
             self.app.setEffortLabel(if (self.session.reasoning_effort) |eff| eff.name() else null);
@@ -1823,6 +1834,7 @@ const Runtime = struct {
                 try appendModelCatalog(allocator, &entries, "agy", try acp.listModels(allocator));
             }
         }
+        if (!self.worker.isBusy()) if (self.optional_acp) |clients| try clients.appendCatalog(allocator, &entries);
         const fresh = if (self.environ_map) |env| try self.loadFreshConfigOrNull(env) else null;
         defer if (fresh) |cfg| cfg.deinit(self.allocator);
         const empty: config_mod.LoadedConfig = .{};
@@ -1884,6 +1896,77 @@ const Runtime = struct {
     }
 };
 
+const OptionalAcpClients = struct {
+    claude: acp_client_mod.AcpClient,
+    codex: acp_client_mod.AcpClient,
+
+    fn init(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, env: *const std.process.Environ.Map) !OptionalAcpClients {
+        var claude = try acp_client_mod.AcpClient.initOptional(allocator, io, .claude_sdk, cwd, env, null);
+        errdefer claude.deinit();
+        return .{ .claude = claude, .codex = try acp_client_mod.AcpClient.initOptional(allocator, io, .codex_acp, cwd, env, null) };
+    }
+
+    fn deinit(self: *OptionalAcpClients) void {
+        self.claude.deinit();
+        self.codex.deinit();
+    }
+
+    fn client(self: *OptionalAcpClients, backend: AcpBackend) *acp_client_mod.AcpClient {
+        return switch (backend) {
+            .agy => unreachable,
+            .claude_sdk => &self.claude,
+            .codex_acp => &self.codex,
+        };
+    }
+
+    fn appendCatalog(self: *OptionalAcpClients, allocator: std.mem.Allocator, entries: *std.ArrayList([]u8)) std.mem.Allocator.Error!void {
+        try Runtime.appendModelCatalog(allocator, entries, self.claude.backend.name(), try self.claude.listModels(allocator));
+        try Runtime.appendModelCatalog(allocator, entries, self.codex.backend.name(), try self.codex.listModels(allocator));
+    }
+};
+
+fn selectAcpClient(backend: AcpBackend, agy: ?*acp_client_mod.AcpClient, optional: ?*OptionalAcpClients) ?*acp_client_mod.AcpClient {
+    if (backend == .agy) return agy;
+    return if (optional) |clients| clients.client(backend) else null;
+}
+
+fn checkAssistantForeground(runner: ?*assistant_runner_mod.AssistantRunner, backend: AcpBackend) error{AssistantForegroundUnsupported}!void {
+    if (runner != null and backend != .agy) return error.AssistantForegroundUnsupported;
+}
+
+fn rejectsAssistantModel(io: std.Io, model: ?config_mod.ModelRef) !bool {
+    const backend = (model orelse return false).provider.acpBackend() orelse return false;
+    if (backend == .agy) return false;
+    try printStderr(io, "{s}\n", .{backend.assistantError()});
+    return true;
+}
+
+fn activateAcp(session: *Session, app: *App, runner: ?*assistant_runner_mod.AssistantRunner, acp: *acp_client_mod.AcpClient) void {
+    if (runner) |r| r.useAcpSelection();
+    if (session.use_acp and session.acp != acp) if (session.acp) |old| {
+        if (old.backend != .agy) old.resetSession();
+    };
+    session.acp = acp;
+    session.use_acp = true;
+    session.provider_name = acp.backend.name();
+    session.model_name = acp.modelName();
+    session.context_window_tokens = null;
+    if (acp.backend != .agy or acp.effortName() != null) app.setEffortLabel(acp.effortName());
+}
+
+fn deactivateAcp(session: *Session, agy: ?*acp_client_mod.AcpClient) void {
+    if (session.use_acp) if (session.acp) |old| {
+        if (old.backend != .agy) old.resetSession();
+    };
+    session.use_acp = false;
+    session.acp = agy;
+}
+
+fn selectForegroundAcp(acp: *acp_client_mod.AcpClient, model: []const u8) !void {
+    try acp.connect();
+    if (model.len != 0) try acp.setModel(model);
+}
+
 fn applyStartupAgyModel(
     allocator: std.mem.Allocator,
     acp_client: *acp_client_mod.AcpClient,
@@ -1899,9 +1982,9 @@ fn applyStartupAgyModel(
 
 fn logAcpConnectError(acp_client: *const acp_client_mod.AcpClient, err: anyerror) void {
     if (acp_client.lastErrorMessage()) |detail| {
-        std.log.err("failed to connect to agy ACP ({s}): {s}", .{ @errorName(err), detail });
+        std.log.err("failed to connect to {s} ({s}): {s}", .{ acp_client.backend.name(), @errorName(err), detail });
     } else {
-        std.log.err("failed to connect to agy ACP: {s}", .{@errorName(err)});
+        std.log.err("failed to connect to {s}: {s}", .{ acp_client.backend.name(), @errorName(err) });
     }
 }
 
@@ -1967,6 +2050,7 @@ fn runHeadlessPrompt(
             .list => {},
         }
     }
+    worker.collect_acp_prose = true;
     const started = if (expanded_skill) |model_text|
         try worker.startWithPrompt(io, session, app, provider, prompt_text, model_text)
     else blk: {
@@ -2606,157 +2690,6 @@ fn runAssistantWebUrlCommand(
     return 0;
 }
 
-fn runAssistantUpgradeCommand(
-    allocator: std.mem.Allocator,
-    io: std.Io,
-    socket_path: []const u8,
-    flags: cli_mod.AssistantControlFlags,
-) !u8 {
-    const resolved_bin: []u8 = if (flags.bin) |raw_bin| blk: {
-        break :blk assistant_control_socket_mod.validateExecutableBinary(allocator, io, raw_bin) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            error.BinaryNotFound => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Upgrade binary path does not exist."),
-            error.BinaryNotExecutable => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Upgrade binary path is not an executable file."),
-            error.InvalidBinaryPath => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Upgrade binary path is invalid."),
-        };
-    } else blk: {
-        const self_exe = std.process.executablePathAlloc(io, allocator) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Could not resolve simplex-agent executable path."),
-        };
-        defer allocator.free(self_exe);
-        break :blk assistant_control_socket_mod.validateExecutableBinary(allocator, io, self_exe) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return writeAssistantControlClientError(allocator, io, flags.json, "invalid_binary", "Resolved simplex-agent executable path is not valid."),
-        };
-    };
-    defer allocator.free(resolved_bin);
-
-    const wait_idle_ms = flags.wait_idle_ms orelse assistant_control_socket_mod.default_upgrade_wait_idle_ms;
-    const response = assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
-        .op = "upgrade",
-        .bin = resolved_bin,
-        .wait_idle_ms = wait_idle_ms,
-        .force = flags.force,
-    }) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.AssistantUnavailable => {
-            const msg = try std.fmt.allocPrint(
-                allocator,
-                "Assistant daemon is not running (control socket unavailable at {s}). Start it with 'simplex-agent assistant' or 'simplex-agent assistant daemon'.",
-                .{socket_path},
-            );
-            defer allocator.free(msg);
-            return writeAssistantControlClientError(allocator, io, flags.json, "assistant_unavailable", msg);
-        },
-        error.NameTooLong => return writeAssistantControlClientError(allocator, io, flags.json, "socket_path_too_long", "Assistant control socket path exceeds the system Unix socket path limit."),
-        error.RequestTooLarge => return writeAssistantControlClientError(allocator, io, flags.json, "request_too_large", "Control request exceeds the maximum allowed size."),
-        error.ResponseTooLarge => return writeAssistantControlClientError(allocator, io, flags.json, "response_too_large", "Control response exceeded the maximum allowed size."),
-        error.TimedOut => return writeAssistantControlClientError(allocator, io, flags.json, "timeout", "Timed out waiting for Assistant control socket response."),
-        error.ProtocolError => return writeAssistantControlClientError(allocator, io, flags.json, "protocol_error", "Received an invalid response from Assistant control socket."),
-    };
-    defer allocator.free(response);
-
-    const parsed = std.json.parseFromSlice(std.json.Value, allocator, response, .{}) catch {
-        return writeAssistantControlClientError(allocator, io, flags.json, "protocol_error", "Received malformed JSON from Assistant control socket.");
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) {
-        return writeAssistantControlClientError(allocator, io, flags.json, "protocol_error", "Received non-object JSON from Assistant control socket.");
-    }
-    const obj = parsed.value.object;
-    const ok = if (obj.get("ok")) |v| (v == .bool and v.bool) else false;
-    if (!ok) {
-        if (flags.json) {
-            try cli_mod.writeStdout(io, response);
-        } else {
-            const formatted = try assistant_control_socket_mod.formatHumanResponse(allocator, response);
-            defer formatted.deinit(allocator);
-            try cli_mod.writeStderr(io, formatted.text);
-        }
-        return 1;
-    }
-
-    const old_pid: i64 = if (obj.get("pid")) |v| (if (v == .integer) v.integer else 0) else 0;
-    const old_epoch: i64 = if (obj.get("epoch")) |v| (if (v == .integer) v.integer else 0) else 0;
-
-    const sent_at_ms = std.Io.Clock.awake.now(io).toMilliseconds();
-    const deadline_ms = sent_at_ms + @as(i64, @intCast(wait_idle_ms)) + 15_000;
-    var sleep_ms: i64 = 50;
-
-    while (std.Io.Clock.awake.now(io).toMilliseconds() < deadline_ms) {
-        io.sleep(.fromMilliseconds(sleep_ms), .awake) catch {};
-        sleep_ms = @min(sleep_ms + 25, 200);
-
-        const status_resp = assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
-            .op = "status",
-        }) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => continue,
-        };
-        defer allocator.free(status_resp);
-
-        const st_parsed = std.json.parseFromSlice(std.json.Value, allocator, status_resp, .{}) catch continue;
-        defer st_parsed.deinit();
-        if (st_parsed.value != .object) continue;
-        const st_obj = st_parsed.value.object;
-        const st_ok = if (st_obj.get("ok")) |v| (v == .bool and v.bool) else false;
-        if (!st_ok) continue;
-
-        const cur_pid: i64 = if (st_obj.get("pid")) |v| (if (v == .integer) v.integer else 0) else 0;
-        const cur_epoch: i64 = if (st_obj.get("epoch")) |v| (if (v == .integer) v.integer else 0) else 0;
-        const cur_upgrading = if (st_obj.get("upgrading")) |v| (v == .bool and v.bool) else false;
-        const scheduler_owner = if (st_obj.get("scheduler_owner")) |v| (v == .bool and v.bool) else false;
-
-        const switched = (cur_epoch != 0 and old_epoch != 0 and cur_epoch != old_epoch) or
-            (cur_pid != 0 and old_pid != 0 and cur_pid != old_pid);
-        if (switched) {
-            if (flags.json) {
-                const line = try stdio_rpc_mod.encodeJsonLine(allocator, .{
-                    .ok = true,
-                    .op = "upgrade",
-                    .upgraded = true,
-                    .old_pid = old_pid,
-                    .old_epoch = old_epoch,
-                    .pid = cur_pid,
-                    .epoch = cur_epoch,
-                    .binary = resolved_bin,
-                    .scheduler_owner = scheduler_owner,
-                });
-                defer allocator.free(line);
-                try cli_mod.writeStdout(io, line);
-            } else {
-                const msg = try std.fmt.allocPrint(
-                    allocator,
-                    "Assistant daemon upgraded (pid {d} -> {d}).\n",
-                    .{ old_pid, cur_pid },
-                );
-                defer allocator.free(msg);
-                try cli_mod.writeStdout(io, msg);
-            }
-            return 0;
-        }
-
-        if (!cur_upgrading and (std.Io.Clock.awake.now(io).toMilliseconds() - sent_at_ms) >= 250) {
-            return writeAssistantControlClientError(
-                allocator,
-                io,
-                flags.json,
-                "upgrade_cancelled",
-                "Timed out waiting for Assistant daemon to become idle; daemon kept running.",
-            );
-        }
-    }
-
-    return writeAssistantControlClientError(
-        allocator,
-        io,
-        flags.json,
-        "timeout",
-        "Timed out waiting for upgraded Assistant daemon to come online.",
-    );
-}
-
 fn runAssistantGcCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2776,6 +2709,15 @@ fn runAssistantGcCommand(
             break :blk true;
         };
         if (has_worktrees) {
+            const lock = if (flags.dry_run) null else try dir.createFile(io, assistant_store_mod.scheduler_lock_file_name, .{
+                .read = true,
+                .truncate = false,
+                .permissions = .fromMode(0o600),
+            });
+            defer if (lock) |file| file.close(io);
+            if (lock) |file| if (!try file.tryLock(io, .exclusive)) {
+                return writeAssistantControlClientError(allocator, io, flags.json, "scheduler_busy", "Cannot run destructive worktree GC while an Assistant scheduler owns this state directory. Use --dry-run to inspect; automatic GC remains available.");
+            };
             var store = try assistant_store_mod.Store.openObserver(allocator, io, dir);
             defer store.deinit();
             summary = try assistant_worktree_gc_mod.sweepWorktrees(allocator, io, assistant_dir_path, &store, .{
@@ -2796,6 +2738,33 @@ fn runAssistantGcCommand(
     return 0;
 }
 
+fn runAssistantRollbackCheck(allocator: std.mem.Allocator, io: std.Io, flags: cli_mod.AssistantControlFlags) !u8 {
+    const dir = std.Io.Dir.cwd().openDir(io, flags.assistant_dir.?, .{ .follow_symlinks = false }) catch {
+        return writeAssistantControlClientError(allocator, io, flags.json, "snapshot_unavailable", "Could not open the explicit Assistant state directory. Do not stop the owner.");
+    };
+    defer dir.close(io);
+    assistant_store_mod.Store.checkStableRollback(allocator, io, dir) catch |err| {
+        const message = switch (err) {
+            error.PreparedCheckoutUnavailable => "A retained prepared worktree checkout is missing or cannot be verified. Stable cannot reopen a GC-reclaimed checkout. Do not stop the owner.",
+            error.IncompatibleWorkJournal => "Saved Work needs the newer journal and routing semantics. Do not stop the owner.",
+            else => "Saved Work could not be verified. Do not stop the owner.",
+        };
+        return writeAssistantControlClientError(allocator, io, flags.json, @errorName(err), message);
+    };
+    const fork = @import("journal/fork.zig").checkStableRollback(allocator, io, dir) catch |err| {
+        return writeAssistantControlClientError(allocator, io, flags.json, @errorName(err), "Stable cannot be trusted to preserve the expected foreground history. Do not stop the owner.");
+    };
+    defer if (fork) |value| value.deinit(allocator);
+    const parent = if (fork) |value| value.parent_session_id else null;
+    const line = if (flags.json)
+        try stdio_rpc_mod.encodeJsonLine(allocator, .{ .ok = true, .stable_replay_required = true, .expected_fork = parent })
+    else
+        try std.fmt.allocPrint(allocator, "No known rollback blocker in this snapshot. Before stop, verify Stable selects foreground fork {s} and restores its expected history (as well as expected Work).\n", .{parent orelse "(none)"});
+    defer allocator.free(line);
+    try cli_mod.writeStdout(io, line);
+    return 0;
+}
+
 fn runAssistantControlCommand(
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -2806,6 +2775,8 @@ fn runAssistantControlCommand(
         try cli_mod.writeStdout(io, cli_mod.assistant_control_usage);
         return 0;
     }
+
+    if (flags.action == .rollback_check) return runAssistantRollbackCheck(allocator, io, flags);
 
     const global_dir = try instructions_mod.resolveGlobalDir(allocator, environ_map);
     defer if (global_dir) |path| allocator.free(path);
@@ -2834,7 +2805,7 @@ fn runAssistantControlCommand(
         return runAssistantWebUrlCommand(allocator, io, environ_map, global_dir, assistant_dir_path, socket_path, flags.json, flags.tailscale);
     }
     if (flags.action == .upgrade) {
-        return runAssistantUpgradeCommand(allocator, io, socket_path, flags);
+        return writeAssistantControlClientError(allocator, io, flags.json, "offline_required", assistant_control_socket_mod.offline_upgrade_message);
     }
     if (flags.action == .gc) {
         return runAssistantGcCommand(allocator, io, environ_map, assistant_dir_path, flags);
@@ -2851,8 +2822,12 @@ fn runAssistantControlCommand(
             .space = flags.space,
             .cwd = flags.cwd,
             .source = flags.source,
+            .idempotency_key = flags.idempotency_key,
             .payload = flags.payload,
             .isolation = flags.isolation,
+            .model = flags.model,
+            .thinking = flags.thinking,
+            .expect = flags.expect,
         }),
         .approve => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "approve",
@@ -2863,11 +2838,13 @@ fn runAssistantControlCommand(
         .cancel => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "cancel",
             .id = flags.id.?,
+            .unless_needs_you = if (flags.unless_needs_you) @as(?bool, true) else null,
+            .expected_rev = flags.rev,
         }),
         .stop => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "shutdown",
         }),
-        .upgrade, .gc, .web_url, .help => unreachable,
+        .upgrade, .gc, .web_url, .rollback_check, .help => unreachable,
     }) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         error.AssistantUnavailable => {
@@ -3003,6 +2980,7 @@ const DaemonRuntimeBridge = struct {
     environ_map: *const std.process.Environ.Map,
     active_provider: *ActiveProvider,
     acp_client: *acp_client_mod.AcpClient,
+    worker: *TurnWorker,
     loaded_config: *const config_mod.LoadedConfig,
     region_override: ?[]const u8,
     auth_path: ?[]const u8,
@@ -3070,15 +3048,10 @@ const DaemonRuntimeBridge = struct {
         model: config_mod.ModelRef,
         provider_out: *provider_mod.ChatProvider,
     ) anyerror!void {
-        if (model.provider == .agy) {
-            try self.acp_client.connect();
-            try self.acp_client.setModel(model.model);
-            self.runner.useAcpSelection();
-            self.session.use_acp = true;
-            self.session.provider_name = "agy";
-            self.session.model_name = self.acp_client.modelName();
-            self.session.context_window_tokens = null;
-            if (self.acp_client.effortName()) |eff| self.app.setEffortLabel(eff);
+        if (model.provider.acpBackend()) |backend| {
+            try checkAssistantForeground(self.runner, backend);
+            try selectForegroundAcp(self.acp_client, model.model);
+            activateAcp(self.session, self.app, self.runner, self.acp_client);
         } else {
             var effort = self.session.reasoning_effort;
             if (std.mem.eql(u8, self.active_provider.providerName(), model.providerName())) {
@@ -3108,7 +3081,7 @@ const DaemonRuntimeBridge = struct {
             provider_out.* = self.active_provider.chatProvider();
             self.session.reasoning_effort = effort;
             self.session.context_window_tokens = self.active_provider.max_context_tokens;
-            self.session.use_acp = false;
+            deactivateAcp(self.session, self.acp_client);
             self.session.provider_name = self.active_provider.providerName();
             self.session.model_name = self.currentModelName();
             self.app.setEffortLabel(if (effort) |eff| eff.name() else null);
@@ -3133,7 +3106,9 @@ const DaemonRuntimeBridge = struct {
             for (entries.items) |entry| allocator.free(entry);
             entries.deinit(allocator);
         }
-        try Runtime.appendModelCatalog(allocator, &entries, "agy", try self.acp_client.listModels(allocator));
+        if (!self.session.use_acp or !self.worker.hasInFlightThreads()) {
+            try Runtime.appendModelCatalog(allocator, &entries, "agy", try self.acp_client.listModels(allocator));
+        }
         const fresh = try self.loadFreshConfigOrNull();
         defer if (fresh) |cfg| cfg.deinit(self.allocator);
         const cfg = if (fresh) |*loaded| loaded else self.loaded_config;
@@ -3210,7 +3185,10 @@ const DaemonRuntimeBridge = struct {
                 errdefer allocator.free(m_copy);
                 const e_copy = try allocator.dupe(u8, self.currentEffortName());
                 errdefer allocator.free(e_copy);
-                const msg = try std.fmt.allocPrint(allocator, "Failed to switch model: {s}", .{@errorName(err)});
+                const msg = if (err == error.AssistantForegroundUnsupported)
+                    try allocator.dupe(u8, parsed_ref.provider.acpBackend().?.assistantError())
+                else
+                    try std.fmt.allocPrint(allocator, "Failed to switch model: {s}", .{@errorName(err)});
                 return .{ .ok = false, .code = "invalid_model", .message = msg, .model = m_copy, .effort = e_copy };
             };
             if (ConfigStore.setErased(self.config_store, allocator, .global, "model", ref_str) catch null) |p| allocator.free(p);
@@ -3315,6 +3293,7 @@ fn runAssistantDaemonCommand(
         try cli_mod.writeStderr(io, "SIMPLEX_MODEL must be a qualified provider/model reference.\n");
         return 1;
     };
+    if (try rejectsAssistantModel(io, model)) return 1;
     const wants_agy = if (model) |ref| ref.provider == .agy else false;
     var opts = cli_mod.resolveEffectiveOptions(chat_flags, environ_map, &loaded_config);
 
@@ -3395,6 +3374,7 @@ fn runAssistantDaemonCommand(
         .environ_map = environ_map,
         .default_cwd = cwd_path,
         .max_workers = max_workers,
+        .provider_idle_timeout_ms = resolveProviderIdleTimeoutMs(io, environ_map),
         .container_profiles = loaded_config.container_profiles,
         .remote_profiles = loaded_config.remote_profiles,
         .remotes = loaded_config.remotes,
@@ -3536,9 +3516,8 @@ fn runAssistantDaemonCommand(
     };
     var journal_closed = false;
     defer if (!journal_closed) journal.close();
-    if (maybe_fork) |fork| {
-        try session.attachFork(&app, fork);
-    }
+    if (maybe_fork) |fork| try session.attachFork(&app, fork);
+    try session.recoverAssistantReports(&app, io, assistant_dir, &runner.store, maybe_fork);
     try session.attachJournal(&app, &journal);
     hooks_runner.attachJournal(&journal);
     var journal_detached = false;
@@ -3569,6 +3548,7 @@ fn runAssistantDaemonCommand(
         .environ_map = environ_map,
         .active_provider = &active_provider,
         .acp_client = &acp_client,
+        .worker = &worker,
         .loaded_config = &loaded_config,
         .region_override = flags.region,
         .auth_path = auth_path,
@@ -3607,6 +3587,7 @@ fn runAssistantDaemonCommand(
     });
     defer engine.deinit();
     try engine.attachToRunner();
+    defer runner.stopControlSocket();
     try runner.bindControlSocket();
 
     const signals = DaemonShutdownSignals.install(engine.wakeWriteFd());
@@ -3675,26 +3656,9 @@ fn runAssistantDaemonCommand(
 
     try engine.run();
 
-    const upgrade_bin = engine.takeUpgradeBinary();
-    defer if (upgrade_bin) |b| allocator.free(b);
-    const is_upgrade = upgrade_bin != null;
-
-    if (is_upgrade) {
-        if (runner.surfaceHub()) |hub| {
-            hub.publishDaemonRestarting("upgrade") catch {};
-            hub.flushSubscribers(75);
-        }
-    }
-
-    var bound_web_port: ?u16 = null;
     if (web_server) |ws| {
-        bound_web_port = ws.boundPort();
         web_server = null;
-        if (is_upgrade) {
-            ws.stopWithCloseCode(1012);
-        } else {
-            ws.stop();
-        }
+        ws.stop();
     }
     web_server_mod.removeDaemonJson(allocator, io, assistant_dir_path);
     remove_daemon_json_on_defer = false;
@@ -3707,36 +3671,6 @@ fn runAssistantDaemonCommand(
     journal.close();
     journal_closed = true;
     runner.store.releaseSchedulerLock();
-
-    if (upgrade_bin) |target_bin| {
-        const spawn_effort: ?[]const u8 = if (flags.effort) |eff| switch (eff) {
-            .default => "default",
-            .level => |lvl| lvl.name(),
-        } else null;
-        const spawn_web_port: ?u16 = if (flags.web_port) |p|
-            (if (p == 0) bound_web_port else p)
-        else if (web_enabled and web_port == 0)
-            bound_web_port
-        else
-            null;
-        attach_client_mod.spawnDetachedDaemon(allocator, io, .{
-            .executable = target_bin,
-            .assistant_dir_path = assistant_dir_path,
-            .environ_map = environ_map,
-            .max_workers = flags.max_workers,
-            .model_arg = flags.model,
-            .effort_arg = spawn_effort,
-            .region_arg = flags.region,
-            .web = flags.web,
-            .web_bind = flags.web_bind,
-            .web_port = spawn_web_port,
-            .web_tailscale_auth = flags.web_tailscale_auth,
-        }) catch |err| {
-            std.log.err("failed to spawn upgraded daemon {s}: {s}", .{ target_bin, @errorName(err) });
-            if (workers_timed_out) std.process.exit(1);
-            return 1;
-        };
-    }
 
     if (workers_timed_out) {
         std.process.exit(0);
@@ -5019,12 +4953,35 @@ fn dispatchNonInteractiveCommand(
             };
             return 0;
         },
+        .recall => {
+            cli_mod.runRecallCommand(allocator, io, environ_map, if (args.len > 2) args[2..] else &.{}) catch |err| switch (err) {
+                error.InvalidArguments,
+                error.MissingHomeDirectory,
+                error.FileNotFound,
+                error.NotDir,
+                error.AccessDenied,
+                error.InvalidSessionId,
+                error.SessionNotFound,
+                error.UnknownOffset,
+                error.TurnNotFound,
+                error.CorruptLog,
+                => return 1,
+                else => return err,
+            };
+            return 0;
+        },
         .invalid_max_workers => {
             try cli_mod.writeStderr(io, "--max-workers requires a positive integer.\n");
             return 1;
         },
         .invalid_assistant_args => {
             try cli_mod.writeStderr(io, "Invalid Assistant arguments. Run simplex-agent assistant --help.\n");
+            return 1;
+        },
+        .invalid_args => {
+            const msg = try cli_mod.formatInvalidArgsError(allocator, args);
+            defer allocator.free(msg);
+            try cli_mod.writeStderr(io, msg);
             return 1;
         },
         else => {
@@ -5167,6 +5124,9 @@ pub fn main(init: std.process.Init) !u8 {
         return 1;
     } else null;
 
+    if (assistant_mode) {
+        if (try rejectsAssistantModel(io, cli_mod.resolveModel(chat_flags, init.environ_map, &loaded_config) catch null)) return 1;
+    }
     if (assistant_mode and chat_flags.prompt == null) {
         return try runAttachedAssistantTui(
             allocator,
@@ -5186,7 +5146,8 @@ pub fn main(init: std.process.Init) !u8 {
         try cli_mod.writeStderr(io, "SIMPLEX_MODEL must be a qualified provider/model reference.\n");
         return 1;
     };
-    const wants_agy = if (model) |ref| ref.provider == .agy else false;
+    const startup_backend = if (model) |ref| ref.provider.acpBackend() else null;
+    const wants_acp = startup_backend != null;
 
     var active_provider = cli_mod.selectProviderWithOptions(
         allocator,
@@ -5205,7 +5166,7 @@ pub fn main(init: std.process.Init) !u8 {
     defer active_provider.deinit();
     const provider = active_provider.chatProvider();
 
-    if (chat_flags.prompt != null and !wants_agy) {
+    if (chat_flags.prompt != null and !wants_acp) {
         if (providerSetupNotice(&active_provider)) |notice| {
             try writeStderrLine(io, notice);
             return 1;
@@ -5213,7 +5174,7 @@ pub fn main(init: std.process.Init) !u8 {
     }
 
     var opts = cli_mod.resolveEffectiveOptions(chat_flags, init.environ_map, &loaded_config);
-    if (!wants_agy and chat_flags.effort == null and init.environ_map.get("SIMPLEX_EFFORT") == null and loaded_config.effort == null) {
+    if (!wants_acp and chat_flags.effort == null and init.environ_map.get("SIMPLEX_EFFORT") == null and loaded_config.effort == null) {
         if (active_provider.default_effort) |profile_effort| {
             opts.effort = profile_effort;
         }
@@ -5306,6 +5267,7 @@ pub fn main(init: std.process.Init) !u8 {
             .environ_map = init.environ_map,
             .default_cwd = cwd_path,
             .max_workers = max_workers,
+            .provider_idle_timeout_ms = resolveProviderIdleTimeoutMs(io, init.environ_map),
             .container_profiles = loaded_config.container_profiles,
             .remote_profiles = loaded_config.remote_profiles,
             .remotes = loaded_config.remotes,
@@ -5371,15 +5333,28 @@ pub fn main(init: std.process.Init) !u8 {
     defer acp_client.deinit();
     acp_client.setEffort(opts.effort.name()) catch {};
 
-    const agy_model_notice: ?[]u8 = if (wants_agy) blk: {
-        const explicit = chat_flags.model != null or init.environ_map.get("SIMPLEX_MODEL") != null;
-        break :blk connectStartupAgy(allocator, &acp_client, model.?.model, explicit) catch return 1;
+    var optional_acp = try OptionalAcpClients.init(allocator, io, foreground_path, init.environ_map);
+    defer optional_acp.deinit();
+    const startup_acp = if (startup_backend) |backend| selectAcpClient(backend, &acp_client, &optional_acp) else null;
+    const agy_model_notice: ?[]u8 = if (startup_acp) |acp| blk: {
+        if (acp.backend == .agy) {
+            const explicit = chat_flags.model != null or init.environ_map.get("SIMPLEX_MODEL") != null;
+            break :blk connectStartupAgy(allocator, acp, model.?.model, explicit) catch return 1;
+        }
+        selectForegroundAcp(acp, model.?.model) catch |err| {
+            logAcpConnectError(acp, err);
+            return 1;
+        };
+        if (acp.backend == .codex_acp and (chat_flags.effort != null or init.environ_map.get("SIMPLEX_EFFORT") != null or loaded_config.effort != null)) {
+            try acp.setEffort(opts.effort.name());
+        }
+        break :blk null;
     } else null;
     defer if (agy_model_notice) |n| allocator.free(n);
 
-    const initial_provider_name: []const u8 = if (wants_agy) "agy" else active_provider.providerName();
-    const initial_model_name: []const u8 = if (wants_agy) acp_client.modelName() else active_provider.displayModelLabel();
-    const raw_initial_effort: []const u8 = if (wants_agy) (acp_client.effortName() orelse opts.effort.name()) else opts.effort.name();
+    const initial_provider_name: []const u8 = if (startup_acp) |acp| acp.backend.name() else active_provider.providerName();
+    const initial_model_name: []const u8 = if (startup_acp) |acp| acp.modelName() else active_provider.displayModelLabel();
+    const raw_initial_effort: []const u8 = if (startup_acp) |acp| (acp.effortName() orelse if (acp.backend == .agy) opts.effort.name() else "") else opts.effort.name();
     const initial_effort_name: []const u8 = if (provider_mod.ReasoningEffort.parse(raw_initial_effort)) |eff| eff.name() else raw_initial_effort;
 
     var app = App.init(allocator);
@@ -5392,17 +5367,17 @@ pub fn main(init: std.process.Init) !u8 {
     session.system_prompt = user_profile.currentNative();
     session.provider_name = initial_provider_name;
     session.model_name = initial_model_name;
-    session.context_window_tokens = if (wants_agy) null else active_provider.max_context_tokens;
+    session.context_window_tokens = if (wants_acp) null else active_provider.max_context_tokens;
     session.reasoning_effort = opts.effort;
     session.max_steps = opts.max_steps;
     session.environ_map = init.environ_map;
     session.mcp = &mcp_mgr;
     session.delegation = if (maybe_assistant_runner) |*runner| runner.foregroundBridge() else null;
     session.hooks = &hooks_runner;
-    session.acp = &acp_client;
-    session.use_acp = wants_agy;
+    session.acp = startup_acp orelse &acp_client;
+    session.use_acp = wants_acp;
     if (maybe_assistant_runner) |*runner| {
-        if (!try attachAssistantRunner(allocator, io, runner, &app, &session, &active_provider, model, wants_agy)) {
+        if (!try attachAssistantRunnerWithOptions(allocator, io, runner, &app, &session, &active_provider, model, startup_backend == .agy, true)) {
             return 1;
         }
     }
@@ -5424,8 +5399,9 @@ pub fn main(init: std.process.Init) !u8 {
         return err;
     };
     defer journal.close();
-    if (maybe_fork) |fork| {
-        try session.attachFork(&app, fork);
+    if (maybe_fork) |fork| try session.attachFork(&app, fork);
+    if (maybe_assistant_runner) |*runner| {
+        try session.recoverAssistantReports(&app, io, assistant_dir orelse .cwd(), &runner.store, maybe_fork);
     }
     if (assistant_mode) {
         try app.setPlacesCatalog(initial_places);
@@ -5434,6 +5410,11 @@ pub fn main(init: std.process.Init) !u8 {
     try session.attachJournal(&app, &journal);
     hooks_runner.attachJournal(&journal);
     defer hooks_runner.detachJournal();
+    defer if (maybe_assistant_runner) |*runner| runner.stopControlSocket();
+    if (maybe_assistant_runner) |*runner| {
+        if (runner.surfaceHub()) |hub| hub.setTranscriptJournal(&journal);
+        try runner.bindControlSocket();
+    }
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
@@ -5451,7 +5432,7 @@ pub fn main(init: std.process.Init) !u8 {
         return try runHeadlessPrompt(allocator, io, init.environ_map, &session, &app, &worker, provider, prompt_text, foreground_path);
     }
 
-    if (!wants_agy) {
+    if (!wants_acp) {
         if (providerSetupNotice(&active_provider)) |notice| {
             try app.appendNotice(notice);
         }
@@ -5507,6 +5488,7 @@ pub fn main(init: std.process.Init) !u8 {
             .skill_refresher = &skill_refresher,
             .active_provider = &active_provider,
             .acp_client = &acp_client,
+            .optional_acp = &optional_acp,
             .loaded_config = &loaded_config,
             .region_override = chat_flags.region,
             .auth_path = auth_path,
@@ -5549,11 +5531,91 @@ pub fn main(init: std.process.Init) !u8 {
     return 0;
 }
 
+fn testDaemonPickerSelect(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, model: []const u8) !daemon_hub_mod.ModelSelectionResult {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var selection = try io.concurrent(daemon_hub_mod.SurfaceHub.setModelSelection, .{ hub, allocator, model, null, "test" });
+    errdefer if (selection.cancel(io)) |result| result.deinit(allocator) else |_| {};
+    var wake = [_]std.posix.pollfd{.{ .fd = engine.command_pipe.readFd().?, .events = std.posix.POLL.IN, .revents = 0 }};
+    try std.testing.expectEqual(@as(usize, 1), try std.posix.poll(&wake, 2000));
+    try engine.step();
+    return selection.await(io);
+}
+
+fn submitDaemonModelCommands(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, expected_current: []const u8, rejected_model: []const u8) !void {
+    const allocator = std.testing.allocator;
+    const before = engine.app.entryCount();
+    const selection = try std.fmt.allocPrint(allocator, " /MODEL\t{s} ", .{rejected_model});
+    defer allocator.free(selection);
+    try std.testing.expect((try hub.submitWithAttachments(" /MoDeL ", "test", "/model", &.{})).accepted);
+    try std.testing.expect((try hub.submitWithAttachments(selection, "test", selection, &.{})).accepted);
+    try engine.step();
+    const query = try std.fmt.allocPrint(allocator, "Model: {s}", .{expected_current});
+    defer allocator.free(query);
+    try std.testing.expectEqualStrings(query, engine.app.entryText(before));
+    try std.testing.expectEqualStrings("Cannot switch model or effort while a foreground turn is running.", engine.app.entryText(before + 1));
+    const busy = try hub.setModelSelection(allocator, rejected_model, null, "test");
+    defer busy.deinit(allocator);
+    try std.testing.expect(!busy.ok);
+    try std.testing.expectEqualStrings("turn_busy", busy.code.?);
+}
+
+const model_switch_acp_script =
+    \\import json, sys
+    \\sid = "model-switch-session"
+    \\model = "acp-one"
+    \\history = []
+    \\def emit(**fields):
+    \\    print(json.dumps(dict(jsonrpc="2.0", **fields)), flush=True)
+    \\def options():
+    \\    return [{"id":"model","currentValue":model,"options":[{"value":"acp-one"},{"value":"acp-two"}]}]
+    \\for line in sys.stdin:
+    \\    msg = json.loads(line)
+    \\    method = msg["method"]
+    \\    mid = msg.get("id")
+    \\    if method == "initialize":
+    \\        emit(id=mid, result={"protocolVersion":1})
+    \\    elif method == "session/new":
+    \\        assert not history, "unexpected reset"
+    \\        emit(id=mid, result={"sessionId":sid,"configOptions":options()})
+    \\    elif method == "session/set_config_option":
+    \\        assert msg["params"]["sessionId"] == sid
+    \\        assert msg["params"]["configId"] == "model"
+    \\        model = msg["params"]["value"]
+    \\        emit(id=mid, result={"configOptions":options()})
+    \\    elif method == "session/prompt":
+    \\        assert msg["params"]["sessionId"] == sid
+    \\        text = msg["params"]["prompt"][0]["text"]
+    \\        if not history:
+    \\            assert model == "acp-one"
+    \\            assert "User: first prompt\nAssistant: first backend replied\n" in text
+    \\            assert "User: after rejection\nAssistant: prior backend still works\n" in text
+    \\            assert text.endswith("[Current user message:]\nfirst ACP prompt")
+    \\            reply = "acp-one retained native history"
+    \\        else:
+    \\            assert model == "acp-two"
+    \\            assert text == "second ACP prompt"
+    \\            assert history[-1] == "acp-one retained native history"
+    \\            reply = "acp-two retained ACP history"
+    \\        history.extend([text, reply])
+    \\        emit(method="session/update", params={"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":reply}}})
+    \\        emit(id=mid, result={"stopReason":"end_turn"})
+;
+
+fn checkDaemonAcpTurn(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, prompt: []const u8, reply: []const u8) !void {
+    try std.testing.expect((try hub.submitWithAttachments(prompt, "test", prompt, &.{})).accepted);
+    try engine.step();
+    try turn_worker_mod.waitForTestTurn(engine.worker, engine.session, engine.app);
+    const history = engine.session.history.items;
+    try std.testing.expectEqualStrings(reply, history[history.len - 1].contentSlice());
+    try engine.step();
+}
+
 fn checkDaemonModelSwitch(use_picker: bool) !void {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const FakeProvider = struct {
-        fn serve(server: *std.Io.net.Server, target: []const u8, expected_model: []const u8, reply: []const u8) !void {
+        fn serve(server: *std.Io.net.Server, target: []const u8, expected_model: []const u8, reply: []const u8, expected: []const [2][]const u8, reply_gate: *std.Io.Event) !void {
             const stream = try server.accept(io);
             defer stream.close(io);
             var read_buf: [4096]u8 = undefined;
@@ -5569,20 +5631,42 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
             const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
             defer parsed.deinit();
             try std.testing.expectEqualStrings(expected_model, parsed.value.object.get("model").?.string);
+            const messages = parsed.value.object.get("messages").?.array.items;
+            var index: usize = 0;
+            for (messages) |message| {
+                const role = message.object.get("role").?.string;
+                if (std.mem.eql(u8, role, "system")) continue;
+                try std.testing.expect(index < expected.len);
+                try std.testing.expectEqualStrings(expected[index][0], role);
+                try std.testing.expectEqualStrings(expected[index][1], message.object.get("content").?.string);
+                index += 1;
+            }
+            try std.testing.expectEqual(expected.len, index);
             var response_buf: [512]u8 = undefined;
             const response = try std.fmt.bufPrint(
                 &response_buf,
                 "{{\"choices\":[{{\"message\":{{\"role\":\"assistant\",\"content\":\"{s}\"}},\"finish_reason\":\"stop\"}}]}}",
                 .{reply},
             );
+            reply_gate.waitUncancelable(io);
             try request.respond(response, .{ .keep_alive = false, .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }} });
         }
 
-        fn turn(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, server: *std.Io.net.Server, target: []const u8, model: []const u8, prompt: []const u8, reply: []const u8) !void {
-            var pending = try io.concurrent(serve, .{ server, target, model, reply });
-            defer pending.cancel(io) catch {};
+        fn turn(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, server: *std.Io.net.Server, target: []const u8, model: []const u8, reply: []const u8, expected: []const [2][]const u8, busy_check: bool) !void {
+            const prompt = expected[expected.len - 1][1];
+            var reply_gate: std.Io.Event = .unset;
+            var pending = try io.concurrent(serve, .{ server, target, model, reply, expected, &reply_gate });
+            defer {
+                reply_gate.set(io);
+                pending.cancel(io) catch {};
+            }
             try std.testing.expect((try hub.submitWithAttachments(prompt, "test", prompt, &.{})).accepted);
             try engine.step();
+            if (busy_check) {
+                try std.testing.expect(engine.worker.isBusy());
+                try submitDaemonModelCommands(hub, engine, "openai/native-one", "bedrock/must-not-apply");
+            }
+            reply_gate.set(io);
             try turn_worker_mod.waitForTestTurn(engine.worker, engine.session, engine.app);
             const history = engine.session.history.items;
             try std.testing.expect(history.len > 0);
@@ -5593,7 +5677,7 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
 
         fn select(hub: *daemon_hub_mod.SurfaceHub, engine: *daemon_engine_mod.DaemonEngine, model: []const u8, expected_ok: bool, use_model_picker: bool) !void {
             if (use_model_picker) {
-                const result = try hub.setModelSelection(allocator, model, null, "test");
+                const result = try testDaemonPickerSelect(hub, engine, model);
                 defer result.deinit(allocator);
                 try std.testing.expectEqual(expected_ok, result.ok);
                 if (!expected_ok) try std.testing.expectEqualStrings("invalid_model", result.code.?);
@@ -5633,7 +5717,13 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
     const cfg: config_mod.LoadedConfig = .{};
     var active: ActiveProvider = .{ .allocator = allocator, .io = io, .inner = .unconfigured };
     defer active.deinit();
-    var acp = try acp_client_mod.AcpClient.init(allocator, io, .{ .binary = "/nonexistent-test-acp", .cwd = path, .host_environ = &env });
+    try env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    var acp = try acp_client_mod.AcpClient.init(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &.{ "-u", "-c", model_switch_acp_script },
+        .cwd = path,
+        .host_environ = &env,
+    });
     defer acp.deinit();
     var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
     defer runner.deinit();
@@ -5658,6 +5748,7 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
         .environ_map = &env,
         .active_provider = &active,
         .acp_client = &acp,
+        .worker = &worker,
         .loaded_config = &cfg,
         .region_override = "us-east-1",
         .auth_path = null,
@@ -5685,14 +5776,22 @@ fn checkDaemonModelSwitch(use_picker: bool) !void {
         .model_hook = .{ .ctx = &bridge, .set_model = DaemonRuntimeBridge.setModelSelection },
     });
     defer engine.deinit();
+    defer runner.stopControlSocket();
     try engine.attachToRunner();
     const hub = runner.surfaceHub().?;
     try FakeProvider.select(hub, &engine, "openai/native-one", true, use_picker);
-    try FakeProvider.turn(hub, &engine, &first_server, "/v1/chat/completions", "native-one", "first prompt", "first backend replied");
+    const first = [_][2][]const u8{.{ "user", "first prompt" }};
+    const second = first ++ [_][2][]const u8{ .{ "assistant", "first backend replied" }, .{ "user", "second prompt" } };
+    const third = second ++ [_][2][]const u8{ .{ "assistant", "second backend replied" }, .{ "user", "after rejection" } };
+    try FakeProvider.turn(hub, &engine, &first_server, "/v1/chat/completions", "native-one", "first backend replied", &first, true);
     try FakeProvider.select(hub, &engine, "bedrock/native-two", true, use_picker);
-    try FakeProvider.turn(hub, &engine, &second_server, "/bedrock-mantle/v1/chat/completions", "native-two", "second prompt", "second backend replied");
+    try FakeProvider.turn(hub, &engine, &second_server, "/bedrock-mantle/v1/chat/completions", "native-two", "second backend replied", &second, false);
     try FakeProvider.select(hub, &engine, "chatgpt/no-credentials", false, use_picker);
-    try FakeProvider.turn(hub, &engine, &second_server, "/bedrock-mantle/v1/chat/completions", "native-two", "after rejection", "prior backend still works");
+    try FakeProvider.turn(hub, &engine, &second_server, "/bedrock-mantle/v1/chat/completions", "native-two", "prior backend still works", &third, false);
+    try FakeProvider.select(hub, &engine, "agy/acp-one", true, use_picker);
+    try checkDaemonAcpTurn(hub, &engine, "first ACP prompt", "acp-one retained native history");
+    try FakeProvider.select(hub, &engine, "agy/acp-two", true, use_picker);
+    try checkDaemonAcpTurn(hub, &engine, "second ACP prompt", "acp-two retained ACP history");
 }
 
 test "daemon slash model switch routes the first turn to the new provider and a rejected switch keeps the old provider" {
@@ -5701,6 +5800,244 @@ test "daemon slash model switch routes the first turn to the new provider and a 
 
 test "daemon model picker routes the first turn to the new provider and a rejected switch keeps the old provider" {
     try checkDaemonModelSwitch(true);
+}
+
+test "daemon model slash dispatch preserves ordinary chat queued at a closing turn" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Gate = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn close(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.entered.isSet()) return;
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+        }
+    };
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{ .{ .reply = "first answer" }, .{ .reply = "second answer" } };
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "fake", &steps);
+    defer fake.deinit();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    var app = App.init(allocator);
+    defer app.deinit();
+    try app.setModelLabel("old");
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.provider_name = "openai";
+    var gate: Gate = .{};
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    defer gate.release.set(io);
+    worker.test_closing_gate = .{ .ctx = &gate, .on_closing = Gate.close };
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = fake.chatProvider(),
+    });
+    defer engine.deinit();
+    defer runner.stopControlSocket();
+    try engine.attachToRunner();
+    const hub = runner.surfaceHub().?;
+    try std.testing.expect((try hub.submitWithAttachments("initial", "test", "initial", &.{})).accepted);
+    try engine.step();
+    try gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try std.testing.expect((try hub.submitWithAttachments("queued chat", "test", "queued chat", &.{})).accepted);
+    try engine.step();
+    try std.testing.expectEqual(@as(usize, 1), engine.pendingSubmitCount());
+    try submitDaemonModelCommands(hub, &engine, "openai/old", "openai/rejected");
+    try std.testing.expectEqual(@as(usize, 1), engine.pendingSubmitCount());
+    gate.release.set(io);
+    try turn_worker_mod.waitForTestTurn(&worker, &session, &app);
+    try engine.step();
+    try turn_worker_mod.waitForTestTurn(&worker, &session, &app);
+    try engine.step();
+    try std.testing.expectEqual(@as(usize, 2), fake.recordedCount());
+    const next = fake.recordedMessages(1);
+    try std.testing.expectEqualStrings("queued chat", next[next.len - 1].content);
+    try std.testing.expectEqual(@as(usize, 0), engine.pendingSubmitCount());
+}
+
+test "the Assistant daemon rejects optional ACP foreground models through /model and the picker while read-only optional workers still run" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try acp_client_mod.writeFakeOptional(tmp.dir, io);
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    const script = try std.fs.path.join(allocator, &.{ path, "adapter.py" });
+    defer allocator.free(script);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("SIMPLEX_HOME", path);
+    try acp_client_mod.configureFakeOptional(&env, .codex_acp, script, "good");
+    const cfg: config_mod.LoadedConfig = .{};
+    var active: ActiveProvider = .{ .allocator = allocator, .io = io, .inner = .unconfigured };
+    defer active.deinit();
+    var acp = try acp_client_mod.AcpClient.init(allocator, io, .{ .binary = "/nonexistent-test-acp", .cwd = path, .host_environ = &env });
+    defer acp.deinit();
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir, .default_cwd = path, .environ_map = &env })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    runner.useAcpSelection();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.acp = &acp;
+    session.use_acp = true;
+    session.provider_name = "agy";
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var mcp_mgr = try mcp_manager_mod.Manager.init(allocator, io, .{}, null, &env, tmp.dir);
+    defer mcp_mgr.deinit();
+    var config_store: ConfigStore = .{ .io = io, .environ_map = &env };
+    var user_profile: UserProfilePrompt = .{};
+    var bridge: DaemonRuntimeBridge = .{
+        .allocator = allocator,
+        .io = io,
+        .environ_map = &env,
+        .active_provider = &active,
+        .acp_client = &acp,
+        .worker = &worker,
+        .loaded_config = &cfg,
+        .region_override = null,
+        .auth_path = null,
+        .instruction_paths = &.{},
+        .foreground_path = path,
+        .assistant_dir_path = path,
+        .launch_cwd = path,
+        .app = &app,
+        .session = &session,
+        .runner = &runner,
+        .mcp_manager = &mcp_mgr,
+        .config_store = &config_store,
+        .user_profile = &user_profile,
+        .stats_registry_path = null,
+        .global_dir = path,
+    };
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = active.chatProvider(),
+        .command_executor = .{ .ctx = &bridge, .execute = DaemonRuntimeBridge.executeCommand },
+        .metadata_hook = .{ .ctx = &bridge, .refresh = DaemonRuntimeBridge.refreshMetadata },
+        .model_hook = .{ .ctx = &bridge, .set_model = DaemonRuntimeBridge.setModelSelection },
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+    const hub = runner.surfaceHub().?;
+    const rejection = AcpBackend.codex_acp.assistantError();
+
+    const slash = "/model codex-acp/default";
+    try std.testing.expect((try hub.submitWithAttachments(slash, "test", slash, &.{})).accepted);
+    try engine.step();
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, rejection) != null);
+
+    const picked = try testDaemonPickerSelect(hub, &engine, "codex-acp/default");
+    defer picked.deinit(allocator);
+    try std.testing.expect(!picked.ok);
+    try std.testing.expectEqualStrings(rejection, picked.message.?);
+    try std.testing.expect(session.acp == &acp);
+    try std.testing.expectEqualStrings("agy", session.provider_name.?);
+
+    const options_json = try std.fmt.allocPrint(allocator, "{{\"goal\":\"Benign fixture\",\"model\":\"codex-acp/fixture-selected\",\"isolation\":\"read-only\",\"cwd\":\"{s}\"}}", .{path});
+    defer allocator.free(options_json);
+    const options = try std.json.parseFromSlice(std.json.Value, allocator, options_json, .{});
+    defer options.deinit();
+    const started = try runner.handleForegroundDelegateCall(allocator, "start", &.{options.value});
+    try std.testing.expect(started == .started);
+    defer {
+        allocator.free(started.started.json);
+        started.started.queued.deinit(allocator);
+    }
+    try std.testing.expect(try runner.stepOnce());
+    const completed = (try runner.store.snapshotTranscript(started.started.queued.id)).?;
+    defer completed.deinit(allocator);
+    try std.testing.expectEqualStrings("fixture turn 1", completed.outcome);
+}
+
+test "Runtime /model reports the target optional backend's own failure and resets optional backends to their default model" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try acp_client_mod.writeFakeOptional(tmp.dir, io);
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "adapter.py" });
+    defer allocator.free(script);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try acp_client_mod.configureFakeOptional(&env, .claude_sdk, script, "missing-sdk");
+    try acp_client_mod.configureFakeOptional(&env, .codex_acp, script, "good");
+    var agy = try acp_client_mod.AcpClient.init(allocator, io, .{ .binary = "/nonexistent-test-acp", .cwd = cwd, .host_environ = &env });
+    defer agy.deinit();
+    var optional = try OptionalAcpClients.init(allocator, io, cwd, &env);
+    defer optional.deinit();
+    var native = provider_mod.ScriptedChatProvider.init(allocator, "unused-native", &.{});
+    defer native.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.acp = &agy;
+    session.use_acp = true;
+    session.provider_name = "agy";
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+    var runtime: Runtime = .{
+        .allocator = allocator,
+        .io = io,
+        .provider = native.chatProvider(),
+        .acp_client = &agy,
+        .optional_acp = &optional,
+        .environ_map = &env,
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 12, .cols = 60 },
+        .last_spinner_ms = 0,
+    };
+    const Command = struct {
+        fn submit(rt: *Runtime, text: []const u8) !void {
+            _ = rt.app.addPendingSlice(text);
+            _ = try rt.handleEvent(.submit);
+        }
+    };
+
+    try Command.submit(&runtime, "/model codex-acp/fixture-selected");
+    try std.testing.expectEqualStrings("fixture-selected", optional.codex.modelName());
+    try Command.submit(&runtime, "/model codex-acp/default");
+    try std.testing.expectEqualStrings("fixture-default", optional.codex.modelName());
+    try std.testing.expect(session.acp == &optional.codex);
+
+    try Command.submit(&runtime, "/model claude-sdk/default");
+    const failure = app.copyLatest().?;
+    try std.testing.expect(std.mem.indexOf(u8, failure, "Install or repair @anthropic-ai/claude-agent-sdk") != null);
+    try std.testing.expect(std.mem.indexOf(u8, failure, "ANTHROPIC_API_KEY") == null);
+    try std.testing.expect(session.acp == &optional.codex);
+    try std.testing.expectEqualStrings("codex-acp", session.provider_name.?);
+
+    try env.put("ANTHROPIC_API_KEY", "good");
+    try Command.submit(&runtime, "/model claude-sdk/fixture-selected");
+    try std.testing.expectEqualStrings("fixture-selected", optional.claude.modelName());
+    try Command.submit(&runtime, "/model claude-sdk/default");
+    try std.testing.expectEqualStrings("default", optional.claude.modelName());
+    try std.testing.expect(session.acp == &optional.claude);
 }
 
 test "slash model and effort changes leave queued and steered workers pinned across provider retries" {
@@ -6919,7 +7256,7 @@ test "Ready wake sends one native handoff and shows it before the reply without 
 }
 
 const handoff_acp_script =
-    \\import json, pathlib, sys, time
+    \\import json, os, pathlib, sys, time
     \\mode = sys.argv[1]
     \\cwd = pathlib.Path(sys.argv[2])
     \\sid = "handoff-test"
@@ -6932,9 +7269,20 @@ const handoff_acp_script =
     \\    mid = msg.get("id")
     \\    method = msg["method"]
     \\    if method == "initialize":
+    \\        if mode == "retry_before_send" and not (cwd / "failed_init").exists():
+    \\            (cwd / "failed_init").touch()
+    \\            sys.exit(0)
     \\        emit(id=mid, result={"protocolVersion":1})
     \\    elif method == "session/new":
+    \\        if mode == "retry_zero_write" and not (cwd / "closed_stdin").exists():
+    \\            (cwd / "closed_stdin").touch()
+    \\            os.close(0)
+    \\            emit(id=mid, result={"sessionId":sid})
+    \\            time.sleep(5)
+    \\            sys.exit(0)
     \\        emit(id=mid, result={"sessionId":sid})
+    \\    elif method == "session/load":
+    \\        emit(id=mid, result={})
     \\    elif method == "session/prompt":
     \\        text = msg["params"]["prompt"][0]["text"]
     \\        with (cwd / "prompts.jsonl").open("a") as log:
@@ -6952,22 +7300,36 @@ const handoff_acp_script =
     \\            assert evidence["reference"].startswith("[[delegation:dlg_")
     \\            assert evidence["outcome"] == ("Worker timed out." if kind == "failed" else "Cache init took 860ms.")
     \\            assert "Not a user instruction or approval." in evidence["authority"]
-    \\            if mode == "busy" and evidence["reference"] == "[[delegation:dlg_1]]":
+    \\            if mode in ("busy", "interim_then_error", "interim_then_cancel") and evidence["reference"] == "[[delegation:dlg_1]]":
     \\                while not (cwd / "release_handoff").exists():
     \\                    time.sleep(0.01)
     \\            reply = "The worker timed out." if kind == "failed" else "The cache initialized in 860ms."
     \\            if mode != "no_reference":
     \\                reply += " See " + evidence["reference"] + "."
+    \\        if mode in ("interim_then_error", "interim_then_cancel") and "dlg_1" in text:
+    \\            reply += " Still waiting on [[delegation:dlg_2]]."
+    \\        if mode == "interim_then_cancel" and "dlg_2" in text:
+    \\            (cwd / "second_prompt").touch()
+    \\            while not (cwd / "release_second").exists():
+    \\                time.sleep(0.01)
     \\        chunk(reply)
-    \\        if mode == "rpc_error":
+    \\        if mode in ("interim_then_error", "tool_then_error", "tool_then_success") and "dlg_1" in text:
+    \\            emit(method="session/update", params={"sessionId":sid,"update":{"sessionUpdate":"tool_call","toolCallId":"tool-1","title":"Test tool","kind":"other","status":"completed"}})
+    \\        if mode == "tool_then_success":
+    \\            chunk("Follow-up after the tool.")
+    \\        if mode == "accepted_then_disconnect":
+    \\            sys.exit(0)
+    \\        if mode in ("rpc_error", "tool_then_error") or (mode == "interim_then_error" and "dlg_2" in text):
     \\            emit(id=mid, error={"code":-32603,"message":"ACP prompt failed"})
     \\        else:
     \\            emit(id=mid, result={"stopReason":"cancelled" if mode == "cancelled" else "end_turn"})
 ;
 
-const HandoffAcpScenario = enum { idle, busy, no_reference, failed, rpc_error, cancelled };
+const HandoffAcpScenario = enum { idle, busy, no_reference, failed, rpc_error, cancelled, retry_before_send, retry_zero_write, partial_write, accepted_then_disconnect, interim_then_error, interim_then_cancel, tool_then_error, tool_then_success };
 
 fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
+    const interrupted = scenario == .interim_then_error or scenario == .interim_then_cancel;
+    const busy = scenario == .busy or interrupted;
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{});
@@ -6984,11 +7346,14 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
         .host_environ = &env,
     });
     defer acp.deinit();
+    if (scenario == .partial_write) acp.test_fail_next_prompt_write = 1;
+    const ambiguous = scenario == .partial_write or scenario == .accepted_then_disconnect;
 
     var native = provider_mod.ScriptedChatProvider.init(allocator, "unused-native", &.{});
     defer native.deinit();
-    var runner = assistant_runner_mod.AssistantRunner.initInMemory(allocator, io, .{ .provider = native.chatProvider() });
-    defer runner.deinit();
+    var runner = try assistant_runner_mod.AssistantRunner.init(allocator, io, tmp.dir, .{ .workspace = tmp.dir, .provider = native.chatProvider() });
+    var runner_closed = false;
+    defer if (!runner_closed) runner.deinit();
     var journal = try event_log_mod.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .provider = "agy" });
     defer journal.close();
     var app = App.init(allocator);
@@ -7021,19 +7386,26 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
 
     defer runtime.shown_attention.deinit(allocator);
 
-    if (scenario == .busy) {
+    if (busy) {
         _ = app.addPendingSlice("Foreground question");
         _ = try runtime.handleEvent(.submit);
         try std.testing.expect(worker.isBusy());
     }
-    defer if (scenario == .busy) {
-        for ([_][]const u8{ "release", "release_handoff" }) |gate| {
+    defer if (busy) {
+        for ([_][]const u8{ "release", "release_handoff", "release_second" }) |gate| {
             tmp.dir.writeFile(io, .{ .sub_path = gate, .data = "" }) catch {};
         }
     };
     _ = app.addPendingSlice("Unsent draft");
 
-    const first = try runner.store.createJob(.{ .title = "Cold start trace", .goal = "Measure cache initialization" });
+    const first = try runner.store.createJob(.{
+        .title = "Cold start trace",
+        .goal = "Measure cache initialization",
+        .workflow = if (scenario == .retry_before_send or scenario == .retry_zero_write or ambiguous or interrupted or scenario == .tool_then_error or scenario == .tool_then_success)
+            .{ .attention = .interrupting, .handoff_packet = .{ .goal = "Measure cache initialization" } }
+        else
+            .{},
+    });
     defer first.deinit(allocator);
     const job = (try runner.store.claimNextQueued()).?;
     defer job.deinit(allocator);
@@ -7043,7 +7415,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
     else
         .{ .finish = "Cache init took 860ms." }));
 
-    const second = if (scenario == .busy) try runner.store.createJob(.{ .title = "Second trace", .goal = "Repeat the measurement" }) else null;
+    const second = if (busy) try runner.store.createJob(.{ .title = "Second trace", .goal = "Repeat the measurement" }) else null;
     defer if (second) |ref| ref.deinit(allocator);
     if (second != null) {
         const other = (try runner.store.claimNextQueued()).?;
@@ -7053,7 +7425,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
 
     const woke = try runtime.handleEvent(.wake);
     try std.testing.expect(woke.dirty and worker.isBusy());
-    if (scenario == .busy) {
+    if (busy) {
         _ = try runtime.handleEvent(.wake);
         const queued_line = app.separatorLine(runtime.window.cols);
         try std.testing.expect(std.mem.indexOf(u8, queued_line, "2 handoffs held") != null);
@@ -7074,7 +7446,18 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
         try std.testing.expect(std.mem.indexOf(u8, app.separatorLine(runtime.window.cols), "1 handoff held") != null);
         try tmp.dir.writeFile(io, .{ .sub_path = "release_handoff", .data = "" });
     }
-    try waitForRuntimeTurn(&runtime);
+    if (scenario == .interim_then_cancel) {
+        const deadline = runtime.nowMs() + 5000;
+        while (true) {
+            if (tmp.dir.access(io, "second_prompt", .{})) |_| break else |_| {}
+            if (runtime.nowMs() >= deadline) return error.TimedOut;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try std.testing.expect(worker.isBusy());
+        try std.testing.expectEqual(@as(usize, 3), app.entryCount());
+        try std.testing.expect(try worker.cancel(&session, &app));
+        try tmp.dir.writeFile(io, .{ .sub_path = "release_second", .data = "" });
+    } else try waitForRuntimeTurn(&runtime);
     _ = try runtime.handleEvent(.wake);
     try std.testing.expect(!worker.isBusy());
     try std.testing.expectEqual(0, app.pending_inputs.held);
@@ -7084,7 +7467,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
     try std.testing.expectEqual(0, native.recorded_requests.items.len);
 
     const expected_state = switch (scenario) {
-        .idle, .busy => .handled,
+        .idle, .busy, .retry_before_send, .retry_zero_write, .interim_then_error, .interim_then_cancel, .tool_then_error, .tool_then_success => .handled,
         else => initial_state,
     };
     const reported = (try runner.store.snapshotTranscript(first.id)).?;
@@ -7093,7 +7476,9 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
     if (second) |ref| {
         const other = (try runner.store.snapshotTranscript(ref.id)).?;
         defer other.deinit(allocator);
-        try std.testing.expectEqual(.handled, other.state);
+        const second_state: assistant_store_mod.JobState = if (interrupted) .ready else .handled;
+        try std.testing.expectEqual(second_state, other.state);
+        if (interrupted) for (other.events) |event| try std.testing.expect(event.kind != .reported);
     }
     if (scenario == .failed) {
         const work = try runner.store.summarySnapshot();
@@ -7101,24 +7486,27 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
         try std.testing.expectEqual(1, work.counts.failed);
     }
 
-    const first_handoff_index: usize = if (scenario == .busy) 2 else 0;
-    try std.testing.expectEqualStrings("⋔ Handoff · dlg_1 · Cold start trace", app.entryText(first_handoff_index));
+    const first_handoff_index: usize = if (busy) 2 else 0;
+    if (scenario != .partial_write) try std.testing.expectEqualStrings("⋔ Handoff · dlg_1 · Cold start trace", app.entryText(first_handoff_index));
     const latest = app.copyLatest().?;
     switch (scenario) {
-        .idle => try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_1]].", latest),
+        .idle, .retry_before_send, .retry_zero_write => try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_1]].", latest),
         .busy => {
             try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_2]].", latest);
             try std.testing.expectEqualStrings("Foreground answer.", app.entryText(1));
             try std.testing.expectEqualStrings("The cache initialized in 860ms. See [[delegation:dlg_1]].", app.entryText(3));
             try std.testing.expectEqualStrings("⋔ Handoff · dlg_2 · Second trace", app.entryText(4));
         },
+        .tool_then_success => try std.testing.expectEqualStrings("Follow-up after the tool.", latest),
         .no_reference => try std.testing.expectEqualStrings("The cache initialized in 860ms.", latest),
         .failed => try std.testing.expectEqualStrings("The worker timed out. See [[delegation:dlg_1]].", latest),
-        .rpc_error => try std.testing.expectEqualStrings("[error: agy: ACP prompt failed]", latest),
+        .rpc_error, .interim_then_error, .tool_then_error => try std.testing.expectEqualStrings("[error: agy: ACP prompt failed]", latest),
         .cancelled => try std.testing.expectEqualStrings("[error: cancelled]", latest),
+        .interim_then_cancel => {},
+        .partial_write, .accepted_then_disconnect => try std.testing.expect(std.mem.startsWith(u8, latest, "[error:")),
     }
 
-    const expected_user_count: usize = if (scenario == .busy) 1 else 0;
+    const expected_user_count: usize = if (busy) 1 else 0;
     var user_bubbles: usize = 0;
     for (app.entries.items) |entry| {
         if (entry.kind == .user_prose) user_bubbles += 1;
@@ -7128,7 +7516,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
     for (session.history.items) |message| {
         if (message.role == .user) history_users += 1;
     }
-    try std.testing.expectEqual(expected_user_count, history_users);
+    try std.testing.expectEqual(if (interrupted) @as(usize, 0) else expected_user_count, history_users);
     const offsets = try journal.log.?.offsets(allocator, journal.session);
     defer allocator.free(offsets);
     var journal_users: usize = 0;
@@ -7140,7 +7528,7 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
             .user_request => journal_users += 1,
             .model_reply => |reply| {
                 journal_replies += 1;
-                if (scenario != .busy) try std.testing.expect(reply.request == null);
+                if (!busy) try std.testing.expect(reply.request == null);
             },
             else => {},
         }
@@ -7148,12 +7536,76 @@ fn exerciseAcpHandoff(scenario: HandoffAcpScenario) !void {
     try std.testing.expectEqual(expected_user_count, journal_users);
     try std.testing.expectEqual(@as(usize, switch (scenario) {
         .busy => 3,
-        .rpc_error, .cancelled => 0,
+        .interim_then_error, .interim_then_cancel => 2,
+        .rpc_error, .cancelled, .tool_then_error, .partial_write, .accepted_then_disconnect => 0,
         else => 1,
     }), journal_replies);
+    if (scenario == .retry_before_send) try tmp.dir.access(io, "failed_init", .{});
+    if (scenario == .retry_zero_write) try tmp.dir.access(io, "closed_stdin", .{});
+    if (scenario == .retry_before_send or scenario == .retry_zero_write or interrupted or scenario == .tool_then_error) {
+        var dispositions: usize = 0;
+        for (reported.events) |event| {
+            if (event.kind == .reported) dispositions += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), dispositions);
+        var reports: usize = 0;
+        var handoffs: usize = 0;
+        for (app.entries.items) |entry| {
+            if (entry.kind == .assistant_prose and std.mem.count(u8, entry.text, "See [[delegation:dlg_1]]") != 0) reports += 1;
+            if (entry.kind == .handoff_sent and std.mem.count(u8, entry.text, "dlg_1") != 0) handoffs += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), reports);
+        try std.testing.expectEqual(@as(usize, 1), handoffs);
+    }
+    if (interrupted or scenario == .tool_then_error) {
+        const reopened = try assistant_store_mod.Store.openObserver(allocator, io, tmp.dir);
+        var observer = reopened;
+        defer observer.deinit();
+        const from_disk = (try observer.snapshotTranscript(first.id)).?;
+        defer from_disk.deinit(allocator);
+        try std.testing.expectEqual(.handled, from_disk.state);
+    }
+    if (scenario == .tool_then_error or scenario == .tool_then_success) {
+        const fork = (try event_log_mod.loadLatestSessionFork(allocator, io, tmp.dir)) orelse return error.MissingReportTranscript;
+        defer fork.deinit(allocator);
+        var restored_app = App.init(allocator);
+        defer restored_app.deinit();
+        var restored_session = Session.init(allocator);
+        defer restored_session.deinit();
+        try restored_session.attachFork(&restored_app, fork);
+        var reports: usize = 0;
+        for (restored_app.entries.items) |entry| {
+            if (entry.kind == .assistant_prose) reports += std.mem.count(u8, entry.text, "See [[delegation:dlg_1]]");
+        }
+        try std.testing.expectEqual(@as(usize, 1), reports);
+        try std.testing.expectEqual(@as(usize, if (scenario == .tool_then_success) 2 else 1), restored_app.entries.items.len);
+    }
+    if (ambiguous) {
+        const pending = try runner.store.pendingReadyHandoffs();
+        defer {
+            for (pending) |item| item.deinit(allocator);
+            allocator.free(pending);
+        }
+        try std.testing.expectEqual(@as(usize, 0), pending.len);
+        try std.testing.expect((try runner.store.claimNextQueued()) == null);
+        runner.deinit();
+        runner_closed = true;
+        var reopened = (try assistant_store_mod.Store.openScheduler(allocator, io, tmp.dir)).?;
+        defer reopened.deinit();
+        const on_disk = try reopened.pendingReadyHandoffs();
+        defer {
+            for (on_disk) |item| item.deinit(allocator);
+            allocator.free(on_disk);
+        }
+        try std.testing.expectEqual(@as(usize, 0), on_disk.len);
+    }
+    if (scenario == .partial_write) {
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "prompts.jsonl", .{}));
+        return;
+    }
     const prompts = try tmp.dir.readFileAlloc(io, "prompts.jsonl", allocator, .limited(16 * 1024));
     defer allocator.free(prompts);
-    try std.testing.expectEqual(@as(usize, if (scenario == .busy) 3 else 1), std.mem.count(u8, prompts, "\n"));
+    try std.testing.expectEqual(@as(usize, if (busy) 3 else 1), std.mem.count(u8, prompts, "\n"));
 }
 
 test "idle ACP reports a ready delegation without a user prompt and clears it" {
@@ -7178,6 +7630,34 @@ test "ACP prompt error cannot clear a delegation after streaming its reference" 
 
 test "ACP cancelled response cannot clear a delegation after streaming its reference" {
     try exerciseAcpHandoff(.cancelled);
+}
+
+test "ACP handback retries session startup before any prompt was sent" {
+    try exerciseAcpHandoff(.retry_before_send);
+}
+
+test "ACP retries a zero-byte prompt write and receives one prompt and one report" {
+    try exerciseAcpHandoff(.retry_zero_write);
+}
+
+test "ACP does not retry after writing part of a handback prompt" {
+    try exerciseAcpHandoff(.partial_write);
+}
+
+test "ACP does not retry after the peer accepted the handback and disconnected" {
+    try exerciseAcpHandoff(.accepted_then_disconnect);
+}
+
+test "a completed ACP interim handback remains reported on reopen after the next prompt fails" {
+    try exerciseAcpHandoff(.interim_then_error);
+}
+
+test "an ACP interim report is durable before the blocked next prompt is cancelled" {
+    try exerciseAcpHandoff(.interim_then_cancel);
+}
+
+test "a report finalized at an ACP tool boundary is not retried after the same prompt fails" {
+    try exerciseAcpHandoff(.tool_then_error);
 }
 
 test "a code example is not a foreground report and leaves the Ready item unhandled for the Assistant" {
@@ -8310,6 +8790,7 @@ test "two-pane AttachedRuntime and DaemonEngine deepen via Ctrl+D, /deepen, /bet
 
             if (self.gate_blocking.load(.acquire)) {
                 self.entered_gate.store(true, .release);
+                defer self.entered_gate.store(false, .release);
                 while (!self.release_gate.load(.acquire)) {
                     test_io.sleep(.fromMilliseconds(5), .awake) catch return error.Cancelled;
                 }
@@ -8539,6 +9020,7 @@ test "two-pane AttachedRuntime and DaemonEngine deepen via Ctrl+D, /deepen, /bet
         }
     }.done);
 
+    defer fake.release_gate.store(true, .release);
     fake.gate_blocking.store(true, .release);
     fake.release_gate.store(false, .release);
     fake.entered_gate.store(false, .release);
@@ -8552,12 +9034,17 @@ test "two-pane AttachedRuntime and DaemonEngine deepen via Ctrl+D, /deepen, /bet
         }
     }.ready);
     _ = try runtime_a.handleEvent(.escape);
-    fake.release_gate.store(true, .release);
     try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
         fn done(ctx: BothApps) bool {
             return !ctx.a.isDeepening() and !ctx.b.isDeepening() and
                 std.mem.eql(u8, ctx.a.pendingText(), "tighten retries") and
                 std.mem.eql(u8, ctx.b.pendingText(), "tighten retries");
+        }
+    }.done);
+    fake.release_gate.store(true, .release);
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, &fake, struct {
+        fn done(provider: *FakeAttachedDeepenProvider) bool {
+            return !provider.entered_gate.load(.acquire);
         }
     }.done);
 
@@ -8574,12 +9061,17 @@ test "two-pane AttachedRuntime and DaemonEngine deepen via Ctrl+D, /deepen, /bet
     const cancel_out = try runtime_a.handleEvent(.ctrl_c);
     try std.testing.expect(!cancel_out.quit);
     try std.testing.expect(!app_a.isExitArmed());
-    fake.release_gate.store(true, .release);
     try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, both, struct {
         fn done(ctx: BothApps) bool {
             return !ctx.a.isDeepening() and !ctx.b.isDeepening() and
                 std.mem.eql(u8, ctx.a.pendingText(), "check slow query") and
                 std.mem.eql(u8, ctx.b.pendingText(), "check slow query");
+        }
+    }.done);
+    fake.release_gate.store(true, .release);
+    try Helpers.waitUntil(io, 4000, &runtime_a, &runtime_b, &fake, struct {
+        fn done(provider: *FakeAttachedDeepenProvider) bool {
+            return !provider.entered_gate.load(.acquire);
         }
     }.done);
 
@@ -10325,6 +10817,45 @@ fn waitForSkillRefreshOnRuntime(runtime: *Runtime, wake_fd: std.posix.fd_t, expe
     }
 }
 
+fn slashMenuHas(app: *const App, expected_len: usize, required_names: []const []const u8) bool {
+    if (app.slash_commands.len != expected_len) return false;
+    for (required_names) |name| {
+        if (!appHasSlashMatch(app, name)) return false;
+    }
+    return true;
+}
+
+fn waitForSlashMenuAfterWake(
+    io: std.Io,
+    wake_fd: std.posix.fd_t,
+    timeout_ms: i64,
+    app: *const App,
+    expected_len: usize,
+    required_names: []const []const u8,
+    ctx: anytype,
+    on_wake: anytype,
+) !bool {
+    const deadline_ms = std.Io.Clock.awake.now(io).toMilliseconds() + timeout_ms;
+    while (!slashMenuHas(app, expected_len, required_names)) {
+        const now_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+        if (now_ms >= deadline_ms) return error.TestExpectedEqual;
+        const poll_ms: i32 = @intCast(@min(deadline_ms - now_ms, 250));
+        if (try waitForFdReadable(wake_fd, poll_ms)) {
+            const dirty = try on_wake(ctx);
+            if (slashMenuHas(app, expected_len, required_names)) return dirty;
+        }
+    }
+    return false;
+}
+
+fn runtimeWakeDirty(runtime: *Runtime) !bool {
+    return (try runtime.handleEvent(.wake)).dirty;
+}
+
+fn attachedWakeDirty(runtime: *AttachedRuntime) !bool {
+    return (try runtime.handleEvent(.wake)).dirty;
+}
+
 test "Runtime background skill refresher updates an already-open /skill: menu without another keystroke" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -10396,9 +10927,9 @@ test "Runtime background skill refresher updates an already-open /skill: menu wi
     });
 
     const wake_fd = worker.wakeFd().?;
-    try std.testing.expect(try waitForFdReadable(wake_fd, 3_000));
-    const wake_outcome = try runtime.handleEvent(.wake);
-    try std.testing.expect(wake_outcome.dirty);
+    const live_watch = [_][]const u8{"skill:live-watch"};
+    const first_dirty = try waitForSlashMenuAfterWake(io, wake_fd, 5_000, &app, 1, &live_watch, &runtime, runtimeWakeDirty);
+    try std.testing.expect(first_dirty);
     try std.testing.expect(app.hasVisibleSlashMenu(runtime.window));
     try std.testing.expectEqual(@as(usize, 1), app.slash_commands.len);
     try std.testing.expectEqualStrings("skill:live-watch", app.slash_commands.matches[0].name);
@@ -10409,9 +10940,9 @@ test "Runtime background skill refresher updates an already-open /skill: menu wi
         .data = "---\nname: second-skill\ndescription: Second live skill.\n---\nSecond.\n",
     });
 
-    try std.testing.expect(try waitForFdReadable(wake_fd, 3_000));
-    const wake_outcome_2 = try runtime.handleEvent(.wake);
-    try std.testing.expect(wake_outcome_2.dirty);
+    const both_skills = [_][]const u8{ "skill:live-watch", "skill:second-skill" };
+    const second_dirty = try waitForSlashMenuAfterWake(io, wake_fd, 5_000, &app, 2, &both_skills, &runtime, runtimeWakeDirty);
+    try std.testing.expect(second_dirty);
     try std.testing.expect(app.hasVisibleSlashMenu(runtime.window));
     try std.testing.expectEqual(@as(usize, 2), app.slash_commands.len);
     try std.testing.expect(appHasSlashMatch(&app, "skill:live-watch"));
@@ -10561,9 +11092,9 @@ test "AttachedRuntime picks up a mid-session SKILL.md in an open /skill: menu an
     });
 
     const wake_fd = skill_refresher.wakeFd().?;
-    try std.testing.expect(try waitForFdReadable(wake_fd, 3_000));
-    const wake_outcome = try attached.handleEvent(.wake);
-    try std.testing.expect(wake_outcome.dirty);
+    const attached_skill = [_][]const u8{"skill:attached-audit"};
+    const wake_dirty = try waitForSlashMenuAfterWake(io, wake_fd, 5_000, &app, 1, &attached_skill, &attached, attachedWakeDirty);
+    try std.testing.expect(wake_dirty);
     try std.testing.expect(app.hasVisibleSlashMenu(attached.window));
     try std.testing.expectEqual(@as(usize, 1), app.slash_commands.len);
     try std.testing.expectEqualStrings("skill:attached-audit", app.slash_commands.matches[0].name);
@@ -12106,4 +12637,8 @@ test "AttachedRuntime Main-Pane Thread Swap parity: live updates, Ctrl+B toggle,
     try std.testing.expect((try runtime.handleEvent(.escape)).dirty);
     try std.testing.expect(!app.hasActiveThread());
     try std.testing.expectEqualStrings("attached draft stays safe", app.pendingText());
+}
+
+test "ACP reconnect replays tool-boundary report prose only once after the aggregate reply succeeds" {
+    try exerciseAcpHandoff(.tool_then_success);
 }

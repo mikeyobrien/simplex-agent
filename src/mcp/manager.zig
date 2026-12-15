@@ -494,7 +494,8 @@ pub const Manager = struct {
 
     fn getOrCreateSlotLocked(self: *Manager, name: []const u8) error{OutOfMemory}!*LiveSlot {
         if (self.findSlotLocked(name)) |slot| return slot;
-        try self.slots.append(self.allocator, .{
+        try self.slots.ensureUnusedCapacity(self.allocator, 1);
+        self.slots.appendAssumeCapacity(.{
             .server_name = try self.allocator.dupe(u8, name),
         });
         return &self.slots.items[self.slots.items.len - 1];

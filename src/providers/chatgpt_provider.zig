@@ -508,13 +508,11 @@ pub const ResponsesSseAccumulator = struct {
             if (root.get("response")) |resp_val| {
                 if (resp_val == .object) {
                     try self.extractCompletedResponse(resp_val.object, sink);
-                    self.stop_reason = .other;
-                    if (resp_val.object.get("incomplete_details")) |details| {
-                        if (details == .object) {
-                            const reason = getString(details.object, "reason") orelse "";
-                            if (std.mem.eql(u8, reason, "max_output_tokens")) self.stop_reason = .max_tokens;
-                        }
-                    }
+                    const incomplete_reason = if (resp_val.object.get("incomplete_details")) |details|
+                        if (details == .object) getString(details.object, "reason") else null
+                    else
+                        null;
+                    self.stop_reason = provider_mod.StopReason.fromResponsesIncompleteReason(incomplete_reason) orelse .other;
                 }
             }
             return .done;
@@ -786,6 +784,21 @@ test "encodes ChatGPT Responses API request with instructions, message input rol
     try std.testing.expectEqualStrings("input_text", input[0].object.get("content").?.array.items[0].object.get("type").?.string);
     try std.testing.expectEqualStrings("assistant", input[1].object.get("role").?.string);
     try std.testing.expectEqualStrings("output_text", input[1].object.get("content").?.array.items[0].object.get("type").?.string);
+}
+
+test "ChatGPT response.incomplete content_filter is a provider block" {
+    const allocator = std.testing.allocator;
+    var sse = ResponsesSseAccumulator.init(allocator);
+    defer sse.deinit();
+
+    const line = "data: {\"type\":\"response.incomplete\",\"response\":{\"model\":\"gpt-5.3-codex\",\"incomplete_details\":{\"reason\":\"content_filter\"},\"output\":[]}}";
+    try std.testing.expectEqual(http_stream.SseStatus.done, try sse.feedLine(line, null, null));
+
+    const response = try sse.toResponse(allocator, "fallback");
+    defer response.deinit(allocator);
+    try std.testing.expectEqualStrings("", response.text);
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .content_filtered), response.stop_reason);
+    try std.testing.expect(response.stop_reason.?.isProviderBlock());
 }
 
 test "ChatGPT response.incomplete at max_output_tokens marks tool calls as truncated" {

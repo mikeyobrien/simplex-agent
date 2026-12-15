@@ -117,12 +117,14 @@ pub const RunawayCaps = struct {
 
 pub const WorkflowSpec = struct {
     wake: ?WakeSpec = null,
+    report_to_main: bool = false,
     attention: AttentionTier = .ambient,
     authority: WakeAuthority = .advisory,
     handoff_packet: ?HandoffPacket = null,
     caps: ?RunawayCaps = null,
     gates: []const GateSpec = &.{},
     max_gate_retries: u32 = 3,
+    expect: ?@import("isolation.zig").DeliveryRequirement = null,
 
     pub fn clone(self: WorkflowSpec, allocator: Allocator) Allocator.Error!WorkflowSpec {
         return cloneValue(self, allocator);

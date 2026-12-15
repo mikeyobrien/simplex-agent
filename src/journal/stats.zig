@@ -424,7 +424,8 @@ const BreakdownMaps = struct {
         }
         var it = map.iterator();
         while (it.next()) |kv| {
-            try list.append(allocator, .{
+            try list.ensureUnusedCapacity(allocator, 1);
+            list.appendAssumeCapacity(.{
                 .name = try allocator.dupe(u8, kv.key_ptr.*),
                 .replies = kv.value_ptr.replies,
                 .tokens_in = kv.value_ptr.tokens_in,

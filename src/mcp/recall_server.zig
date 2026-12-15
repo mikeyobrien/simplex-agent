@@ -123,14 +123,23 @@ const Request = struct {
     }
 };
 
+const ReadStopReason = enum {
+    eof,
+    shutdown,
+};
+
 const StdioSession = struct {
     allocator: Allocator,
     io: Io,
     ctx: ServerContext,
     shutdown: WakePipe,
+    worker_done: WakePipe,
+    stdin_fd: std.posix.fd_t,
+    stdout_fd: std.posix.fd_t,
     mutex: Io.Mutex = .init,
     available: Io.Condition = .init,
     stopping: bool = false,
+    input_closed: bool = false,
     pending: std.ArrayList(*Request) = .empty,
     active: ?*Request = null,
     worker_error: ?anyerror = null,
@@ -147,6 +156,13 @@ const StdioSession = struct {
         if (self.active) |request| request.cancelled.store(true, .release);
         self.available.signal(self.io);
         self.shutdown.notify();
+    }
+
+    fn finishInput(self: *StdioSession) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.input_closed = true;
+        self.available.signal(self.io);
     }
 
     fn cancel(self: *StdioSession, id: std.json.Value) void {
@@ -189,10 +205,10 @@ const StdioSession = struct {
     fn next(self: *StdioSession) ?*Request {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        while (!self.stopping and self.pending.items.len == 0) {
+        while (!self.stopping and !self.input_closed and self.pending.items.len == 0) {
             self.available.waitUncancelable(self.io, &self.mutex);
         }
-        if (self.stopping) return null;
+        if (self.stopping or self.pending.items.len == 0) return null;
         const request = self.pending.orderedRemove(0);
         self.active = request;
         return request;
@@ -207,6 +223,7 @@ const StdioSession = struct {
     }
 
     fn runWorker(self: *StdioSession) void {
+        defer self.worker_done.notify();
         self.serveRequests() catch |err| {
             self.worker_error = err;
             self.stop();
@@ -214,19 +231,34 @@ const StdioSession = struct {
     }
 
     fn serveRequests(self: *StdioSession) !void {
-        const stdout_fd = Io.File.stdout().handle;
         while (self.next()) |request| {
             defer request.deinit(self.allocator);
             const reply = self.execute(request);
             const send = self.complete();
             if (try reply) |bytes| {
                 defer self.allocator.free(bytes);
-                if (send and !try self.writeReply(stdout_fd, bytes)) {
+                if (send and !try self.writeReply(self.stdout_fd, bytes)) {
                     self.stop();
                     return;
                 }
             }
             if (self.ctx.mcp_manager) |mgr| _ = mgr.reapIdle();
+        }
+    }
+
+    fn waitForDrainOrShutdown(self: *StdioSession) void {
+        while (true) {
+            var fds = [_]std.posix.pollfd{
+                .{ .fd = self.shutdown.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = self.worker_done.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
+            };
+            const rc = std.posix.poll(&fds, -1) catch continue;
+            if (rc == 0) continue;
+            if (fds[1].revents != 0) return;
+            if (fds[0].revents != 0) {
+                self.stop();
+                return;
+            }
         }
     }
 
@@ -261,21 +293,26 @@ const StdioSession = struct {
         return true;
     }
 
-    fn readRequests(self: *StdioSession) !void {
-        const stdin_fd = Io.File.stdin().handle;
+    fn readRequests(self: *StdioSession) !ReadStopReason {
         var line: std.ArrayList(u8) = .empty;
         defer line.deinit(self.allocator);
         var oversized = false;
         while (true) {
             var fds = [_]std.posix.pollfd{
                 .{ .fd = self.shutdown.read_fd, .events = std.posix.POLL.IN, .revents = 0 },
-                .{ .fd = stdin_fd, .events = std.posix.POLL.IN, .revents = 0 },
+                .{ .fd = self.stdin_fd, .events = std.posix.POLL.IN, .revents = 0 },
             };
             _ = try std.posix.poll(&fds, -1);
-            if (fds[0].revents != 0) return;
+            if (fds[0].revents != 0) return .shutdown;
             var buf: [8192]u8 = undefined;
-            const n = std.c.read(stdin_fd, &buf, buf.len);
-            if (n == 0) return;
+            const n = std.c.read(self.stdin_fd, &buf, buf.len);
+            if (n == 0) {
+                if (!oversized and line.items.len > 0) {
+                    try self.receive(line.items);
+                    line.clearRetainingCapacity();
+                }
+                return .eof;
+            }
             if (n < 0) switch (std.posix.errno(n)) {
                 .AGAIN, .INTR => continue,
                 else => return error.ReadFailed,
@@ -412,20 +449,52 @@ pub fn runStdio(
 }
 
 fn serveStdioSession(allocator: Allocator, io: Io, shutdown: WakePipe, ctx: ServerContext) !void {
-    const stdout_fd = Io.File.stdout().handle;
+    return serveStdioFds(allocator, io, shutdown, ctx, Io.File.stdin().handle, Io.File.stdout().handle);
+}
+
+fn serveStdioFds(
+    allocator: Allocator,
+    io: Io,
+    shutdown: WakePipe,
+    ctx: ServerContext,
+    stdin_fd: std.posix.fd_t,
+    stdout_fd: std.posix.fd_t,
+) !void {
     const stdout_flags = std.c.fcntl(stdout_fd, std.posix.F.GETFL);
     if (stdout_flags < 0) return error.WriteFailed;
     const nonblock: c_int = @bitCast(std.posix.O{ .NONBLOCK = true });
     if (std.c.fcntl(stdout_fd, std.posix.F.SETFL, stdout_flags | nonblock) < 0) return error.WriteFailed;
     defer _ = std.c.fcntl(stdout_fd, std.posix.F.SETFL, stdout_flags);
 
-    var session: StdioSession = .{ .allocator = allocator, .io = io, .ctx = ctx, .shutdown = shutdown };
+    var worker_done = WakePipe.init();
+    defer worker_done.deinit();
+    if (worker_done.readFd() == null) return error.WakePipeFailed;
+
+    var session: StdioSession = .{
+        .allocator = allocator,
+        .io = io,
+        .ctx = ctx,
+        .shutdown = shutdown,
+        .worker_done = worker_done,
+        .stdin_fd = stdin_fd,
+        .stdout_fd = stdout_fd,
+    };
     defer session.deinit();
     const worker = try std.Thread.spawn(.{}, StdioSession.runWorker, .{&session});
     const read_result = session.readRequests();
-    session.stop();
+    if (read_result) |reason| {
+        switch (reason) {
+            .eof => {
+                session.finishInput();
+                session.waitForDrainOrShutdown();
+            },
+            .shutdown => session.stop(),
+        }
+    } else |_| {
+        session.stop();
+    }
     worker.join();
-    try read_result;
+    _ = try read_result;
     if (session.worker_error) |err| return err;
 }
 
@@ -1450,4 +1519,74 @@ test "mcp worker with disable_recall omits recall_* tools, omits recall from cod
     try std.testing.expect(std.mem.indexOf(u8, non_worker_reply, "recall_search") == null);
     try std.testing.expect(std.mem.indexOf(u8, non_worker_reply, "recall_read_event") == null);
     try std.testing.expect(std.mem.indexOf(u8, non_worker_reply, "recall_read_turn") == null);
+}
+
+test "serveStdioFds drains all queued requests and flushes responses cleanly on stdin EOF" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .provider = "agy",
+        .model = "gemini-4-neon",
+    });
+    defer writer.close();
+    _ = try writer.append(.{ .user_request = .{ .text = "Release v0.4.0 stdio eof drain check" } });
+
+    var in_fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&in_fds));
+    defer _ = std.c.close(in_fds[0]);
+
+    var out_fds: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&out_fds));
+    defer _ = std.c.close(out_fds[0]);
+
+    const payload =
+        "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"recall_search\",\"arguments\":{\"query\":\"v0.4.0\",\"limit\":5}}}\n" ++
+        "{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"ping\"}";
+
+    var written: usize = 0;
+    while (written < payload.len) {
+        const n = std.c.write(in_fds[1], payload[written..].ptr, payload.len - written);
+        try std.testing.expect(n > 0);
+        written += @intCast(n);
+    }
+    _ = std.c.close(in_fds[1]);
+
+    var shutdown = WakePipe.init();
+    defer shutdown.deinit();
+
+    try serveStdioFds(allocator, io, shutdown, .{ .workspace = tmp.dir }, in_fds[0], out_fds[1]);
+    _ = std.c.close(out_fds[1]);
+
+    var output: std.ArrayList(u8) = .empty;
+    defer output.deinit(allocator);
+    var buf: [4096]u8 = undefined;
+    while (true) {
+        const n = std.c.read(out_fds[0], &buf, buf.len);
+        if (n <= 0) break;
+        try output.appendSlice(allocator, buf[0..@intCast(n)]);
+    }
+
+    var lines: std.ArrayList([]const u8) = .empty;
+    defer lines.deinit(allocator);
+    var it = std.mem.splitScalar(u8, output.items, '\n');
+    while (it.next()) |line| {
+        if (line.len > 0) try lines.append(allocator, line);
+    }
+
+    try std.testing.expectEqual(@as(usize, 4), lines.items.len);
+    try std.testing.expect(std.mem.indexOf(u8, lines.items[0], "\"id\":1") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines.items[0], "\"protocolVersion\":\"2025-03-26\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines.items[1], "\"id\":2") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines.items[1], "recall_search") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines.items[2], "\"id\":3") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines.items[2], "stdio eof drain check") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines.items[3], "\"id\":4") != null);
+    try std.testing.expect(std.mem.indexOf(u8, lines.items[3], "\"result\":{}") != null);
 }

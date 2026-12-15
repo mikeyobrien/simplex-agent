@@ -99,7 +99,11 @@ pub const Backend = struct {
         const repo = if (target) |t| try Dir.cwd().openDir(self.io, t.repo, .{}) else self.workspace orelse return error.WorkspaceRequiredForWorktree;
         defer if (target != null) repo.close(self.io);
         const base = if (target) |t| t.baseCommit orelse return error.WorktreeBaseUnavailable else "HEAD";
-        const worktrees = try state.createDirPathOpen(self.io, "worktrees", .{ .permissions = .fromMode(0o700) });
+        state.createDir(self.io, "worktrees", .fromMode(0o700)) catch |err| switch (err) {
+            error.PathAlreadyExists => {},
+            else => return err,
+        };
+        const worktrees = try state.openDir(self.io, "worktrees", .{ .follow_symlinks = false });
         defer worktrees.close(self.io);
         var parent_buf: [std.fs.max_path_bytes]u8 = undefined;
         const parent_len = try worktrees.realPath(self.io, &parent_buf);
@@ -124,6 +128,88 @@ pub const Backend = struct {
             .capabilities = .{ .exec = true, .read_files = true, .write_files = true, .reattach = true },
             .enforcement = .checkout_only,
         };
+    }
+
+    fn openWorktreeParent(self: Backend, id: []const u8, boundary: Boundary) !Dir {
+        const state = self.state_dir orelse return error.WorktreeReworkUnsafe;
+        if (!isolation.isManagedWorktreeBranch(id, boundary.branchName())) return error.WorktreeReworkUnsafe;
+        const parent = try state.openDir(self.io, "worktrees", .{ .follow_symlinks = false });
+        errdefer parent.close(self.io);
+        var parent_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const parent_path = parent_buf[0..try parent.realPath(self.io, &parent_buf)];
+        const path = boundary.worktreePath();
+        if (!std.mem.eql(u8, std.fs.path.basename(path), id) or
+            !std.mem.eql(u8, std.fs.path.dirname(path) orelse "", parent_path)) return error.WorktreeReworkUnsafe;
+        return parent;
+    }
+
+    pub fn ensurePreparedWorktree(self: Backend, id: []const u8, target: ?Target, boundary: Boundary, result: ?isolation.Result, rework: bool) !void {
+        const path = boundary.worktreePath();
+        const branch = boundary.branchName();
+        const parent = try self.openWorktreeParent(id, boundary);
+        defer parent.close(self.io);
+
+        const pinned = target orelse return error.WorktreeReworkUnsafe;
+        if (!pinned.valid()) return error.WorktreeReworkUnsafe;
+        const repo = try Dir.cwd().openDir(self.io, pinned.repo, .{});
+        defer repo.close(self.io);
+        const ref = try std.fmt.allocPrint(self.allocator, "refs/heads/{s}", .{branch});
+        defer self.allocator.free(ref);
+        var saved_commit: ?[]const u8 = null;
+        var has_patch = false;
+        if (rework) {
+            if (result) |saved| {
+                if (saved.generation != boundary.generation) return error.WorktreeReworkUnsafe;
+                for (saved.evidence) |item| switch (item) {
+                    .git_commit => |sha| {
+                        if (saved_commit != null or !item.valid()) return error.WorktreeReworkUnsafe;
+                        saved_commit = sha;
+                    },
+                    .patch => has_patch = true,
+                    .artifact => {},
+                };
+            }
+            saved_commit = saved_commit orelse pinned.baseCommit orelse return error.WorktreeReworkUnsafe;
+        }
+
+        if (parent.statFile(self.io, id, .{ .follow_symlinks = false })) |entry| {
+            if (entry.kind != .directory) return error.WorktreeReworkUnsafe;
+        } else |err| {
+            if (err != error.FileNotFound) return err;
+            const sha = saved_commit orelse return error.WorktreeReworkUnsafe;
+            if (result == null or has_patch) return error.WorktreeReworkUnsafe;
+            const tip = try self.git(repo, self.environ_map, &.{ "git", "rev-parse", "--verify", ref });
+            defer self.allocator.free(tip);
+            if (!std.mem.eql(u8, std.mem.trimEnd(u8, tip, "\r\n"), sha)) return error.WorktreeReworkUnsafe;
+            if (pinned.subdir.len != 0) {
+                const subtree = try std.fmt.allocPrint(self.allocator, "{s}:{s}", .{ sha, pinned.subdir });
+                defer self.allocator.free(subtree);
+                const subtree_type = try self.git(repo, self.environ_map, &.{ "git", "cat-file", "-t", subtree });
+                defer self.allocator.free(subtree_type);
+                if (!std.mem.eql(u8, std.mem.trimEnd(u8, subtree_type, "\r\n"), "tree")) return error.WorktreeReworkUnsafe;
+            }
+            self.allocator.free(try self.git(repo, self.environ_map, &.{ "git", "-c", "core.hooksPath=/dev/null", "worktree", "add", "--no-guess-remote", "--", path, branch }));
+        }
+
+        const checkout = try openWorktreeAt(self.io, parent, id);
+        defer checkout.close(self.io);
+        const actual_ref = try self.git(checkout, self.environ_map, &.{ "git", "symbolic-ref", "HEAD" });
+        defer self.allocator.free(actual_ref);
+        if (!std.mem.eql(u8, std.mem.trimEnd(u8, actual_ref, "\r\n"), ref)) return error.WorktreeReworkUnsafe;
+        if (saved_commit) |sha| {
+            const head = try self.git(checkout, self.environ_map, &.{ "git", "rev-parse", "--verify", "HEAD^{commit}" });
+            defer self.allocator.free(head);
+            if (!std.mem.eql(u8, std.mem.trimEnd(u8, head, "\r\n"), sha)) return error.WorktreeReworkUnsafe;
+        }
+        const repo_common = try self.git(repo, self.environ_map, &.{ "git", "rev-parse", "--path-format=absolute", "--git-common-dir" });
+        defer self.allocator.free(repo_common);
+        const checkout_common = try self.git(checkout, self.environ_map, &.{ "git", "rev-parse", "--path-format=absolute", "--git-common-dir" });
+        defer self.allocator.free(checkout_common);
+        if (!std.mem.eql(u8, repo_common, checkout_common)) return error.WorktreeReworkUnsafe;
+        if (pinned.subdir.len != 0) {
+            const subdir = try openWorktreeSubdir(self.io, checkout, pinned);
+            subdir.close(self.io);
+        }
     }
 
     fn chooseWorktreeBranch(self: Backend, repo: Dir, id: []const u8) ![]u8 {
@@ -154,7 +240,10 @@ pub const Backend = struct {
         errdefer _ = ctx.teardown();
         switch (prepared.kind) {
             .worktree => {
-                ctx.checkout = try openWorktree(self.io, prepared);
+                const id = std.fs.path.basename(prepared.worktreePath());
+                const parent = try self.openWorktreeParent(id, prepared);
+                defer parent.close(self.io);
+                ctx.checkout = try openWorktreeAt(self.io, parent, id);
                 ctx.recall_root = if (target) |t| try Dir.cwd().openDir(self.io, t.repo, .{}) else null;
             },
             .shared, .readonly => {
@@ -183,7 +272,12 @@ pub const Backend = struct {
             },
         }
         if (target) |t| {
-            if (t.subdir.len != 0) ctx.subdir = ctx.checkout.?.openDir(self.io, t.subdir, .{}) catch return error.TargetSubdirectoryUnavailable;
+            if (t.subdir.len != 0) {
+                ctx.subdir = if (prepared.kind == .worktree)
+                    try openWorktreeSubdir(self.io, ctx.checkout.?, t)
+                else
+                    ctx.checkout.?.openDir(self.io, t.subdir, .{}) catch return error.TargetSubdirectoryUnavailable;
+            }
         }
         return ctx;
     }
@@ -281,11 +375,28 @@ pub fn disconnect(self: *const ToolContext) bool {
 
 fn openWorktree(io: Io, prepared: Boundary) !Dir {
     if (prepared.status != .prepared or prepared.worktreePath().len == 0) return error.BoundaryNotPrepared;
-    const checkout = try Dir.cwd().openDir(io, prepared.worktreePath(), .{ .follow_symlinks = false });
+    return openWorktreeAt(io, Dir.cwd(), prepared.worktreePath());
+}
+
+fn openWorktreeAt(io: Io, parent: Dir, path: []const u8) !Dir {
+    const checkout = try parent.openDir(io, path, .{ .follow_symlinks = false });
     errdefer checkout.close(io);
     const gitfile = try checkout.openFile(io, ".git", .{ .follow_symlinks = false, .allow_directory = false });
     gitfile.close(io);
     return checkout;
+}
+
+fn openWorktreeSubdir(io: Io, checkout: Dir, target: Target) !Dir {
+    if (!target.valid() or target.subdir.len == 0) return error.TargetSubdirectoryUnavailable;
+    var components = std.mem.splitScalar(u8, target.subdir, std.fs.path.sep);
+    var opened: ?Dir = null;
+    errdefer if (opened) |dir| dir.close(io);
+    while (components.next()) |component| {
+        const next = (opened orelse checkout).openDir(io, component, .{ .follow_symlinks = false }) catch return error.TargetSubdirectoryUnavailable;
+        if (opened) |dir| dir.close(io);
+        opened = next;
+    }
+    return opened.?;
 }
 
 fn childCwd(dir: Dir) std.process.Child.Cwd {
@@ -412,6 +523,57 @@ pub fn inspectChanges(self: *const ToolContext, arena: Allocator, artifacts: []c
     return self.inspectEvidence(arena, artifacts, true);
 }
 
+pub fn verifyDelivery(self: *const ToolContext, arena: Allocator, expect: isolation.DeliveryRequirement, cancelled: *const std.atomic.Value(bool)) !isolation.DeliveryStatus {
+    if (self.boundary.kind != .worktree or self.checkout == null) return .push_unverified;
+    const branch = self.boundary.branchName();
+    if (branch.len == 0) return .push_unverified;
+    const ref = try std.fmt.allocPrint(arena, "refs/heads/{s}", .{branch});
+    const local = try self.deliveryProbe(arena, cancelled, &.{ "git", "rev-parse", "--verify", "HEAD^{commit}" }) orelse return .push_unverified;
+    const head = std.mem.trimEnd(u8, local, "\r\n");
+    if (!isolation.isCommit(head)) return .push_unverified;
+    const remote = try self.deliveryProbe(arena, cancelled, &.{ "git", "ls-remote", "--exit-code", "--refs", "origin", ref }) orelse return .push_unverified;
+    const expected = try std.fmt.allocPrint(arena, "{s}\t{s}", .{ head, ref });
+    if (!std.mem.eql(u8, expected, std.mem.trimEnd(u8, remote, "\r\n"))) return .push_unverified;
+    if (expect == .push) return .verified;
+
+    const origin = try self.deliveryProbe(arena, cancelled, &.{ "git", "remote", "get-url", "origin" }) orelse return .pr_unverified;
+    const repo = std.mem.trimEnd(u8, origin, "\r\n");
+    if (repo.len == 0) return .pr_unverified;
+    const response = try self.deliveryProbe(arena, cancelled, &.{
+        "gh", "pr", "list", "--repo", repo, "--head", branch, "--state", "open", "--json", "headRefName,headRefOid,isCrossRepository",
+    }) orelse return .pr_unverified;
+    const Entry = struct { headRefName: []const u8, headRefOid: []const u8, isCrossRepository: bool };
+    const prs = std.json.parseFromSliceLeaky([]const Entry, arena, response, .{}) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        else => return .pr_unverified,
+    };
+    for (prs) |pr| {
+        if (!pr.isCrossRepository and std.mem.eql(u8, pr.headRefName, branch) and std.mem.eql(u8, pr.headRefOid, head)) return .verified;
+    }
+    return .pr_unverified;
+}
+
+fn deliveryProbe(self: *const ToolContext, arena: Allocator, cancelled: *const std.atomic.Value(bool), argv: []const []const u8) !?[]const u8 {
+    const backend = self.backend;
+    const prefix = [_][]const u8{ "/bin/sh", "-c", "export GIT_TERMINAL_PROMPT=0 GH_PROMPT_DISABLED=1; exec \"$@\"", "delivery-probe" };
+    const command = try arena.alloc([]const u8, prefix.len + argv.len);
+    @memcpy(command[0..prefix.len], &prefix);
+    @memcpy(command[prefix.len..], argv);
+    const result = bash.runArgv(backend.allocator, backend.io, command, cancelled, .{
+        .workspace = self.checkout,
+        .environ_map = backend.environ_map,
+        .timeout_ms = 10_000,
+        .idle_timeout_ms = 0,
+        .max_capture_bytes = 64 * 1024,
+    }) catch |err| switch (err) {
+        error.OutOfMemory, error.Cancelled => return err,
+        else => return null,
+    };
+    defer result.deinit(backend.allocator);
+    if (result.exit_code != 0 or result.timed_out or result.stdout_truncated) return null;
+    return try arena.dupe(u8, result.stdout);
+}
+
 pub fn inspectEvidence(self: *const ToolContext, arena: Allocator, artifacts: []const []const u8, collect_changes: bool) ![]const Evidence {
     var evidence: std.ArrayList(Evidence) = .empty;
     if (collect_changes and self.boundary.kind == .worktree) {
@@ -432,7 +594,8 @@ pub fn inspectEvidence(self: *const ToolContext, arena: Allocator, artifacts: []
         std.crypto.hash.sha2.Sha256.hash(bytes, &hash, .{});
         const hex = std.fmt.bytesToHex(hash, .lower);
         if (!std.mem.eql(u8, digest, &hex)) return error.ArtifactDigestMismatch;
-        try evidence.append(arena, .{ .artifact = try arena.dupe(u8, digest) });
+        try evidence.ensureUnusedCapacity(arena, 1);
+        evidence.appendAssumeCapacity(.{ .artifact = try arena.dupe(u8, digest) });
     }
     return evidence.items;
 }
@@ -444,7 +607,10 @@ fn inspectWorktree(self: *const ToolContext, arena: Allocator, evidence: *std.Ar
     const head_raw = try backend.git(dir, backend.environ_map, &.{ "git", "rev-parse", "--verify", "HEAD^{commit}" });
     defer allocator.free(head_raw);
     const head = std.mem.trimEnd(u8, head_raw, "\r\n");
-    if (!std.mem.eql(u8, head, base)) try evidence.append(arena, .{ .git_commit = try arena.dupe(u8, head) });
+    if (!std.mem.eql(u8, head, base)) {
+        try evidence.ensureUnusedCapacity(arena, 1);
+        evidence.appendAssumeCapacity(.{ .git_commit = try arena.dupe(u8, head) });
+    }
 
     const status = try backend.git(dir, backend.environ_map, &.{ "git", "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal" });
     defer allocator.free(status);
@@ -472,7 +638,8 @@ fn inspectWorktree(self: *const ToolContext, arena: Allocator, evidence: *std.Ar
     if (patch.len == 0) return;
     const path = try journal.writeBlob(allocator, backend.io, state, patch);
     defer allocator.free(path);
-    try evidence.append(arena, .{ .patch = .{
+    try evidence.ensureUnusedCapacity(arena, 1);
+    evidence.appendAssumeCapacity(.{ .patch = .{
         .baseCommit = try arena.dupe(u8, base),
         .digest = try arena.dupe(u8, path[journal.blob_path_prefix.len..]),
     } });

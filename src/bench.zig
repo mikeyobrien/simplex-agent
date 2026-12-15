@@ -592,7 +592,8 @@ const BenchLexicalIndex = struct {
         var log = try event_log.Log.openSharedReadOnly(allocator, io, workspace, sid);
         defer log.close();
         const session_idx = self.session_ids.items.len;
-        try self.session_ids.append(allocator, try allocator.dupe(u8, sid));
+        try self.session_ids.ensureUnusedCapacity(allocator, 1);
+        self.session_ids.appendAssumeCapacity(try allocator.dupe(u8, sid));
 
         for (log.entries.items) |entry| {
             if (entry.kind == .session_start or entry.kind == .execution or entry.kind == .recall_call or entry.kind == .recall_result) continue;

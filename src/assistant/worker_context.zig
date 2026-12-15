@@ -160,6 +160,10 @@ fn appendBoundaryContext(out: *std.ArrayList(u8), allocator: Allocator, snap: Wo
     if (boundary.kind == .remote) {
         try out.print(allocator, "Remote profile: {s}. Tools execute exclusively on the remote host. Only foreground bash (including stdin), readFile and writeFile are available; no host MCP, recall or background jobs.\n", .{boundary.profile.?});
     }
+    if (snap.workflow.expect) |expect| {
+        try out.appendSlice(allocator, "Required delivery: push the managed branch to origin before finishing.\n");
+        if (expect == .pr) try out.appendSlice(allocator, "Also open a PR from that branch in the origin repository.\n");
+    }
     try out.print(allocator, "Revision: {d} · can_split={s}\n", .{ snap.rev, if (snap.can_split) "true" else "false" });
 }
 

@@ -1748,7 +1748,8 @@ pub fn extractSnapshotBlobPaths(allocator: Allocator, text: []const u8) Allocato
                 }
             }
             if (!duplicate) {
-                try paths.append(allocator, try allocator.dupe(u8, candidate));
+                try paths.ensureUnusedCapacity(allocator, 1);
+                paths.appendAssumeCapacity(try allocator.dupe(u8, candidate));
             }
         }
         search = end;

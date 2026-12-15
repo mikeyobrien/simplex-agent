@@ -106,13 +106,17 @@ pub const Transport = struct {
     }
 
     pub fn writeAll(self: *const Transport, io: Io, bytes: []const u8) error{ ServerExited, WriteFailed }!void {
+        var written: usize = 0;
+        try self.writeAllTracked(io, bytes, &written);
+    }
+
+    pub fn writeAllTracked(self: *const Transport, io: Io, bytes: []const u8, written: *usize) error{ ServerExited, WriteFailed }!void {
         const child = self.child orelse return error.ServerExited;
         const stdin_file = child.stdin orelse return error.WriteFailed;
-        var offset: usize = 0;
-        while (offset < bytes.len) {
-            const n = stdin_file.writeStreaming(io, &.{}, &.{bytes[offset..]}, 1) catch return error.WriteFailed;
+        while (written.* < bytes.len) {
+            const n = stdin_file.writeStreaming(io, &.{}, &.{bytes[written.*..]}, 1) catch return error.WriteFailed;
             if (n == 0) return error.WriteFailed;
-            offset += n;
+            written.* += n;
         }
     }
 

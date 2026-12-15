@@ -200,8 +200,12 @@ pub const HookEvent = struct {
     elapsed_ms: u64 = 0,
 };
 
+pub const HandbackKey = struct { id: []const u8, rev: u64 };
+
 pub const Event = union(enum) {
     session_start: SessionStart,
+    external_trigger_goal: struct { text: []const u8 },
+    handback_report: struct { text: []const u8, keys: []const HandbackKey },
     user_request: UserRequest,
     model_reply: struct {
         model: []const u8,
@@ -216,6 +220,8 @@ pub const Event = union(enum) {
         elapsed_ms: u64 = 0,
         ttft_ms: ?u64 = null,
         final: bool = false,
+        fork_text: ?[]const u8 = null,
+        handback_keys: []const HandbackKey = &.{},
     },
     execution: struct { reply: Offset },
     execution_result: struct {
@@ -539,7 +545,8 @@ pub fn listSessionIds(allocator: Allocator, io: Io, workspace: Dir) ![][]u8 {
         if (!std.mem.endsWith(u8, entry.name, session_file_ext)) continue;
         const stem = entry.name[0 .. entry.name.len - session_file_ext.len];
         if (!isValidSessionId(stem)) continue;
-        try ids.append(allocator, try allocator.dupe(u8, stem));
+        try ids.ensureUnusedCapacity(allocator, 1);
+        ids.appendAssumeCapacity(try allocator.dupe(u8, stem));
     }
 
     std.mem.sort([]u8, ids.items, {}, struct {
@@ -904,6 +911,8 @@ pub const Log = struct {
 
     const RecoveryEvent = union(std.meta.Tag(Event)) {
         session_start: struct {},
+        external_trigger_goal: struct {},
+        handback_report: struct {},
         user_request: struct {},
         model_reply: struct { request: ?Offset = null },
         execution: struct { reply: Offset },
@@ -984,6 +993,7 @@ pub const Log = struct {
         const parent: struct { Offset, std.meta.Tag(Event), bool } = switch (record.event) {
             .session_start => unreachable,
             .user_request => return .{ .turn_id = offset },
+            .handback_report, .external_trigger_goal => return .{},
             .model_reply => |r| if (r.request) |req_off| .{ req_off, .user_request, false } else return .{ .turn_id = record.turn_id },
             .execution => |e| .{ e.reply, .model_reply, false },
             .execution_result => |e| .{ e.execution, .execution, true },
@@ -1124,6 +1134,84 @@ pub fn detectWorkspaceMeta(allocator: Allocator, io: Io, workspace: Dir) error{O
 pub const ForkedEntry = fork.ForkedEntry;
 pub const ForkSnapshot = fork.ForkSnapshot;
 pub const loadLatestSessionFork = fork.loadLatestSessionFork;
+
+pub const HandbackReceipt = struct {
+    session_id: []const u8,
+    offset: Offset,
+    text: []const u8,
+    keys: []const HandbackKey,
+
+    pub fn deinit(self: HandbackReceipt, allocator: Allocator) void {
+        for (self.keys) |key| allocator.free(key.id);
+        allocator.free(self.keys);
+        allocator.free(self.text);
+        allocator.free(self.session_id);
+    }
+};
+
+pub fn loadHandbackReceipts(allocator: Allocator, io: Io, storage: Dir, store: anytype) ![]HandbackReceipt {
+    if (!store.hasReportReceiptsToRestore()) return &.{};
+    const ids = try listSessionIds(allocator, io, storage);
+    defer freeSessionIds(allocator, ids);
+    if (ids.len == 0) return &.{};
+    const sessions = try Log.openSessionsDirReadOnly(io, storage);
+    defer sessions.close(io);
+    const Scan = struct {
+        allocator: Allocator,
+        store: @TypeOf(store),
+        receipts: std.ArrayList(HandbackReceipt) = .empty,
+        seen: std.ArrayList(HandbackKey) = .empty,
+        session_id: []const u8 = "",
+
+        fn onRecord(self: *@This(), offset: Offset, record: Record) !void {
+            const report: struct { []const u8, []const HandbackKey } = switch (record.event) {
+                .model_reply => |reply| .{ reply.fork_text orelse reply.text, reply.handback_keys },
+                .handback_report => |report| .{ report.text, report.keys },
+                else => return,
+            };
+            if (report[1].len == 0 or std.mem.trim(u8, report[0], " \t\r\n").len == 0) return;
+            var keys: std.ArrayList(HandbackKey) = .empty;
+            defer {
+                for (keys.items) |key| self.allocator.free(key.id);
+                keys.deinit(self.allocator);
+            }
+            for (report[1]) |key| {
+                if (!self.store.shouldRestoreReportReceipt(key.id, key.rev)) continue;
+                for (self.seen.items) |seen| {
+                    if (seen.rev == key.rev and std.mem.eql(u8, seen.id, key.id)) break;
+                } else {
+                    try self.seen.ensureUnusedCapacity(self.allocator, 1);
+                    try keys.ensureUnusedCapacity(self.allocator, 1);
+                    const copy: HandbackKey = .{ .id = try self.allocator.dupe(u8, key.id), .rev = key.rev };
+                    keys.appendAssumeCapacity(copy);
+                    self.seen.appendAssumeCapacity(copy);
+                }
+            }
+            if (keys.items.len == 0) return;
+            try self.receipts.ensureUnusedCapacity(self.allocator, 1);
+            const text = try self.allocator.dupe(u8, report[0]);
+            errdefer self.allocator.free(text);
+            const sid = try self.allocator.dupe(u8, self.session_id);
+            errdefer self.allocator.free(sid);
+            self.receipts.appendAssumeCapacity(.{ .session_id = sid, .offset = offset, .text = text, .keys = try keys.toOwnedSlice(self.allocator) });
+        }
+    };
+    var scan: Scan = .{ .allocator = allocator, .store = store };
+    defer scan.seen.deinit(allocator);
+    errdefer {
+        for (scan.receipts.items) |receipt| receipt.deinit(allocator);
+        scan.receipts.deinit(allocator);
+    }
+    var read_buf: std.ArrayList(u8) = .empty;
+    defer read_buf.deinit(allocator);
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    for (ids) |id| {
+        scan.session_id = id;
+        try Log.scanSessionFile(allocator, io, sessions, id, &read_buf, &arena, &scan, Scan.onRecord);
+    }
+    return scan.receipts.toOwnedSlice(allocator);
+}
 
 const OwnedPendingMeta = struct {
     lineage: ?Lineage = null,
@@ -1271,12 +1359,14 @@ pub const SessionWriter = struct {
         return self.pending_meta.forked_from;
     }
 
-    pub fn currentSessionId(self: *const SessionWriter) []const u8 {
+    pub fn currentSessionId(self: *SessionWriter) []const u8 {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
         if (self.log) |l| return l.session_id;
         return "";
     }
 
-    pub fn sessionFilePath(self: *const SessionWriter, allocator: Allocator) error{OutOfMemory}![]u8 {
+    pub fn sessionFilePath(self: *SessionWriter, allocator: Allocator) error{OutOfMemory}![]u8 {
         const sid = self.currentSessionId();
         if (sid.len == 0) return allocator.dupe(u8, "");
         return std.fmt.allocPrint(allocator, "{s}/{s}/{s}{s}", .{

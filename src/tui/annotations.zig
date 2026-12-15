@@ -447,11 +447,13 @@ pub fn composeEntryWithAnnotations(
         rows.deinit(allocator);
     }
 
+    try rows.ensureUnusedCapacity(allocator, styled_rows.len);
     for (styled_rows) |styled| {
         const plain = try codeshape.stripAnsi(allocator, styled);
         errdefer allocator.free(plain);
-        try rows.append(allocator, .{
-            .text = try allocator.dupe(u8, styled),
+        const text = try allocator.dupe(u8, styled);
+        rows.appendAssumeCapacity(.{
+            .text = text,
             .plain = plain,
         });
     }
@@ -545,9 +547,13 @@ pub fn composeEntryWithAnnotations(
         var target_row = @max(anchor_rows[ann_index], next_free_row);
         for (note_lines) |margin_line| {
             while (target_row >= rows.items.len) {
-                try rows.append(allocator, .{
-                    .text = try allocator.dupe(u8, ""),
-                    .plain = try allocator.dupe(u8, ""),
+                try rows.ensureUnusedCapacity(allocator, 1);
+                const empty_text = try allocator.dupe(u8, "");
+                errdefer allocator.free(empty_text);
+                const empty_plain = try allocator.dupe(u8, "");
+                rows.appendAssumeCapacity(.{
+                    .text = empty_text,
+                    .plain = empty_plain,
                 });
             }
 

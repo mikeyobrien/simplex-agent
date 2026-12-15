@@ -487,11 +487,7 @@ const WireChoice = struct {
 };
 
 fn parseFinishReason(finish_reason: ?[]const u8) ?provider_mod.StopReason {
-    const reason = finish_reason orelse return null;
-    if (std.mem.eql(u8, reason, "stop")) return .end_turn;
-    if (std.mem.eql(u8, reason, "tool_calls")) return .tool_use;
-    if (std.mem.eql(u8, reason, "length")) return .max_tokens;
-    return .other;
+    return provider_mod.StopReason.fromOpenAiFinishReason(finish_reason);
 }
 
 const WirePromptDetails = struct {
@@ -530,7 +526,11 @@ pub fn parseChatResponse(
 
     if (parsed.value.choices.len == 0) return error.InvalidResponse;
     const message = parsed.value.choices[0].message orelse return error.InvalidResponse;
-    if (message.content == null and message.tool_calls.len == 0) return error.InvalidResponse;
+    const stop_reason = parseFinishReason(parsed.value.choices[0].finish_reason);
+    if (message.content == null and message.tool_calls.len == 0) {
+        const classified = if (stop_reason) |reason| reason.isProviderBlock() or reason == .max_tokens else false;
+        if (!classified) return error.InvalidResponse;
+    }
     const content = message.content orelse "";
 
     const model_name = if (parsed.value.model) |model|
@@ -590,7 +590,7 @@ pub fn parseChatResponse(
         .reasoning = owned_reasoning,
         .tool_calls = try tool_calls_list.toOwnedSlice(allocator),
         .usage = usage,
-        .stop_reason = parseFinishReason(parsed.value.choices[0].finish_reason),
+        .stop_reason = stop_reason,
     };
 }
 
@@ -914,6 +914,47 @@ test "rejects malformed json, empty choices, and null content as InvalidResponse
     try std.testing.expectError(error.InvalidResponse, parseChatResponse(allocator, "m", "not-json"));
     try std.testing.expectError(error.InvalidResponse, parseChatResponse(allocator, "m", "{\"choices\":[]}"));
     try std.testing.expectError(error.InvalidResponse, parseChatResponse(allocator, "m", "{\"choices\":[{\"message\":{\"content\":null}}]}"));
+}
+
+test "content_filter and length survive empty chat-completions bodies" {
+    const allocator = std.testing.allocator;
+
+    const filtered = try parseChatResponse(allocator, "m",
+        \\{"choices":[{"message":{"content":null},"finish_reason":"content_filter"}]}
+    );
+    defer filtered.deinit(allocator);
+    try std.testing.expectEqualStrings("", filtered.text);
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .content_filtered), filtered.stop_reason);
+    try std.testing.expect(filtered.stop_reason.?.isProviderBlock());
+
+    const refused = try parseChatResponse(allocator, "m",
+        \\{"choices":[{"message":{"content":"I can't help with that."},"finish_reason":"content_filter"}]}
+    );
+    defer refused.deinit(allocator);
+    try std.testing.expectEqualStrings("I can't help with that.", refused.text);
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .content_filtered), refused.stop_reason);
+
+    const cut = try parseChatResponse(allocator, "m",
+        \\{"choices":[{"message":{"content":null},"finish_reason":"length"}]}
+    );
+    defer cut.deinit(allocator);
+    try std.testing.expectEqualStrings("", cut.text);
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .max_tokens), cut.stop_reason);
+
+    var sse = SseAccumulator.init(allocator);
+    defer sse.deinit();
+    const lines = [_][]const u8{
+        "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"content_filter\"}]}",
+        "data: [DONE]",
+    };
+    for (lines) |line| {
+        if (try sse.feedLine(line, null, null) == .done) break;
+    }
+    const streamed = try sse.toResponse(allocator, "fallback");
+    defer streamed.deinit(allocator);
+    try std.testing.expectEqualStrings("", streamed.text);
+    try std.testing.expectEqual(@as(?provider_mod.StopReason, .content_filtered), streamed.stop_reason);
+    try std.testing.expect(streamed.stop_reason.?.isProviderBlock());
 }
 
 const StubHttpServer = struct {

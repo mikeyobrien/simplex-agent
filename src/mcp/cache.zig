@@ -234,8 +234,9 @@ pub const MetadataCache = struct {
             for (cloned.items) |t| t.deinit(allocator);
             cloned.deinit(allocator);
         }
+        try cloned.ensureUnusedCapacity(allocator, tools.len);
         for (tools) |tool| {
-            try cloned.append(allocator, try tool.clone(allocator));
+            cloned.appendAssumeCapacity(try tool.clone(allocator));
         }
 
         const owned_name = try allocator.dupe(u8, server_name);

@@ -1,5 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const idempotency = @import("idempotency.zig");
+const Store = @import("store.zig").Store;
 const event_log = @import("../journal/event_log.zig");
 const provider_mod = @import("../providers/provider.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
@@ -158,8 +160,10 @@ pub fn freeAttachments(allocator: Allocator, items: []const UploadedAttachment) 
     allocator.free(items);
 }
 
+pub const max_upload_id_bytes = 64;
+
 pub fn isValidUploadId(id: []const u8) bool {
-    if (id.len == 0 or id.len > 64) return false;
+    if (id.len == 0 or id.len > max_upload_id_bytes) return false;
     for (id) |c| {
         if (!std.ascii.isAlphanumeric(c)) return false;
     }
@@ -260,27 +264,6 @@ pub fn resolveUploadById(
     }
     return null;
 }
-
-pub const UpgradeRequest = struct {
-    binary_path: []const u8,
-    wait_idle_ms: u64 = 30_000,
-    force: bool = false,
-};
-
-pub const UpgradeStatus = enum {
-    upgrading,
-    draining,
-    already_upgrading,
-    unsupported,
-    failed,
-};
-
-pub const UpgradeDecision = struct {
-    status: UpgradeStatus,
-    idle: bool = false,
-    foreground_busy: bool = false,
-    active_jobs: usize = 0,
-};
 
 pub const SurfaceKind = enum {
     tui,
@@ -404,14 +387,11 @@ pub const ModelSelectionResult = struct {
 
 pub const Callbacks = struct {
     ctx: ?*anyopaque = null,
-    on_submit: ?*const fn (ctx: *anyopaque, prompt: []const u8, client_id: []const u8) bool = null,
-    on_submit_with_attachments: ?*const fn (ctx: *anyopaque, prompt: []const u8, attachments: []const UploadedAttachmentView, client_id: []const u8) bool = null,
+    on_submit: ?*const fn (ctx: *anyopaque, prompt: []const u8, attachments: []const UploadedAttachmentView, client_id: []const u8, commit: SubmitCommit) SubmitError!bool = null,
     on_cancel_turn: ?*const fn (ctx: *anyopaque, client_id: []const u8) bool = null,
     on_deepen_start: ?*const fn (ctx: *anyopaque, draft: []const u8, draft_rev: u64, client_id: []const u8) bool = null,
     on_deepen_cancel: ?*const fn (ctx: *anyopaque, client_id: []const u8) bool = null,
     on_shutdown: ?*const fn (ctx: *anyopaque) void = null,
-    on_upgrade: ?*const fn (ctx: *anyopaque, req: UpgradeRequest) UpgradeDecision = null,
-    is_upgrading: ?*const fn (ctx: *anyopaque) bool = null,
     on_list_models: ?*const fn (ctx: *anyopaque, allocator: Allocator) Allocator.Error!?[][]u8 = null,
     on_set_model: ?*const fn (ctx: *anyopaque, allocator: Allocator, model: ?[]const u8, effort: ?[]const u8, client_id: []const u8) Allocator.Error!ModelSelectionResult = null,
 };
@@ -537,11 +517,20 @@ pub const DraftUpdateResult = struct {
     }
 };
 
-pub const SubmitResult = struct {
-    accepted: bool,
-    seq: u64,
-    draft_rev: u64,
-    entry_id: u64,
+pub const SubmitResult = idempotency.SubmitReceipt;
+pub const SubmitError = Allocator.Error || error{ IdempotencyConflict, ReceiptUnavailable };
+
+pub const SubmitCommit = struct {
+    store: *Store,
+    identity: ?idempotency.Identity,
+    receipt: SubmitResult,
+
+    pub fn persist(self: SubmitCommit) SubmitError!void {
+        if (self.identity) |identity| self.store.persistSubmitReceipt(identity, self.receipt) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => return error.ReceiptUnavailable,
+        };
+    }
 };
 
 pub const CancelTurnResult = struct {
@@ -592,19 +581,6 @@ const OutboundChunk = struct {
     offset: usize = 0,
     coalesce: CoalesceKind = .none,
 };
-
-const RecentSubmission = struct {
-    client_id: []u8,
-    submission_id: []u8,
-    result: SubmitResult,
-
-    fn deinit(self: RecentSubmission, allocator: Allocator) void {
-        allocator.free(self.client_id);
-        allocator.free(self.submission_id);
-    }
-};
-
-const max_recent_submissions: usize = 64;
 
 const InboundCommand = struct {
     subscriber_id: u64,
@@ -865,6 +841,7 @@ pub const SurfaceHub = struct {
     evicted_journalable_count: u64 = 0,
     next_journal_seq: u64 = 0,
     journal_anchor: ?JournalRecordAnchor = null,
+    transcript_journal: ?*event_log.SessionWriter = null,
     entries: std.ArrayList(TranscriptEntry) = .empty,
     turn_busy: bool = false,
     turn_phase: []u8,
@@ -878,7 +855,8 @@ pub const SurfaceHub = struct {
     deepen_tool_count: usize = 0,
     deepen_undo: ?DeepenUndoState = null,
     subscribers: std.ArrayList(Subscriber) = .empty,
-    recent_submissions: std.ArrayList(RecentSubmission) = .empty,
+    transient_store: Store,
+    submit_store: ?*Store = null,
     callbacks: Callbacks = .{},
     inline_handler: ?InlineHandler = null,
 
@@ -915,6 +893,7 @@ pub const SurfaceHub = struct {
             .daemon_pid = @intCast(std.c.getpid()),
             .daemon_epoch = epoch,
             .assistant_dir_path = dir_copy,
+            .transient_store = Store.initInMemory(allocator, io),
             .model_label = model_copy,
             .effort_label = effort_copy,
             .layout_mode = layout_copy,
@@ -950,8 +929,7 @@ pub const SurfaceHub = struct {
         for (self.entries.items) |entry| entry.deinit(allocator);
         self.entries.deinit(allocator);
         if (self.journal_anchor) |anchor| anchor.deinit(allocator);
-        for (self.recent_submissions.items) |rec| rec.deinit(allocator);
-        self.recent_submissions.deinit(allocator);
+        self.transient_store.deinit();
         self.streaming_text.deinit(allocator);
         self.streaming_reasoning.deinit(allocator);
         self.draft.deinit(allocator);
@@ -1685,8 +1663,26 @@ pub const SurfaceHub = struct {
         return result;
     }
 
-    pub fn submit(self: *SurfaceHub, text: []const u8, client_id: []const u8) Allocator.Error!SubmitResult {
-        return self.submitWithAttachments(text, client_id, null, &.{});
+    pub fn setSubmitStore(self: *SurfaceHub, store: *Store) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.submit_store = store;
+        if (store.lastSubmitReceipt()) |receipt| {
+            self.seq = @max(self.seq, receipt.seq);
+            self.draft.rev = @max(self.draft.rev, receipt.draft_rev);
+            self.next_entry_id = @max(self.next_entry_id, receipt.entry_id + 1);
+        }
+    }
+
+    pub fn findSubmitReceipt(self: *SurfaceHub, identity: idempotency.Identity) error{IdempotencyConflict}!?SubmitResult {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const store = self.submit_store orelse &self.transient_store;
+        return store.findSubmitReceipt(identity);
+    }
+
+    pub fn submit(self: *SurfaceHub, text: []const u8, client_id: []const u8) SubmitError!SubmitResult {
+        return self.submitWithIdentity(text, client_id, null, &.{}, null);
     }
 
     pub fn submitWithId(
@@ -1694,7 +1690,7 @@ pub const SurfaceHub = struct {
         text: []const u8,
         client_id: []const u8,
         submission_id: ?[]const u8,
-    ) Allocator.Error!SubmitResult {
+    ) SubmitError!SubmitResult {
         return self.submitWithAttachments(text, client_id, submission_id, &.{});
     }
 
@@ -1704,7 +1700,22 @@ pub const SurfaceHub = struct {
         client_id: []const u8,
         submission_id: ?[]const u8,
         attachments: []const UploadedAttachmentView,
-    ) Allocator.Error!SubmitResult {
+    ) SubmitError!SubmitResult {
+        const identity: ?idempotency.Identity = if (submission_id) |sid| (if (sid.len != 0) .{
+            .key = try idempotency.fingerprint(self.allocator, .{ client_id, sid }),
+            .request = try idempotency.fingerprint(self.allocator, .{ text, attachments }),
+        } else null) else null;
+        return self.submitWithIdentity(text, client_id, submission_id, attachments, identity);
+    }
+
+    pub fn submitWithIdentity(
+        self: *SurfaceHub,
+        text: []const u8,
+        client_id: []const u8,
+        submission_id: ?[]const u8,
+        attachments: []const UploadedAttachmentView,
+        identity: ?idempotency.Identity,
+    ) SubmitError!SubmitResult {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
 
         self.mutex.lockUncancelable(self.io);
@@ -1712,15 +1723,8 @@ pub const SurfaceHub = struct {
         const result: SubmitResult = blk: {
             defer self.mutex.unlock(self.io);
 
-            if (submission_id) |sid| {
-                if (sid.len > 0) {
-                    for (self.recent_submissions.items) |rec| {
-                        if (std.mem.eql(u8, rec.client_id, client_id) and std.mem.eql(u8, rec.submission_id, sid)) {
-                            break :blk rec.result;
-                        }
-                    }
-                }
-            }
+            const store = self.submit_store orelse &self.transient_store;
+            if (identity) |key| if (try store.findSubmitReceipt(key)) |saved| break :blk saved;
 
             var committed = false;
             const empty_draft = try self.allocator.dupe(u8, "");
@@ -1737,15 +1741,6 @@ pub const SurfaceHub = struct {
             };
             const entry_attachments = try cloneAttachments(self.allocator, attachments);
             defer if (!committed) freeAttachments(self.allocator, entry_attachments);
-
-            const rec_client: ?[]u8 = if (entry_sid != null) try self.allocator.dupe(u8, client_id) else null;
-            defer if (!committed) {
-                if (rec_client) |c| self.allocator.free(c);
-            };
-            const rec_sid: ?[]u8 = if (entry_sid) |sid| try self.allocator.dupe(u8, sid) else null;
-            defer if (!committed) {
-                if (rec_sid) |s| self.allocator.free(s);
-            };
 
             const clears_undo = self.deepen_undo != null;
             const next_draft_rev = self.draft.rev + 1;
@@ -1796,31 +1791,24 @@ pub const SurfaceHub = struct {
             defer if (deepen_event) |line| self.allocator.free(line);
 
             try self.entries.ensureUnusedCapacity(self.allocator, 1);
-            if (rec_sid != null) {
-                try self.recent_submissions.ensureUnusedCapacity(self.allocator, 1);
-            }
 
-            if (self.callbacks.ctx) |ctx| {
-                if (self.callbacks.on_submit_with_attachments) |on_submit_att| {
-                    if (!on_submit_att(ctx, text, attachments, client_id)) {
-                        break :blk .{
-                            .accepted = false,
-                            .seq = self.seq,
-                            .draft_rev = self.draft.rev,
-                            .entry_id = 0,
-                        };
-                    }
-                } else if (self.callbacks.on_submit) |on_submit| {
-                    if (!on_submit(ctx, text, client_id)) {
-                        break :blk .{
-                            .accepted = false,
-                            .seq = self.seq,
-                            .draft_rev = self.draft.rev,
-                            .entry_id = 0,
-                        };
-                    }
+            const out: SubmitResult = .{
+                .accepted = true,
+                .seq = final_seq,
+                .draft_rev = next_draft_rev,
+                .entry_id = entry_id,
+            };
+            const commit: SubmitCommit = .{ .store = store, .identity = identity, .receipt = out };
+            if (self.callbacks.ctx != null and self.callbacks.on_submit != null) {
+                if (!try self.callbacks.on_submit.?(self.callbacks.ctx.?, text, attachments, client_id, commit)) {
+                    break :blk .{
+                        .accepted = false,
+                        .seq = self.seq,
+                        .draft_rev = self.draft.rev,
+                        .entry_id = 0,
+                    };
                 }
-            }
+            } else try commit.persist();
 
             committed = true;
             self.allocator.free(self.draft.text);
@@ -1847,32 +1835,6 @@ pub const SurfaceHub = struct {
                 .attachments = entry_attachments,
             });
             self.trimEntriesLocked();
-
-            const out: SubmitResult = .{
-                .accepted = true,
-                .seq = final_seq,
-                .draft_rev = next_draft_rev,
-                .entry_id = entry_id,
-            };
-
-            if (rec_client) |rc| {
-                if (rec_sid) |rs| {
-                    if (self.recent_submissions.items.len >= max_recent_submissions) {
-                        self.recent_submissions.items[0].deinit(self.allocator);
-                        std.mem.copyForwards(
-                            RecentSubmission,
-                            self.recent_submissions.items[0 .. self.recent_submissions.items.len - 1],
-                            self.recent_submissions.items[1..],
-                        );
-                        self.recent_submissions.items.len -= 1;
-                    }
-                    self.recent_submissions.appendAssumeCapacity(.{
-                        .client_id = rc,
-                        .submission_id = rs,
-                        .result = out,
-                    });
-                }
-            }
 
             self.seq = final_seq;
             self.broadcastCoalescedLocked(draft_event, .draft_update);
@@ -1990,6 +1952,29 @@ pub const SurfaceHub = struct {
         text: []const u8,
         delegation_id: ?[]const u8,
     ) Allocator.Error!u64 {
+        return self.appendEntryInternal(role, text, delegation_id, false) catch |err| switch (err) {
+            error.OutOfMemory => return error.OutOfMemory,
+            else => unreachable,
+        };
+    }
+
+    pub fn setTranscriptJournal(self: *SurfaceHub, journal: ?*event_log.SessionWriter) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.transcript_journal = journal;
+    }
+
+    pub fn appendExternalTriggerGoal(self: *SurfaceHub, text: []const u8) !void {
+        _ = try self.appendEntryInternal("user", text, null, true);
+    }
+
+    fn appendEntryInternal(
+        self: *SurfaceHub,
+        role: []const u8,
+        text: []const u8,
+        delegation_id: ?[]const u8,
+        persist_trigger_goal: bool,
+    ) (Allocator.Error || event_log.WriteError || error{NoTranscriptJournal})!u64 {
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
 
         self.mutex.lockUncancelable(self.io);
@@ -2018,6 +2003,10 @@ pub const SurfaceHub = struct {
             defer self.allocator.free(event_line);
 
             try self.entries.ensureUnusedCapacity(self.allocator, 1);
+            if (persist_trigger_goal) {
+                const journal = self.transcript_journal orelse return error.NoTranscriptJournal;
+                _ = try journal.append(.{ .external_trigger_goal = .{ .text = text } });
+            }
             const entry_jseq: ?u64 = if (isJournalableRole(role_copy, delegation_copy)) blk_jseq: {
                 const jseq = self.next_journal_seq;
                 self.next_journal_seq += 1;
@@ -2032,6 +2021,11 @@ pub const SurfaceHub = struct {
                 .ts_ms = now_ms,
                 .delegation_id = delegation_copy,
             });
+            if (std.mem.eql(u8, role, "assistant")) {
+                self.streaming_text.clearRetainingCapacity();
+            } else if (std.mem.eql(u8, role, "reasoning")) {
+                self.streaming_reasoning.clearRetainingCapacity();
+            }
             self.trimEntriesLocked();
             self.seq = next_seq;
             self.broadcastLocked(event_line);
@@ -3057,32 +3051,6 @@ pub const SurfaceHub = struct {
         }
     }
 
-    pub fn requestUpgrade(self: *SurfaceHub, req: UpgradeRequest) UpgradeDecision {
-        self.mutex.lockUncancelable(self.io);
-        const cb = self.callbacks;
-        self.mutex.unlock(self.io);
-
-        if (cb.on_upgrade) |on_upgrade| {
-            if (cb.ctx) |ctx| {
-                return on_upgrade(ctx, req);
-            }
-        }
-        return .{ .status = .unsupported };
-    }
-
-    pub fn isUpgrading(self: *SurfaceHub) bool {
-        self.mutex.lockUncancelable(self.io);
-        const cb = self.callbacks;
-        self.mutex.unlock(self.io);
-
-        if (cb.is_upgrading) |is_upgrading_fn| {
-            if (cb.ctx) |ctx| {
-                return is_upgrading_fn(ctx);
-            }
-        }
-        return false;
-    }
-
     fn trimEntriesLocked(self: *SurfaceHub) void {
         if (self.entries.items.len <= max_transcript_entries) return;
         const overflow = self.entries.items.len - max_transcript_entries;
@@ -3822,6 +3790,43 @@ const JournalScan = struct {
     advisory_turns: std.AutoHashMapUnmanaged(event_log.Offset, void) = .empty,
     items: std.ArrayList(JournalTranscriptItem) = .empty,
 
+    handback_keys: std.ArrayList(event_log.HandbackKey) = .empty,
+
+    fn appendAssistant(self: *JournalScan, offset: event_log.Offset, timestamp_ms: i64, text: []const u8, keys: []const event_log.HandbackKey) !void {
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return;
+        var new_receipt = keys.len == 0;
+        for (keys) |key| {
+            for (self.handback_keys.items) |prior| {
+                if (prior.rev == key.rev and std.mem.eql(u8, prior.id, key.id)) break;
+            } else {
+                try self.handback_keys.ensureUnusedCapacity(self.allocator, 1);
+                self.handback_keys.appendAssumeCapacity(.{ .id = try self.allocator.dupe(u8, key.id), .rev = key.rev });
+                new_receipt = true;
+            }
+        }
+        if (!new_receipt) return;
+        try self.items.ensureUnusedCapacity(self.allocator, 1);
+        self.items.appendAssumeCapacity(.{
+            .session_id = self.session_id,
+            .record_offset = offset,
+            .role = "assistant",
+            .text = try self.allocator.dupe(u8, text),
+            .ts_ms = timestamp_ms,
+        });
+    }
+
+    fn appendUser(self: *JournalScan, offset: event_log.Offset, timestamp_ms: i64, text: []const u8) !void {
+        if (std.mem.trim(u8, text, " \t\r\n").len == 0) return;
+        try self.items.ensureUnusedCapacity(self.allocator, 1);
+        self.items.appendAssumeCapacity(.{
+            .session_id = self.session_id,
+            .record_offset = offset,
+            .role = "user",
+            .text = try self.allocator.dupe(u8, text),
+            .ts_ms = timestamp_ms,
+        });
+    }
+
     fn onRecord(self: *JournalScan, offset: event_log.Offset, rec: event_log.Record) anyerror!void {
         switch (rec.event) {
             .session_start => |meta| {
@@ -3838,43 +3843,30 @@ const JournalScan = struct {
                     try self.advisory_turns.put(self.allocator, offset, {});
                     return;
                 }
-                const trimmed = std.mem.trim(u8, req.text, " \t\r\n");
-                if (trimmed.len > 0) {
-                    try self.items.append(self.allocator, .{
-                        .session_id = self.session_id,
-                        .record_offset = offset,
-                        .role = "user",
-                        .text = try self.allocator.dupe(u8, req.text),
-                        .ts_ms = rec.timestamp_ms,
-                    });
-                }
+                try self.appendUser(offset, rec.timestamp_ms, req.text);
             },
+            .external_trigger_goal => |goal| try self.appendUser(offset, rec.timestamp_ms, goal.text),
             .model_reply => |reply| {
                 if (rec.turn_id orelse reply.request) |turn| {
                     if (self.advisory_turns.contains(turn)) return;
                 }
-                if (reply.kind == .answer) {
-                    const trimmed = std.mem.trim(u8, reply.text, " \t\r\n");
-                    if (trimmed.len > 0) {
-                        try self.items.append(self.allocator, .{
-                            .session_id = self.session_id,
-                            .record_offset = offset,
-                            .role = "assistant",
-                            .text = try self.allocator.dupe(u8, reply.text),
-                            .ts_ms = rec.timestamp_ms,
-                        });
-                    }
+                if (reply.kind == .answer or reply.handback_keys.len != 0) {
+                    try self.appendAssistant(offset, rec.timestamp_ms, reply.fork_text orelse reply.text, reply.handback_keys);
                 }
             },
+            .handback_report => |report| try self.appendAssistant(offset, rec.timestamp_ms, report.text, report.keys),
             .delegation_queued => |ev| {
+                try self.items.ensureUnusedCapacity(self.allocator, 1);
                 const text = try std.fmt.allocPrint(self.allocator, "Delegation #{d} queued: {s}", .{ ev.queued.numeric_id, ev.queued.title });
-                try self.items.append(self.allocator, .{
+                errdefer self.allocator.free(text);
+                const delegation_id = try self.allocator.dupe(u8, ev.queued.id);
+                self.items.appendAssumeCapacity(.{
                     .session_id = self.session_id,
                     .record_offset = offset,
                     .role = "notice",
                     .text = text,
                     .ts_ms = rec.timestamp_ms,
-                    .delegation_id = try self.allocator.dupe(u8, ev.queued.id),
+                    .delegation_id = delegation_id,
                 });
             },
             else => {},
@@ -4109,7 +4101,7 @@ fn computeJournalSeamForSlice(
 
     var mem_j: std.ArrayList(SeamMemItem) = .empty;
     for (items) |e| {
-        if (!isJournalableRole(e.role, e.delegation_id)) continue;
+        if (e.journal_seq == null) continue;
         try mem_j.append(allocator, .{
             .journal_seq = e.journal_seq,
             .role = e.role,
@@ -4136,14 +4128,14 @@ fn findJournalTargetForSliceIndex(
     if (idx >= items.len or journal.len == 0) return null;
     var j_before: usize = 0;
     for (items[0..idx]) |e| {
-        if (isJournalableRole(e.role, e.delegation_id)) j_before += 1;
+        if (e.journal_seq != null) j_before += 1;
     }
     const target_j = seam + j_before;
     if (target_j >= journal.len) return null;
 
     var k = idx;
     while (k < items.len) : (k += 1) {
-        if (!isJournalableRole(items[k].role, items[k].delegation_id)) continue;
+        if (items[k].journal_seq == null) continue;
         if (std.mem.eql(u8, journal[target_j].role, items[k].role) and
             std.mem.eql(u8, journal[target_j].text, items[k].text))
         {
@@ -4163,7 +4155,7 @@ fn findMemIndexForJournalOrdinal(
     const wanted = j_idx - seam;
     var seen: usize = 0;
     for (entries, 0..) |e, idx| {
-        if (!isJournalableRole(e.role, e.delegation_id)) continue;
+        if (e.journal_seq == null) continue;
         if (seen == wanted) return idx;
         seen += 1;
     }
@@ -4433,7 +4425,7 @@ test "surface hub rejecting on_submit preserves draft, broadcasts no user entry,
 
     const RejectSpy = struct {
         calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
-        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const u8) bool {
+        fn onSubmit(ctx: *anyopaque, _: []const u8, _: []const UploadedAttachmentView, _: []const u8, _: SubmitCommit) SubmitError!bool {
             const self: *@This() = @ptrCast(@alignCast(ctx));
             _ = self.calls.fetchAdd(1, .acq_rel);
             return false;
@@ -4517,7 +4509,8 @@ test "surface hub submitWithAttachments preserves attachments in entry_append, s
         called: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
         count: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
 
-        fn onSubmitAtt(ctx: *anyopaque, prompt: []const u8, atts: []const UploadedAttachmentView, _: []const u8) bool {
+        fn onSubmitAtt(ctx: *anyopaque, prompt: []const u8, atts: []const UploadedAttachmentView, _: []const u8, commit: SubmitCommit) SubmitError!bool {
+            try commit.persist();
             const self: *@This() = @ptrCast(@alignCast(ctx));
             if (prompt.len == 0 and atts.len == 1 and atts[0].is_image) {
                 self.count.store(atts.len, .release);
@@ -4532,7 +4525,7 @@ test "surface hub submitWithAttachments preserves attachments in entry_append, s
     defer hub.stop();
     hub.setCallbacks(.{
         .ctx = &spy,
-        .on_submit_with_attachments = AttSpy.onSubmitAtt,
+        .on_submit = AttSpy.onSubmitAtt,
     });
 
     const atts = [_]UploadedAttachmentView{.{
@@ -4805,7 +4798,8 @@ test "surface hub paginates transcript across 256-entry ring buffer and JSONL se
     while (p_idx > 0) {
         p_idx -= 1;
         for (pages.items[p_idx]) |t| {
-            try seen_texts.append(allocator, try allocator.dupe(u8, t));
+            try seen_texts.ensureUnusedCapacity(allocator, 1);
+            seen_texts.appendAssumeCapacity(try allocator.dupe(u8, t));
         }
     }
     try std.testing.expectEqual(total_msgs, seen_texts.items.len);
@@ -5051,6 +5045,38 @@ test "surface hub durable cursor for evicted entry returns only older history an
         try std.testing.expect(!obj.get("has_more").?.bool);
         try std.testing.expect(obj.get("oldest_cursor") == null or obj.get("oldest_cursor").? == .null);
     }
+}
+
+test "durable trigger rows share the conversation journal seam" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .provider = "test", .model = "test-model" });
+    defer writer.close();
+    const hub = try SurfaceHub.start(allocator, io, dir_path);
+    defer hub.stop();
+
+    _ = try writer.appendUserRequest(allocator, "Earlier prompt", .prompt, &.{});
+    _ = try writer.appendUserRequest(allocator, "Current prompt", .prompt, &.{});
+    _ = try hub.appendEntry("user", "Current prompt");
+    hub.setTranscriptJournal(&writer);
+    try hub.appendExternalTriggerGoal("bot: Inspect logs");
+    _ = try writer.appendUserRequest(allocator, "Later prompt", .prompt, &.{});
+    _ = try hub.appendEntry("user", "Later prompt");
+
+    const json = try hub.encodeTranscriptPageJson(allocator, null, 4);
+    defer allocator.free(json);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, json, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    const entries = obj.get("entries").?.array.items;
+    const expected = [_][]const u8{ "Earlier prompt", "Current prompt", "bot: Inspect logs", "Later prompt" };
+    try std.testing.expectEqual(expected.len, entries.len);
+    for (expected, entries) |text, entry| try std.testing.expectEqualStrings(text, entry.object.get("text").?.string);
+    try std.testing.expect(!obj.get("has_more").?.bool);
 }
 
 test "surface hub journal seam resolves exact ordinals for alternating repeated-text messages on stationary ring" {

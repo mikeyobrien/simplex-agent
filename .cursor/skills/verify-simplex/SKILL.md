@@ -97,11 +97,12 @@ Then drive live user journeys with `control-simplex` (detailed per-feature recip
     --send '{"op":"submit","text":"Ping daemon foreground","client_id":"verify-a"}' \
     --subscribe-seconds 1.2
   ```
-- **Web PWA HTTP Auth, CSWSH & `/ws` WebSocket** ([`features/web-pwa.md`](features/web-pwa.md)):
+- **Web PWA HTTP Auth, CSWSH, `/ws` WebSocket & Headless Browser** ([`features/web-pwa.md`](features/web-pwa.md)):
   ```bash
   $CTRL web get /api/snapshot --run-id demo --auth query --evidence web-query-rejected
   $CTRL web ws-smoke /ws --run-id demo --auth cookie --evidence web-ws-live \
     --send '{"op":"draft_update","text":"Draft from PWA WS","cursor":17,"client_id":"verify-ws"}'
+  $CTRL web-browser --run-id demo --evidence web-pwa-browser
   ```
 - **Stdio MCP Server** ([`features/mcp-server.md`](features/mcp-server.md)):
   ```bash
@@ -147,6 +148,7 @@ What `cleanup` guarantees:
 | Helper | Path | Purpose |
 | --- | --- | --- |
 | `control-simplex` | `.cursor/skills/verify-simplex/scripts/control-simplex` | Executable Python 3 (stdlib-only) verification CLI |
+| `verify-pwa-browser.mjs` | `.cursor/skills/verify-simplex/scripts/verify-pwa-browser.mjs` | Zero-dependency Node.js (>= 22) headless Chrome/Chromium CDP driver for live PWA DOM, SW, viewport & screenshot proofs (invoked via `control-simplex web-browser`) |
 
 Subcommands:
 
@@ -157,6 +159,7 @@ Subcommands:
 - `control-simplex tui [--run-id <id>] [--cwd <dir>] [--rows 30] [--cols 100] [--wait-text <str>] [--send <tok>...] [--evidence <name>] [-- <simplex-agent args...>]`
 - `control-simplex sock [--run-id <id>] [--op <json> | --send <json>... --subscribe-seconds <sec>] [--evidence <name>]`
 - `control-simplex web (get|post|ws-smoke) <path> [--run-id <id>] [--auth bearer|cookie|none|query] [--origin <url>] [--body <json>] [--send <json>...] [--evidence <name>]`
+- `control-simplex web-browser [--run-id <id>] [--suite all|auth,boot,interactive,sync,viewports,pwa] [--browser <path>] [--screenshots-dir <dir>] [--desktop-screenshot <path>] [--mobile-screenshot <path>] [--timeout <sec>] [--evidence <name>]`
 - `control-simplex mcp [--run-id <id>] [--cwd <dir>] --request <json>... [--evidence <name>]`
 - `control-simplex cleanup [--run-id <id>]`
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const idempotency = @import("idempotency.zig");
 const chat_mod = @import("../agent/chat.zig");
 const cli_mod = @import("../cli.zig");
 const config_mod = @import("../config.zig");
@@ -46,6 +47,26 @@ pub const default_foreground_budget_ms: u64 = 15_000;
 pub const default_max_transient_retries: usize = 3;
 pub const default_transient_retry_base_ms: u64 = 1_000;
 pub const default_provider_idle_timeout_ms: i64 = 120 * 1000;
+pub const default_max_provider_idle_retries: usize = 3;
+pub const provider_idle_timeout_env_key = "SIMPLEX_PROVIDER_IDLE_TIMEOUT_MS";
+
+pub const ProviderIdleTimeoutSetting = struct {
+    ms: i64,
+    rejected: ?[]const u8 = null,
+};
+
+pub fn parseProviderIdleTimeoutMs(raw: ?[]const u8) ProviderIdleTimeoutSetting {
+    const value = raw orelse return .{ .ms = default_provider_idle_timeout_ms };
+    const trimmed = std.mem.trim(u8, value, " \t\r\n");
+    if (trimmed.len == 0) return .{ .ms = default_provider_idle_timeout_ms };
+    const parsed = std.fmt.parseInt(u32, trimmed, 10) catch return .{ .ms = default_provider_idle_timeout_ms, .rejected = value };
+    if (parsed == 0) return .{ .ms = default_provider_idle_timeout_ms, .rejected = value };
+    return .{ .ms = parsed };
+}
+
+pub fn providerIdleTimeoutFromEnv(env: *const std.process.Environ.Map) ProviderIdleTimeoutSetting {
+    return parseProviderIdleTimeoutMs(env.get(provider_idle_timeout_env_key));
+}
 const provider_heartbeat_interval_ms: i64 = 2 * 1000;
 const acp_heartbeat_interval_ms: i64 = 30 * 1000;
 pub const default_stale_contact_ms: i64 = 10 * 60 * 1000;
@@ -113,6 +134,7 @@ pub const RunnerOptions = struct {
     transient_retry_base_ms: u64 = default_transient_retry_base_ms,
     stale_contact_ms: i64 = default_stale_contact_ms,
     provider_idle_timeout_ms: i64 = default_provider_idle_timeout_ms,
+    max_provider_idle_retries: usize = default_max_provider_idle_retries,
     provider_request_timeout_ms: ?i64 = null,
     review_cdp: config_mod.ReviewConfig = .{},
     worktree_gc_enabled: bool = true,
@@ -120,14 +142,24 @@ pub const RunnerOptions = struct {
     worktree_gc_boot_delay_ms: i64 = 60 * 1000,
 };
 
-const Selection = struct {
+pub const Selection = struct {
     model: []u8 = &.{},
     effort: ?ReasoningEffort = null,
 };
 
+const trigger_acp_preflight_timeout_ms = 5_000;
+
 const Overrides = struct {
     model: ?ModelRef = null,
     effort: ?ReasoningEffort = null,
+    ingress: enum { foreground, trigger } = .foreground,
+
+    fn useProfileDefault(self: *Overrides, cfg: *const config_mod.LoadedConfig) void {
+        if (self.effort != null) return;
+        const model = self.model orelse return;
+        if (model.provider != .profile) return;
+        if (cfg.findProviderProfile(model.providerName())) |profile| self.effort = profile.default_effort;
+    }
 };
 
 const ActiveJobSlot = struct {
@@ -486,7 +518,12 @@ const WorkerActionState = struct {
 };
 
 pub fn delegationErrorName(err: anyerror) []const u8 {
-    return if (err == error.AssistantReadOnly) "Orches" ++ "tratorReadOnly" else @errorName(err);
+    return switch (err) {
+        error.AssistantReadOnly => "Orches" ++ "tratorReadOnly",
+        error.DeliveryRequiresWorktree => "Delivery requirements apply only to worktree jobs that run a worker.",
+        error.WorktreeReworkUnsafe => Store.worktree_rework_refusal,
+        else => @errorName(err),
+    };
 }
 
 pub const AssistantRunner = struct {
@@ -510,6 +547,7 @@ pub const AssistantRunner = struct {
     threads: std.ArrayList(std.Thread) = .empty,
     running_threads: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
     active_jobs_mutex: Io.Mutex = .init,
+    keyed_trigger_mutex: Io.Mutex = .init,
     active_jobs: std.ArrayList(ActiveJobSlot) = .empty,
     selection_mutex: Io.Mutex = .init,
     native_selection: Selection = .{},
@@ -790,10 +828,14 @@ pub const AssistantRunner = struct {
     }
 
     pub fn cancelJobUpdate(self: *AssistantRunner, id_or_handle: []const u8) !Store.CancelUpdate {
+        return self.cancelJobUpdateWithOptions(id_or_handle, .{});
+    }
+
+    pub fn cancelJobUpdateWithOptions(self: *AssistantRunner, id_or_handle: []const u8, options: Store.CancelOptions) !Store.CancelUpdate {
         const update = blk: {
             self.active_jobs_mutex.lockUncancelable(self.io);
             defer self.active_jobs_mutex.unlock(self.io);
-            const result = try self.store.cancelJobUpdate(id_or_handle);
+            const result = try self.store.cancelJobUpdateWithOptions(id_or_handle, options);
             self.cancelClosedAttemptsLocked(result.id);
             break :blk result;
         };
@@ -804,13 +846,22 @@ pub const AssistantRunner = struct {
 
     pub fn sweepStaleJobs(self: *AssistantRunner) !usize {
         if (!self.store.is_scheduler_owner) return 0;
-        const stale_ids = try self.store.markStaleRunningJobs(self.opts.stale_contact_ms);
+        const stale_ids = blk: {
+            self.active_jobs_mutex.lockUncancelable(self.io);
+            defer self.active_jobs_mutex.unlock(self.io);
+            const ids = try self.store.markStaleRunningJobs(self.opts.stale_contact_ms);
+            for (ids) |id| {
+                for (self.active_jobs.items) |slot| {
+                    if (std.mem.eql(u8, slot.job_id, id)) {
+                        slot.cancel_flag.store(true, .release);
+                    }
+                }
+            }
+            break :blk ids;
+        };
         defer {
             for (stale_ids) |id| self.allocator.free(id);
             self.allocator.free(stale_ids);
-        }
-        for (stale_ids) |id| {
-            self.cancelActiveJob(id);
         }
         if (stale_ids.len > 0) self.signalWake();
         return stale_ids.len;
@@ -849,13 +900,21 @@ pub const AssistantRunner = struct {
         self.foreground_uses_acp = true;
     }
 
+    pub fn defaultWorkerSelection(self: *AssistantRunner) Allocator.Error!Selection {
+        return self.foregroundSelection(.{});
+    }
+
     fn foregroundSelection(self: *AssistantRunner, overrides: Overrides) Allocator.Error!Selection {
         self.selection_mutex.lockUncancelable(self.io);
         defer self.selection_mutex.unlock(self.io);
         const selection = if (self.foreground_uses_acp) self.acp_selection else self.native_selection;
+        const effort = if (overrides.model) |model| blk: {
+            if (model.provider.acpBackend()) |backend| if (backend != .agy) break :blk null;
+            break :blk selection.effort;
+        } else selection.effort;
         return .{
             .model = if (overrides.model) |model| try model.allocQualified(self.allocator) else try self.allocator.dupe(u8, selection.model),
-            .effort = overrides.effort orelse selection.effort,
+            .effort = overrides.effort orelse effort,
         };
     }
 
@@ -1033,7 +1092,36 @@ pub const AssistantRunner = struct {
             .fetch = true,
             .environ_map = self.opts.environ_map,
             .extra_active_paths = active_refs,
+            .guard = self.worktreeGcGuard(),
         }) catch {};
+    }
+
+    fn worktreeGcGuard(self: *AssistantRunner) worktree_gc.RemovalGuard {
+        return .{ .context = self, .lock = lockWorktreeGc, .unlock = unlockWorktreeGc, .is_active_locked = isWorktreeActiveLocked };
+    }
+
+    fn lockWorktreeGc(ctx: *anyopaque) void {
+        const self: *AssistantRunner = @ptrCast(@alignCast(ctx));
+        self.active_jobs_mutex.lockUncancelable(self.io);
+        self.store.mutex.lockUncancelable(self.io);
+    }
+
+    fn unlockWorktreeGc(ctx: *anyopaque) void {
+        const self: *AssistantRunner = @ptrCast(@alignCast(ctx));
+        self.store.mutex.unlock(self.io);
+        self.active_jobs_mutex.unlock(self.io);
+    }
+
+    fn isWorktreeActiveLocked(ctx: *anyopaque, path: []const u8) bool {
+        const self: *AssistantRunner = @ptrCast(@alignCast(ctx));
+        for (self.store.jobs.items) |*job| {
+            if (!worktree_gc.pathsMatch(self.io, job.boundary.worktreePath(), path)) continue;
+            if (job.state.isActive()) return true;
+            for (self.active_jobs.items) |slot| {
+                if (std.mem.eql(u8, slot.job_id, job.id)) return true;
+            }
+        }
+        return false;
     }
 
     fn snapshotRunningWorktreePaths(self: *AssistantRunner) Allocator.Error![][]u8 {
@@ -1064,7 +1152,8 @@ pub const AssistantRunner = struct {
 
         const tr = (self.store.snapshotTranscript(job_id) catch return) orelse return;
         defer tr.deinit(self.allocator);
-        if (tr.worktree_path.len == 0) return;
+        if (tr.target == null or !store_mod.isolation.isManagedWorktreeBranch(tr.id, tr.branch_name) or
+            !std.mem.eql(u8, std.fs.path.basename(tr.worktree_path), tr.id)) return;
 
         const active_owned = self.snapshotRunningWorktreePaths() catch return;
         defer worktree_gc.freeOwnedStringSlice(self.allocator, active_owned);
@@ -1087,6 +1176,8 @@ pub const AssistantRunner = struct {
             active_refs,
             .{
                 .allow_cancelled_base_commit = base_commit,
+                .keep_branch = true,
+                .guard = self.worktreeGcGuard(),
                 .environ_map = self.opts.environ_map,
             },
         );
@@ -1382,7 +1473,7 @@ pub const AssistantRunner = struct {
         defer provider_cfg.deinit(allocator);
         const provider = codemode_mod.parseDelegationModelFilterWithProfiles(args, provider_cfg.provider_profiles) catch {
             return .{ .err = .{
-                .message = try allocator.dupe(u8, "delegate.models({ provider? }) accepts agy, bedrock, chatgpt, openai, or a configured provider alias"),
+                .message = try allocator.dupe(u8, "delegate.models({ provider? }) accepts agy, claude-sdk, codex-acp, bedrock, chatgpt, openai, or a configured provider alias. claude-sdk and codex-acp return no catalog here; use provider/default or /models after selecting that backend."),
                 .is_type_error = true,
             } };
         };
@@ -1428,15 +1519,7 @@ pub const AssistantRunner = struct {
                         return delegateStartTypeError(allocator, "thinking is a reasoning effort: use none, minimal, low, medium, high, or max (not a display toggle)");
                     }
                 }
-                if (overrides.effort == null) {
-                    if (overrides.model) |model_ref| {
-                        if (model_ref.provider == .profile) {
-                            if (provider_cfg.findProviderProfile(model_ref.providerName())) |profile| {
-                                overrides.effort = profile.default_effort;
-                            }
-                        }
-                    }
-                }
+                overrides.useProfileDefault(&provider_cfg);
                 if (obj.get("title")) |tv| {
                     if (tv == .string) opts.title = tv.string;
                 }
@@ -1484,7 +1567,7 @@ pub const AssistantRunner = struct {
         if (std.mem.trim(u8, opts.goal, " \t\r\n").len == 0) {
             return .{ .err = .{ .message = try allocator.dupe(u8, "delegate.start goal must not be empty"), .is_type_error = true } };
         }
-        const created = self.createJobWithOverrides(opts, overrides) catch |err| switch (err) {
+        const created = self.createJobWithOverrides(opts, overrides, &provider_cfg, null) catch |err| switch (err) {
             error.BoundaryUnavailable => return .{ .err = .{ .message = try unavailableBoundaryMessage(allocator, opts.boundary.?) } },
             error.InvalidRemoteProfile => return .{ .err = .{ .message = try allocator.dupe(u8, "remote isolation profile is invalid; check remotes.<name> in ~/.simplex/config.json") } },
             error.RemoteCwdRequired => return delegateStartTypeError(allocator, "remote isolation requires a remote cwd (configure cwd on the remote profile or pass cwd to delegate.start)"),
@@ -1522,7 +1605,7 @@ pub const AssistantRunner = struct {
             if (parse_error_detail) |msg| return delegateError(allocator, msg, true);
             return optionError(allocator, method, err);
         };
-        const created = (if (source) |parent| self.createWorkerWake(input.options, parent) else self.createJobWithOverrides(input.options, input.overrides)) catch |err| switch (err) {
+        const created = (if (source) |parent| self.createWorkerWake(input.options, parent) else self.createJobWithOverrides(input.options, input.overrides, &provider_cfg, null)) catch |err| switch (err) {
             error.MissingRecipientDelegationId => return delegateError(allocator, "recipient 'delegation' (alias 'job') requires recipientDelegationId", true),
             error.UnknownRecipientDelegation => return .{ .err = .{
                 .message = try std.fmt.allocPrint(allocator, "unknown recipient '{s}': use 'main_thread', 'user', or an existing delegation ID", .{input.options.recipient_job_id.?}),
@@ -1985,10 +2068,15 @@ pub const AssistantRunner = struct {
         cwd: ?[]const u8 = null,
         source: ?[]const u8 = null,
         payload: ?[]const u8 = null,
+        structured_payload: bool = false,
         isolation: store_mod.IsolationMode = .readonly,
+        model: ?[]const u8 = null,
+        thinking: ?[]const u8 = null,
+        expect: ?store_mod.isolation.DeliveryRequirement = null,
+        idempotency_key: ?[]const u8 = null,
     };
 
-    pub fn createExternalTrigger(self: *AssistantRunner, options: ExternalTriggerOptions) !store_mod.AuthorizedRef {
+    pub fn createExternalTrigger(self: *AssistantRunner, options: ExternalTriggerOptions, hub: *daemon_hub_mod.SurfaceHub) !store_mod.AuthorizedRef {
         if (!self.isSchedulerOwner()) return error.AssistantReadOnly;
         if (options.isolation != .readonly and options.isolation != .worktree) {
             return error.UnsafeTriggerIsolation;
@@ -1997,10 +2085,35 @@ pub const AssistantRunner = struct {
             return error.ConflictingTriggerTarget;
         }
 
+        const identity: ?idempotency.Identity = if (options.idempotency_key) |key| blk: {
+            var request = options;
+            request.idempotency_key = null;
+            request.source = request.source orelse "external";
+            break :blk .{
+                .key = try idempotency.fingerprint(self.allocator, .{ request.source.?, key }),
+                .request = try idempotency.fingerprint(self.allocator, request),
+            };
+        } else null;
+        if (identity != null) self.keyed_trigger_mutex.lockUncancelable(self.io);
+        defer if (identity != null) self.keyed_trigger_mutex.unlock(self.io);
+        if (identity) |key| if (try self.store.findExternalTrigger(key)) |existing| return existing;
+
         const clean_goal = try store_mod.sanitizePublicText(self.allocator, options.goal);
         defer self.allocator.free(clean_goal);
         const trimmed_goal = std.mem.trim(u8, clean_goal, " \t\r\n");
         if (trimmed_goal.len == 0) return error.EmptyTriggerGoal;
+
+        const provider_cfg = try self.loadProviderConfig(self.allocator);
+        defer provider_cfg.deinit(self.allocator);
+        var overrides: Overrides = .{
+            .model = if (options.model) |model|
+                codemode_mod.parseDelegationModelWithProfiles(.{ .string = model }, provider_cfg.provider_profiles) orelse return error.InvalidWorkerModel
+            else
+                null,
+            .effort = if (options.thinking) |thinking| ReasoningEffort.parse(thinking) orelse return error.InvalidWorkerEffort else null,
+            .ingress = .trigger,
+        };
+        overrides.useProfileDefault(&provider_cfg);
 
         var resolved_space_cwd: ?[]u8 = null;
         defer if (resolved_space_cwd) |p| self.allocator.free(p);
@@ -2010,45 +2123,57 @@ pub const AssistantRunner = struct {
             break :blk resolved_space_cwd.?;
         } else options.cwd;
 
-        const raw_source = options.source orelse "external";
-        const trimmed_source = std.mem.trim(u8, raw_source, " \t\r\n");
-        const delimited_payload = try worker_context.formatExternalTriggerPayload(
-            self.allocator,
-            if (trimmed_source.len > 0) trimmed_source else "external",
-            options.payload,
-        );
+        const clean_source = try store_mod.sanitizePublicText(self.allocator, options.source orelse "external");
+        defer self.allocator.free(clean_source);
+        std.mem.replaceScalar(u8, clean_source, '\n', ' ');
+        const trimmed_source = std.mem.trim(u8, clean_source, " ");
+        const source = if (trimmed_source.len > 0) trimmed_source else "external";
+        const delimited_payload = try worker_context.formatExternalTriggerPayload(self.allocator, source, options.payload);
         defer self.allocator.free(delimited_payload);
+        const display_text = try std.fmt.allocPrint(self.allocator, "{s}: {s}", .{ source, trimmed_goal });
+        defer self.allocator.free(display_text);
 
         return self.createJobWithOverrides(.{
             .title = options.title,
             .goal = trimmed_goal,
+            .trigger_identity = identity,
             .cwd = target_cwd,
             .isolation = options.isolation,
             .boundary = .{ .kind = options.isolation },
+            .recipient_kind = .user,
             .workflow = .{
                 .authority = .advisory,
+                .expect = options.expect,
                 .handoff_packet = .{
                     .goal = trimmed_goal,
                     .context = delimited_payload,
                 },
             },
-        }, .{});
+        }, overrides, &provider_cfg, .{ .hub = hub, .text = display_text });
     }
 
     pub fn createForegroundJob(self: *AssistantRunner, options: store_mod.CreateJobOptions) !store_mod.AuthorizedRef {
-        return self.createJobWithOverrides(options, .{});
+        const provider_cfg = try self.loadProviderConfig(self.allocator);
+        defer provider_cfg.deinit(self.allocator);
+        return self.createJobWithOverrides(options, .{}, &provider_cfg, null);
     }
 
     pub fn workerSelectionError(err: anyerror) ?[]const u8 {
         return switch (err) {
             error.NoWorkerModel => "No foreground model is selected. Use /model <provider/model> or choose an explicit model from delegate.models().",
+            error.OptionalAcpWorkerBoundaryUnavailable => "Optional ACP workers only support local read-only delegation; choose isolation: 'read-only' or a native backend.",
+            error.OptionalAcpNotConfigured => "The optional ACP adapter path is not configured. Set absolute SIMPLEX_CLAUDE_SDK_NODE and SIMPLEX_CLAUDE_SDK_BRIDGE, or SIMPLEX_CODEX_ACP_BIN.",
+            error.OptionalAcpAuthUnavailable => "The optional ACP adapter has no API key. Set ANTHROPIC_API_KEY for claude-sdk or SIMPLEX_CODEX_ACP_API_KEY for codex-acp.",
+            error.OptionalAcpEffortUnavailable => "Claude SDK workers do not support thinking overrides.",
             error.AcpWorkerBoundaryUnavailable => "agy delegation workers require a local workspace boundary. Specify a native provider/model or a local boundary.",
             error.AcpWorkersUnavailable => "This Assistant cannot launch agy delegation workers. Specify a native provider/model instead.",
             error.WorkerCapabilityUnavailable => "agy did not advertise the ACP capabilities required for delegation. Update agy or specify a native provider/model.",
             error.InvalidModel => "agy did not confirm the pinned worker model. Start a new delegation with a supported model.",
             error.InvalidEffort => "agy did not confirm the pinned worker effort. Start a new delegation with a supported thinking level.",
+            error.WorkerAcpSelectionTimeout => "Timed out verifying the model or thinking level with agy ACP.",
             error.WorkerAcpTimeout => "The agy ACP worker exceeded its deadline.",
             error.WorkerModelNotAdvertised => "The exact model ID is not advertised by this provider. Choose an ID from delegate.models({ provider }).",
+            error.WorkerCatalogTimeout => "Timed out verifying the model in the provider catalog. Check provider connectivity and retry.",
             error.WorkerCatalogUnavailable => "Could not verify the model in the provider catalog. Check credentials and connectivity, then try delegate.models({ provider }).",
             error.WorkerEffortUnavailable => "This worker backend does not expose reasoning effort overrides for this model. Omit thinking or pick a model with thinking options in delegate.models().",
             error.MissingRegion => "Bedrock requires a region. Set AWS_REGION or use /config set region <region>.",
@@ -2076,24 +2201,39 @@ pub const AssistantRunner = struct {
         return try allocator.dupe(u8, found.path);
     }
 
-    fn createJobWithOverrides(self: *AssistantRunner, options: store_mod.CreateJobOptions, overrides: Overrides) !store_mod.AuthorizedRef {
+    const TriggerTranscriptEntry = struct {
+        hub: *daemon_hub_mod.SurfaceHub,
+        text: []const u8,
+    };
+
+    fn createJobWithOverrides(
+        self: *AssistantRunner,
+        options: store_mod.CreateJobOptions,
+        overrides: Overrides,
+        provider_cfg: *const config_mod.LoadedConfig,
+        trigger_entry: ?TriggerTranscriptEntry,
+    ) !store_mod.AuthorizedRef {
         if (!self.isSchedulerOwner()) return error.AssistantReadOnly;
         const boundary: store_mod.isolation.Boundary.Spec = options.boundary orelse .{ .kind = options.isolation };
+        if (options.workflow.expect != null and (boundary.kind != .worktree or
+            (options.workflow.wake != null and options.workflow.wake.?.target != .worker))) return error.DeliveryRequiresWorktree;
         try self.toolBackend().checkAvailable(boundary);
-        const provider_cfg = try self.loadProviderConfig(self.allocator);
-        defer provider_cfg.deinit(self.allocator);
         const selection = try self.foregroundSelection(overrides);
         defer self.allocator.free(selection.model);
         const pinned_model = ModelRef.parseWithProfiles(selection.model, provider_cfg.provider_profiles);
         const needs_worker_model = if (options.workflow.wake) |wake| wake.target == .worker else true;
         if (needs_worker_model) {
-            if (pinned_model != null and pinned_model.?.provider == .agy) {
-                if (self.opts.acp_workers == null) return error.AcpWorkersUnavailable;
-                try acp_worker.checkBoundary(boundary.kind);
+            if (if (pinned_model) |model| model.provider.acpBackend() else null) |backend| {
+                if (backend == .agy) {
+                    if (self.opts.acp_workers == null) return error.AcpWorkersUnavailable;
+                    try acp_worker.checkBoundary(boundary.kind);
+                } else {
+                    try acp_worker.checkOptional(backend, boundary.kind, self.opts.environ_map, selection.effort != null);
+                }
             } else if (self.opts.native_workers) |native| {
                 const model = pinned_model orelse return error.NoWorkerModel;
-                try native.preflight(self.allocator, self.io, model, overrides.model != null, overrides.effort != null);
-            } else if (overrides.model != null) {
+                try native.preflight(self.allocator, self.io, model, overrides.model != null, overrides.effort);
+            } else if (overrides.model != null or overrides.effort != null) {
                 return error.WorkerCatalogUnavailable;
             }
         }
@@ -2153,15 +2293,33 @@ pub const AssistantRunner = struct {
             if (boundary.kind == .container and target.baseCommit == null) return error.ContainerBaseUnavailable;
             if (boundary.kind == .worktree and target.baseCommit == null) return error.WorktreeBaseUnavailable;
         }
+        if (pinned_model) |model| {
+            if (needs_worker_model and model.provider == .agy and (overrides.model != null or overrides.effort != null)) {
+                const effort = if (selection.effort) |value| value.name() else null;
+                var preflight_options: acp_worker.PreflightOptions = .{ .require_advertised_model = overrides.model != null };
+                if (overrides.ingress == .trigger) preflight_options.timeout_ms = trigger_acp_preflight_timeout_ms;
+                acp_worker.preflight(self.opts.acp_workers.?, self.allocator, self.io, opts.cwd.?, self.opts.environ_map, model.model, effort, preflight_options) catch |err| {
+                    return if (err == error.Timeout) error.WorkerAcpSelectionTimeout else err;
+                };
+            }
+        }
         opts.target = target;
+        if (trigger_entry != null) self.active_jobs_mutex.lockUncancelable(self.io);
+        defer if (trigger_entry != null) self.active_jobs_mutex.unlock(self.io);
         const created = try self.store.createJob(opts);
+        if (trigger_entry) |entry| entry.hub.appendExternalTriggerGoal(entry.text) catch |err| {
+            std.log.warn("Could not record transcript goal for {s}: {s}", .{ created.id, @errorName(err) });
+        };
         self.signalWake();
         return created;
     }
 
     fn prepareBoundary(self: *AssistantRunner, backend: ToolContext.Backend, id: []const u8, rev: u64, boundary: store_mod.isolation.Boundary, target: ?store_mod.isolation.Target) !store_mod.isolation.Boundary {
         try backend.checkAvailable(boundary.spec());
-        if (boundary.status == .prepared) return boundary.clone(self.allocator);
+        if (boundary.status == .prepared) {
+            if (boundary.kind == .worktree) try self.store.ensurePreparedWorktree(id, rev, self.opts.environ_map);
+            return boundary.clone(self.allocator);
+        }
         const key: ?ToolContext.GenerationKey = switch (boundary.kind) {
             .shared, .readonly => null,
             else => .{ .id = id, .generation = try self.store.beginBoundaryPrepare(id, rev) },
@@ -2183,6 +2341,7 @@ pub const AssistantRunner = struct {
             error.RemotePrepareFailed, error.RemoteAttachFailed => try self.allocator.dupe(u8, "Remote execution failed while preparing or attaching the remote working directory (no local host fallback)."),
             error.ContainerBaseUnavailable => try self.allocator.dupe(u8, "Container isolation requires a Git target with an initial commit and a subdirectory present at that commit."),
             error.WorktreeBaseUnavailable => try self.allocator.dupe(u8, "Worktree isolation requires a Git target with an initial commit. Commit the base or choose a different boundary explicitly."),
+            error.WorktreeReworkUnsafe => try self.allocator.dupe(u8, Store.worktree_rework_refusal),
             error.UnrecordedWorktree => try self.allocator.dupe(u8, "An unrecorded managed worktree already exists. Inspect and preserve any changes before moving or removing it, then steer the delegation to retry."),
             error.TargetSubdirectoryUnavailable => try self.allocator.dupe(u8, "The delegation's target subdirectory is missing from the attached checkout."),
             else => try std.fmt.allocPrint(self.allocator, "Could not attach {s} isolation ({s}). Check the target directory and the managed runtime before retrying.", .{ @tagName(snap.boundary.kind), @errorName(err) }),
@@ -2233,15 +2392,19 @@ pub const AssistantRunner = struct {
         }
         tool_context.disable_recall = worker_context.isEvidenceOnly(snap);
 
+        if (self.shutdown.load(.acquire)) return;
         if (job_cancel.load(.acquire)) {
-            if (!self.store.isRevCurrent(snap.id, snap.rev)) _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+            try self.reconcileCancelledAttempt(snap);
             return;
         }
         const provider_cfg = try self.loadProviderConfig(self.allocator);
         defer provider_cfg.deinit(self.allocator);
         const parsed_worker_model = ModelRef.parseWithProfiles(snap.model_name, provider_cfg.provider_profiles);
         if (parsed_worker_model) |model| {
-            if (model.provider == .agy) return self.runAcpAttempt(snap, &tool_context, model.model, job_cancel);
+            if (model.provider.acpBackend()) |acp| {
+                if (acp == .agy) return self.runAcpAttempt(snap, &tool_context, model.model, job_cancel);
+                return self.runOptionalAcpAttempt(snap, &tool_context, acp, model.model, job_cancel);
+            }
         }
         var native = if (self.opts.native_workers) |factory| blk: {
             const model = parsed_worker_model orelse return error.NoWorkerModel;
@@ -2281,16 +2444,13 @@ pub const AssistantRunner = struct {
         var cut_off_report: ?[]u8 = null;
         defer if (cut_off_report) |text| self.allocator.free(text);
         var retried_idle_timeout = false;
-        var tool_execution_started = false;
+        var idle_retries: usize = 0;
         var turn_deadline_ms: ?i64 = null;
 
         while (true) {
             if (self.shutdown.load(.acquire)) return;
             if (job_cancel.load(.acquire)) {
-                if (self.store.isJobCancelledOrClosed(snap.id)) return;
-                if (!self.store.isRevCurrent(snap.id, snap.rev)) {
-                    _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
-                }
+                try self.reconcileCancelledAttempt(snap);
                 return;
             }
             if (!self.store.isRevCurrent(snap.id, snap.rev)) {
@@ -2335,7 +2495,7 @@ pub const AssistantRunner = struct {
                     err_detail.slice(),
                     &messages,
                     &retried_idle_timeout,
-                    tool_execution_started,
+                    &idle_retries,
                     &transient_retries,
                     &overflow_compactions,
                 );
@@ -2349,6 +2509,7 @@ pub const AssistantRunner = struct {
                 return;
             }
             transient_retries = 0;
+            retried_idle_timeout = false;
             turn_deadline_ms = null;
             self.recordModelReply(snap, resp);
 
@@ -2414,7 +2575,7 @@ pub const AssistantRunner = struct {
                 continue;
             }
 
-            if (!try self.executeWorkerToolCalls(snap, prepared.kind, &tool_context, resp.tool_calls, job_cancel, &loop_guard, &tool_execution_started, &messages)) {
+            if (!try self.executeWorkerToolCalls(snap, prepared.kind, &tool_context, resp.tool_calls, job_cancel, &loop_guard, &messages)) {
                 return;
             }
         }
@@ -2428,20 +2589,34 @@ pub const AssistantRunner = struct {
         err_detail: []const u8,
         messages: *std.ArrayList(OwnedMessage),
         retried_idle_timeout: *bool,
-        tool_execution_started: bool,
+        idle_retries: *usize,
         transient_retries: *usize,
         overflow_compactions: *usize,
     ) !bool {
         if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return false;
+        if (job_cancel.load(.acquire)) {
+            try self.reconcileCancelledAttempt(snap);
+            return false;
+        }
         if (!self.store.isRevCurrent(snap.id, snap.rev)) {
             _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
             return false;
         }
-        if (err == error.WorkerInterrupted) return false;
+        if (err == error.WorkerInterrupted) {
+            try self.reconcileCancelledAttempt(snap);
+            return false;
+        }
         if (err == error.WorkerProviderIdleTimeout) {
-            if (!retried_idle_timeout.* and !tool_execution_started) {
+            if (!retried_idle_timeout.* and idle_retries.* < self.opts.max_provider_idle_retries) {
                 retried_idle_timeout.* = true;
-                _ = self.store.appendEvent(snap.id, .status, "Provider stream went idle; retrying once.") catch {};
+                idle_retries.* += 1;
+                const note = try std.fmt.allocPrint(
+                    self.allocator,
+                    "Provider stream went idle after {d} ms; retrying this turn ({d}/{d}).",
+                    .{ self.opts.provider_idle_timeout_ms, idle_retries.*, self.opts.max_provider_idle_retries },
+                );
+                defer self.allocator.free(note);
+                _ = self.store.appendEvent(snap.id, .status, note) catch {};
                 self.signalWake();
                 return true;
             }
@@ -2465,8 +2640,7 @@ pub const AssistantRunner = struct {
             const shift: u6 = @intCast(@min(transient_retries.* - 1, 5));
             const backoff_ms = self.opts.transient_retry_base_ms << shift;
             if (!self.sleepInterruptible(backoff_ms, job_cancel, snap.id, snap.rev)) {
-                if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return false;
-                _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+                try self.reconcileCancelledAttempt(snap);
                 return false;
             }
             return true;
@@ -2493,7 +2667,6 @@ pub const AssistantRunner = struct {
         tool_calls: []const provider_mod.ToolCall,
         job_cancel: *std.atomic.Value(bool),
         loop_guard: *turn_policy.LoopGuard,
-        tool_execution_started: *bool,
         messages: *std.ArrayList(OwnedMessage),
     ) !bool {
         var action_state = WorkerActionState.init(self, snap);
@@ -2554,7 +2727,6 @@ pub const AssistantRunner = struct {
                 _ = self.store.heartbeat(snap.id, null) catch {};
             }
 
-            tool_execution_started.* = true;
             const exec_res = tool_context.execute(code, .{
                 .call_id = tc.id,
                 .cancelled = job_cancel,
@@ -2562,7 +2734,11 @@ pub const AssistantRunner = struct {
                 .delegation = action_state.bridge(),
             }) catch |err| {
                 if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return false;
-                if (job_cancel.load(.acquire) and !self.store.isRevCurrent(snap.id, snap.rev)) {
+                if (job_cancel.load(.acquire)) {
+                    try self.reconcileCancelledAttempt(snap);
+                    return false;
+                }
+                if (!self.store.isRevCurrent(snap.id, snap.rev)) {
                     _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
                     return false;
                 }
@@ -2583,9 +2759,7 @@ pub const AssistantRunner = struct {
 
             if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return false;
             if (job_cancel.load(.acquire)) {
-                if (!self.store.isRevCurrent(snap.id, snap.rev)) {
-                    _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
-                }
+                try self.reconcileCancelledAttempt(snap);
                 return false;
             }
 
@@ -2643,6 +2817,50 @@ pub const AssistantRunner = struct {
         return true;
     }
 
+    fn runOptionalAcpAttempt(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, backend: acp_worker.AcpBackend, model: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
+        const prompt = try worker_context.formatWorkerContext(self.allocator, snap, tools.boundary);
+        defer self.allocator.free(prompt);
+        var state = WorkerActionState.init(self, snap);
+        defer state.deinit();
+        var host_obs = WorkerHostObserver{ .allocator = self.allocator, .assistant_runner = self, .job_id = snap.id };
+        const heartbeat_interval_ms: i64 = if (self.opts.stale_contact_ms > 0)
+            @min(acp_heartbeat_interval_ms, @max(@divFloor(self.opts.stale_contact_ms, 4), 25))
+        else
+            acp_heartbeat_interval_ms;
+        const attempt = acp_worker.Attempt{
+            .backend = .{ .executable = "" },
+            .optional_backend = backend,
+            .io = self.io,
+            .tools = tools,
+            .model = model,
+            .effort = if (snap.reasoning_effort) |effort| effort.name() else null,
+            .system_prompt = "",
+            .prompt = prompt,
+            .deadline_ms = self.acpWorkerDeadlineMs(),
+            .heartbeat_interval_ms = heartbeat_interval_ms,
+            .job_cancel = cancelled,
+            .observer = host_obs.observer(),
+            .delegation = state.bridge(),
+            .hooks = .{ .ctx = &state, .is_current = WorkerActionState.isCurrent, .report_tool = WorkerActionState.reportTool, .has_outcome = WorkerActionState.hasOutcome, .heartbeat = WorkerActionState.heartbeat },
+        };
+        var detail: ?[]u8 = null;
+        defer if (detail) |msg| self.allocator.free(msg);
+        const result = attempt.runWithDetail(self.allocator, &detail);
+        defer if (result) |reply| reply.deinit(self.allocator) else |_| {};
+        if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
+        if (!self.store.isRevCurrent(snap.id, snap.rev)) {
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+            return;
+        }
+        if (cancelled.load(.acquire)) return;
+        const reply = result catch |err| {
+            const message = detail orelse optionalWorkerFailure(backend, err) orelse return err;
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = message });
+            return;
+        };
+        try self.finishAcpReply(snap, tools, reply, cancelled);
+    }
+
     fn runAcpAttempt(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, model: []const u8, cancelled: *const std.atomic.Value(bool)) !void {
         const backend = self.opts.acp_workers orelse return error.AcpWorkersUnavailable;
         const system_prompt = try worker_context.loadSystemPrompt(self.allocator, tools, workerSystemPrompt(tools.disable_recall), snap);
@@ -2666,10 +2884,7 @@ pub const AssistantRunner = struct {
             .system_prompt = system_prompt,
             .prompt = prompt,
             .job_cancel = cancelled,
-            .deadline_ms = if (self.opts.provider_request_timeout_ms) |timeout_ms|
-                Io.Clock.awake.now(self.io).toMilliseconds() + timeout_ms
-            else
-                null,
+            .deadline_ms = self.acpWorkerDeadlineMs(),
             .heartbeat_interval_ms = heartbeat_interval_ms,
             .observer = host_obs.observer(),
             .delegation = state.bridge(),
@@ -2684,13 +2899,35 @@ pub const AssistantRunner = struct {
         const result = attempt.run(self.allocator);
         defer if (result) |reply| reply.deinit(self.allocator) else |_| {};
         if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
+        if (cancelled.load(.acquire)) {
+            try self.reconcileCancelledAttempt(snap);
+            return;
+        }
         if (!self.store.isRevCurrent(snap.id, snap.rev)) {
             _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
             return;
         }
-        if (cancelled.load(.acquire)) return;
         if (state.terminal_outcome) |outcome| return self.applyOwnedWorkerOutcome(snap, tools, outcome, cancelled);
         const reply = result catch |err| return if (err == error.Timeout) error.WorkerAcpTimeout else err;
+        try self.finishAcpReply(snap, tools, reply, cancelled);
+    }
+
+    fn optionalWorkerFailure(backend: acp_worker.AcpBackend, err: anyerror) ?[]const u8 {
+        return switch (err) {
+            error.Timeout => "The optional ACP worker exceeded its deadline.",
+            error.WorkerCapabilityUnavailable => backend.capabilityError(),
+            error.InvalidModel => "The optional ACP adapter did not confirm the pinned worker model. Start a new delegation with a model it advertises.",
+            error.InvalidEffort => "The optional ACP adapter did not confirm the pinned worker thinking level. Start a new delegation with a level it supports.",
+            else => null,
+        };
+    }
+
+    fn acpWorkerDeadlineMs(self: *const AssistantRunner) ?i64 {
+        const timeout_ms = self.opts.provider_request_timeout_ms orelse return null;
+        return Io.Clock.awake.now(self.io).toMilliseconds() + timeout_ms;
+    }
+
+    fn finishAcpReply(self: *AssistantRunner, snap: WorkSnapshot, tools: *ToolContext, reply: @import("../acp/client.zig").PromptOutcome, cancelled: *const std.atomic.Value(bool)) !void {
         if (!std.mem.eql(u8, reply.stop_reason, "end_turn")) return error.WorkerAcpIncomplete;
         const reply_text = std.mem.trim(u8, reply.text, " \t\r\n");
         if (reply_text.len == 0) {
@@ -2953,11 +3190,14 @@ pub const AssistantRunner = struct {
             evaluated += 1;
         }
         if (self.shutdown.load(.acquire)) return false;
+        if (cancelled.load(.acquire)) {
+            try self.reconcileCancelledAttempt(snap);
+            return false;
+        }
         if (!self.store.isRevCurrent(snap.id, snap.rev)) {
             _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
             return false;
         }
-        if (cancelled.load(.acquire)) return false;
         const summary: gates.GateRunSummary = .{ .outcomes = outcomes[0..evaluated] };
         const feedback = try summary.failureFeedback(arena) orelse if (evaluated != specs.len)
             "Completion gates could not finish within the lineage budget."
@@ -2968,6 +3208,11 @@ pub const AssistantRunner = struct {
             .feedback = feedback,
         } });
         return false;
+    }
+
+    fn reconcileCancelledAttempt(self: *AssistantRunner, snap: WorkSnapshot) !void {
+        if (self.shutdown.load(.acquire) or self.store.isJobCancelledOrClosed(snap.id)) return;
+        _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
     }
 
     fn applyOutcome(self: *AssistantRunner, job_id: []const u8, rev: u64, outcome: store_mod.StepOutcome) !store_mod.StepApplyResult {
@@ -2990,7 +3235,7 @@ pub const AssistantRunner = struct {
                 .summary = tr.outcome,
                 .recipient = tr.recipient,
             }),
-            .failed => hooks_runner.notifyDelegationFailed(.{
+            .failed, .delivery_blocked => hooks_runner.notifyDelegationFailed(.{
                 .job_id = tr.id,
                 .title = tr.title,
                 .summary = tr.outcome,
@@ -3010,17 +3255,53 @@ pub const AssistantRunner = struct {
         var arena = std.heap.ArenaAllocator.init(self.allocator);
         defer arena.deinit();
         if (!try self.evaluateCompletionGates(arena.allocator(), snap, ctx, cancelled)) return;
-        if (cancelled.load(.acquire)) return;
+        if (self.shutdown.load(.acquire)) return;
+        if (cancelled.load(.acquire)) {
+            try self.reconcileCancelledAttempt(snap);
+            return;
+        }
+        if (!self.store.isRevCurrent(snap.id, snap.rev)) {
+            _ = try self.applyOutcome(snap.id, snap.rev, .{ .progress = "reconsidering" });
+            return;
+        }
         const evidence = ctx.inspectEvidence(arena.allocator(), artifacts, true) catch |err| {
+            if (self.shutdown.load(.acquire)) return;
+            if (cancelled.load(.acquire)) {
+                try self.reconcileCancelledAttempt(snap);
+                return;
+            }
             const msg = try std.fmt.allocPrint(arena.allocator(), "Could not record result evidence ({s}). The runtime was not removed; inspect the changes or artifact references before retrying.", .{@errorName(err)});
             _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = msg });
             return;
         };
-        if (cancelled.load(.acquire)) return;
+        if (self.shutdown.load(.acquire)) return;
+        if (cancelled.load(.acquire)) {
+            try self.reconcileCancelledAttempt(snap);
+            return;
+        }
+        const delivery_status = if (snap.workflow.expect) |expect| ctx.verifyDelivery(arena.allocator(), expect, cancelled) catch |err| switch (err) {
+            error.Cancelled => {
+                try self.reconcileCancelledAttempt(snap);
+                return;
+            },
+            else => return err,
+        } else null;
+        if (self.shutdown.load(.acquire)) return;
+        if (cancelled.load(.acquire)) {
+            try self.reconcileCancelledAttempt(snap);
+            return;
+        }
+        const note = if (delivery_status) |status| switch (status) {
+            .verified => null,
+            .push_unverified => "Delivery blocked: could not verify this commit on the managed branch at origin.",
+            .pr_unverified => "Delivery blocked: the commit is on origin, but no matching open PR could be verified.",
+        } else null;
+        const outcome = if (note) |text| try std.fmt.allocPrint(arena.allocator(), "{s}\n\n{s}", .{ text, summary }) else summary;
         _ = try self.applyOutcome(snap.id, snap.rev, .{ .finish_with_evidence = .{
             .generation = ctx.boundary.generation,
-            .summary = summary,
+            .summary = outcome,
             .evidence = evidence,
+            .delivery_status = delivery_status,
         } });
     }
 };
@@ -3037,6 +3318,7 @@ fn parseWorkflow(arena: Allocator, obj: std.json.ObjectMap, goal: []const u8) !s
         .attention = try workflow_options.field(store_mod.AttentionTier, arena, obj, "attention") orelse .ambient,
         .gates = try workflow_options.gates(arena, obj, "gates") orelse &.{},
         .max_gate_retries = retries,
+        .expect = try workflow_options.field(store_mod.isolation.DeliveryRequirement, arena, obj, "expect"),
         .handoff_packet = if (obj.get("packet")) |value| try workflow_options.packet(arena, value, goal) else null,
     };
 }
@@ -3069,7 +3351,7 @@ fn parseRecipientOptions(obj: std.json.ObjectMap, opts: *store_mod.CreateJobOpti
 }
 
 fn parseWakeOptions(self: *AssistantRunner, arena: Allocator, obj: std.json.ObjectMap, handoff: bool, source: ?WorkSnapshot, now_ms: i64, profiles: []const config_mod.ProviderProfile, detail_out: *?[]const u8) !WakeOptions {
-    const common = [_][]const u8{ "goal", "title", "target", "packet", "place", "cwd", "recipient", "recipientDelegationId", "recipientJobId", "nextAction", "isolation", "model", "thinking", "gates", "maxGateRetries", "attention", "caps" };
+    const common = [_][]const u8{ "goal", "title", "target", "packet", "place", "cwd", "recipient", "recipientDelegationId", "recipientJobId", "nextAction", "isolation", "model", "thinking", "gates", "maxGateRetries", "attention", "caps", "expect" };
     try workflow_options.checkKeys(obj, if (handoff)
         &(common ++ [_][]const u8{ "refs", "stopCondition", "stateFile" })
     else
@@ -3163,6 +3445,8 @@ fn parseWakeOptions(self: *AssistantRunner, arena: Allocator, obj: std.json.Obje
         return error.MissingWakeTrigger;
     }
     opts.workflow.wake = wake;
+    opts.workflow.report_to_main = wake.target == .worker and !recurring and
+        opts.recipient_kind == .main_thread and obj.contains("recipient");
     if (wake.target == .main and opts.workflow.gates.len != 0) return error.InvalidMainWakeGates;
     if (source) |parent| {
         if (opts.cwd) |cwd| if (!std.mem.eql(u8, cwd, parent.cwd orelse "")) return error.WorkerWakeInheritsTarget;
@@ -4479,7 +4763,7 @@ const TestSseProvider = struct {
     }
 };
 
-test "silent SSE requests time out, retry once, and release the same worker slot" {
+test "silent SSE requests time out, retry once per turn, and release the same worker slot" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     var server = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{});
@@ -4512,7 +4796,7 @@ test "silent SSE requests time out, retry once, and release the same worker slot
             try std.testing.expectEqualStrings("Provider request timed out waiting for stream activity.", tr.outcome);
             var retries: usize = 0;
             for (tr.events) |event| {
-                if (std.mem.eql(u8, event.text, "Provider stream went idle; retrying once.")) retries += 1;
+                if (std.mem.startsWith(u8, event.text, "Provider stream went idle")) retries += 1;
             }
             try std.testing.expectEqual(@as(usize, 1), retries);
             break;
@@ -4580,6 +4864,129 @@ test "slow SSE with only partial-line bytes between deltas stays live past the i
         try io.sleep(.fromMilliseconds(10), .awake);
     }
     try serving.await(io);
+}
+
+const StallingToolProvider = struct {
+    const Step = enum { tool, stall, reply };
+
+    steps: []const Step,
+    calls: std.atomic.Value(usize) = .init(0),
+
+    fn chatProvider(self: *StallingToolProvider) ChatProvider {
+        return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+    }
+
+    fn complete(ptr: *anyopaque, allocator: Allocator, io: Io, request: provider_mod.ChatRequest) ChatProvider.Error!provider_mod.ChatResponse {
+        _ = request;
+        const self: *StallingToolProvider = @ptrCast(@alignCast(ptr));
+        const index = self.calls.fetchAdd(1, .acq_rel);
+        const step: Step = if (index < self.steps.len) self.steps[index] else .reply;
+        switch (step) {
+            .stall => {
+                io.sleep(.fromSeconds(30), .awake) catch return error.Cancelled;
+                return error.Unavailable;
+            },
+            .reply => return .{
+                .model = try allocator.dupe(u8, "stall-test"),
+                .text = try allocator.dupe(u8, "Stalls recovered."),
+            },
+            .tool => {
+                const calls = try allocator.alloc(provider_mod.ToolCall, 1);
+                errdefer allocator.free(calls);
+                const id = try std.fmt.allocPrint(allocator, "call_{d}", .{index});
+                errdefer allocator.free(id);
+                const name = try allocator.dupe(u8, "codemode");
+                errdefer allocator.free(name);
+                calls[0] = .{ .id = id, .name = name, .arguments = try allocator.dupe(u8, "{\"code\":\"return 1;\"}") };
+                return .{
+                    .model = try allocator.dupe(u8, "stall-test"),
+                    .text = try allocator.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            },
+        }
+    }
+};
+
+fn runStallingWorker(steps: []const StallingToolProvider.Step, max_idle_retries: usize) !struct { state: store_mod.JobState, outcome: []u8, retries: usize, calls: usize } {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var backend = StallingToolProvider{ .steps = steps };
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = backend.chatProvider(),
+        .workspace = tmp.dir,
+        .max_workers = 1,
+        .provider_idle_timeout_ms = 150,
+        .max_provider_idle_retries = max_idle_retries,
+    });
+    defer runner.deinit();
+    const job = try runner.store.createJob(.{ .title = "Stalls", .goal = "Survive stalls" });
+    defer job.deinit(allocator);
+    try runner.startWorkers();
+    const deadline = Io.Clock.awake.now(io).toMilliseconds() + 10_000;
+    while (true) {
+        const tr = (try runner.store.snapshotTranscript(job.id)).?;
+        defer tr.deinit(allocator);
+        if (tr.state != .queued and tr.state != .running) {
+            var retries: usize = 0;
+            for (tr.events) |event| {
+                if (std.mem.startsWith(u8, event.text, "Provider stream went idle")) retries += 1;
+            }
+            return .{ .state = tr.state, .outcome = try allocator.dupe(u8, tr.outcome), .retries = retries, .calls = backend.calls.load(.acquire) };
+        }
+        if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
+test "provider idle timeout retries each model turn even after tools have run" {
+    const result = try runStallingWorker(&.{ .tool, .stall, .tool, .stall, .reply }, 3);
+    defer std.testing.allocator.free(result.outcome);
+    try std.testing.expectEqual(store_mod.JobState.ready, result.state);
+    try std.testing.expectEqualStrings("Stalls recovered.", result.outcome);
+    try std.testing.expectEqual(@as(usize, 2), result.retries);
+    try std.testing.expectEqual(@as(usize, 5), result.calls);
+}
+
+test "provider idle timeout retries stop at the per-worker cap" {
+    const result = try runStallingWorker(&.{ .tool, .stall, .tool, .stall, .tool, .stall, .reply }, 2);
+    defer std.testing.allocator.free(result.outcome);
+    try std.testing.expectEqual(store_mod.JobState.failed, result.state);
+    try std.testing.expectEqualStrings("Provider request timed out waiting for stream activity.", result.outcome);
+    try std.testing.expectEqual(@as(usize, 2), result.retries);
+    try std.testing.expectEqual(@as(usize, 6), result.calls);
+}
+
+test "provider idle timeout retries only once within a single model turn" {
+    const result = try runStallingWorker(&.{ .tool, .stall, .stall, .reply }, 3);
+    defer std.testing.allocator.free(result.outcome);
+    try std.testing.expectEqual(store_mod.JobState.failed, result.state);
+    try std.testing.expectEqualStrings("Provider request timed out waiting for stream activity.", result.outcome);
+    try std.testing.expectEqual(@as(usize, 1), result.retries);
+    try std.testing.expectEqual(@as(usize, 3), result.calls);
+}
+
+test "SIMPLEX_PROVIDER_IDLE_TIMEOUT_MS parsing accepts positive integers and falls back otherwise" {
+    try std.testing.expectEqual(default_provider_idle_timeout_ms, parseProviderIdleTimeoutMs(null).ms);
+    try std.testing.expect(parseProviderIdleTimeoutMs(null).rejected == null);
+    try std.testing.expectEqual(default_provider_idle_timeout_ms, parseProviderIdleTimeoutMs("  ").ms);
+    try std.testing.expect(parseProviderIdleTimeoutMs("").rejected == null);
+    const ok = parseProviderIdleTimeoutMs(" 300000\n");
+    try std.testing.expectEqual(@as(i64, 300_000), ok.ms);
+    try std.testing.expect(ok.rejected == null);
+    for ([_][]const u8{ "0", "-5", "abc", "12s", "1.5", "99999999999" }) |bad| {
+        const setting = parseProviderIdleTimeoutMs(bad);
+        try std.testing.expectEqual(default_provider_idle_timeout_ms, setting.ms);
+        try std.testing.expectEqualStrings(bad, setting.rejected.?);
+    }
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try std.testing.expectEqual(default_provider_idle_timeout_ms, providerIdleTimeoutFromEnv(&env).ms);
+    try env.put(provider_idle_timeout_env_key, "45000");
+    try std.testing.expectEqual(@as(i64, 45_000), providerIdleTimeoutFromEnv(&env).ms);
 }
 
 const FakeBedrockToolStream = struct {
@@ -5032,7 +5439,11 @@ test "ACP worker rebuilds fresh sessions after answer and steer" {
         \\def result(mid, value):
         \\    print(json.dumps(dict(jsonrpc='2.0', id=mid, result=value)), flush=True)
         \\def config():
-        \\    return [dict(id='model', currentValue=model), dict(id='thought_level', currentValue=effort)]
+        \\    options = [dict(id='model', currentValue=model), dict(id='thought_level', currentValue=effort)]
+        \\    if phase == 'trigger-preflight':
+        \\        options[0]['options'] = [dict(value='fixed-model')]
+        \\        options[1]['options'] = [dict(value='low'), dict(value='high')]
+        \\    return options
         \\for line in sys.stdin:
         \\    msg = json.loads(line)
         \\    mid = msg.get('id')
@@ -5042,7 +5453,7 @@ test "ACP worker rebuilds fresh sessions after answer and steer" {
         \\        result(mid, dict(protocolVersion=1, agentCapabilities=dict(_meta=dict(antigravity=dict(systemPrompt=dict(append=True))))))
         \\    elif method == 'session/new':
         \\        assert params['cwd'] == os.getcwd()
-        \\        preflight = phase == 'hat' and not params.get('_meta')
+        \\        preflight = phase == 'trigger-preflight'
         \\        if not preflight:
         \\            assert 'job instructions' in params['_meta']['antigravity']['systemPrompt']['append']
         \\            with socket.socket(socket.AF_UNIX) as bridge:
@@ -5091,6 +5502,40 @@ test "ACP worker rebuilds fresh sessions after answer and steer" {
         .environ_map = &env,
         .provider_request_timeout_ms = 5_000,
     };
+    {
+        args[1] = "trigger-preflight";
+        var hub_path_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const hub_path = hub_path_buf[0..try assistant_dir.realPath(io, &hub_path_buf)];
+        const hub = try daemon_hub_mod.SurfaceHub.start(allocator, io, hub_path);
+        defer hub.stop();
+        var runner = AssistantRunner.initInMemory(allocator, io, opts);
+        defer runner.deinit();
+        try std.testing.expectError(error.InvalidModel, runner.createExternalTrigger(.{
+            .goal = "Reject an unknown ACP worker model",
+            .model = "agy/unadvertised-model",
+        }, hub));
+        try std.testing.expectError(error.WorkerModelNotAdvertised, runner.createExternalTrigger(.{
+            .goal = "Reject a default model missing from the advertised catalog",
+            .model = "agy/wrong-default",
+        }, hub));
+        try std.testing.expectError(error.InvalidEffort, runner.createExternalTrigger(.{
+            .goal = "Reject an unsupported thinking effort",
+            .model = "agy/fixed-model",
+            .thinking = "max",
+        }, hub));
+        const job = try runner.createExternalTrigger(.{
+            .goal = "Pin an advertised ACP worker model",
+            .model = "agy/fixed-model",
+            .thinking = "low",
+        }, hub);
+        defer job.deinit(allocator);
+        const snap = try runner.store.summarySnapshot();
+        defer snap.deinit(allocator);
+        try std.testing.expectEqual(@as(usize, 1), snap.requests.len);
+        try std.testing.expectEqualStrings("agy/fixed-model", snap.requests[0].model_name);
+        try std.testing.expectEqualStrings("low", snap.requests[0].reasoning_effort);
+    }
+    args[1] = "ask";
     {
         var runner = try AssistantRunner.init(allocator, io, assistant_dir, opts);
         defer runner.deinit();
@@ -5684,6 +6129,123 @@ fn initGateTestRepo(repo: std.Io.Dir) !void {
     allocator.free(try gitTestOutput(repo, &.{ "git", "init", "-q" }));
     allocator.free(try gitTestOutput(repo, &.{ "git", "add", "answer.txt" }));
     allocator.free(try gitTestOutput(repo, &.{ "git", "-c", "user.name=Simplex Test", "-c", "user.email=test@simplex.local", "commit", "-qm", "Initial" }));
+}
+
+test "required delivery verifies the current origin branch and PR, preserves evidence and replays blocked state" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const repo = try tmp.dir.createDirPathOpen(io, "repo", .{});
+    defer repo.close(io);
+    const state = try tmp.dir.createDirPathOpen(io, "assistant", .{});
+    defer state.close(io);
+    try initGateTestRepo(repo);
+    allocator.free(try gitTestOutput(repo, &.{ "git", "config", "core.hooksPath", "/dev/null" }));
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const origin = try std.fs.path.join(allocator, &.{ root, "origin.git" });
+    defer allocator.free(origin);
+    allocator.free(try gitTestOutput(repo, &.{ "git", "init", "-q", "--bare", origin }));
+    allocator.free(try gitTestOutput(repo, &.{ "git", "remote", "add", "origin", origin }));
+    const bin = try tmp.dir.createDirPathOpen(io, "bin", .{});
+    defer bin.close(io);
+    const path = try std.fmt.allocPrint(allocator, "{s}/bin:/usr/bin:/bin", .{root});
+    defer allocator.free(path);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", path);
+    try env.put("TEST_ORIGIN", origin);
+    try bin.writeFile(io, .{
+        .sub_path = "gh",
+        .data =
+        \\#!/bin/sh
+        \\test "$1:$2:$3:$4:$5:$7:$8:$9" = "pr:list:--repo:$TEST_ORIGIN:--head:--state:open:--json" || exit 2
+        \\case "$6" in
+        \\  */dlg_2) exit 1 ;;
+        \\  */dlg_3) commit=$(git rev-parse HEAD^) ;;
+        \\  *) commit=$(git rev-parse HEAD) ;;
+        \\esac
+        \\printf '[{"headRefName":"%s","headRefOid":"%s","isCrossRepository":false}]\n' "$6" "$commit"
+        ,
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+    const Scripted = provider_mod.ScriptedChatProvider;
+    const steps = [_]Scripted.ScriptedToolCall{
+        .{
+            .id = "commit-without-push",
+            .name = "codemode",
+            .arguments =
+            \\{"code":"const r = await bash('echo fix > answer.txt; git add answer.txt && git -c user.name=test -c user.email=test@example.com commit -qm Fix'); if (r.exitCode !== 0) throw Error(r.stderr); const push = await bash('git push -q missing-remote HEAD'); if (push.exitCode === 0) throw Error('expected rejected push'); delegate.finish('Work done');"}
+            ,
+        },
+        .{
+            .id = "commit-and-push",
+            .name = "codemode",
+            .arguments =
+            \\{"code":"const r = await bash('echo fix > answer.txt; git add answer.txt && git -c user.name=test -c user.email=test@example.com commit -qm Fix && git push -q origin HEAD:refs/heads/$(git branch --show-current)'); delegate.finish(r.exitCode === 0 ? 'Work done' : 'fixture push failed: ' + r.stderr);"}
+            ,
+        },
+    };
+    var worker = Scripted.init(allocator, "worker", &.{
+        .{ .tool_calls = .{ .tool_calls = steps[0..1] } },
+        .{ .tool_calls = .{ .tool_calls = steps[1..2] } },
+        .{ .tool_calls = .{ .tool_calls = steps[1..2] } },
+        .{ .tool_calls = .{ .tool_calls = steps[1..2] } },
+        .{ .tool_calls = .{ .tool_calls = steps[1..2] } },
+    });
+    defer worker.deinit();
+    const cases = [_]struct { want: store_mod.isolation.DeliveryRequirement, status: store_mod.isolation.DeliveryStatus }{
+        .{ .want = .push, .status = .push_unverified },
+        .{ .want = .pr, .status = .pr_unverified },
+        .{ .want = .pr, .status = .pr_unverified },
+        .{ .want = .pr, .status = .verified },
+        .{ .want = .push, .status = .verified },
+    };
+    {
+        var runner = try AssistantRunner.init(allocator, io, state, .{ .provider = worker.chatProvider(), .workspace = repo, .assistant_dir = state, .environ_map = &env });
+        defer runner.deinit();
+        for (cases) |case| {
+            const job = try runner.createForegroundJob(.{ .goal = "Deliver changes", .isolation = .worktree, .workflow = .{ .expect = case.want } });
+            defer job.deinit(allocator);
+            try std.testing.expect(try runner.stepOnce());
+            const transcript = (try runner.store.snapshotTranscript(job.id)).?;
+            defer transcript.deinit(allocator);
+            if (transcript.state == .failed or transcript.result.?.delivery_status != case.status) std.debug.print("delivery fixture job {s}: {s}\n", .{ job.id, transcript.outcome });
+            try std.testing.expectEqual(if (case.status == .verified) store_mod.JobState.ready else .delivery_blocked, transcript.state);
+            try std.testing.expectEqual(case.status, transcript.result.?.delivery_status.?);
+            try std.testing.expectEqual(.git_commit, std.meta.activeTag(transcript.result.?.evidence[0]));
+            try std.testing.expect(std.mem.endsWith(u8, transcript.outcome, "Work done"));
+        }
+    }
+    var runner = try AssistantRunner.init(allocator, io, state, .{ .workspace = repo, .assistant_dir = state, .environ_map = &env });
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const reply = try control_socket_mod.sendRequest(allocator, io, runner.controlSocketPath().?, .{ .op = "status" });
+    defer allocator.free(reply);
+    const json = try std.json.parseFromSlice(std.json.Value, allocator, reply, .{});
+    defer json.deinit();
+    const counts = json.value.object.get("counts").?.object;
+    try std.testing.expectEqual(0, counts.get("active").?.integer);
+    try std.testing.expectEqual(2, counts.get("review_backlog").?.integer);
+    try std.testing.expectEqual(3, counts.get("needs_human").?.integer);
+    try std.testing.expectEqual(3, counts.get("delivery_blocked").?.integer);
+    for (json.value.object.get("jobs").?.array.items) |row| {
+        const job = row.object;
+        const case = cases[@intCast(job.get("numeric_id").?.integer - 1)];
+        try std.testing.expectEqualStrings(@tagName(case.want), job.get("expect").?.string);
+        try std.testing.expectEqualStrings(@tagName(case.status), job.get("delivery_status").?.string);
+        try std.testing.expectEqualStrings(if (case.status == .verified) "ready" else "delivery_blocked", job.get("state").?.string);
+        try std.testing.expect(store_mod.isolation.isCommit(job.get("commit").?.string));
+        try std.testing.expect(std.mem.startsWith(u8, job.get("branch").?.string, "simplex/"));
+    }
+    try std.testing.expectError(error.IncompatibleWorkJournal, Store.checkStableRollback(allocator, io, state));
+    const steer = try runner.store.steer("#1", "Retry delivery");
+    defer steer.deinit(allocator);
+    const retry = (try runner.store.snapshotTranscript("#1")).?;
+    defer retry.deinit(allocator);
+    try std.testing.expectEqual(.queued, retry.state);
+    try std.testing.expectEqual(.push, retry.workflow.expect.?);
 }
 
 test "a failed gate retries in fresh worker context without a foreground handoff and becomes ready after the fix" {
@@ -7430,7 +7992,7 @@ test "AssistantRunner review.cdp defaults to false with zero browser spawn and a
     try std.testing.expectEqualSlices(u8, &cdp_mod.test_png_1x1, resumed_user_msg.images[0].bytes);
 }
 
-test "doneJob and cancelJob hooks safely clean up worktrees and periodic sweeper runs in background" {
+test "automatic cleanup protects local work and a reopened saved worktree resumes after commit and answer" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
     const Dir = std.Io.Dir;
@@ -7507,9 +8069,15 @@ test "doneJob and cancelJob hooks safely clean up worktrees and periodic sweeper
         try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(j_done.id, work.rev, .{ .finish = "Done" }));
     }
 
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/.git/info/exclude", .data = "local-only.txt\n" });
+    const ignored_path = "assistant/worktrees/dlg_1/local-only.txt";
+    try tmp.dir.writeFile(io, .{ .sub_path = ignored_path, .data = "keep local notes\n" });
     const done_receipt = try runner.doneJob(j_done.id, null);
     defer done_receipt.deinit(allocator);
-    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wt_done, .{ .follow_symlinks = false }));
+    const ignored = try tmp.dir.readFileAlloc(io, ignored_path, allocator, .limited(128));
+    defer allocator.free(ignored);
+    try std.testing.expectEqualStrings("keep local notes\n", ignored);
+    try tmp.dir.deleteFile(io, ignored_path);
 
     const wt_dirty = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_2" });
     defer allocator.free(wt_dirty);
@@ -7542,19 +8110,535 @@ test "doneJob and cancelJob hooks safely clean up worktrees and periodic sweeper
     }
     try std.testing.expect(saw_retained);
 
-    const wt_bg = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_stale_bg" });
+    const wt_bg = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_3" });
     defer allocator.free(wt_bg);
-    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_stale_bg", wt_bg }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_3-2", wt_bg }));
+    var checkout = try Dir.openDirAbsolute(io, wt_bg, .{});
+    try checkout.createDirPath(io, "src/project");
+    try checkout.writeFile(io, .{ .sub_path = "src/project/saved.txt", .data = "from the pushed job\n" });
+    checkout.close(io);
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", wt_bg, "add", "src" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", wt_bg, "commit", "-q", "-m", "saved work" }));
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", wt_bg, "push", "-q", "origin", "HEAD:main" }));
+    const saved_raw = try runGit(allocator, io, &.{ "git", "-C", wt_bg, "rev-parse", "HEAD" });
+    defer allocator.free(saved_raw);
+    const saved = std.mem.trimEnd(u8, saved_raw, "\r\n");
+    const j_rework = try runner.store.createJob(.{
+        .goal = "Continue the saved project",
+        .isolation = .worktree,
+        .target = .{ .repo = repo_dir, .baseCommit = base_sha, .subdir = "src/project" },
+    });
+    defer j_rework.deinit(allocator);
+    {
+        const work = (try runner.store.claimNextQueued()).?;
+        defer work.deinit(allocator);
+        const gen = try runner.store.beginBoundaryPrepare(j_rework.id, work.rev);
+        try runner.store.setJobWorktree(j_rework.id, gen, wt_bg, "simplex/dlg_3-2");
+        try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(j_rework.id, work.rev, .{ .finish_with_evidence = .{
+            .summary = "Original result",
+            .generation = gen,
+            .evidence = &.{.{ .git_commit = saved }},
+        } }));
+    }
 
+    const user_wt = try std.fs.path.join(allocator, &.{ worktrees_dir, "dlg_999" });
+    defer allocator.free(user_wt);
+    allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_999", user_wt }));
     try runner.startWorkers();
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
     while (true) {
         if (Dir.cwd().statFile(io, wt_bg, .{ .follow_symlinks = false })) |_| {} else |err| {
             if (err == error.FileNotFound) break;
+            return err;
         }
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
         try io.sleep(.fromMilliseconds(20), .awake);
     }
     runner.stopWorkers();
     _ = try Dir.cwd().statFile(io, wt_dirty, .{ .follow_symlinks = false });
+    _ = try Dir.cwd().statFile(io, user_wt, .{ .follow_symlinks = false });
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wt_done, .{ .follow_symlinks = false }));
+
+    const Scripted = provider_mod.ScriptedChatProvider;
+    const args = try std.json.Stringify.valueAlloc(allocator, .{ .code =
+        \\const r = await bash('test "$(git symbolic-ref --short HEAD)" = simplex/dlg_3-2 && test "$(basename "$PWD")" = project && cat saved.txt');
+        \\if (r.exitCode !== 0 || r.stdout.trim() !== 'from the pushed job') throw new Error('wrong workspace');
+        \\const edit = await bash('printf "reworked\\n" > saved.txt && git add -- saved.txt && git commit -qm "authorized rework"');
+        \\if (edit.exitCode !== 0) throw new Error('rework commit failed');
+        \\delegate.question('Keep the new rework commit?');
+    }, .{});
+    defer allocator.free(args);
+    const resume_args = try std.json.Stringify.valueAlloc(allocator, .{ .code =
+        \\const r = await bash('test "$(git symbolic-ref --short HEAD)" = simplex/dlg_3-2 && test "$(basename "$PWD")" = project && git log -1 --format=%s && cat saved.txt');
+        \\if (r.exitCode !== 0 || r.stdout.trim() !== 'authorized rework\nreworked') throw new Error('rework was not preserved');
+        \\delegate.finish('Reworked the saved project');
+    }, .{});
+    defer allocator.free(resume_args);
+    const calls = [_]Scripted.ScriptedToolCall{.{ .id = "rework", .name = "codemode", .arguments = args }};
+    const resume_calls = [_]Scripted.ScriptedToolCall{.{ .id = "resume", .name = "codemode", .arguments = resume_args }};
+    var scripted = Scripted.init(allocator, "worker-model", &.{
+        .{ .tool_calls = .{ .tool_calls = &calls } },
+        .{ .tool_calls = .{ .tool_calls = &resume_calls } },
+    });
+    defer scripted.deinit();
+
+    {
+        runner.store.deinit();
+        runner.store = Store.initInMemory(allocator, io);
+        var restarted = try AssistantRunner.init(allocator, io, assistant_dir, .{ .provider = scripted.chatProvider() });
+        defer restarted.deinit();
+        const before = (try restarted.store.snapshotTranscript(j_rework.id)).?;
+        defer before.deinit(allocator);
+        try std.testing.expectEqual(.prepared, before.boundary.status);
+        try std.testing.expectEqual(.ready, before.state);
+
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "branch", "-f", "simplex/dlg_3-2", base_sha }));
+        try std.testing.expectError(error.WorktreeReworkUnsafe, restarted.steerJob(j_rework.id, "Continue"));
+        try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wt_bg, .{ .follow_symlinks = false }));
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", wt_bg, "simplex/dlg_3-2" }));
+        try tmp.dir.createDirPath(io, "assistant/worktrees/dlg_3/src/project");
+        try std.testing.expectError(error.WorktreeReworkUnsafe, restarted.steerJob(j_rework.id, "Continue"));
+        _ = try tmp.dir.statFile(io, "assistant/worktrees/dlg_3/src/project", .{ .follow_symlinks = false });
+        const refused = (try restarted.store.snapshotTranscript(j_rework.id)).?;
+        defer refused.deinit(allocator);
+        try std.testing.expectEqual(.ready, refused.state);
+        try std.testing.expectEqual(before.rev, refused.rev);
+        try std.testing.expectEqualStrings("Original result", refused.outcome);
+        try std.testing.expectEqualStrings(saved, refused.result.?.evidence[0].git_commit);
+        const branch_head = try runGit(allocator, io, &.{ "git", "-C", repo_dir, "rev-parse", "refs/heads/simplex/dlg_3-2" });
+        defer allocator.free(branch_head);
+        try std.testing.expectEqualStrings(base_sha, std.mem.trimEnd(u8, branch_head, "\r\n"));
+
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "remove", wt_bg }));
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "branch", "-f", "simplex/dlg_3-2", saved }));
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "--detach", wt_bg, saved }));
+        try std.testing.expectError(error.WorktreeReworkUnsafe, restarted.steerJob(j_rework.id, "Continue"));
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "remove", wt_bg }));
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", wt_bg, "simplex/dlg_3-2" }));
+        try tmp.dir.createDirPath(io, "repo/project");
+        try tmp.dir.rename("assistant/worktrees/dlg_3/src", tmp.dir, "saved-src", io);
+        try tmp.dir.symLink(io, repo_dir, "assistant/worktrees/dlg_3/src", .{ .is_directory = true });
+        try std.testing.expectError(error.WorktreeReworkUnsafe, restarted.steerJob(j_rework.id, "Continue"));
+        const blocked = (try restarted.store.snapshotTranscript(j_rework.id)).?;
+        defer blocked.deinit(allocator);
+        try std.testing.expectEqual(.ready, blocked.state);
+        try std.testing.expectEqual(before.rev, blocked.rev);
+        try std.testing.expectEqualStrings("Original result", blocked.outcome);
+        try std.testing.expectEqualStrings(saved, blocked.result.?.evidence[0].git_commit);
+        try std.testing.expectError(error.TargetSubdirectoryUnavailable, restarted.toolBackend().attach(blocked.target, blocked.boundary));
+        try tmp.dir.deleteFile(io, "assistant/worktrees/dlg_3/src");
+        try tmp.dir.rename("saved-src", tmp.dir, "assistant/worktrees/dlg_3/src", io);
+        allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "remove", wt_bg }));
+        const receipt = try restarted.steerJob(j_rework.id, "Check the saved file in the original subdirectory");
+        defer receipt.deinit(allocator);
+    }
+    const new_head_raw = blk: {
+        var asking = try AssistantRunner.init(allocator, io, assistant_dir, .{ .provider = scripted.chatProvider() });
+        defer asking.deinit();
+        try std.testing.expect(try asking.stepOnce());
+        const pending = (try asking.store.snapshotTranscript(j_rework.id)).?;
+        defer pending.deinit(allocator);
+        try std.testing.expectEqual(.needs_you, pending.state);
+        try std.testing.expectEqualStrings("Keep the new rework commit?", pending.blocker_text);
+        try std.testing.expectEqualStrings(saved, pending.result.?.evidence[0].git_commit);
+        const answer = try asking.store.answer(j_rework.id, "Keep the new commit");
+        defer answer.deinit(allocator);
+        break :blk try runGit(allocator, io, &.{ "git", "-C", wt_bg, "rev-parse", "HEAD" });
+    };
+    defer allocator.free(new_head_raw);
+    const new_head = std.mem.trimEnd(u8, new_head_raw, "\r\n");
+    try std.testing.expect(!std.mem.eql(u8, saved, new_head));
+
+    var resumed = try AssistantRunner.init(allocator, io, assistant_dir, .{ .provider = scripted.chatProvider() });
+    defer resumed.deinit();
+    try std.testing.expect(try resumed.stepOnce());
+    const reworked = (try resumed.store.snapshotTranscript(j_rework.id)).?;
+    defer reworked.deinit(allocator);
+    try std.testing.expectEqual(.ready, reworked.state);
+    try std.testing.expectEqualStrings("Reworked the saved project", reworked.outcome);
+    try std.testing.expectEqualStrings(new_head, reworked.result.?.evidence[0].git_commit);
+    try std.testing.expect(std.mem.indexOf(u8, scripted.recordedMessages(0)[1].content, "Check the saved file in the original subdirectory") != null);
+    try std.testing.expect(std.mem.indexOf(u8, scripted.recordedMessages(1)[1].content, "Keep the new commit") != null);
+}
+
+test "steer arriving during finishWithEvidence requeues instead of stranding job in running" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .workspace = tmp.dir,
+        .max_workers = 1,
+    });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{
+        .title = "Finish steer race",
+        .goal = "Collect evidence cleanly",
+    });
+    defer ref.deinit(allocator);
+
+    var job_cancel = std.atomic.Value(bool).init(false);
+    const snap = (try runner.claimWork(&job_cancel, false)).?;
+    defer snap.deinit(allocator);
+
+    const backend = runner.toolBackend();
+    const prepared = try runner.prepareBoundary(backend, snap.id, snap.rev, snap.boundary, snap.target);
+    defer prepared.deinit(allocator);
+    var tool_context = try backend.attach(snap.target, prepared);
+    defer {
+        _ = tool_context.disconnect();
+        _ = tool_context.teardown();
+    }
+
+    const receipt = try runner.steerJob(ref.id, "Narrow scope before finish");
+    defer receipt.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 1), receipt.rev);
+    try std.testing.expect(job_cancel.load(.acquire));
+
+    try runner.finishWithEvidence(snap, &tool_context, "stale summary", &.{}, &job_cancel);
+    runner.unregisterActiveJob(&job_cancel);
+
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.queued, tr.state);
+    try std.testing.expectEqual(@as(u64, 1), tr.rev);
+    try std.testing.expectEqual(@as(u64, 0), tr.ack_rev);
+    try std.testing.expectEqual(@as(usize, 0), runner.activeJobCount());
+
+    var next_cancel = std.atomic.Value(bool).init(false);
+    const reclaimed = (try runner.claimWork(&next_cancel, false)).?;
+    defer {
+        runner.unregisterActiveJob(&next_cancel);
+        reclaimed.deinit(allocator);
+    }
+    try std.testing.expectEqual(@as(u64, 1), reclaimed.rev);
+    const tr2 = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr2.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.running, tr2.state);
+    try std.testing.expectEqual(@as(u64, 1), tr2.ack_rev);
+}
+
+test "evaluateCompletionGates requeues running job when cancel flag is set after rev check" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .workspace = tmp.dir,
+        .max_workers = 1,
+    });
+    defer runner.deinit();
+
+    const gate_specs = [_]store_mod.GateSpec{.{
+        .name = "ok",
+        .cmd = "true",
+        .required = true,
+    }};
+    const ref = try runner.store.createJob(.{
+        .title = "Gate cancel race",
+        .goal = "Pass completion gate",
+        .workflow = .{ .gates = &gate_specs },
+    });
+    defer ref.deinit(allocator);
+
+    var job_cancel = std.atomic.Value(bool).init(false);
+    const snap = (try runner.claimWork(&job_cancel, false)).?;
+    defer snap.deinit(allocator);
+
+    const backend = runner.toolBackend();
+    const prepared = try runner.prepareBoundary(backend, snap.id, snap.rev, snap.boundary, snap.target);
+    defer prepared.deinit(allocator);
+    var tool_context = try backend.attach(snap.target, prepared);
+    defer {
+        _ = tool_context.disconnect();
+        _ = tool_context.teardown();
+    }
+
+    job_cancel.store(true, .release);
+
+    var arena = std.heap.ArenaAllocator.init(allocator);
+    defer arena.deinit();
+    const passed = try runner.evaluateCompletionGates(arena.allocator(), snap, &tool_context, &job_cancel);
+    runner.unregisterActiveJob(&job_cancel);
+
+    try std.testing.expect(!passed);
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.queued, tr.state);
+    try std.testing.expectEqual(@as(usize, 0), runner.activeJobCount());
+}
+
+test "runAcpAttempt requeues running job when cancel flag is set without stranding" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .workspace = tmp.dir,
+        .max_workers = 1,
+        .acp_workers = .{
+            .executable = "/simplex-test",
+            .binary = "true",
+            .args = &.{},
+            .ensure_profile = false,
+        },
+    });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{
+        .title = "ACP cancel race",
+        .goal = "Run ACP attempt",
+    });
+    defer ref.deinit(allocator);
+
+    var job_cancel = std.atomic.Value(bool).init(false);
+    const snap = (try runner.claimWork(&job_cancel, false)).?;
+    defer snap.deinit(allocator);
+
+    const backend = runner.toolBackend();
+    const prepared = try runner.prepareBoundary(backend, snap.id, snap.rev, snap.boundary, snap.target);
+    defer prepared.deinit(allocator);
+    var tool_context = try backend.attach(snap.target, prepared);
+    defer {
+        _ = tool_context.disconnect();
+        _ = tool_context.teardown();
+    }
+
+    job_cancel.store(true, .release);
+    try runner.runAcpAttempt(snap, &tool_context, "test-model", &job_cancel);
+    runner.unregisterActiveJob(&job_cancel);
+
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.queued, tr.state);
+    try std.testing.expectEqual(@as(usize, 0), runner.activeJobCount());
+}
+
+test "sweepStaleJobs holds active_jobs_mutex across stale mark and cancel so reclaimed workers are never cancelled" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .max_workers = 2,
+        .stale_contact_ms = 5,
+    });
+    defer runner.deinit();
+
+    const ref = try runner.store.createJob(.{
+        .title = "Stale sweep atomicity",
+        .goal = "Recover cleanly from stale contact",
+    });
+    defer ref.deinit(allocator);
+
+    var cancel1 = std.atomic.Value(bool).init(false);
+    const snap1 = (try runner.claimWork(&cancel1, false)).?;
+    defer snap1.deinit(allocator);
+
+    try io.sleep(.fromMilliseconds(15), .awake);
+
+    const SweepCtx = struct {
+        runner: *AssistantRunner,
+        swept: usize = 0,
+        err: ?anyerror = null,
+
+        fn run(ctx: *@This()) void {
+            ctx.swept = ctx.runner.sweepStaleJobs() catch |err| {
+                ctx.err = err;
+                return;
+            };
+        }
+    };
+
+    var sweep_ctx = SweepCtx{ .runner = &runner };
+    runner.active_jobs_mutex.lockUncancelable(io);
+    const sweep_thread = try std.Thread.spawn(.{}, SweepCtx.run, .{&sweep_ctx});
+    try io.sleep(.fromMilliseconds(30), .awake);
+
+    const during_lock = (try runner.store.snapshotTranscript(ref.id)).?;
+    const state_during_lock = during_lock.state;
+    during_lock.deinit(allocator);
+
+    runner.active_jobs_mutex.unlock(io);
+    sweep_thread.join();
+
+    try std.testing.expectEqual(store_mod.JobState.running, state_during_lock);
+    try std.testing.expect(sweep_ctx.err == null);
+    try std.testing.expectEqual(@as(usize, 1), sweep_ctx.swept);
+    try std.testing.expect(cancel1.load(.acquire));
+
+    const after_sweep = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer after_sweep.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.contact_lost, after_sweep.state);
+    try std.testing.expectEqual(@as(u64, 1), after_sweep.rev);
+
+    runner.unregisterActiveJob(&cancel1);
+
+    const steer_receipt = try runner.steerJob(ref.id, "Retry after contact lost");
+    defer steer_receipt.deinit(allocator);
+    try std.testing.expectEqual(@as(u64, 2), steer_receipt.rev);
+
+    var cancel2 = std.atomic.Value(bool).init(false);
+    const snap2 = (try runner.claimWork(&cancel2, false)).?;
+    defer {
+        runner.unregisterActiveJob(&cancel2);
+        snap2.deinit(allocator);
+    }
+    try std.testing.expect(!cancel2.load(.acquire));
+    try std.testing.expectEqual(@as(u64, 2), snap2.rev);
+    const after_reclaim = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer after_reclaim.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.running, after_reclaim.state);
+    try std.testing.expectEqual(@as(u64, 2), after_reclaim.ack_rev);
+}
+
+const DelegateStartResult = union(enum) { id: []const u8, message: []u8 };
+
+fn delegateStartForTest(runner: *AssistantRunner, options_json: []const u8) !DelegateStartResult {
+    const allocator = std.testing.allocator;
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, options_json, .{});
+    defer parsed.deinit();
+    return switch (try runner.handleForegroundDelegateCall(allocator, "start", &.{parsed.value})) {
+        .started => |started| blk: {
+            allocator.free(started.json);
+            allocator.free(started.queued.title);
+            break :blk .{ .id = started.queued.id };
+        },
+        .err => |failure| .{ .message = failure.message },
+        .json => |json| {
+            allocator.free(json);
+            return error.TestUnexpectedResult;
+        },
+    };
+}
+
+test "optional workers start from an explicit delegate.start model with read-only isolation and reject shared isolation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const client = @import("../acp/client.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try client.writeFakeOptional(tmp.dir, io);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "adapter.py" });
+    defer allocator.free(script);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    for ([_]client.Backend{ .claude_sdk, .codex_acp }) |backend| {
+        try client.configureFakeOptional(&env, backend, script, "good");
+        var runner = AssistantRunner.initInMemory(allocator, io, .{
+            .workspace = tmp.dir,
+            .default_cwd = cwd,
+            .environ_map = &env,
+            .provider_request_timeout_ms = 5_000,
+        });
+        defer runner.deinit();
+        const shared_json = try std.fmt.allocPrint(allocator, "{{\"goal\":\"No shared fallback\",\"model\":\"{s}/fixture-selected\",\"cwd\":\"{s}\"}}", .{ backend.name(), cwd });
+        defer allocator.free(shared_json);
+        const shared = try delegateStartForTest(&runner, shared_json);
+        try std.testing.expect(shared == .message);
+        defer allocator.free(shared.message);
+        try std.testing.expect(std.mem.indexOf(u8, shared.message, "isolation: 'read-only'") != null);
+
+        const readonly_json = try std.fmt.allocPrint(allocator, "{{\"goal\":\"Benign fixture\",\"model\":\"{s}/fixture-selected\",\"isolation\":\"read-only\",\"cwd\":\"{s}\"}}", .{ backend.name(), cwd });
+        defer allocator.free(readonly_json);
+        const started = try delegateStartForTest(&runner, readonly_json);
+        try std.testing.expect(started == .id);
+        defer allocator.free(started.id);
+        try std.testing.expect(try runner.stepOnce());
+        const completed = (try runner.store.snapshotTranscript(started.id)).?;
+        defer completed.deinit(allocator);
+        try std.testing.expectEqual(.ready, completed.state);
+        try std.testing.expectEqualStrings("fixture turn 1", completed.outcome);
+        const steer = try runner.store.steer(started.id, "Repeat the fixture summary");
+        defer steer.deinit(allocator);
+        try std.testing.expect(try runner.stepOnce());
+        const revised = (try runner.store.snapshotTranscript(started.id)).?;
+        defer revised.deinit(allocator);
+        try std.testing.expectEqual(.ready, revised.state);
+        try std.testing.expectEqualStrings("fixture turn 1", revised.outcome);
+    }
+}
+
+test "ACP workers have no deadline unless a provider request timeout is configured" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var unbounded = AssistantRunner.initInMemory(allocator, io, .{});
+    defer unbounded.deinit();
+    try std.testing.expectEqual(@as(?i64, null), unbounded.acpWorkerDeadlineMs());
+
+    var bounded = AssistantRunner.initInMemory(allocator, io, .{ .provider_request_timeout_ms = 5_000 });
+    defer bounded.deinit();
+    const before_ms = Io.Clock.awake.now(io).toMilliseconds();
+    const deadline_ms = bounded.acpWorkerDeadlineMs().?;
+    try std.testing.expect(deadline_ms >= before_ms + 5_000);
+    try std.testing.expect(deadline_ms <= Io.Clock.awake.now(io).toMilliseconds() + 5_000);
+}
+
+test "an optional worker past its configured timeout fails with a deadline message instead of blaming credentials" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const client = @import("../acp/client.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try client.writeFakeOptional(tmp.dir, io);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "adapter.py" });
+    defer allocator.free(script);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try client.configureFakeOptional(&env, .codex_acp, script, "good");
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .workspace = tmp.dir,
+        .default_cwd = cwd,
+        .environ_map = &env,
+        .provider_request_timeout_ms = 1_500,
+    });
+    defer runner.deinit();
+    const options_json = try std.fmt.allocPrint(allocator, "{{\"goal\":\"hang fixture\",\"model\":\"codex-acp/fixture-selected\",\"isolation\":\"read-only\",\"cwd\":\"{s}\"}}", .{cwd});
+    defer allocator.free(options_json);
+    const started = try delegateStartForTest(&runner, options_json);
+    try std.testing.expect(started == .id);
+    defer allocator.free(started.id);
+    try std.testing.expect(try runner.stepOnce());
+    const failed = (try runner.store.snapshotTranscript(started.id)).?;
+    defer failed.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.failed, failed.state);
+    try std.testing.expectEqualStrings("The optional ACP worker exceeded its deadline.", failed.outcome);
+}
+
+test "an optional worker whose adapter ignores the pinned model fails with a model message that never names agy" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const client = @import("../acp/client.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try client.writeFakeOptional(tmp.dir, io);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = buf[0..try tmp.dir.realPath(io, &buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "adapter.py" });
+    defer allocator.free(script);
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    for ([_]client.Backend{ .claude_sdk, .codex_acp }) |backend| {
+        try client.configureFakeOptional(&env, backend, script, "ignore-model");
+        var runner = AssistantRunner.initInMemory(allocator, io, .{ .workspace = tmp.dir, .default_cwd = cwd, .environ_map = &env });
+        defer runner.deinit();
+        const options_json = try std.fmt.allocPrint(allocator, "{{\"goal\":\"Benign fixture\",\"model\":\"{s}/fixture-selected\",\"isolation\":\"read-only\",\"cwd\":\"{s}\"}}", .{ backend.name(), cwd });
+        defer allocator.free(options_json);
+        const started = try delegateStartForTest(&runner, options_json);
+        try std.testing.expect(started == .id);
+        defer allocator.free(started.id);
+        try std.testing.expect(try runner.stepOnce());
+        const failed = (try runner.store.snapshotTranscript(started.id)).?;
+        defer failed.deinit(allocator);
+        try std.testing.expectEqual(store_mod.JobState.failed, failed.state);
+        try std.testing.expect(std.mem.indexOf(u8, failed.outcome, "did not confirm the pinned worker model") != null);
+        try std.testing.expect(std.mem.indexOf(u8, failed.outcome, "agy") == null);
+    }
 }

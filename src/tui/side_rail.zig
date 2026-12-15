@@ -300,7 +300,7 @@ pub fn glyph(entry: WorkEntry) []const u8 {
         .scheduled => "◷",
         .paused, .contact_lost, .needs_you => "◆",
         .ready, .handled => "✓",
-        .failed => "×",
+        .failed, .delivery_blocked => "×",
     };
 }
 
@@ -310,7 +310,7 @@ fn glyphStyle(entry: WorkEntry, color: bool) []const u8 {
         .failure => pal.negation ++ pal.bold,
         .answer, .review, .overdue_wake => pal.number ++ pal.bold,
     };
-    if (entry.guard.state == .failed) return pal.negation;
+    if (entry.guard.state.isFailure()) return pal.negation;
     if (entry.recent) return pal.string;
     return switch (entry.guard.state) {
         .running => pal.entity,
@@ -318,7 +318,7 @@ fn glyphStyle(entry: WorkEntry, color: bool) []const u8 {
         .queued, .waiting => dim,
         .paused, .contact_lost, .needs_you => pal.number,
         .ready, .handled => pal.string,
-        .failed => pal.negation,
+        .failed, .delivery_blocked => pal.negation,
     };
 }
 

@@ -257,10 +257,9 @@ const DeepenRun = struct {
 
         try working.ensureTotalCapacity(self.allocator, self.messages.len + 1);
         for (self.messages) |msg| {
-            try working.append(self.allocator, try msg.clone(self.allocator));
+            working.appendAssumeCapacity(try msg.clone(self.allocator));
         }
-        try working.append(
-            self.allocator,
+        working.appendAssumeCapacity(
             try OwnedMessage.create(self.allocator, .user, try self.allocator.dupe(u8, self.helper_task), &.{}, null, null),
         );
 

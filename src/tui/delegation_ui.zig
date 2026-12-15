@@ -584,11 +584,12 @@ pub fn preprocessAssistantProse(
                     if (store_mod.isValidDelegationId(candidate)) {
                         if (store) |s| {
                             if (try s.lookupAuthorized(candidate)) |auth| {
-                                defer auth.deinit(allocator);
+                                defer auth.deinit(s.allocator);
                                 const label = try formatLinkLabel(allocator, auth.numeric_id, auth.title, viewport_cols);
                                 defer allocator.free(label);
                                 const occ_idx = occurrences.items.len;
-                                try occurrences.append(allocator, .{
+                                try occurrences.ensureUnusedCapacity(allocator, 1);
+                                occurrences.appendAssumeCapacity(.{
                                     .occurrence_index = occ_idx,
                                     .delegation_id = try allocator.dupe(u8, auth.id),
                                 });
@@ -615,10 +616,9 @@ pub fn preprocessAssistantProse(
         pos = nl + 1;
     }
 
-    return .{
-        .text = try out.toOwnedSlice(allocator),
-        .occurrences = try occurrences.toOwnedSlice(allocator),
-    };
+    const text = try out.toOwnedSlice(allocator);
+    errdefer allocator.free(text);
+    return .{ .text = text, .occurrences = try occurrences.toOwnedSlice(allocator) };
 }
 
 pub fn styleLinkLabel(allocator: Allocator, text: []const u8, focused: bool) Allocator.Error![]u8 {
@@ -674,7 +674,8 @@ pub fn finalizeLinkRow(
             if (span_occ_for_plain) |occ_idx| {
                 const start_c = span_start_col orelse col;
                 if (col > start_c and occ_idx < occurrences.len) {
-                    try out_links.append(allocator, .{
+                    try out_links.ensureUnusedCapacity(allocator, 1);
+                    out_links.appendAssumeCapacity(.{
                         .rendered_row = rendered_row,
                         .start_col = start_c,
                         .end_col = col,
@@ -713,7 +714,8 @@ pub fn finalizeLinkRow(
     if (span_occ_for_plain) |occ_idx| {
         const start_c = span_start_col orelse col;
         if (col > start_c and occ_idx < occurrences.len) {
-            try out_links.append(allocator, .{
+            try out_links.ensureUnusedCapacity(allocator, 1);
+            out_links.appendAssumeCapacity(.{
                 .rendered_row = rendered_row,
                 .start_col = start_c,
                 .end_col = col,
@@ -812,7 +814,7 @@ pub fn stateColor(state: JobState) []const u8 {
     return switch (state) {
         .needs_you => pal.number,
         .ready => pal.string,
-        .failed, .contact_lost => pal.negation,
+        .failed, .delivery_blocked, .contact_lost => pal.negation,
         .paused => pal.keyword,
         .running => pal.entity,
         .scheduled, .waiting, .queued, .handled => pal.muted,
@@ -1287,7 +1289,7 @@ fn containsAsciiIgnoreCase(haystack: []const u8, needle: []const u8) bool {
 
 fn isRecentCanceled(entry: store_mod.WorkEntry) bool {
     if (entry.canceled) return true;
-    const eligible = entry.guard.state == .failed or (entry.guard.state == .handled and !entry.reported);
+    const eligible = entry.guard.state.isFailure() or (entry.guard.state == .handled and !entry.reported);
     if (!eligible) return false;
     return containsAsciiIgnoreCase(entry.context, "cancel") or
         containsAsciiIgnoreCase(entry.context, "dismissed") or
@@ -1311,8 +1313,8 @@ fn recentStatus(entry: store_mod.WorkEntry) RecentStatus {
     if (isRecentCanceled(entry)) {
         return .{ .kind = .canceled, .glyph = "⊘", .label = "Canceled", .accent = pal.muted };
     }
-    if (entry.guard.state == .failed or entry.obligation == .failure) {
-        return .{ .kind = .failed, .glyph = "×", .label = "Failed", .accent = pal.negation };
+    if (entry.guard.state.isFailure() or entry.obligation == .failure) {
+        return .{ .kind = .failed, .glyph = "×", .label = if (entry.guard.state == .delivery_blocked) "Delivery blocked" else "Failed", .accent = pal.negation };
     }
     return .{ .kind = .done, .glyph = "✓", .label = "Succeeded", .accent = pal.string };
 }
@@ -1342,6 +1344,7 @@ pub fn entryStatusLabel(entry: store_mod.WorkEntry) []const u8 {
         .ready => "Completed",
         .handled => if (entry.reported) "Reported" else "Handled",
         .failed => "Failed",
+        .delivery_blocked => "Delivery blocked",
         .needs_you => "Needs you",
         .scheduled => "Scheduled",
     };
@@ -1377,7 +1380,7 @@ fn entryGlyphAndAccent(entry: store_mod.WorkEntry) struct { glyph: []const u8, a
 pub fn stateGlyph(state: JobState) []const u8 {
     return switch (state) {
         .ready, .handled => "✓",
-        .failed, .contact_lost => "×",
+        .failed, .delivery_blocked, .contact_lost => "×",
         .needs_you => "◆",
         .running => "●",
         .scheduled => "◷",
@@ -1859,8 +1862,9 @@ fn flushCodeShapedProse(
         .prose_measure = @min(safe_width, 58),
     });
     defer codeshape.freeRows(allocator, shaped);
+    try out.ensureUnusedCapacity(allocator, shaped.len);
     for (shaped) |row| {
-        try out.append(allocator, try allocator.dupe(u8, row));
+        out.appendAssumeCapacity(try allocator.dupe(u8, row));
     }
     prose_buf.clearRetainingCapacity();
 }
@@ -1925,13 +1929,15 @@ fn appendCodeShapedMixed(
             const before_len = out.items.len;
             try flushCodeShapedProse(allocator, out, &prose_buf, width, color, layout_mode, prefix);
             if (had_trailing_blank and out.items.len > before_len) {
-                try out.append(allocator, try allocator.dupe(u8, prefix));
+                try out.ensureUnusedCapacity(allocator, 1);
+                out.appendAssumeCapacity(try allocator.dupe(u8, prefix));
             }
             const wrapped = try codeshape.formatLiteral(allocator, line, inner_width);
             defer codeshape.freeRows(allocator, wrapped);
             const is_cmd = std.mem.startsWith(u8, trimmed, "$ ");
             const is_diff_add = line.len >= 1 and line[0] == '+' and !std.mem.startsWith(u8, trimmed, "+++ ");
             const is_diff_del = line.len >= 1 and line[0] == '-' and !std.mem.startsWith(u8, trimmed, "--- ");
+            try out.ensureUnusedCapacity(allocator, wrapped.len);
             for (wrapped) |w| {
                 const formatted = if (color and is_cmd)
                     try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ prefix, pal.inline_code, w, ansi_reset })
@@ -1943,7 +1949,7 @@ fn appendCodeShapedMixed(
                     try std.fmt.allocPrint(allocator, "{s}{s}{s}{s}", .{ prefix, pal.muted, w, ansi_reset })
                 else
                     try std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, w });
-                try out.append(allocator, formatted);
+                out.appendAssumeCapacity(formatted);
             }
             continue;
         }
@@ -1994,10 +2000,12 @@ fn appendCodeShapedChoice(
     defer codeshape.freeRows(allocator, shaped);
 
     const owner: ?usize = if (choice_index < store_mod.max_question_choices) choice_index else null;
+    try rows.ensureUnusedCapacity(allocator, shaped.len);
+    if (choice_owners) |owners| try owners.ensureUnusedCapacity(allocator, shaped.len);
     for (shaped) |row| {
-        try rows.append(allocator, try padOrClipRow(allocator, row, safe_width));
+        rows.appendAssumeCapacity(try padOrClipRow(allocator, row, safe_width));
         if (choice_owners) |owners| {
-            try owners.append(allocator, owner);
+            owners.appendAssumeCapacity(owner);
         }
     }
 }
@@ -3264,30 +3272,38 @@ pub fn renderWorkLenses(
                 try std.fmt.allocPrint(tmp, "Query retained: \"{s}\" — backspace to edit or Esc to clear.", .{wl.filter_buf.items})
             else
                 try std.fmt.allocPrint(tmp, "Place scope: @{s} — press Esc or p to change scope.", .{wl.place_scope.?});
-            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = "No matching entry selected", .style = pal.muted ++ pal.bold }}, detail_cols, color));
-            try detail_build.choice_owners.append(tmp, null);
-            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = "Selection, detail pane, and action/choice hotkeys are cleared.", .style = pal.muted }}, detail_cols, color));
-            try detail_build.choice_owners.append(tmp, null);
-            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{}, detail_cols, false));
-            try detail_build.choice_owners.append(tmp, null);
-            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = q_msg, .style = pal.muted }}, detail_cols, color));
-            try detail_build.choice_owners.append(tmp, null);
+            try detail_build.rows.ensureUnusedCapacity(tmp, 4);
+            try detail_build.choice_owners.ensureUnusedCapacity(tmp, 4);
+            detail_build.rows.appendAssumeCapacity(try renderSegsFitted(tmp, &.{.{ .text = "No matching entry selected", .style = pal.muted ++ pal.bold }}, detail_cols, color));
+            detail_build.choice_owners.appendAssumeCapacity(null);
+            detail_build.rows.appendAssumeCapacity(try renderSegsFitted(tmp, &.{.{ .text = "Selection, detail pane, and action/choice hotkeys are cleared.", .style = pal.muted }}, detail_cols, color));
+            detail_build.choice_owners.appendAssumeCapacity(null);
+            detail_build.rows.appendAssumeCapacity(try renderSegsFitted(tmp, &.{}, detail_cols, false));
+            detail_build.choice_owners.appendAssumeCapacity(null);
+            detail_build.rows.appendAssumeCapacity(try renderSegsFitted(tmp, &.{.{ .text = q_msg, .style = pal.muted }}, detail_cols, color));
+            detail_build.choice_owners.appendAssumeCapacity(null);
         } else if (wl.tab == .now) {
-            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = "All caught up", .style = pal.string ++ pal.bold }}, detail_cols, color));
-            try detail_build.choice_owners.append(tmp, null);
+            try detail_build.rows.ensureUnusedCapacity(tmp, 2);
+            try detail_build.choice_owners.ensureUnusedCapacity(tmp, 2);
+            detail_build.rows.appendAssumeCapacity(try renderSegsFitted(tmp, &.{.{ .text = "All caught up", .style = pal.string ++ pal.bold }}, detail_cols, color));
+            detail_build.choice_owners.appendAssumeCapacity(null);
             const rec_hint = if (counts.recent_total > 0)
                 try std.fmt.allocPrint(tmp, "Press ] to review {d} recent outcome{s}.", .{ counts.recent_total, if (counts.recent_total == 1) "" else "s" })
             else
                 "Active background work and decisions will appear here.";
-            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = rec_hint, .style = pal.muted }}, detail_cols, color));
-            try detail_build.choice_owners.append(tmp, null);
+            detail_build.rows.appendAssumeCapacity(try renderSegsFitted(tmp, &.{.{ .text = rec_hint, .style = pal.muted }}, detail_cols, color));
+            detail_build.choice_owners.appendAssumeCapacity(null);
         } else {
-            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = "No outcome to inspect", .style = pal.muted ++ pal.bold }}, detail_cols, color));
-            try detail_build.choice_owners.append(tmp, null);
+            try detail_build.rows.ensureUnusedCapacity(tmp, 1);
+            try detail_build.choice_owners.ensureUnusedCapacity(tmp, 1);
+            detail_build.rows.appendAssumeCapacity(try renderSegsFitted(tmp, &.{.{ .text = "No outcome to inspect", .style = pal.muted ++ pal.bold }}, detail_cols, color));
+            detail_build.choice_owners.appendAssumeCapacity(null);
             if (counts.active_total > 0) {
                 const act_hint = try std.fmt.allocPrint(tmp, "Press [ to return to Active ({d}).", .{counts.active_total});
-                try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{.{ .text = act_hint, .style = pal.muted }}, detail_cols, color));
-                try detail_build.choice_owners.append(tmp, null);
+                try detail_build.rows.ensureUnusedCapacity(tmp, 1);
+                try detail_build.choice_owners.ensureUnusedCapacity(tmp, 1);
+                detail_build.rows.appendAssumeCapacity(try renderSegsFitted(tmp, &.{.{ .text = act_hint, .style = pal.muted }}, detail_cols, color));
+                detail_build.choice_owners.appendAssumeCapacity(null);
             }
         }
     }
@@ -3295,11 +3311,13 @@ pub fn renderWorkLenses(
     if (wl.cdp_review) |cdp_state| {
         if (cdp_state.isActive()) {
             const cdp_line = try cdp_state.formatStatusLine(tmp);
-            try detail_build.rows.append(tmp, try renderSegsFitted(tmp, &.{
+            try detail_build.rows.ensureUnusedCapacity(tmp, 1);
+            try detail_build.choice_owners.ensureUnusedCapacity(tmp, 1);
+            detail_build.rows.appendAssumeCapacity(try renderSegsFitted(tmp, &.{
                 .{ .text = "● ", .style = pal.string ++ pal.bold },
                 .{ .text = cdp_line, .style = pal.entity ++ pal.bold },
             }, detail_cols, color));
-            try detail_build.choice_owners.append(tmp, null);
+            detail_build.choice_owners.appendAssumeCapacity(null);
         }
     }
 

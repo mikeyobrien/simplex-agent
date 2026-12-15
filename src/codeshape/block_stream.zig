@@ -183,7 +183,7 @@ fn isHorizontalRule(trimmed: []const u8) bool {
 }
 
 fn isTableLine(trimmed: []const u8) bool {
-    return trimmed.len >= 3 and trimmed[0] == '|' and trimmed[trimmed.len - 1] == '|';
+    return trimmed.len >= 3 and trimmed[0] == '|' and std.mem.indexOfScalarPos(u8, trimmed, 1, '|') != null;
 }
 
 fn isBlockquoteLine(line: []const u8) bool {
@@ -366,5 +366,16 @@ test "defers finalizing list block boundaries across blank lines until the next 
     try std.testing.expectEqualStrings(
         "1. first\n\n",
         ordered_insufficient[0..completedPrefixLen(ordered_insufficient)],
+    );
+}
+
+test "holds pipe table rows without a trailing pipe until a non-table boundary" {
+    const open_table = "| a | b |\n| - | -\n| 1 | 2\n";
+    try std.testing.expectEqual(@as(usize, 0), completedPrefixLen(open_table));
+
+    const table_then_prose = "| a | b\n| - | -\n| 1 | 2\nSummary line\n";
+    try std.testing.expectEqualStrings(
+        "| a | b\n| - | -\n| 1 | 2\n",
+        table_then_prose[0..completedPrefixLen(table_then_prose)],
     );
 }

@@ -3126,8 +3126,9 @@ input:focus-visible,
 /* Toast */
 .toast {
   position: fixed;
-  bottom: 20px;
-  left: 50%;
+  bottom: var(--toast-bottom, calc(128px + env(safe-area-inset-bottom, 0px)));
+  left: var(--toast-left, 50%);
+  max-width: calc(100vw - 24px);
   transform: translateX(-50%) translateY(8px);
   padding: 7px 13px;
   border-radius: var(--radius-sm);
@@ -3135,6 +3136,7 @@ input:focus-visible,
   border: 1px solid var(--border-strong);
   color: var(--text);
   font-size: 12.5px;
+  text-align: center;
   box-shadow: var(--shadow-sm);
   opacity: 0;
   pointer-events: none;

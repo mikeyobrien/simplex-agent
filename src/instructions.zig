@@ -183,7 +183,8 @@ pub fn load(
         if (try formatUserProfile(allocator, io, user_path, options.max_user_bytes)) |section| {
             defer allocator.free(section);
             try prompt.appendSlice(allocator, section);
-            try loaded_paths.append(allocator, try allocator.dupe(u8, user_path));
+            try loaded_paths.ensureUnusedCapacity(allocator, 1);
+            loaded_paths.appendAssumeCapacity(try allocator.dupe(u8, user_path));
         }
     }
 
@@ -284,7 +285,8 @@ pub fn collectProjectDirs(
     var found_git = false;
     var current: []const u8 = cwd;
     while (true) {
-        try reversed.append(allocator, try allocator.dupe(u8, current));
+        try reversed.ensureUnusedCapacity(allocator, 1);
+        reversed.appendAssumeCapacity(try allocator.dupe(u8, current));
         if (hasGitMarker(allocator, io, current)) {
             found_git = true;
             break;

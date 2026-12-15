@@ -40,6 +40,8 @@ replace the block, move focus, or clear scrollback. The result reports
 `old_pid` and `launch_sent`; use `rex capture -b <id>` to check the replacement
 actually started (e.g. after changing flags or environment).
 
+Daemon replacement is offline-only; see [Assistant daemon upgrade and rollback](assistant-daemon.md#upgrade-and-rollback-across-v034). Use `mode=surface` to reload only the attached pane.
+
 ## Reload resilience
 
 `scripts/rex-reload-simplex.lua` guards against race conditions during in-place reloads:

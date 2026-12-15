@@ -26,6 +26,38 @@ fn run(env: *const std.process.Environ.Map, args: []const []const u8, expected: 
     if (expected == 0) try std.testing.expectEqualStrings("", result.stderr);
 }
 
+test "assistant CLI: the Assistant and its daemon refuse optional ACP models at startup and name the supported routes" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("HOME", path);
+    try env.put("SIMPLEX_HOME", path);
+    try env.put("SIMPLEX_ASSISTANT_DIR", path);
+    try env.put("PATH", "/usr/bin:/bin");
+    const invocations = [_][]const []const u8{
+        &.{ executable, "assistant", "-m", "codex-acp/default" },
+        &.{ executable, "assistant", "-p", "hello", "-m", "claude-sdk/default" },
+        &.{ executable, "assistant", "daemon", "--model", "codex-acp/default" },
+    };
+    for (invocations) |argv| {
+        const result = try std.process.run(allocator, io, .{
+            .argv = argv,
+            .environ_map = &env,
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(8), .clock = .awake } },
+        });
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        try std.testing.expect(result.term == .exited and result.term.exited == 1);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, "cannot run the Assistant foreground or daemon") != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, "isolation: 'read-only'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, result.stderr, "simplex-agent -m") != null);
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "delegations.jsonl", .{}));
+}
+
 fn read(dir: std.Io.Dir, name: []const u8) ![]u8 {
     return dir.readFileAlloc(io, name, allocator, .limited(256 * 1024));
 }

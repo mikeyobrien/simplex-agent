@@ -68,7 +68,7 @@ To refine a prompt before sending it, press `Ctrl+D` on your draft or type `/dee
 Run `simplex-agent assistant` to open Assistant Mode. For example, ask **“Update the install guide in a separate worktree while I review the release notes.”** Open **Work** (`Ctrl+T`) to inspect progress, steer a task, or answer a worker’s question without leaving the conversation.
 
 - **Spaces** give project directories names so you can delegate to a repository without changing directories. Use `/space` to manage them and `/spaces` to list them.
-- **Isolation** lets you choose where a worker operates: use a shared checkout for direct edits, read-only mode for inspection, or a Git worktree to keep changes out of your current checkout. Use a configured container or remote SSH profile when the worker should run elsewhere. A worktree separates Git changes; it is not a security sandbox.
+- **Isolation** lets you choose where a worker operates: use a shared checkout for direct edits, read-only mode for inspection, or a Git worktree to keep changes out of your current checkout. Use a configured container or remote SSH profile when the worker should run elsewhere. Local `readonly` is advisory and does not block writes. A worktree separates Git changes; it is not a security sandbox.
 - **Wakes** bring a task back at a time you choose or when a watched condition changes. Try `/wake 15m Check the build status` and `/wake list`. To enable timed wakes when the interface is closed, run `simplex-agent wake install-timer`.
 
 Type `/help` in a session for interactive commands, or run `simplex-agent --help` for CLI options.

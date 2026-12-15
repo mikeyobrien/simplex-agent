@@ -195,7 +195,60 @@ pub const StopReason = enum {
     pub fn isProviderBlock(self: StopReason) bool {
         return self == .content_filtered or self == .guardrail_intervened;
     }
+
+    pub fn fromBedrock(raw: ?[]const u8) ?StopReason {
+        const reason = raw orelse return null;
+        if (std.mem.eql(u8, reason, "end_turn")) return .end_turn;
+        if (std.mem.eql(u8, reason, "tool_use")) return .tool_use;
+        if (std.mem.eql(u8, reason, "max_tokens")) return .max_tokens;
+        if (std.mem.eql(u8, reason, "content_filtered")) return .content_filtered;
+        if (std.mem.eql(u8, reason, "guardrail_intervened")) return .guardrail_intervened;
+        return .other;
+    }
+
+    pub fn fromOpenAiFinishReason(raw: ?[]const u8) ?StopReason {
+        const reason = raw orelse return null;
+        if (std.mem.eql(u8, reason, "stop")) return .end_turn;
+        if (std.mem.eql(u8, reason, "tool_calls")) return .tool_use;
+        if (std.mem.eql(u8, reason, "length")) return .max_tokens;
+        if (std.mem.eql(u8, reason, "content_filter")) return .content_filtered;
+        return .other;
+    }
+
+    pub fn fromResponsesIncompleteReason(raw: ?[]const u8) ?StopReason {
+        const reason = raw orelse return null;
+        if (std.mem.eql(u8, reason, "max_output_tokens")) return .max_tokens;
+        if (std.mem.eql(u8, reason, "content_filter")) return .content_filtered;
+        return .other;
+    }
 };
+
+test "stop reason wire values do not fold provider blocks into other" {
+    try std.testing.expectEqual(StopReason.end_turn, StopReason.fromBedrock("end_turn").?);
+    try std.testing.expectEqual(StopReason.tool_use, StopReason.fromBedrock("tool_use").?);
+    try std.testing.expectEqual(StopReason.max_tokens, StopReason.fromBedrock("max_tokens").?);
+    try std.testing.expectEqual(StopReason.content_filtered, StopReason.fromBedrock("content_filtered").?);
+    try std.testing.expectEqual(StopReason.guardrail_intervened, StopReason.fromBedrock("guardrail_intervened").?);
+    try std.testing.expectEqual(StopReason.other, StopReason.fromBedrock("stop_sequence").?);
+    try std.testing.expect(StopReason.fromBedrock(null) == null);
+
+    try std.testing.expectEqual(StopReason.end_turn, StopReason.fromOpenAiFinishReason("stop").?);
+    try std.testing.expectEqual(StopReason.tool_use, StopReason.fromOpenAiFinishReason("tool_calls").?);
+    try std.testing.expectEqual(StopReason.max_tokens, StopReason.fromOpenAiFinishReason("length").?);
+    try std.testing.expectEqual(StopReason.content_filtered, StopReason.fromOpenAiFinishReason("content_filter").?);
+    try std.testing.expectEqual(StopReason.other, StopReason.fromOpenAiFinishReason("function_call").?);
+    try std.testing.expect(StopReason.fromOpenAiFinishReason(null) == null);
+
+    try std.testing.expectEqual(StopReason.max_tokens, StopReason.fromResponsesIncompleteReason("max_output_tokens").?);
+    try std.testing.expectEqual(StopReason.content_filtered, StopReason.fromResponsesIncompleteReason("content_filter").?);
+    try std.testing.expectEqual(StopReason.other, StopReason.fromResponsesIncompleteReason("refusal").?);
+    try std.testing.expect(StopReason.fromResponsesIncompleteReason(null) == null);
+
+    try std.testing.expect(StopReason.content_filtered.isProviderBlock());
+    try std.testing.expect(StopReason.guardrail_intervened.isProviderBlock());
+    try std.testing.expect(!StopReason.max_tokens.isProviderBlock());
+    try std.testing.expect(!StopReason.other.isProviderBlock());
+}
 
 pub const ChatResponse = struct {
     model: []u8,
