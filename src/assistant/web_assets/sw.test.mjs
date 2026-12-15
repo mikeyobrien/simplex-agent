@@ -182,7 +182,7 @@ test("a clean shell response is stored only at its canonical URL", async () => {
 
 test("activate retires previous simplex-shell caches and keeps the current one", async () => {
   const { listeners, deleted, buckets } = loadWorker(swSource, {
-    cacheKeys: ["simplex-shell-v6", "simplex-shell-v7", "unrelated"],
+    cacheKeys: ["simplex-shell-v7", "simplex-shell-v8", "unrelated"],
   });
   let pending;
   listeners.get("activate")({
@@ -191,8 +191,8 @@ test("activate retires previous simplex-shell caches and keeps the current one",
     },
   });
   await pending;
-  assert.deepEqual(deleted, ["simplex-shell-v6"]);
-  assert.equal(buckets.has("simplex-shell-v7"), true);
+  assert.deepEqual(deleted, ["simplex-shell-v7"]);
+  assert.equal(buckets.has("simplex-shell-v8"), true);
   assert.equal(buckets.has("unrelated"), true);
 });
 
@@ -201,10 +201,10 @@ test("offline navigation serves the cached shell and other misses return 503", a
     fetchImpl: async () => {
       throw new Error("offline");
     },
-    cacheKeys: ["simplex-shell-v7"],
+    cacheKeys: ["simplex-shell-v8"],
   });
   const shell = basicResponse("https://assistant.example/index.html");
-  loaded.buckets.get("simplex-shell-v7").set(cacheUrl("/index.html"), shell);
+  loaded.buckets.get("simplex-shell-v8").set(cacheUrl("/index.html"), shell);
 
   const navigated = await handleFetch(loaded.listeners, {
     method: "GET",

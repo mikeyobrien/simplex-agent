@@ -957,7 +957,7 @@ test("D1 & Area 06: no mobile bottom bar, sticky Needs-You strip, tappable recon
   assert.ok(html.includes('id="draftConflictBar"') && html.includes('id="draftKeepLocalBtn"') && html.includes('id="draftUseRemoteBtn"'));
   assert.ok(html.includes('id="workDashboard"') && html.includes('id="wdTabNow"') && html.includes('id="wdTabRecent"'));
   assert.ok(html.includes('id="modelPickerPopover"') && html.includes('id="slashMenu"'));
-  assert.ok(html.includes('id="reviewApproveBtn"'), "mobile thumb-zone Approve button must exist in review footer");
+  assert.ok(html.includes('id="reviewApproveBtn"'), "Review must provide a route back to the question");
   assert.ok(css.includes(".status-dot-wrap.is-connected"), "redundant header status dot must hide when connected");
 
   // Dark theme --text-muted WCAG AA check (#7e8694 on #0e1013 >= 4.5:1)
@@ -1577,7 +1577,7 @@ function createAppTestHarness(opts = {}) {
     createElement(tag) { return makeEl(tag); },
     querySelector(sel) { return root.querySelector(sel); },
     querySelectorAll(sel) { return root.querySelectorAll(sel); },
-    addEventListener() {}
+    addEventListener(type, fn) { root.addEventListener(type, fn); }
   };
 
   const storage = new Map();
@@ -2053,7 +2053,7 @@ test("P1 #3: Unrelated work update keeps dashboard reply input node & focus inta
   assert.equal(app.store.wdReplyDrafts.has("dlg_1"), false, "confirmed submit clears stored draft");
 });
 
-test("P1 #4: Dashboard Approve and quick choices send visible dashboard decision note instead of hidden approval input", async () => {
+test("Work stages a choice until Send answer and sends only the visible decision note", async () => {
   const posts = [];
   const { app, doc } = createAppTestHarness({
     fetch: async (url, init) => {
@@ -2107,10 +2107,12 @@ test("P1 #4: Dashboard Approve and quick choices send visible dashboard decision
   app.openWorkDashboard({ selectedId: "dlg_approve" });
   await new Promise((r) => setTimeout(r, 10));
   const detailPane = doc.getElementById("wdDetailPane");
-  const approveInput = detailPane.querySelector(".wd-inline-input");
+  detailPane.querySelector('[data-decision="approve"]').dispatchEvent({ type: "click" });
+  detailPane.querySelector(".b3-toggle").dispatchEvent({ type: "click" });
+  const approveInput = detailPane.querySelector(".b3-note-input");
   approveInput.value = "Looks good after staging check";
   approveInput.dispatchEvent({ type: "input" });
-  detailPane.querySelector('[data-action="wd-approve"]').dispatchEvent({ type: "click" });
+  detailPane.querySelector('[data-action="send-answer"]').dispatchEvent({ type: "click" });
   await new Promise((r) => setTimeout(r, 10));
 
   assert.equal(posts.length, 1);
@@ -2123,10 +2125,13 @@ test("P1 #4: Dashboard Approve and quick choices send visible dashboard decision
   // 2) Dashboard quick choice button
   doc.getElementById("wdListPane").querySelector('[data-action="wd-select"][data-delegation-id="dlg_choice"]').dispatchEvent({ type: "click" });
   await new Promise((r) => setTimeout(r, 10));
-  const choiceInput = detailPane.querySelector(".wd-inline-input");
+  detailPane.querySelector('[data-decision="Ship now"]').dispatchEvent({ type: "click" });
+  assert.equal(posts.length, 1);
+  detailPane.querySelector(".b3-toggle").dispatchEvent({ type: "click" });
+  const choiceInput = detailPane.querySelector(".b3-note-input");
   choiceInput.value = "Deploy to canary first";
   choiceInput.dispatchEvent({ type: "input" });
-  detailPane.querySelector('[data-action="wd-choice"][data-decision="Ship now"]').dispatchEvent({ type: "click" });
+  detailPane.querySelector('[data-action="send-answer"]').dispatchEvent({ type: "click" });
   await new Promise((r) => setTimeout(r, 10));
 
   assert.equal(posts.length, 2);
@@ -2200,7 +2205,8 @@ test("P1 #5: Remotely resolved decision immediately suppresses dashboard decisio
   await new Promise((r) => setTimeout(r, 10));
 
   const detailPane = doc.getElementById("wdDetailPane");
-  const staleChoiceBtn = detailPane.querySelector('[data-action="wd-choice"]');
+  detailPane.querySelector(".btn-choice").dispatchEvent({ type: "click" });
+  const staleChoiceBtn = detailPane.querySelector('[data-action="send-answer"]');
   assert.ok(staleChoiceBtn, "quick choices should render while needs_you");
 
   // Remote surface resolves dlg_remote -> rev bumps 1 -> 2, state -> running
@@ -2212,8 +2218,8 @@ test("P1 #5: Remotely resolved decision immediately suppresses dashboard decisio
   });
 
   // BEFORE the refetch even completes, obsolete buttons must be gone immediately
-  assert.equal(detailPane.querySelector('[data-action="wd-approve"]'), null, "Approve button must be suppressed immediately");
-  assert.equal(detailPane.querySelector('[data-action="wd-choice"]'), null, "Quick choices must be suppressed immediately");
+  assert.equal(detailPane.querySelector('[data-action="send-answer"]'), null, "Approve button must be suppressed immediately");
+  assert.equal(detailPane.querySelector('.btn-choice'), null, "Quick choices must be suppressed immediately");
   assert.equal(detailPane.querySelector('form[data-action="wd-inline-submit"]').getAttribute("data-mode"), "steer");
   assert.equal(getCount, 2, "dashboard must refetch detail when selected delegation updates");
 
@@ -2800,4 +2806,100 @@ test("Incremental prose stream_delta chunks render live and clear cleanly withou
   assert.equal(assistantRows.length, 1, "final assistant message must appear exactly once");
   assert.ok(assistantRows[0].textContent.includes("First live paragraph."));
   assert.ok(assistantRows[0].textContent.includes("Final closing line."));
+});
+
+test("A rejected answer keeps the selection and note for retry and only an acknowledgement collapses the question", async () => {
+  const posts = [];
+  const { app, doc } = createAppTestHarness({
+    fullShell: true,
+    fetch: async (url, init) => {
+      posts.push(JSON.parse(init.body));
+      return { ok: posts.length > 1, status: posts.length > 1 ? 200 : 503, async json() { return {}; } };
+    }
+  });
+  const job = { id: "dlg_8", title: "Migration", state: "needs_you", rev: 4, decision_seq: 2,
+    blocker: "Keep links?", question_choices: ["Keep", "Expire"] };
+  app.handleIncomingEvent({ type: "snapshot", seq: 1, work: { jobs: [job] } });
+  const stream = doc.getElementById("streamInner");
+  const send = () => stream.querySelector('[data-action="send-answer"]');
+  assert.equal(send().disabled, true);
+  stream.querySelector('[data-decision="Keep"]').dispatchEvent({ type: "click" });
+  stream.querySelector(".b3-toggle").dispatchEvent({ type: "click" });
+  const note = stream.querySelector(".b3-note-input");
+  note.value = "Until Friday";
+  note.dispatchEvent({ type: "input" });
+  assert.equal(posts.length, 0);
+  send().dispatchEvent({ type: "click" });
+  assert.equal(send().disabled, true);
+  await new Promise(setImmediate);
+  assert.equal(note.value, "Until Friday");
+  assert.equal(stream.querySelector('[data-decision="Keep"]').getAttribute("aria-pressed"), "true");
+  assert.equal(send().disabled, false);
+  send().dispatchEvent({ type: "click" });
+  await new Promise(setImmediate);
+  assert.equal(posts[1].answer, "Keep: Until Friday");
+  assert.equal(send(), null);
+  assert.match(stream.textContent, /Answered.*Keep/);
+  assert.doesNotMatch(stream.textContent, /Running/);
+  app.handleIncomingEvent({ type: "work_update", seq: 2, jobs: [{ ...job, state: "running", rev: 5 }] });
+  assert.match(stream.textContent, /Running/);
+});
+
+test("Reconnect keeps previously loaded history only when the new window overlaps on the same daemon", () => {
+  const store = pwa.createStore("reader");
+  const entries = [1, 2, 3, 4].map(id => ({ id, role: "assistant", text: "Reply " + id }));
+  const snapshot = { type: "snapshot", daemon: { epoch: "one" }, entries: entries.slice(0, 3) };
+  pwa.applyServerEvent(store, snapshot);
+  const next = { ...snapshot, entries: entries.slice(2), has_more: true, oldest_cursor: "3" };
+  pwa.applyServerEvent(store, next, { isReconnect: true });
+  assert.deepEqual(store.entries.map(e => e.id), [1, 2, 3, 4]);
+  assert.equal(store.transcriptHasMore, false);
+  pwa.applyServerEvent(store, { ...next, daemon: { epoch: "two" } }, { isReconnect: true });
+  assert.deepEqual(store.entries.map(e => e.id), [3, 4]);
+  assert.equal(store.transcriptOldestCursor, "3");
+});
+
+test("Returning to the tab shows changed jobs once and opens the selected result", async () => {
+  const sockets = [];
+  class FakeSocket {
+    constructor() { sockets.push(this); }
+  }
+  const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
+  await new Promise(setImmediate);
+  sockets[0].onopen();
+  const jobs = [
+    { id: "dlg_1", title: "Release builds", state: "running" },
+    { id: "dlg_2", title: "Install guide", state: "ready" }
+  ];
+  app.handleIncomingEvent({ type: "snapshot", seq: 1, work: { jobs } });
+  const bar = doc.getElementById("returnBar");
+  assert.ok(bar.classList.contains("hidden"));
+  doc.visibilityState = "hidden";
+  doc.body.dispatchEvent({ type: "visibilitychange" });
+  app.handleIncomingEvent({ type: "work_update", seq: 2, jobs: [{ ...jobs[0], state: "ready" }, jobs[1]] });
+  doc.visibilityState = "visible";
+  doc.body.dispatchEvent({ type: "visibilitychange" });
+  assert.ok(!bar.classList.contains("hidden"));
+  const updates = doc.getElementById("returnSummary");
+  assert.equal(updates.children.length, 1);
+  assert.match(updates.textContent, /Ready · Release builds/);
+  updates.firstElementChild.dispatchEvent({ type: "click" });
+  assert.equal(doc.getElementById("headerTitle").textContent, "Release builds");
+  assert.ok(bar.classList.contains("hidden"));
+});
+
+test("A revised question clears the staged choice while retaining the note for review", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  const job = { id: "dlg_7", rev: 1, title: "Release", state: "needs_you", blocker: "Deploy?", question_choices: ["Yes", "No"] };
+  app.handleIncomingEvent({ type: "snapshot", seq: 1, work: { jobs: [job] } });
+  const stream = doc.getElementById("streamInner");
+  stream.querySelector(".btn-choice").dispatchEvent({ type: "click" });
+  stream.querySelector(".b3-toggle").dispatchEvent({ type: "click" });
+  const input = stream.querySelector(".b3-note-input");
+  input.value = "Staging only";
+  input.dispatchEvent({ type: "input" });
+  app.handleIncomingEvent({ type: "work_update", seq: 2, jobs: [{ ...job, rev: 2, blocker: "Deploy to production?" }] });
+  assert.equal(stream.querySelector(".btn-choice").getAttribute("aria-pressed"), "false");
+  assert.equal(stream.querySelector(".b3-note-input").value, "Staging only");
+  assert.ok(!stream.querySelector(".b3-note-stale").classList.contains("hidden"));
 });

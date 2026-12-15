@@ -142,7 +142,7 @@
             <span class="rail-unread-dot hidden" id="mobileNeedsDot" aria-hidden="true"></span>
           </button>
 
-          <button type="button" class="back-btn hidden" id="backToAssistantBtn" title="Return to Assistant">
+          <button type="button" class="back-btn hidden" id="backToAssistantBtn" aria-label="Back to Assistant" title="Return to Assistant">
             <span aria-hidden="true">←</span>
             <span>Assistant</span>
           </button>
@@ -156,7 +156,6 @@
             <span class="status-dot" id="headerStatusDot"></span>
           </span>
 
-          <button type="button" class="quiet-btn hidden" id="headerReviewBtn" title="Inspect &amp; Review">Review</button>
           <button type="button" class="quiet-btn" id="workModalBtn" title="Open Work Dashboard (⌘K Quick Jump)">Work</button>
 
           <div class="menu-wrap">
@@ -168,6 +167,7 @@
               </svg>
             </button>
             <div class="menu-popover" id="moreMenu" role="menu">
+              <button type="button" class="menu-item hidden" id="headerReviewBtn" role="menuitem">Review</button>
               <button type="button" class="menu-item" id="themeToggleItem" role="menuitem">
                 <span>Theme</span>
                 <span class="menu-meta" id="themeLabel">Dark</span>
@@ -220,10 +220,14 @@
         <span class="reconnect-banner-cta" id="reconnectBannerCta">Tap to reconnect</span>
       </button>
 
-      <!-- Sticky Slim "Needs You" Attention Strip (visible across all threads & mobile) -->
+      <div class="return-bar hidden" id="returnBar">
+        <span>While away</span>
+        <div id="returnSummary" aria-live="polite"></div>
+        <button type="button" id="returnDismiss" aria-label="Dismiss updates">×</button>
+      </div>
       <div class="needs-you-strip hidden" id="needsYouStrip" role="region" aria-label="Pending decisions">
-        <div class="needs-you-strip-main" id="needsYouStripMain"></div>
-        <div class="needs-you-strip-actions" id="needsYouStripActions"></div>
+        <span class="needs-strip-summary" id="needsYouStripMain"></span>
+        <button type="button" class="needs-strip-btn" id="needsYouStripActions">View question</button>
       </div>
 
       <!-- Dedicated Main-Pane 2-Pane Work Dashboard (D3: Now | Recent + Space scoping) -->
@@ -242,7 +246,7 @@
               type="text"
               class="wd-search"
               id="wdSearchInput"
-              placeholder="Filter work… (supports space:slug / area:slug)"
+              placeholder="Filter work…"
               aria-label="Filter work dashboard"
             />
           </div>
@@ -392,7 +396,7 @@
 
       <div class="review-footer" id="reviewFooter">
         <div class="review-footer-left">
-          <span class="review-idle-hint" id="reviewFooterHint">Tap any line or block (or click +) to attach a review note · Esc to close</span>
+          <span class="review-idle-hint" id="reviewFooterHint"></span>
           <span class="review-attached-status" id="reviewAttachedStatus">
             <span class="tray-dot" aria-hidden="true"></span>
             <span id="reviewAttachedCount">0 notes attached</span>
@@ -402,7 +406,7 @@
         </div>
         <div class="review-footer-right">
           <span id="reviewDraftHint"></span>
-          <button type="button" class="btn-approve review-approve-btn hidden" id="reviewApproveBtn">Approve</button>
+          <button type="button" class="btn-approve review-approve-btn hidden" id="reviewApproveBtn">Answer</button>
           <button type="button" class="btn-primary review-send-now" id="sendReviewNowBtn">Send Notes</button>
         </div>
       </div>

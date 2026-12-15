@@ -3357,9 +3357,14 @@
       store.turn.streaming_reasoning = typeof t.streaming_reasoning === "string" ? t.streaming_reasoning : "";
 
       const serverEntries = Array.isArray(msg.entries) ? msg.entries : [];
+      // Only retain pages that overlap the same daemon's authoritative window.
+      const overlap = options.isReconnect && prevDaemon && nextDaemon && !daemonChanged && (msg.has_more ?? msg.has_earlier) && serverEntries[0]?.id != null
+        ? store.entries.findIndex(function (entry) { return entry.id === serverEntries[0].id; }) : -1;
+      const older = overlap > 0 ? store.entries.slice(0, overlap).filter(function (entry) { return !entry.pending; }) : [];
       const seenSubmissionIds = new Set();
-      store.entries = [];
+      store.entries = older.slice();
       store.entryById.clear();
+      for (const entry of older) store.entryById.set(entry.id, entry);
       store.transcriptLoadingEarlier = false;
       store.transcriptGeneration = (store.transcriptGeneration || 0) + 1;
 
@@ -3422,14 +3427,9 @@
       }
       store.work = normalizeWork(Object.assign({}, msg.work || {}, { spaces: store.spaces }));
 
-      const hasMore = Boolean(msg.has_more != null ? msg.has_more : msg.has_earlier);
-      store.transcriptHasMore = hasMore;
-      if (typeof msg.oldest_cursor === "string" && msg.oldest_cursor) {
-        store.transcriptOldestCursor = msg.oldest_cursor;
-      } else if (msg.oldest_entry_id != null) {
-        store.transcriptOldestCursor = String(msg.oldest_entry_id);
-      } else {
-        store.transcriptOldestCursor = null;
+      if (!older.length) {
+        store.transcriptHasMore = Boolean(msg.has_more != null ? msg.has_more : msg.has_earlier);
+        store.transcriptOldestCursor = msg.oldest_cursor || (msg.oldest_entry_id != null ? String(msg.oldest_entry_id) : null);
       }
 
       if (Array.isArray(msg.surfaces)) {
@@ -4097,7 +4097,13 @@
     let wdSpaceSlug = "";
     let wdSelectedId = "";
     let wdMobileDetailOpen = false;
-    let needsStripIndex = 0;
+    const decisions = new Map();
+    const submitting = new Set();
+    const answered = new Map();
+    let awayWork = null;
+    let mobileLayout = win.innerWidth < MOBILE_BREAKPOINT;
+    let desktopRailCollapsed = false;
+    let receivedSnapshot = false;
     let slashSelectedIdx = 0;
     let slashMatch = null;
     let modelPickerOpen = false;
@@ -4192,6 +4198,9 @@
       reconnectBannerDot: $("reconnectBannerDot"),
       reconnectBannerText: $("reconnectBannerText"),
       reconnectBannerCta: $("reconnectBannerCta"),
+      returnBar: $("returnBar"),
+      returnSummary: $("returnSummary"),
+      returnDismiss: $("returnDismiss"),
       needsYouStrip: $("needsYouStrip"),
       needsYouStripMain: $("needsYouStripMain"),
       needsYouStripActions: $("needsYouStripActions"),
@@ -4263,6 +4272,7 @@
       closeReviewBtn: $("closeReviewBtn"),
       reviewStage: $("reviewStage"),
       reviewFooter: $("reviewFooter"),
+      reviewFooterHint: $("reviewFooterHint"),
       reviewAttachedCount: $("reviewAttachedCount"),
       returnToThreadBtn: $("returnToThreadBtn"),
       reviewDraftHint: $("reviewDraftHint"),
@@ -4450,6 +4460,7 @@
     }
 
     function setConnectionStatus(status) {
+      if (status !== "connected" && receivedSnapshot && !awayWork) awayWork = store.work;
       store.connection = status;
       if (status === "connected") clearReconnectCountdown();
       const label = status === "connected"
@@ -4778,6 +4789,15 @@
       store.delegationErrors.clear();
       store.wdReplyDrafts.clear();
       store.approvalNotes.clear();
+      decisions.clear();
+      submitting.clear();
+      answered.clear();
+      awayWork = null;
+      receivedSnapshot = false;
+      els.returnBar?.classList.add("hidden");
+      ghostTimers.forEach(function (timer) { win.clearTimeout(timer); });
+      ghostTimers.clear();
+      store.ghostResolutions.clear();
       store.reviewNotes = [];
       store.openDisclosures.clear();
       store.draft = {
@@ -4900,9 +4920,6 @@
           sendOp({ op: "ping" });
         }, PING_INTERVAL_MS);
 
-        if (isReconnect && store.activeThread.type === "delegation") {
-          loadDelegationDetail(store.activeThread.id, true);
-        }
       };
 
       socket.onmessage = function (ev) {
@@ -4948,7 +4965,29 @@
       };
     }
 
+    function showReturnSummary() {
+      if (!awayWork || doc.visibilityState === "hidden" || !els.returnBar) return;
+      const before = new Map(awayWork.jobs.map(function (job) { return [job.id, job.state]; }));
+      awayWork = null;
+      const changes = store.work.jobs.filter(function (job) { return before.get(job.id) !== job.state; });
+      if (!changes.length) return;
+      els.returnSummary.innerHTML = "";
+      for (const job of changes) {
+        const btn = doc.createElement("button");
+        btn.type = "button";
+        btn.setAttribute("data-job", job.id);
+        const label = stateLabel(job.state, job);
+        btn.textContent = label.charAt(0).toUpperCase() + label.slice(1) + " · " + (job.title || resolveDelegationLabel(job.id));
+        els.returnSummary.appendChild(btn);
+      }
+      els.returnBar.classList.remove("hidden");
+    }
+
     function handleIncomingEvent(msg) {
+      const previousWork = store.work;
+      const follow = store.activeThread.type === "assistant" &&
+        (msg?.type === "snapshot" || msg?.type === "work_update") && isNearBottom();
+      const anchor = msg?.type === "snapshot" && currentSocketIsReconnect ? readingPosition() : null;
       const hadDraftConflict = store.draft.conflict;
       const res = applyServerEvent(store, msg, { isReconnect: currentSocketIsReconnect });
       const changed = res.changed || [];
@@ -4986,10 +5025,25 @@
         syncComposerFromStore();
       }
       if (changed.includes("work")) {
+        if (changed.includes("snapshot")) {
+          receivedSnapshot = true;
+          showReturnSummary();
+        }
+        const activeIds = new Set(previousWork.active.map(function (job) { return job.id; }));
+        const completed = store.work.recent.filter(function (job) {
+          return job.state === "ready" && activeIds.has(job.id);
+        });
         if (res.resolution && res.resolution.is_remote) {
           recordGhostResolution(res.resolution);
         }
+        const pending = new Set(store.work.needs_you.map(function (job) { return job.id; }));
+        for (const id of answered.keys()) if (!pending.has(id)) answered.delete(id);
+        for (const id of decisions.keys()) if (!pending.has(id)) decisions.delete(id);
         renderRail();
+        for (const job of completed) {
+          const row = els.rail?.querySelector('[data-rail-key="job:' + escapeSelector(job.id) + '"]');
+          if (row) row.classList.add("just-finished");
+        }
         renderNeedsYouStrip();
         if (store.activeThread.type === "work") {
           const prevSelectedId = wdSelectedId;
@@ -5008,12 +5062,13 @@
           }
         } else if (store.activeThread.type === "assistant") {
           renderSurfacedNeedsYou();
+          if (follow && !changed.includes("snapshot")) scrollToBottom(false);
         } else if (
-          res.updatedDelegationIds &&
-          res.updatedDelegationIds.includes(store.activeThread.id)
+          changed.includes("snapshot") || (res.updatedDelegationIds && res.updatedDelegationIds.includes(store.activeThread.id))
         ) {
           renderHeader();
           renderDelegationStream();
+          renderComposerMeta();
           loadDelegationDetail(store.activeThread.id, true);
         }
         if (els.reviewBackdrop && els.reviewBackdrop.classList.contains("open")) {
@@ -5046,7 +5101,13 @@
         }
         renderFailedQueueDock();
         if (store.activeThread.type === "assistant") {
-          renderAssistantStream(true);
+          renderAssistantStream(!anchor);
+          if (follow) scrollToBottom(false);
+          if (anchor) {
+            const row = els.streamInner.querySelector('[data-entry-id="' + escapeSelector(anchor.id) + '"]');
+            if (row) els.stream.scrollTop += row.getBoundingClientRect().top - els.stream.getBoundingClientRect().top - anchor.offset;
+            updateJumpLatestPill();
+          }
         }
       } else if (changed.includes("display")) {
         if (store.activeThread.type === "assistant") {
@@ -5174,6 +5235,8 @@
             renderComposerMeta();
           } else if (store.activeThread.type === "work" && wdSelectedId === id) {
             renderWorkDashboard();
+          } else if (store.activeThread.type === "assistant" && summaryAtStart?.state === "needs_you") {
+            renderSurfacedNeedsYou();
           }
           refreshOpenReviewSheetForDelegation(id);
         }
@@ -5485,6 +5548,7 @@
       const isWork = store.activeThread.type === "work";
       if (els.backToAssistantBtn) els.backToAssistantBtn.classList.toggle("hidden", !isDelegation && !isWork);
       if (els.headerReviewBtn) els.headerReviewBtn.classList.toggle("hidden", !isDelegation);
+      if (els.workModalBtn) els.workModalBtn.classList.toggle("hidden", isWork);
 
       if (isWork) {
         if (els.headerTitle) els.headerTitle.textContent = "Work";
@@ -5513,11 +5577,8 @@
       const id = store.activeThread.id;
       const summary = findWorkJob(id);
       const detail = store.delegationDetails.get(id);
-      const item = detail || summary || { id: id, title: id };
-      const handle = item.handle || (item.numeric_id ? "#" + item.numeric_id : "");
-      const titleText = (handle ? handle + " · " : "") + (item.title || id);
-
-      if (els.headerTitle) els.headerTitle.textContent = titleText;
+      const item = mergeWorkSummaryAndDetail(summary, detail) || {};
+      if (els.headerTitle) els.headerTitle.textContent = item.title || resolveDelegationLabel(id);
       if (els.headerStatePill) {
         const st = jobDisplayState(item);
         if (st) {
@@ -5550,73 +5611,66 @@
         delegation_id: id,
         action: res.action || "resolved",
         surface_label: res.surface_label || "another surface",
-        title: res.title || id,
-        handle: res.handle || "",
-        expiresAt: Date.now() + 1600
+        title: res.title || resolveDelegationLabel(id),
+        answer: res.answer
       });
       const t = win.setTimeout(function () {
         ghostTimers.delete(id);
         store.ghostResolutions.delete(id);
-        renderNeedsYouStrip();
-        if (store.activeThread.type === "assistant") {
-          renderSurfacedNeedsYou();
-        }
-      }, 1600);
+        refreshDecisions();
+      }, 5000);
       ghostTimers.set(id, t);
     }
 
+    function refreshDecisions() {
+      if (store.activeThread.type === "assistant") renderAssistantStream(true);
+      else if (store.activeThread.type === "work") renderWorkDashboard();
+      else renderDelegationStream();
+    }
+
+    function renderReceipt(host, receipt) {
+      const pill = doc.createElement("div");
+      pill.className = "ghost-resolution-pill";
+      pill.setAttribute("role", "status");
+      const current = findWorkJob(receipt.delegation_id);
+      const verb = receipt.answer
+        ? "Answered · " + receipt.answer
+        : formatResolutionVerb(receipt.action) + " on " + receipt.surface_label;
+      pill.textContent = "✓ " + receipt.title + " · " + verb +
+        (current && current.state === "running" ? " · Running" : "");
+      host.appendChild(pill);
+    }
+
+    function renderJobDecision(host, job, choices) {
+      if (!host) return;
+      const show = job.state === "needs_you" && answered.get(job.id) !== approvalRevisionKey(job);
+      patchApprovalHost(host, show ? [{ job, choices }] : []);
+      const receipt = store.ghostResolutions.get(job.id);
+      if (!show && receipt) renderReceipt(host, receipt);
+    }
+
+    function focusQuestion(card) {
+      if (!card) return;
+      card.scrollIntoView({ block: "center" });
+      card.querySelector(".btn-choice").focus({ preventScroll: true });
+    }
+
     function renderNeedsYouStrip() {
-      if (!els.needsYouStrip || !els.needsYouStripMain || !els.needsYouStripActions) return;
-      const items = store.work.needs_you || [];
-      const ghosts = Array.from(store.ghostResolutions.values());
-
-      if (items.length === 0 && ghosts.length === 0) {
-        els.needsYouStrip.classList.add("hidden");
-        els.needsYouStrip.classList.remove("is-ghost");
-        els.needsYouStripMain.innerHTML = "";
-        els.needsYouStripActions.innerHTML = "";
-        return;
+      if (!els.needsYouStrip) return;
+      const host = doc.getElementById("surfacedNeedsYouHost");
+      const cards = host && store.activeThread.type === "assistant" ? host.querySelectorAll(".approval-entry") : [];
+      const bounds = cards.length && els.stream?.getBoundingClientRect ? els.stream.getBoundingClientRect() : null;
+      const target = Array.from(cards).find(function (card) {
+        if (!bounds) return false;
+        const rect = card.getBoundingClientRect();
+        return rect.bottom <= bounds.top + 32 || rect.top >= bounds.bottom - 32;
+      });
+      els.needsYouStrip.classList.toggle("hidden", !target);
+      if (target) {
+        const title = target.querySelector(".b3-meta").textContent;
+        if (els.needsYouStripMain.textContent !== title) els.needsYouStripMain.textContent = title;
+        els.needsYouStripActions.setAttribute("data-target", target.getAttribute("data-approval-id"));
       }
-
-      els.needsYouStrip.classList.remove("hidden");
-
-      if (items.length === 0 && ghosts.length > 0) {
-        const g = ghosts[ghosts.length - 1];
-        els.needsYouStrip.classList.add("is-ghost");
-        const verb = formatResolutionVerb(g.action);
-        els.needsYouStripMain.innerHTML =
-          '<span class="needs-strip-pill">✓ ' + escapeHtml(verb) + " on " + escapeHtml(g.surface_label) + "</span>" +
-          '<span class="needs-strip-summary">' + escapeHtml((g.handle ? g.handle + " · " : "") + g.title) + "</span>";
-        els.needsYouStripActions.innerHTML = "";
-        return;
-      }
-
-      els.needsYouStrip.classList.remove("is-ghost");
-      if (needsStripIndex >= items.length) needsStripIndex = 0;
-      const active = items[needsStripIndex];
-      const handle = active.handle || (active.numeric_id ? "#" + active.numeric_id : "");
-      const summary = (handle ? handle + " · " : "") + (active.blocker_text || active.blocker || active.title || active.id);
-      const hasChoices = Array.isArray(active.question_choices) && active.question_choices.length > 0;
-      const rev = active.rev != null ? active.rev : "";
-      const seq = active.decision_seq != null ? active.decision_seq : "";
-
-      els.needsYouStripMain.innerHTML =
-        '<span class="needs-strip-pill">▲ ' + items.length + (items.length === 1 ? " needs you" : " need you") + "</span>" +
-        '<span class="needs-strip-summary">' + escapeHtml(summary) + "</span>";
-
-      let actionsHtml = "";
-      if (items.length > 1) {
-        actionsHtml += '<button type="button" class="needs-strip-btn" data-action="strip-next" title="Next pending item">Next</button>';
-      }
-      if (!hasChoices) {
-        actionsHtml +=
-          '<button type="button" class="needs-strip-btn is-approve" data-action="strip-approve" data-delegation-id="' +
-          escapeHtml(active.id) + '" data-rev="' + escapeHtml(String(rev)) + '" data-decision-seq="' + escapeHtml(String(seq)) + '">Approve</button>';
-      }
-      actionsHtml +=
-        '<button type="button" class="needs-strip-btn" data-action="strip-open" data-delegation-id="' +
-        escapeHtml(active.id) + '">' + (hasChoices ? "Answer" : "Open") + "</button>";
-      els.needsYouStripActions.innerHTML = actionsHtml;
     }
 
     function openWorkDashboard(opts) {
@@ -5739,7 +5793,7 @@
         const summary = findWorkJob(wdSelectedId);
         const detail = store.delegationDetails.get(wdSelectedId);
         const item = mergeWorkSummaryAndDetail(summary, detail) || { id: wdSelectedId };
-        const handle = item.handle || (item.numeric_id ? "#" + item.numeric_id : item.id);
+        const handle = item.handle || (item.numeric_id ? "#" + item.numeric_id : "");
         const effState = jobDisplayState(item);
         const rawState = item.state || item.own_state || "";
         const slug = resolveJobSpaceSlug(item);
@@ -5752,11 +5806,6 @@
         const showDetailError = Boolean(detailErr && (!detail || detailErr.rev === extractDelegationRev(summary)));
 
         let actionBtns = "";
-        if (rawState === "needs_you" && choices.length === 0) {
-          actionBtns +=
-            '<button type="button" class="wd-action-btn is-primary" data-action="wd-approve" data-delegation-id="' + escapeHtml(item.id) +
-            '" data-rev="' + escapeHtml(rev) + '" data-decision-seq="' + escapeHtml(String(seq)) + '">Approve</button>';
-        }
         if (rawState === "ready") {
           actionBtns +=
             '<button type="button" class="wd-action-btn is-primary" data-action="wd-done" data-delegation-id="' + escapeHtml(item.id) +
@@ -5768,22 +5817,6 @@
         actionBtns +=
           '<button type="button" class="wd-action-btn" data-action="wd-review" data-delegation-id="' + escapeHtml(item.id) + '">Review</button>' +
           '<button type="button" class="wd-action-btn" data-action="open-delegation" data-delegation-id="' + escapeHtml(item.id) + '">Open Thread</button>';
-
-        let choicesHtml = "";
-        if (rawState === "needs_you" && choices.length > 0) {
-          choicesHtml =
-            '<div class="wd-detail-section">' +
-              '<div class="wd-detail-label">Quick choices</div>' +
-              '<div class="wd-detail-actions">' +
-                choices.map(function (c, idx) {
-                  return '<button type="button" class="wd-action-btn' + (idx === 0 ? " is-primary" : "") +
-                    '" data-action="wd-choice" data-delegation-id="' + escapeHtml(item.id) +
-                    '" data-decision="' + escapeHtml(c) + '" data-rev="' + escapeHtml(rev) +
-                    '" data-decision-seq="' + escapeHtml(String(seq)) + '">' + escapeHtml(c) + "</button>";
-                }).join("") +
-              "</div>" +
-            "</div>";
-        }
 
         const errorBannerHtml = showDetailError ? (
           '<div class="wd-detail-error" role="status">' +
@@ -5814,15 +5847,14 @@
               '<div class="wd-detail-meta">' +
                 '<span class="wd-pill state-' + escapeHtml(effState) + '">' + escapeHtml(stateLabel(effState, item)) + "</span>" +
                 '<span class="wd-space-tag">' + escapeHtml(slug) + "</span>" +
-                "<span>" + escapeHtml(handle) + "</span>" +
+                (handle ? "<span>" + escapeHtml(handle) + "</span>" : "") +
                 (item.branch_name || item.branch ? "<span>" + escapeHtml(item.branch_name || item.branch) + "</span>" : "") +
               "</div>" +
             "</div>" +
             '<div class="wd-detail-actions">' + actionBtns + "</div>" +
           "</div>" +
           errorBannerHtml +
-          (blocker ? '<div class="wd-detail-section"><div class="wd-detail-label">Needs Your Input</div><div class="prose">' + renderProseMarkdown(blocker) + "</div></div>" : "") +
-          choicesHtml;
+          (blocker && rawState !== "needs_you" ? '<div class="wd-detail-section"><div class="prose">' + renderProseMarkdown(blocker) + "</div></div>" : "");
 
         const bottomHtml =
           (item.goal ? '<div class="wd-detail-section"><div class="wd-detail-label">Goal</div><div class="prose">' + renderProseMarkdown(item.goal) + "</div></div>" : "") +
@@ -5863,6 +5895,9 @@
 
           shell.appendChild(backBtn);
           shell.appendChild(topSlot);
+          const decisionSlot = doc.createElement("div");
+          decisionSlot.className = "wd-decision";
+          shell.appendChild(decisionSlot);
           shell.appendChild(replySlot);
           shell.appendChild(bottomSlot);
           els.wdDetailPane.appendChild(shell);
@@ -5875,13 +5910,14 @@
           topSlot._lastHtml = topHtml;
         }
 
+        renderJobDecision(shell.querySelector(".wd-decision"), item, choices);
         const replySlot = shell.querySelector(".wd-detail-reply-slot");
         if (replySlot) {
-          if (isActive) {
-            const formMode = rawState === "needs_you" ? "answer" : "steer";
-            const labelText = rawState === "needs_you" ? "Reply / Decision Notes" : "Steer Delegation";
-            const placeholderText = rawState === "needs_you" ? "Write answer or notes…" : "Send steering instruction…";
-            const submitText = rawState === "needs_you" ? "Send" : "Steer";
+          if (isActive && rawState !== "needs_you") {
+            const formMode = "steer";
+            const labelText = "Steer";
+            const placeholderText = "Send instructions…";
+            const submitText = "Send";
 
             let form = replySlot.querySelector('form[data-action="wd-inline-submit"]');
             if (!form || form.getAttribute("data-delegation-id") !== item.id) {
@@ -5946,6 +5982,18 @@
 
     function renderConnectionTurnIndicator() {
       setConnectionStatus(store.connection);
+    }
+
+    function readingPosition() {
+      if (store.activeThread.type !== "assistant" || !els.stream?.getBoundingClientRect || isNearBottom()) return null;
+      const bounds = els.stream.getBoundingClientRect();
+      for (const row of els.streamInner.querySelectorAll("[data-entry-id]")) {
+        const rect = row.getBoundingClientRect();
+        if (rect.bottom > bounds.top && rect.top < bounds.bottom) {
+          return { id: row.getAttribute("data-entry-id"), offset: rect.top - bounds.top };
+        }
+      }
+      return null;
     }
 
     function isNearBottom() {
@@ -6256,110 +6304,113 @@
       return el;
     }
 
-    function buildApprovalActionsHtml(job, choices) {
-      const effRev = (job.guard && job.guard.rev != null) ? job.guard.rev : job.rev;
-      const effSeq = (job.guard && job.guard.decision_seq != null) ? job.guard.decision_seq : job.decision_seq;
-      const revAttr = effRev != null ? ' data-rev="' + escapeHtml(String(effRev)) + '"' : "";
-      const seqAttr = effSeq != null ? ' data-decision-seq="' + escapeHtml(String(effSeq)) + '"' : "";
-      const rawChoices = Array.isArray(choices) && choices.length > 0
-        ? choices
-        : (job.question && Array.isArray(job.question.choices) && job.question.choices.length > 0
-            ? job.question.choices
-            : (Array.isArray(job.question_choices) ? job.question_choices : []));
-      if (rawChoices.length > 0) {
-        return {
-          hasChoices: true,
-          html:
-            '<div class="b3-choices">' +
-              rawChoices.map(function (ch) {
-                return (
-                  '<button type="button" class="btn-choice" data-action="approve-decision" data-delegation-id="' +
-                  escapeHtml(job.id) + '" data-decision="' + escapeHtml(ch) + '"' + revAttr + seqAttr + ">" +
-                    escapeHtml(ch) +
-                  "</button>"
-                );
-              }).join("") +
-            "</div>"
-        };
-      }
-      return {
-        hasChoices: false,
-        html:
-          '<div class="b3-actions">' +
-            '<button type="button" class="btn-deny" data-action="approve-decision" data-delegation-id="' +
-            escapeHtml(job.id) + '" data-decision="deny"' + revAttr + seqAttr + ">Deny</button>" +
-            '<button type="button" class="btn-approve" data-action="approve-decision" data-delegation-id="' +
-            escapeHtml(job.id) + '" data-decision="approve"' + revAttr + seqAttr + ">Approve</button>" +
-          "</div>"
-      };
-    }
-
     function buildApprovalCardDom(job, choices) {
-      const wrapper = doc.createElement("div");
-      wrapper.className = "approval-entry";
-      wrapper.setAttribute("data-approval-id", job.id);
-      wrapper.innerHTML =
-        '<div class="b3-block">' +
-          '<div class="b3-row">' +
-            '<div class="b3-left">' +
-              '<span class="b3-diamond" aria-hidden="true">◆</span>' +
-              '<div class="b3-copy">' +
-                '<span class="b3-prompt"></span>' +
-                '<button type="button" class="b3-meta" data-action="open-delegation" data-delegation-id="' + escapeHtml(job.id) + '"></button>' +
-              "</div>" +
-            "</div>" +
-            '<div class="b3-inline-actions-slot"></div>' +
-          "</div>" +
-          '<div class="b3-choices-slot"></div>' +
-          '<div class="b3-note-stale hidden">' +
-            '<span>Approval changed since you started typing this note — review before submitting.</span>' +
-            '<button type="button" class="b3-note-discard" data-action="discard-approval-note" data-delegation-id="' + escapeHtml(job.id) + '">Discard note</button>' +
-          "</div>" +
-          '<div class="b3-note-row">' +
-            '<input type="text" class="b3-note-input" data-approval-note="' + escapeHtml(job.id) + '" placeholder="Optional note…" aria-label="Optional approval note" />' +
-          "</div>" +
-        "</div>";
-      patchApprovalCardDom(wrapper, job, choices);
-      return wrapper;
+      const card = doc.createElement("div");
+      card.className = "approval-entry";
+      card.setAttribute("data-approval-id", job.id);
+      card.innerHTML = `
+        <div class="b3-block">
+          <button type="button" class="b3-meta" data-action="open-delegation" data-delegation-id="${escapeHtml(job.id)}"></button>
+          <div class="b3-prompt"></div>
+          <div class="b3-choices" role="group" aria-label="Answer options"></div>
+          <div class="b3-note-stale hidden" role="status">Question changed. Review your note before sending.</div>
+          <input type="text" class="b3-note-input hidden" placeholder="Optional note…" aria-label="Optional approval note">
+          <span class="b3-review-count hidden"></span>
+          <div class="b3-footer">
+            <button type="button" class="b3-toggle"></button>
+            <button type="button" class="btn-primary" data-action="send-answer">Send answer</button>
+          </div>
+        </div>`;
+      const note = card.querySelector(".b3-note-input");
+      const toggle = card.querySelector(".b3-toggle");
+      const submit = card.querySelector('[data-action="send-answer"]');
+      function update() {
+        patchApprovalCardDom(card, card.job, card.choices);
+      }
+      note.addEventListener("input", function () {
+        setApprovalNoteDraft(store, job.id, card.getAttribute("data-approval-rev"), note.value);
+        update();
+      });
+      toggle.addEventListener("click", function () {
+        card.noteOpen = !card.noteOpen;
+        if (!card.noteOpen) clearApprovalNoteDraft(store, job.id);
+        update();
+        if (card.noteOpen) {
+          note.focus();
+          submit.scrollIntoView?.({ block: "nearest" });
+        }
+      });
+      submit.addEventListener("click", function () {
+        const current = mergeWorkSummaryAndDetail(findWorkJob(job.id), store.delegationDetails.get(job.id));
+        if (!current || current.state !== "needs_you" || approvalRevisionKey(current) !== card.getAttribute("data-approval-rev")) {
+          showToast("Question changed. Review the latest version.");
+          return;
+        }
+        const choice = decisions.get(job.id)?.value;
+        if (!choice && !note.value.trim()) return;
+        sendApprovalDecision(current, choice || "");
+      });
+      patchApprovalCardDom(card, job, choices);
+      return card;
     }
 
-    function patchApprovalCardDom(cardEl, job, choices) {
-      const handle = job.handle || (job.numeric_id ? "#" + job.numeric_id : job.id);
-      const prompt = (job.question && job.question.prompt) || job.blocker_text || job.blocker || job.title || "Needs your approval";
-      const revKey = approvalRevisionKey(job);
-      cardEl.setAttribute("data-approval-rev", revKey);
-
-      const promptEl = cardEl.querySelector(".b3-prompt");
-      if (promptEl && promptEl.textContent !== prompt) promptEl.textContent = prompt;
-
-      const metaBtn = cardEl.querySelector(".b3-meta");
-      if (metaBtn && metaBtn.textContent !== handle) metaBtn.textContent = handle;
-
-      const actions = buildApprovalActionsHtml(job, choices);
-      const inlineSlot = cardEl.querySelector(".b3-inline-actions-slot");
-      const choicesSlot = cardEl.querySelector(".b3-choices-slot");
-      if (inlineSlot) {
-        const nextInline = actions.hasChoices ? "" : actions.html;
-        if (inlineSlot.innerHTML !== nextInline) inlineSlot.innerHTML = nextInline;
+    function patchApprovalCardDom(card, job, choices) {
+      const key = approvalRevisionKey(job);
+      card.job = job;
+      card.choices = choices;
+      card.setAttribute("data-approval-rev", key);
+      const title = job.title || resolveDelegationLabel(job.id);
+      const prompt = (job.question && job.question.prompt) || job.blocker_text || job.blocker || title;
+      const meta = card.querySelector(".b3-meta");
+      meta.textContent = title;
+      meta.classList.toggle("hidden", store.activeThread.type !== "assistant" || title === prompt);
+      card.querySelector(".b3-prompt").textContent = prompt;
+      const options = choices && choices.length ? choices : ["approve", "deny"];
+      const group = card.querySelector(".b3-choices");
+      const signature = JSON.stringify([key, prompt, options]);
+      if (group.signature !== signature) {
+        if (decisions.get(job.id)?.signature !== signature) decisions.delete(job.id);
+        group.signature = signature;
+        group.innerHTML = "";
+        options.forEach(function (value) {
+          const btn = doc.createElement("button");
+          btn.type = "button";
+          btn.className = "btn-choice";
+          btn.setAttribute("data-decision", value);
+          btn.textContent = choices && choices.length ? value : (value === "approve" ? "Approve" : "Deny");
+          btn.addEventListener("click", function () {
+            if (decisions.get(job.id)?.value === value) decisions.delete(job.id);
+            else decisions.set(job.id, { signature, value });
+            patchApprovalCardDom(card, card.job, card.choices);
+          });
+          group.appendChild(btn);
+        });
       }
-      if (choicesSlot) {
-        const nextChoices = actions.hasChoices ? actions.html : "";
-        if (choicesSlot.innerHTML !== nextChoices) choicesSlot.innerHTML = nextChoices;
+      const busy = submitting.has(job.id);
+      const selected = decisions.get(job.id)?.value;
+      for (const btn of group.children) {
+        btn.setAttribute("aria-pressed", String(btn.getAttribute("data-decision") === selected));
+        btn.disabled = busy;
       }
-
-      const draftInfo = getApprovalNoteDraft(store, job.id, revKey);
-      const staleBanner = cardEl.querySelector(".b3-note-stale");
-      if (staleBanner) {
-        staleBanner.classList.toggle("hidden", !draftInfo.revChanged);
-      }
-
-      const noteInput = cardEl.querySelector(".b3-note-input");
-      if (noteInput) {
-        noteInput.setAttribute("data-approval-rev", revKey);
-        if (doc.activeElement !== noteInput && noteInput.value !== draftInfo.text) {
-          noteInput.value = draftInfo.text;
-        }
-      }
+      const draft = getApprovalNoteDraft(store, job.id, key);
+      const note = card.querySelector(".b3-note-input");
+      const toggle = card.querySelector(".b3-toggle");
+      const submit = card.querySelector('[data-action="send-answer"]');
+      if (draft.text) card.noteOpen = true;
+      const attached = store.reviewNotes.filter(function (n) { return n.threadId === job.id; });
+      const count = card.querySelector(".b3-review-count");
+      count.classList.toggle("hidden", !attached.length);
+      count.textContent = attached.length + (attached.length === 1 ? " review note attached" : " review notes attached");
+      card.querySelector(".b3-note-stale").classList.toggle("hidden", !draft.revChanged);
+      note.classList.toggle("hidden", !card.noteOpen);
+      note.placeholder = selected ? "Optional note…" : "Write your answer…";
+      note.setAttribute("aria-label", selected ? "Optional approval note" : "Your answer");
+      if (note.value !== draft.text) note.value = draft.text;
+      note.disabled = toggle.disabled = busy;
+      toggle.textContent = card.noteOpen ? (selected ? "Remove note" : "Clear answer") : (selected ? "+ Add note" : "Write answer");
+      toggle.setAttribute("aria-expanded", String(Boolean(card.noteOpen)));
+      submit.disabled = busy || (!selected && !draft.text.trim());
+      submit.textContent = busy ? "Sending…" : "Send answer";
     }
 
     function patchApprovalHost(host, items) {
@@ -6405,6 +6456,7 @@
       const ghosts = Array.from(store.ghostResolutions.values());
       if (store.work.needs_you.length === 0 && ghosts.length === 0) {
         if (host) host.remove();
+        renderNeedsYouStrip();
         return;
       }
       if (!host) {
@@ -6414,23 +6466,19 @@
       } else if (host.parentNode !== els.streamInner) {
         els.streamInner.appendChild(host);
       }
-      const items = store.work.needs_you.map(function (job) {
+      const items = store.work.needs_you.map(function (summary) {
+        return mergeWorkSummaryAndDetail(summary, store.delegationDetails.get(summary.id));
+      }).filter(function (job) {
+        return job.state === "needs_you" && answered.get(job.id) !== approvalRevisionKey(job);
+      }).map(function (job) {
         return { job: job, choices: job.question_choices };
       });
       patchApprovalHost(host, items);
 
-      // Reconcile optimistic cross-surface ghost pills cleanly below active cards
-      const existingGhosts = host.querySelectorAll(".ghost-resolution-pill");
-      existingGhosts.forEach(function (el) { el.remove(); });
       for (const g of ghosts) {
-        const pill = doc.createElement("div");
-        pill.className = "ghost-resolution-pill";
-        const verb = formatResolutionVerb(g.action);
-        pill.innerHTML =
-          '<span class="ghost-resolution-check" aria-hidden="true">✓</span>' +
-          "<span>" + escapeHtml(verb) + " on " + escapeHtml(g.surface_label) + " · " + escapeHtml((g.handle ? g.handle + " " : "") + g.title) + "</span>";
-        host.appendChild(pill);
+        if (!items.some(function (item) { return item.job.id === g.delegation_id; })) renderReceipt(host, g);
       }
+      renderNeedsYouStrip();
     }
 
     function patchToolCardInPlace(wrapper, entry) {
@@ -6904,7 +6952,7 @@
         store.entries.length === 0 &&
         store.failedSubmissions.length === 0 &&
         !store.turn.busy &&
-        store.work.needs_you.length === 0 &&
+        store.work.needs_you.length === 0 && store.ghostResolutions.size === 0 &&
         !store.transcriptHasMore
       );
 
@@ -6915,8 +6963,7 @@
         empty.className = "empty-state";
         empty.innerHTML =
           '<span class="brand-glyph empty-state-glyph" aria-hidden="true">⋔</span>' +
-          '<p class="empty-state-title">Simplex Assistant</p>' +
-          '<p class="empty-state-sub">Start a conversation or switch to a delegation in the rail.</p>';
+          '<p class="empty-state-title">What should we work on?</p>';
         els.streamInner.appendChild(empty);
         return;
       }
@@ -7057,6 +7104,7 @@
       renderSurfacedNeedsYou();
 
       if (stick) scrollToBottom(false);
+      renderNeedsYouStrip();
     }
 
     function renderDelegationStream() {
@@ -7068,16 +7116,13 @@
       const detail = store.delegationDetails.get(id);
       const data = mergeWorkSummaryAndDetail(summary, detail) || { id: id };
       const loading = store.delegationLoading.has(id) && !detail;
-      const handle = data.handle || (data.numeric_id ? "#" + data.numeric_id : data.id);
       const state = data.state || data.own_state || "";
       const isActive = state === "running" || state === "queued" || state === "waiting" || state === "needs_you" || state === "paused" || state === "scheduled";
 
       const metaParts = [];
-      if (handle) metaParts.push(handle);
       const effRev = (data.guard && data.guard.rev != null) ? data.guard.rev : data.rev;
       const branchLabel = data.branch || data.branch_name;
       const placeLabel = data.cwd || data.place;
-      if (effRev != null) metaParts.push("rev " + effRev);
       if (data.isolation) metaParts.push(data.isolation);
       if (branchLabel) metaParts.push(branchLabel);
       if (placeLabel) metaParts.push(placeLabel);
@@ -7117,7 +7162,7 @@
       ) : "";
 
       const actionBtns = [];
-      actionBtns.push('<button type="button" class="quiet-btn" data-action="open-review">Inspect / Review</button>');
+      if (els.composerDock) els.composerDock.classList.toggle("hidden", state === "needs_you");
       const actions = data.actions && typeof data.actions === "object" ? data.actions : null;
       const canHandle = actions ? Boolean(actions.handle) : state === "ready";
       const canWake = actions ? Boolean(actions.run_now || actions.snooze || actions.drop) : (state === "scheduled" || Boolean(data.is_wake));
@@ -7189,7 +7234,7 @@
 
       const topHtml =
         '<div class="delegation-hero">' +
-          '<h1 class="delegation-title">' + escapeHtml(data.title || id) + "</h1>" +
+          '<h1 class="delegation-title">' + escapeHtml(data.title || resolveDelegationLabel(id)) + "</h1>" +
           (metaParts.length ? '<div class="delegation-meta">' + escapeHtml(metaParts.join(" · ")) + "</div>" : "") +
           (data.goal && data.goal !== data.title ? '<div class="delegation-goal prose">' + renderProseMarkdown(data.goal) + "</div>" : "") +
           (data.progress ? '<div class="delegation-progress">' + escapeHtml(data.progress) + "</div>" : "") +
@@ -7217,7 +7262,7 @@
       const bottomSlot = shell.querySelector(".delegation-bottom-slot");
       if (topSlot && topSlot.innerHTML !== topHtml) topSlot.innerHTML = topHtml;
       if (approvalHost) {
-        patchApprovalHost(approvalHost, state === "needs_you" ? [{ job: data, choices: detailChoices }] : []);
+        renderJobDecision(approvalHost, data, detailChoices);
       }
       if (bottomSlot && bottomSlot.innerHTML !== bottomHtml) bottomSlot.innerHTML = bottomHtml;
     }
@@ -7620,22 +7665,25 @@
     function renderComposerMeta() {
       if (!els.modelLabel) return;
       if (store.activeThread.type === "delegation") {
-        const job = store.delegationDetails.get(store.activeThread.id) || findWorkJob(store.activeThread.id);
-        const handle = (job && (job.handle || (job.numeric_id ? "#" + job.numeric_id : job.id))) || store.activeThread.id;
-        els.modelLabel.textContent = "Steering " + handle;
+        const id = store.activeThread.id;
+        const job = findWorkJob(id) || store.delegationDetails.get(id);
+        const title = (job && job.title) || resolveDelegationLabel(id);
+        els.modelLabel.textContent = title;
+        els.modelLabel.title = title;
         els.modelLabel.disabled = true;
         closeModelPicker();
         if (els.composerInput) {
-          els.composerInput.placeholder = job && job.state === "needs_you"
-            ? ("Reply or steer " + handle + "…")
-            : ("Steer " + handle + "…");
+          els.composerInput.placeholder = "Send instructions…";
+          els.composerInput.setAttribute("aria-label", "Send instructions to " + title);
         }
       } else {
         const parts = [store.model || "Simplex", store.effort].filter(Boolean);
+        els.modelLabel.title = "Switch model or reasoning effort";
         els.modelLabel.textContent = parts.join(" · ") + " ▾";
         els.modelLabel.disabled = false;
         if (els.composerInput) {
-          els.composerInput.placeholder = "Message Simplex… (type / for commands)";
+          els.composerInput.placeholder = "Message Simplex…";
+          els.composerInput.setAttribute("aria-label", "Message Simplex");
         }
       }
       renderComposerControls();
@@ -7930,6 +7978,14 @@
         const draftLen = els.composerInput ? els.composerInput.value.trim().length : 0;
         els.reviewDraftHint.textContent = draftLen > 0 ? "+ composer draft" : "";
       }
+      if (els.reviewFooterHint && store.activeThread.type === "delegation") {
+        const id = store.activeThread.id;
+        const job = mergeWorkSummaryAndDetail(findWorkJob(id), store.delegationDetails.get(id));
+        const rev = extractDelegationRev(job);
+        els.reviewFooterHint.textContent = id + (rev != null ? " · rev " + rev : "");
+      } else if (els.reviewFooterHint) {
+        els.reviewFooterHint.textContent = "";
+      }
       if (els.reviewApproveBtn) {
         let canApprove = false;
         let revStr = "";
@@ -7937,7 +7993,7 @@
         if (store.activeThread.type === "delegation") {
           const id = store.activeThread.id;
           const job = mergeWorkSummaryAndDetail(findWorkJob(id), store.delegationDetails.get(id));
-          canApprove = Boolean(job && (job.state === "needs_you" || job.own_state === "needs_you"));
+          canApprove = Boolean(job && job.state === "needs_you" && answered.get(id) !== approvalRevisionKey(job));
           const revNum = extractDelegationRev(job);
           revStr = revNum != null ? String(revNum) : "";
           const seqVal = job && job.guard && job.guard.decision_seq != null ? job.guard.decision_seq : (job && job.decision_seq != null ? job.decision_seq : "");
@@ -8450,45 +8506,6 @@
       });
     }
 
-    function getWorkDashboardNoteContext(delegationId) {
-      let input = null;
-      if (els.wdDetailPane && els.wdDetailPane.querySelector) {
-        const form = els.wdDetailPane.querySelector(
-          'form[data-action="wd-inline-submit"][data-delegation-id="' + escapeSelector(delegationId) + '"]'
-        );
-        if (form && form.querySelector) {
-          input = form.querySelector('input[name="note"]');
-        }
-      }
-      const rawNote = input ? input.value : (store.wdReplyDrafts.get(delegationId) || "");
-      return {
-        explicitNote: String(rawNote || ""),
-        noteInputEl: input,
-        clearWdDraft: true
-      };
-    }
-
-    function guardWorkDashboardDecision(delegationId, expectedRev) {
-      if (!delegationId) return { stale: true, rev: null, seq: null };
-      const current = mergeWorkSummaryAndDetail(findWorkJob(delegationId), store.delegationDetails.get(delegationId));
-      const curState = current ? (current.state || current.own_state || "") : "";
-      const curRev = extractDelegationRev(current);
-      const curSeq = current && current.guard && current.guard.decision_seq != null
-        ? current.guard.decision_seq
-        : (current && current.decision_seq != null ? current.decision_seq : null);
-      const expRevNum = (expectedRev != null && expectedRev !== "" && Number.isFinite(Number(expectedRev)))
-        ? Number(expectedRev)
-        : null;
-      const isStale = curState !== "needs_you" || (expRevNum != null && curRev != null && curRev !== expRevNum);
-      if (isStale) {
-        showToast("Delegation changed elsewhere — refreshed");
-        renderWorkDashboard();
-        loadDelegationDetail(delegationId, true);
-        return { stale: true, rev: curRev, seq: curSeq };
-      }
-      return { stale: false, rev: curRev != null ? curRev : expRevNum, seq: curSeq };
-    }
-
     async function markDelegationDone(delegationId, rev, triggerBtn) {
       if (!delegationId) return { ok: false };
       const payload = { id: delegationId, client_id: store.clientId };
@@ -8515,48 +8532,45 @@
       }
     }
 
-    async function sendApprovalDecision(delegationId, decision, rev, decisionSeq, triggerBtn, opts) {
-      const options = opts && typeof opts === "object" ? opts : null;
-      const hasExplicitNote = Boolean(options && typeof options.explicitNote === "string");
-      const noteEl = hasExplicitNote
-        ? (options.noteInputEl || null)
-        : doc.querySelector('[data-approval-note="' + escapeSelector(delegationId) + '"]');
-      const storedDraft = hasExplicitNote ? null : store.approvalNotes.get(delegationId);
-      const inlineNote = hasExplicitNote
-        ? options.explicitNote.trim()
-        : (noteEl ? noteEl.value.trim() : (storedDraft ? storedDraft.text.trim() : ""));
+    async function sendApprovalDecision(job, decision) {
+      const delegationId = job.id;
+      const key = approvalRevisionKey(job);
+      if (submitting.has(delegationId) || answered.get(delegationId) === key) return;
+      const rev = extractDelegationRev(job);
+      const decisionSeq = job.guard?.decision_seq ?? job.decision_seq;
+      const inlineNote = getApprovalNoteDraft(store, delegationId, key).text.trim();
       const attachedNotes = store.reviewNotes.filter(function (n) { return n.threadId === delegationId; });
       const notesBlock = formatReviewNotesBlock(attachedNotes);
       const fullNote = [inlineNote, notesBlock].filter(Boolean).join("\n\n");
 
-      const answer = fullNote ? (decision + ": " + fullNote) : decision;
+      const answer = [decision, fullNote].filter(Boolean).join(": ");
       const payload = {
         id: delegationId,
         answer: answer,
-        decision: decision,
         client_id: store.clientId
       };
+      if (decision) payload.decision = decision;
       if (fullNote) payload.note = fullNote;
       if (rev != null && rev !== "" && !Number.isNaN(Number(rev))) payload.rev = Number(rev);
       if (decisionSeq != null && decisionSeq !== "" && !Number.isNaN(Number(decisionSeq))) payload.decision_seq = Number(decisionSeq);
 
-      if (triggerBtn) triggerBtn.disabled = true;
+      submitting.add(delegationId);
+      refreshDecisions();
       try {
         const result = await postDelegationMutation("/api/approve", payload, delegationId);
         if (!result.ok) return result;
 
+        if (signedOut) return result;
+        decisions.delete(delegationId);
         clearApprovalNoteDraft(store, delegationId);
-        if (options && options.clearWdDraft) {
-          store.wdReplyDrafts.delete(delegationId);
-        }
-        if (noteEl) noteEl.value = "";
-        const staleEl = doc.querySelector('[data-approval-id="' + escapeSelector(delegationId) + '"] .b3-note-stale');
-        if (staleEl) staleEl.classList.add("hidden");
+        answered.set(delegationId, key);
+        recordGhostResolution({
+          delegation_id: delegationId, title: job.title, answer: decision || inlineNote, action: "answered"
+        });
         if (attachedNotes.length > 0) {
-          store.reviewNotes = store.reviewNotes.filter(function (n) { return n.threadId !== delegationId; });
+          store.reviewNotes = store.reviewNotes.filter(function (n) { return !attachedNotes.includes(n); });
           renderReviewNotesTray();
         }
-        showToast("Decision submitted (" + decision + ")");
         if (
           (store.activeThread.type === "delegation" && store.activeThread.id === delegationId) ||
           (store.activeThread.type === "work" && wdSelectedId === delegationId)
@@ -8568,7 +8582,8 @@
         showToast("Disconnected — could not submit decision.");
         return { ok: false };
       } finally {
-        if (triggerBtn) triggerBtn.disabled = false;
+        submitting.delete(delegationId);
+        refreshDecisions();
       }
     }
 
@@ -8778,6 +8793,14 @@
     }
 
     function bindEvents() {
+      els.returnDismiss?.addEventListener("click", function () { els.returnBar.classList.add("hidden"); });
+      els.returnSummary?.addEventListener("click", function (e) {
+        const btn = e.target.closest("[data-job]");
+        if (!btn) return;
+        btn.remove();
+        if (!els.returnSummary.children.length) els.returnBar.classList.add("hidden");
+        openDelegationThread(btn.getAttribute("data-job"));
+      });
       if (els.authForm) {
         els.authForm.addEventListener("submit", function (e) {
           e.preventDefault();
@@ -8804,7 +8827,7 @@
         els.backToAssistantBtn.addEventListener("click", selectAssistantThread);
       }
       if (els.headerReviewBtn) {
-        els.headerReviewBtn.addEventListener("click", function () { openReviewSheet(); });
+        els.headerReviewBtn.addEventListener("click", function () { closeMenus(); openReviewSheet(); });
       }
       if (els.workModalBtn) {
         els.workModalBtn.addEventListener("click", function () { openWorkDashboard(); });
@@ -8823,30 +8846,11 @@
           probeAuthAndReconnect();
         });
       }
-      if (els.needsYouStrip) {
-        els.needsYouStrip.addEventListener("click", function (e) {
-          const btn = e.target.closest("[data-action]");
-          if (!btn) return;
-          const act = btn.getAttribute("data-action");
-          if (act === "strip-next") {
-            const len = store.work.needs_you.length;
-            if (len > 0) needsStripIndex = (needsStripIndex + 1) % len;
-            renderNeedsYouStrip();
-            return;
-          }
-          if (act === "strip-approve") {
-            sendApprovalDecision(
-              btn.getAttribute("data-delegation-id"),
-              "approve",
-              btn.getAttribute("data-rev"),
-              btn.getAttribute("data-decision-seq"),
-              btn
-            );
-            return;
-          }
-          if (act === "strip-open") {
-            openDelegationThread(btn.getAttribute("data-delegation-id"));
-          }
+      if (els.needsYouStripActions) {
+        els.needsYouStripActions.addEventListener("click", function () {
+          const id = els.needsYouStripActions.getAttribute("data-target");
+          const card = els.streamInner.querySelector('[data-approval-id="' + escapeSelector(id) + '"]');
+          focusQuestion(card);
         });
       }
       if (els.draftKeepLocalBtn) {
@@ -8958,32 +8962,6 @@
           } else if (act === "wd-mobile-back") {
             wdMobileDetailOpen = false;
             renderWorkDashboard();
-          } else if (act === "wd-approve") {
-            const did = btn.getAttribute("data-delegation-id");
-            const guard = guardWorkDashboardDecision(did, btn.getAttribute("data-rev"));
-            if (guard.stale) return;
-            const noteCtx = getWorkDashboardNoteContext(did);
-            sendApprovalDecision(
-              did,
-              "approve",
-              guard.rev != null ? guard.rev : btn.getAttribute("data-rev"),
-              guard.seq != null ? guard.seq : btn.getAttribute("data-decision-seq"),
-              btn,
-              noteCtx
-            );
-          } else if (act === "wd-choice") {
-            const did = btn.getAttribute("data-delegation-id");
-            const guard = guardWorkDashboardDecision(did, btn.getAttribute("data-rev"));
-            if (guard.stale) return;
-            const noteCtx = getWorkDashboardNoteContext(did);
-            sendApprovalDecision(
-              did,
-              btn.getAttribute("data-decision") || "approve",
-              guard.rev != null ? guard.rev : btn.getAttribute("data-rev"),
-              guard.seq != null ? guard.seq : btn.getAttribute("data-decision-seq"),
-              btn,
-              noteCtx
-            );
           } else if (act === "wd-done") {
             const did = btn.getAttribute("data-delegation-id");
             markDelegationDone(did, btn.getAttribute("data-rev"), btn);
@@ -9007,20 +8985,7 @@
           const input = form.querySelector('input[name="note"]');
           const val = input ? input.value.trim() : "";
           if (!val) return;
-          if (mode === "answer") {
-            const guard = guardWorkDashboardDecision(did, form.getAttribute("data-rev"));
-            if (guard.stale) return;
-            const payload = { id: did, answer: val, note: val, client_id: store.clientId };
-            if (guard.rev != null) payload.rev = guard.rev;
-            if (guard.seq != null) payload.decision_seq = guard.seq;
-            const res = await postDelegationMutation("/api/approve", payload, did);
-            if (res.ok) {
-              store.wdReplyDrafts.delete(did);
-              clearApprovalNoteDraft(store, did);
-              if (input) input.value = "";
-              loadDelegationDetail(did, true);
-            }
-          } else {
+          if (mode === "steer") {
             const job = mergeWorkSummaryAndDetail(findWorkJob(did), store.delegationDetails.get(did));
             const rev = extractDelegationRev(job);
             const payload = { id: did, instruction: val, client_id: store.clientId };
@@ -9035,14 +9000,10 @@
         });
       }
       if (els.reviewApproveBtn) {
-        els.reviewApproveBtn.addEventListener("click", async function () {
+        els.reviewApproveBtn.addEventListener("click", function () {
           if (store.activeThread.type !== "delegation" || reviewSheetLoading) return;
-          const did = store.activeThread.id;
-          const job = mergeWorkSummaryAndDetail(findWorkJob(did), store.delegationDetails.get(did));
-          const rev = extractDelegationRev(job);
-          const seq = job && job.guard && job.guard.decision_seq != null ? job.guard.decision_seq : (job ? job.decision_seq : null);
-          const res = await sendApprovalDecision(did, "approve", rev, seq, els.reviewApproveBtn);
-          if (res && res.ok) closeReviewSheet();
+          closeReviewSheet();
+          focusQuestion(els.streamInner.querySelector(".approval-entry"));
         });
       }
 
@@ -9144,6 +9105,7 @@
         els.stream.addEventListener("scroll", function () {
           const nearBottom = isNearBottom();
           streamPinnedToBottom = nearBottom;
+          renderNeedsYouStrip();
           updateJumpLatestPill();
           if (
             store.activeThread.type === "assistant" &&
@@ -9173,15 +9135,6 @@
       }
 
       if (els.streamInner) {
-        els.streamInner.addEventListener("input", function (e) {
-          const noteInput = e.target && e.target.closest ? e.target.closest(".b3-note-input") : null;
-          if (!noteInput) return;
-          const did = noteInput.getAttribute("data-approval-note");
-          const revKey = noteInput.getAttribute("data-approval-rev") || ":";
-          if (did) {
-            setApprovalNoteDraft(store, did, revKey, noteInput.value);
-          }
-        });
         els.streamInner.addEventListener("keydown", function (e) {
           if (e.key !== "Enter" && e.key !== " ") return;
           const toggle = e.target && e.target.closest ? e.target.closest('[role="button"][data-action="toggle-disclosure"]') : null;
@@ -9256,21 +9209,6 @@
             return;
           }
 
-          if (action === "discard-approval-note") {
-            const did = actionEl.getAttribute("data-delegation-id");
-            if (did) {
-              clearApprovalNoteDraft(store, did);
-              const card = actionEl.closest(".approval-entry");
-              if (card) {
-                const input = card.querySelector(".b3-note-input");
-                if (input) input.value = "";
-                const staleBanner = card.querySelector(".b3-note-stale");
-                if (staleBanner) staleBanner.classList.add("hidden");
-              }
-            }
-            return;
-          }
-
           if (action === "open-delegation") {
             openDelegationThread(actionEl.getAttribute("data-delegation-id"));
             return;
@@ -9278,15 +9216,6 @@
 
           if (action === "open-review") {
             openReviewSheet(actionEl.getAttribute("data-tab-id") || "");
-            return;
-          }
-
-          if (action === "approve-decision") {
-            const did = actionEl.getAttribute("data-delegation-id");
-            const decision = actionEl.getAttribute("data-decision");
-            const rev = actionEl.getAttribute("data-rev");
-            const seq = actionEl.getAttribute("data-decision-seq");
-            sendApprovalDecision(did, decision, rev, seq, actionEl);
             return;
           }
 
@@ -9841,7 +9770,15 @@
       }
       if (typeof win.addEventListener === "function") {
         win.addEventListener("resize", function () {
+          const mobile = win.innerWidth < MOBILE_BREAKPOINT;
+          if (mobile !== mobileLayout) {
+            if (mobile) desktopRailCollapsed = els.app.classList.contains("rail-collapsed");
+            mobileLayout = mobile;
+            toggleRail(mobile || desktopRailCollapsed, { skipFocus: true });
+            if (streamPinnedToBottom && store.activeThread.type === "assistant") scrollToBottom(false);
+          }
           scheduleMobileViewportSync({ keepBottom: mobileComposerFocused });
+          renderNeedsYouStrip();
           if (els.toast && els.toast.classList.contains("show")) syncToastPosition();
         });
         win.addEventListener("offline", function () {
@@ -9859,6 +9796,8 @@
       }
       if (doc && typeof doc.addEventListener === "function") {
         doc.addEventListener("visibilitychange", function () {
+          if (doc.visibilityState === "hidden" && receivedSnapshot && !awayWork) awayWork = store.work;
+          if (doc.visibilityState === "visible" && store.connection === "connected") showReturnSummary();
           if (doc.visibilityState === "visible" && !signedOut && store.connection !== "connected") {
             authProbeAttempt = 0;
             probeAuthAndReconnect();

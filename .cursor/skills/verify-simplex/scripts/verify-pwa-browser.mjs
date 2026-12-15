@@ -1271,14 +1271,14 @@ async function runSuiteInteractive(page, state, timeoutMs) {
   await page.setInputValue("#composerInput", "PWA_DELEGATE_APPROVAL_TEST");
   await page.click("#sendBtn");
 
-  // Wait for needs_you attention strip and sidebar needs_you badge
+  // Wait for inline question and sidebar needs_you badge
   await page.waitFor(
     `(() => {
-      const strip = document.getElementById("needsYouStrip");
+      const card = document.querySelector("#surfacedNeedsYouHost .approval-entry");
       const count = Number(document.getElementById("railNeedsYouCount")?.textContent || "0");
-      return Boolean(strip && !strip.classList.contains("hidden") && count >= 1);
+      return Boolean(card && card.getBoundingClientRect().height > 0 && count >= 1);
     })()`,
-    { timeoutMs: Math.max(timeoutMs, 20000), label: "needs_you delegation strip and rail count" }
+    { timeoutMs: Math.max(timeoutMs, 20000), label: "inline decision and rail count" }
   );
 
   // Open Work dashboard
@@ -1286,7 +1286,7 @@ async function runSuiteInteractive(page, state, timeoutMs) {
   await page.waitFor(
     `(() => {
       const wd = document.getElementById("workDashboard");
-      const choiceBtn = document.querySelector('#wdDetailPane [data-action="wd-choice"][data-decision="Approve Now"]');
+      const choiceBtn = document.querySelector('#wdDetailPane .btn-choice[data-decision="Approve Now"]');
       return Boolean(wd && !wd.classList.contains("hidden") && choiceBtn);
     })()`,
     { timeoutMs, label: "Work dashboard showing needs_you Approve Now choice" }
@@ -1296,7 +1296,7 @@ async function runSuiteInteractive(page, state, timeoutMs) {
     const listText = document.getElementById("wdListPane")?.innerText || "";
     const detailText = document.getElementById("wdDetailPane")?.innerText || "";
     const hasNeedsLaneHead = Boolean(document.querySelector("#wdListPane .wd-lane-head.is-needs"));
-    const choiceBtns = Array.from(document.querySelectorAll('#wdDetailPane [data-action="wd-choice"]')).map((b) => b.getAttribute("data-decision"));
+    const choiceBtns = Array.from(document.querySelectorAll('#wdDetailPane .btn-choice')).map((b) => b.getAttribute("data-decision"));
     return {
       listHasTitle: listText.includes("PWA Approval Audit"),
       listHasNeedsLane: hasNeedsLaneHead && /needs you/i.test(listText),
@@ -1313,7 +1313,9 @@ async function runSuiteInteractive(page, state, timeoutMs) {
   );
 
   // Approve from Work dashboard
-  await page.click('#wdDetailPane [data-action="wd-choice"][data-decision="Approve Now"]');
+  await page.click('#wdDetailPane .btn-choice[data-decision="Approve Now"]');
+
+  await page.click('#wdDetailPane [data-action="send-answer"]');
 
   // Wait until needs_you clears and Recent count increments
   await page.waitFor(
