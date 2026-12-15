@@ -153,6 +153,18 @@ fn writeStderrLine(io: std.Io, line: []const u8) !void {
     try writer.interface.flush();
 }
 
+fn resolveProviderIdleTimeoutMs(io: std.Io, environ_map: *const std.process.Environ.Map) i64 {
+    const setting = assistant_runner_mod.providerIdleTimeoutFromEnv(environ_map);
+    if (setting.rejected) |raw| {
+        printStderr(io, "Ignoring {s}=\"{s}\": expected a positive integer of milliseconds; using the default {d} ms.\n", .{
+            assistant_runner_mod.provider_idle_timeout_env_key,
+            raw,
+            assistant_runner_mod.default_provider_idle_timeout_ms,
+        }) catch {};
+    }
+    return setting.ms;
+}
+
 fn printStderr(io: std.Io, comptime fmt: []const u8, args: anytype) !void {
     var buf: [1024]u8 = undefined;
     var writer = std.Io.File.stderr().writer(io, &buf);
@@ -3362,6 +3374,7 @@ fn runAssistantDaemonCommand(
         .environ_map = environ_map,
         .default_cwd = cwd_path,
         .max_workers = max_workers,
+        .provider_idle_timeout_ms = resolveProviderIdleTimeoutMs(io, environ_map),
         .container_profiles = loaded_config.container_profiles,
         .remote_profiles = loaded_config.remote_profiles,
         .remotes = loaded_config.remotes,
@@ -5254,6 +5267,7 @@ pub fn main(init: std.process.Init) !u8 {
             .environ_map = init.environ_map,
             .default_cwd = cwd_path,
             .max_workers = max_workers,
+            .provider_idle_timeout_ms = resolveProviderIdleTimeoutMs(io, init.environ_map),
             .container_profiles = loaded_config.container_profiles,
             .remote_profiles = loaded_config.remote_profiles,
             .remotes = loaded_config.remotes,
