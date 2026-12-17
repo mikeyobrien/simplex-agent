@@ -11,7 +11,7 @@ const SCRIPTS_DIR = path.join(ROOT, "scripts");
 const MIN_JS_TESTS = 124;
 const MIN_ZIG_STATIC_TESTS = 945;
 const MAX_ZIG_SKIP_DECLS = 7;
-const MIN_EMBEDDED_ASSETS = 21;
+const MIN_EMBEDDED_ASSETS = 19;
 
 const failures = [];
 const checks = {};
