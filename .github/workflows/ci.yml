@@ -20,17 +20,54 @@ jobs:
         with:
           version: 0.17.1
 
+      - name: Check shell script syntax
+        run: |
+          sh -n install.sh
+          bash -n scripts/factory-gate.sh
+          bash -n scripts/promote-release.sh
+
+      - name: Run Software Factory fast gate (static, assets, anti-cheat, PWA unit tests)
+        run: ./scripts/factory-gate.sh --fast
+
       - name: Lint and format check
         run: zig build lint-check
 
-      - name: Check install script syntax
-        run: sh -n install.sh
-
-      - name: Run tests
+      - name: Run Zig tests
         run: zig build test
-
-      - name: Run PWA unit tests
-        run: node --test src/assistant/web_assets/*.test.mjs
 
       - name: Build binary
         run: zig build
+
+  factory-e2e-gate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Zig 0.17.1
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+
+      - name: Install agent-browser and Chromium
+        run: |
+          npm install -g agent-browser
+          agent-browser install --with-deps
+
+      - name: Run Software Factory full gate (Zig + real Chromium E2E + A11y + Resilience)
+        run: |
+          ./scripts/factory-gate.sh --full \
+            --screenshots-dir .factory-artifacts/screenshots \
+            --report .factory-artifacts/factory-report.json
+
+      - name: Upload Factory Gate verification artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: factory-gate-artifacts
+          path: .factory-artifacts/
+          if-no-files-found: ignore

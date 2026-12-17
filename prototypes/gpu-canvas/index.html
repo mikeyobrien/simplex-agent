@@ -1,0 +1,50 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Simplex Lab · Prototype B (Retained GPU-Canvas Scene Graph)</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div id="gpu-root" class="gpu-root">
+    <canvas id="gl-bg" class="gl-bg" aria-hidden="true"></canvas>
+    <canvas id="scene-canvas" class="scene-canvas" tabindex="0" aria-label="Simplex GPU Canvas Workspace"></canvas>
+
+    <!-- Hidden focus/IME bridges for desktop & mobile keyboard ergonomics -->
+    <form id="bridge-composer-form" class="ime-bridge" aria-label="Message composer input">
+      <label for="bridge-composer" class="sr-only">Append message to transcript</label>
+      <input id="bridge-composer" type="text" autocomplete="off" tabindex="-1">
+    </form>
+    <form id="bridge-term-form" class="ime-bridge" aria-label="Terminal command input">
+      <label for="bridge-term" class="sr-only">Terminal command</label>
+      <input id="bridge-term" type="text" autocomplete="off" tabindex="-1">
+    </form>
+    <div id="bridge-palette-wrap" class="ime-bridge">
+      <label for="bridge-palette" class="sr-only">Search 10,000 messages</label>
+      <input id="bridge-palette" type="search" autocomplete="off" tabindex="-1">
+    </div>
+
+    <!-- Shadow Accessibility Mirror (screen-reader & ARIA proxy tree synced to canvas scene graph) -->
+    <div id="a11y-mirror" class="sr-only" aria-label="Accessibility mirror">
+      <header role="banner">
+        <h1>Simplex Proto B · Retained GPU-Canvas Scene Graph</h1>
+        <nav aria-label="Workspace controls">
+          <button id="a11y-search" type="button">Search Command Palette</button>
+          <button id="a11y-stream" type="button" aria-pressed="true">Toggle Stream</button>
+          <button id="a11y-tools" type="button">Toggle All Tools</button>
+          <button id="a11y-term" type="button" aria-pressed="true">Toggle Terminal</button>
+          <button id="a11y-save" type="button">Save IndexedDB</button>
+        </nav>
+      </header>
+      <main role="main">
+        <div id="a11y-log" role="log" aria-label="Visible conversation messages" aria-live="off"></div>
+      </main>
+      <aside id="a11y-term-mirror" role="complementary" aria-label="Integrated terminal output"></aside>
+      <div id="a11y-palette-mirror" role="dialog" aria-modal="true" aria-label="Search palette" hidden></div>
+      <div id="a11y-status" role="status" aria-live="polite"></div>
+    </div>
+  </div>
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

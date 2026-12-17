@@ -11,6 +11,7 @@
   <link rel="icon" type="image/png" sizes="192x192" href="/icon-192.png" />
   <link rel="apple-touch-icon" href="/icon-192.png" />
   <link rel="stylesheet" href="/app.css" />
+  <link rel="stylesheet" href="/ade.css" />
 </head>
 <body>
   <!-- Calm Minimal Token Sign-In Gate -->
@@ -43,29 +44,115 @@
 
   <!-- Calm Two-Pane Shell (Drawer-only on Mobile, NO bottom bar per D1) -->
   <div class="app" id="app">
-    <!-- Left Collapsible Rail (~252px desktop / 86vw drawer mobile) -->
+    <!-- Left Collapsible Brief-Rail (~280px desktop / 86vw drawer mobile) -->
     <aside class="rail" id="rail" aria-label="Navigation">
-      <div class="rail-scroll">
+      <div class="rail-drawer-head">
+        <span class="rail-drawer-brand">
+          <span class="brand-glyph" aria-hidden="true">⋔</span>
+          <span>Simplex</span>
+        </span>
+        <button type="button" class="icon-btn rail-close-btn" id="railCloseBtn" aria-label="Close sidebar" title="Close sidebar">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+      <div class="rail-top">
         <div class="rail-nav-primary">
-          <button type="button" class="rail-row active" id="navAssistant" data-thread="assistant">
-            <span class="brand-glyph rail-glyph" aria-hidden="true">⋔</span>
-            <span class="rail-row-title">Assistant</span>
-            <span class="dot live" id="navAssistantDot" aria-hidden="true"></span>
-          </button>
-          <button type="button" class="rail-row" id="navWork" data-thread="work">
+          <div class="rail-primary-row">
+            <button type="button" class="rail-row rail-row-assistant active" id="navAssistant" data-thread="assistant">
+              <span class="brand-glyph rail-glyph" aria-hidden="true">⋔</span>
+              <span class="rail-row-title">Assistant</span>
+            </button>
+            <button type="button" class="rail-needs-jump hidden" id="navNeedsBadge" title="Jump to pending decisions" aria-label="Needs you">
+              <span class="rail-needs-jump-dot" aria-hidden="true"></span>
+              <span>Needs you</span>
+              <span class="rail-needs-jump-count" id="navNeedsBadgeCount">0</span>
+            </button>
+          </div>
+          <button type="button" class="rail-row rail-row-work" id="navWork" data-thread="work">
             <span class="rail-glyph rail-work-glyph" aria-hidden="true">⊞</span>
             <span class="rail-row-title">Work</span>
-            <span class="rail-badge hidden" id="navWorkBadge">0</span>
           </button>
         </div>
 
-        <!-- Globally Pinned Needs You (never hidden inside collapsed Space folders) -->
+        <!-- Instant Search & Filter Bar (/ to focus, Cmd+K quick jump) -->
+        <div class="rail-search-wrap" id="railSearchWrap">
+          <span class="rail-search-icon" aria-hidden="true">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none">
+              <circle cx="7" cy="7" r="4.8" stroke="currentColor" stroke-width="1.5"/>
+              <path d="M10.8 10.8L14 14" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </span>
+          <input
+            type="search"
+            id="railSearchInput"
+            class="rail-search-input"
+            placeholder="Filter threads, spaces, docs…"
+            aria-label="Filter navigation"
+            autocomplete="off"
+            spellcheck="false"
+          />
+          <button type="button" class="rail-search-clear hidden" id="railSearchClearBtn" aria-label="Clear filter" title="Clear filter">×</button>
+          <kbd class="rail-search-kbd" id="railSearchKbd" aria-hidden="true">/</kbd>
+        </div>
+
+        <!-- Quick Filter Pills -->
+        <div class="rail-filter-pills" id="railFilterPills" role="tablist" aria-label="Navigation filter">
+          <button type="button" class="rail-pill active" role="tab" aria-selected="true" data-action="rail-filter" data-filter="all">All</button>
+          <button type="button" class="rail-pill" role="tab" aria-selected="false" data-action="rail-filter" data-filter="active">Active</button>
+          <button type="button" class="rail-pill" role="tab" aria-selected="false" data-action="rail-filter" data-filter="needs_you">Needs you<span class="rail-pill-count hidden" id="railPillNeedsCount">0</span></button>
+          <button type="button" class="rail-pill" role="tab" aria-selected="false" data-action="rail-filter" data-filter="pinned">Pinned</button>
+          <button type="button" class="rail-pill" role="tab" aria-selected="false" data-action="rail-filter" data-filter="archived">Archived</button>
+        </div>
+
+        <!-- Compact Workspace Switcher (shown when >= 2 spaces exist) -->
+        <div class="rail-space-pills hidden" id="railSpacePills" aria-label="Filter by workspace"></div>
+      </div>
+
+      <div class="rail-scroll" id="railScroll">
+        <!-- Prominent Artifacts Section (reads /api/artifacts -> inline Markdown/Raw reader drawer) -->
+        <div class="rail-section rail-artifacts-section hidden" id="railArtifactsSection">
+          <button type="button" class="rail-section-toggle" id="railArtifactsToggle" data-action="toggle-artifacts-section" aria-expanded="true">
+            <span class="rail-section-left">
+              <span class="rail-section-chev" aria-hidden="true">▾</span>
+              <span class="rail-section-glyph" aria-hidden="true">≡</span>
+              <span>Artifacts</span>
+            </span>
+            <span class="rail-count" id="railArtifactsCount">0</span>
+          </button>
+          <div class="rail-artifacts-list" id="railArtifactsList"></div>
+        </div>
+
+        <!-- Prominent Prototypes Section (reads /api/prototypes -> live Prototype Viewer in Right-Dock) -->
+        <div class="rail-section rail-prototypes-section hidden" id="railPrototypesSection">
+          <button type="button" class="rail-section-toggle" id="railPrototypesToggle" data-action="toggle-prototypes-section" aria-expanded="true">
+            <span class="rail-section-left">
+              <span class="rail-section-chev" aria-hidden="true">▾</span>
+              <span class="rail-section-glyph" aria-hidden="true">◇</span>
+              <span>Prototypes</span>
+            </span>
+            <span class="rail-count" id="railPrototypesCount">0</span>
+          </button>
+          <div class="rail-prototypes-list" id="railPrototypesList"></div>
+        </div>
+
+        <!-- Globally Pinned Needs You Triage Queue (capped + aging >24h) -->
         <div class="rail-section hidden" id="railNeedsYouSection">
           <div class="rail-section-label rail-section-needs">
             <span>Needs you</span>
             <span class="rail-count" id="railNeedsYouCount">0</span>
           </div>
           <div id="railNeedsYouList"></div>
+        </div>
+
+        <!-- Pinned / Favorites (persisted in localStorage) -->
+        <div class="rail-section hidden" id="railPinnedSection">
+          <div class="rail-section-label">
+            <span>Pinned</span>
+            <span class="rail-count" id="railPinnedCount">0</span>
+          </div>
+          <div id="railPinnedList"></div>
         </div>
 
         <!-- Adaptive Grouping Toggle (Spaces vs Status) -->
@@ -76,10 +163,10 @@
           </button>
         </div>
 
-        <!-- Collapsible Spaces Folders (active when >= 2 Spaces & not toggled to Status) -->
+        <!-- Collapsible Spaces Folders (clustered Initiatives per Space) -->
         <div class="rail-spaces-list hidden" id="railSpacesList"></div>
 
-        <!-- Flat Status Buckets (active when 1 Space or Status mode selected) -->
+        <!-- Clustered Initiative Buckets (active when 1 Space or Status mode selected) -->
         <div class="rail-section hidden" id="railActiveSection">
           <div class="rail-section-label">
             <span>Active</span>
@@ -112,11 +199,35 @@
           </div>
           <div id="railRecentList"></div>
         </div>
+
+        <!-- Archived View (only shown when Archived filter is selected) -->
+        <div class="rail-section hidden" id="railArchivedSection">
+          <div class="rail-section-label">
+            <span>Archived</span>
+            <span class="rail-count" id="railArchivedCount">0</span>
+          </div>
+          <div id="railArchivedList"></div>
+        </div>
+
+        <!-- Calm Empty State when filter/search matches 0 items -->
+        <div class="rail-empty hidden" id="railEmptyState">
+          <span id="railEmptyText">No matching items</span>
+          <button type="button" class="rail-empty-reset hidden" id="railEmptyResetBtn" data-action="reset-rail-filters">Reset filter</button>
+        </div>
+      </div>
+
+      <!-- Ambient Truth Row (always-visible live count across collapsed clusters) -->
+      <div class="rail-ambient" id="railAmbientBar">
+        <button type="button" class="rail-ambient-btn" id="railAmbientStatusBtn" data-action="ambient-open-active" title="View active work">
+          <span class="rail-ambient-dot" id="railAmbientDot" aria-hidden="true"></span>
+          <span class="rail-ambient-text" id="railAmbientText">All quiet</span>
+        </button>
+        <button type="button" class="rail-ambient-archive hidden" id="railAmbientArchiveBtn" data-action="ambient-open-archived" title="View archived items">0 archived</button>
       </div>
 
       <div class="rail-footer">
         <div class="rail-footer-main">
-          <span class="rail-conn-status" id="railConnStatus">
+          <span class="rail-conn-status is-connected" id="railConnStatus">
             <span class="status-dot" id="railStatusDot" aria-hidden="true"></span>
             <span id="railStatusLabel">Connecting…</span>
           </span>
@@ -127,6 +238,7 @@
         </div>
       </div>
     </aside>
+    <div class="rail-resizer" id="railResizer" role="separator" aria-orientation="vertical" aria-label="Resize navigation sidebar" aria-valuemin="200" aria-valuemax="480" aria-valuenow="240" title="Drag to resize sidebar (double-click to reset)" tabindex="0"></div>
     <div class="rail-backdrop" id="railBackdrop" aria-hidden="true"></div>
 
     <!-- Main Workspace Column -->
@@ -148,15 +260,24 @@
           </button>
 
           <span class="header-title" id="headerTitle">Assistant</span>
-          <span class="header-state-pill hidden" id="headerStatePill"></span>
         </div>
 
         <div class="header-right">
-          <span class="status-dot-wrap is-connected" id="headerStatusWrap" data-tooltip="Connecting…" aria-label="Connecting…" tabindex="0">
-            <span class="status-dot" id="headerStatusDot"></span>
-          </span>
+          <button type="button" class="ambient-pill hidden" id="ambientPill" aria-expanded="false" aria-controls="activityDrawer" title="Open Activity &amp; Telemetry (⇧⌘A)">
+            <span class="ambient-pill-capsule">
+              <span class="ambient-pill-dot" id="ambientPillDot" aria-hidden="true"></span>
+              <span class="ambient-pill-text" id="ambientPillText"></span>
+            </span>
+          </button>
+          <button type="button" class="cmd-k-trigger" id="cmdPaletteBtn" aria-label="Command palette (⌘K)" title="Command palette (⌘K)"><kbd>⌘K</kbd></button>
+          <button type="button" class="ade-changes-btn hidden" id="adeChangesBtn" aria-expanded="false" title="Inspect workspace diff and checkpoints">Changes</button>
 
-          <button type="button" class="quiet-btn" id="workModalBtn" title="Open Work Dashboard (⌘K Quick Jump)">Work</button>
+          <button type="button" class="icon-btn dock-toggle-btn" id="dockToggleBtn" aria-label="Toggle workspace dock (⌘⇧O)" title="Toggle workspace dock (⌘⇧O)" aria-controls="rightDock" aria-expanded="false">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/>
+              <path d="M10.5 2.5V13.5" stroke="currentColor" stroke-width="1.3"/>
+            </svg>
+          </button>
 
           <div class="menu-wrap">
             <button type="button" class="icon-btn" id="moreMenuBtn" aria-label="More options" aria-haspopup="menu" aria-expanded="false">
@@ -193,6 +314,26 @@
                 </button>
               </div>
               <div class="menu-sep"></div>
+              <button type="button" class="menu-item menu-check-item" id="inlineWorkStepsItem" role="menuitemcheckbox" aria-checked="false">
+                <span>Show inline work steps</span>
+                <span class="menu-check" aria-hidden="true"></span>
+              </button>
+              <button type="button" class="menu-item" id="activityDrawerMenuItem" role="menuitem">
+                <span>Activity</span>
+                <span class="menu-meta">⇧⌘A</span>
+              </button>
+              <button type="button" class="menu-item" id="browserMenuItem" role="menuitem">
+                <span>Live browser</span>
+                <span class="menu-meta">⇧⌘B</span>
+              </button>
+              <button type="button" class="menu-item" id="prototypesMenuItem" role="menuitem">
+                <span>Prototypes</span>
+                <span class="menu-meta">⇧⌘P</span>
+              </button>
+              <button type="button" class="menu-item" id="sideChatMenuItem" role="menuitem">
+                <span>Ephemeral side chat</span>
+                <span class="menu-meta">⌘;</span>
+              </button>
               <button type="button" class="menu-item" id="quickJumpItem" role="menuitem">
                 <span>Quick jump</span>
                 <span class="menu-meta">⌘K</span>
@@ -212,23 +353,19 @@
       </header>
 
       <!-- Tappable Authoritative Reconnect Banner (replaces tiny untappable 7px dots) -->
-      <button type="button" class="reconnect-banner hidden" id="reconnectBanner" role="status" aria-live="polite">
+      <button type="button" class="reconnect-banner hidden" id="reconnectBanner" aria-label="Connection status — tap to reconnect">
         <span class="reconnect-banner-left">
           <span class="status-dot reconnecting" id="reconnectBannerDot" aria-hidden="true"></span>
-          <span id="reconnectBannerText">Reconnecting…</span>
+          <span id="reconnectBannerText" role="status" aria-live="polite">Reconnecting…</span>
         </span>
         <span class="reconnect-banner-cta" id="reconnectBannerCta">Tap to reconnect</span>
       </button>
 
-      <div class="return-bar hidden" id="returnBar">
-        <span>While away</span>
-        <div id="returnSummary" aria-live="polite"></div>
-        <button type="button" id="returnDismiss" aria-label="Dismiss updates">×</button>
-      </div>
-      <div class="needs-you-strip hidden" id="needsYouStrip" role="region" aria-label="Pending decisions">
-        <span class="needs-strip-summary" id="needsYouStripMain"></span>
-        <button type="button" class="needs-strip-btn" id="needsYouStripActions">View question</button>
-      </div>
+
+
+      <!-- Parallel Worker Thread Switcher & Surgical Diff/Checkpoints Drawer -->
+      <nav class="ade-worker-bar hidden" id="adeWorkerBar" aria-label="Worker thread switcher"></nav>
+      <section class="ade-diff-drawer hidden" id="adeDiffDrawer" aria-label="Workspace diff and checkpoints"></section>
 
       <!-- Dedicated Main-Pane 2-Pane Work Dashboard (D3: Now | Recent + Space scoping) -->
       <section class="work-dashboard hidden" id="workDashboard" aria-label="Work Dashboard">
@@ -308,11 +445,15 @@
           </div>
 
           <!-- Slash Command Autocomplete Popover -->
+          <div class="ade-queue-bar hidden" id="adeQueueBar" aria-label="Queued follow-up prompts"></div>
+          <div class="ade-at-menu hidden" id="atContextMenu" role="listbox" aria-label="Workspace context picker"></div>
           <div class="slash-menu hidden" id="slashMenu" role="listbox" aria-label="Slash commands"></div>
 
           <div class="composer-box" id="composerBox">
             <input type="file" id="attachFileInput" class="hidden" multiple />
             <div class="composer-drop-hint" id="composerDropHint" aria-hidden="true">Drop files to attach</div>
+            <div class="ade-working-set-bar hidden" id="adeWorkingSetBar" aria-label="Working set and token budget"></div>
+            <div class="composer-element-chips hidden" id="composerElementChips" aria-label="Picked browser elements"></div>
             <div class="composer-attachments hidden" id="composerAttachments" aria-label="Pending attachments"></div>
             <textarea
               id="composerInput"
@@ -328,6 +469,7 @@
                     <path d="M13.2 7.3L7.5 13a3.1 3.1 0 0 1-4.4-4.4l6.1-6.1a2 2 0 0 1 2.8 2.8l-5.9 5.9a.95.95 0 0 1-1.35-1.35l5.2-5.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
                   </svg>
                 </button>
+                <div class="ade-mode-switcher" id="adeModeSwitcher" role="radiogroup" aria-label="Execution mode"></div>
                 <div class="model-picker-wrap">
                   <button type="button" class="model-pill model-pill-btn" id="modelLabel" aria-haspopup="dialog" aria-expanded="false" title="Switch model or reasoning effort">Simplex</button>
                   <div class="model-picker-popover hidden" id="modelPickerPopover" role="dialog" aria-label="Model and reasoning effort">
@@ -347,6 +489,7 @@
 
               <div class="composer-actions">
                 <button type="button" class="quiet-btn hidden" id="deepenStartBtn" title="Deepen prompt">Deepen</button>
+                <button type="button" class="ade-redirect-btn hidden" id="adeRedirectBtn" title="Interrupt turn and redirect with current draft">Redirect</button>
                 <button type="button" class="stop-btn hidden" id="stopBtn" aria-label="Stop turn" title="Stop turn">
                   <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
                     <rect x="2" y="2" width="8" height="8" rx="1.5"/>
@@ -364,13 +507,337 @@
         </div>
       </section>
     </div>
+
+    <!-- Layer 2: Expandable Activity & Engineering Telemetry Drawer -->
+    <div class="activity-drawer-backdrop" id="activityDrawerBackdrop" aria-hidden="true"></div>
+    <aside class="activity-drawer" id="activityDrawer" role="complementary" aria-label="Activity and engineering telemetry" aria-hidden="true" inert>
+      <div class="activity-drawer-grabber" id="activityDrawerGrabber" aria-hidden="true"><span></span></div>
+      <div class="activity-drawer-header">
+        <div class="activity-drawer-title-wrap">
+          <h2 class="activity-drawer-title" id="activityDrawerTitle">Activity</h2>
+          <span class="activity-drawer-subtitle hidden" id="activityDrawerSubtitle"></span>
+        </div>
+        <div class="activity-drawer-head-actions">
+          <button type="button" class="quiet-inline-btn hidden" id="activityDrawerBackBtn">All activity</button>
+          <button type="button" class="quiet-inline-btn hidden" id="activityDrawerMarkReadBtn">Mark all read</button>
+          <button type="button" class="icon-btn activity-drawer-close" id="activityDrawerCloseBtn" aria-label="Close activity drawer" title="Close (Esc)">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="activity-drawer-body" id="activityDrawerBody"></div>
+    </aside>
+
+    <!-- Unified Contextual Right-Dock (Collapsed at 0px by default) -->
+    <div class="dock-resizer" id="dockResizer" role="separator" aria-orientation="vertical" aria-label="Resize workspace dock" aria-valuemin="340" aria-valuemax="1400" aria-valuenow="520" title="Drag to resize dock (double-click to reset)" aria-hidden="true" inert tabindex="0"></div>
+    <aside class="right-dock" id="rightDock" aria-label="Workspace dock" aria-hidden="true" inert>
+      <div class="dock-header">
+        <div class="dock-lens-switcher" id="dockLensSwitcher" role="tablist" aria-label="Workspace lenses"></div>
+        <div class="dock-header-actions">
+          <button type="button" class="icon-btn dock-action-btn" id="dockRefreshBtn" aria-label="Refresh active lens" title="Refresh">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M13.5 8a5.5 5.5 0 1 1-1.35-3.6M13.5 2.5v2.9h-2.9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn dock-action-btn" id="dockWideBtn" aria-label="Expand dock width" title="Expand dock width (comfortable / wide)" aria-pressed="false">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/>
+              <path d="M5.2 8H10.8M5.2 8L7 6.2M5.2 8L7 9.8M10.8 8L9 6.2M10.8 8L9 9.8" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn dock-action-btn" id="dockCloseBtn" aria-label="Close workspace dock" title="Close (Esc)">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="dock-body" id="dockBody"></div>
+      <div class="dock-lens-stash hidden" id="dockLensStash" aria-hidden="true">
+    <!-- Collapsible Right-Side Dock (coexists with future Browser right-rail panel) -->
+    <aside class="side-dock hidden" id="sideDock" data-panel="side-chat" aria-label="Ephemeral Side Chat" aria-hidden="true">
+      <div class="side-dock-header">
+        <div class="side-dock-title-group">
+          <span class="side-dock-title">Side</span>
+          <span class="side-ephemeral-chip" id="sideChatEphemeralChip" title="Lives only in RAM — never written to disk or recall">Ephemeral · RAM only</span>
+        </div>
+        <div class="side-dock-header-actions">
+          <div class="side-mode-toggle" role="group" aria-label="Side chat context mode">
+            <button type="button" class="side-mode-btn active" id="sideChatModeForkBtn" data-side-mode="fork" aria-pressed="true" title="Fork main conversation prefix (read-only)">Fork</button>
+            <button type="button" class="side-mode-btn" id="sideChatModeBlankBtn" data-side-mode="blank" aria-pressed="false" title="Start a blank scratchpad">Blank</button>
+          </div>
+          <button type="button" class="icon-btn side-hide-btn" id="sideChatHideBtn" aria-label="Hide side chat (preserves draft)" title="Hide (preserves draft)">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="side-dock-subbar">
+        <div class="side-model-group">
+          <span class="side-model-label" id="sideChatModelLabel">Local fast</span>
+          <button type="button" class="quiet-inline-btn side-escalate-btn" id="sideChatEscalateBtn" title="Escalate next turn to stronger model">Escalate</button>
+        </div>
+        <div class="side-lifecycle-actions">
+          <button type="button" class="quiet-inline-btn" id="sideChatNewBtn" title="Start a fresh side chat">New</button>
+          <button type="button" class="quiet-inline-btn hidden" id="sideChatCloseBtn" title="Close with 10s Undo">Close</button>
+          <button type="button" class="quiet-inline-btn side-erase-btn hidden" id="sideChatEraseBtn" title="Immediately wipe RAM state">End &amp; erase</button>
+        </div>
+      </div>
+
+      <div class="side-frozen-banner hidden" id="sideChatFrozenBanner" role="status">
+        <span>Promoted to main · Read-only</span>
+        <button type="button" class="quiet-inline-btn" id="sideChatNewAfterFreezeBtn">New side chat</button>
+      </div>
+
+      <div class="side-dock-stream" id="sideChatStream" aria-live="polite"></div>
+
+      <div class="side-promote-bar hidden" id="sideChatPromoteBar">
+        <button type="button" class="quiet-inline-btn" id="sideChatCopyBtn" title="Copy latest side answer">Copy</button>
+        <button type="button" class="quiet-inline-btn side-promote-btn" id="sideChatPromoteBtn" title="Insert framed summary into main composer and freeze this side chat">Summarize to main</button>
+      </div>
+
+      <div class="side-composer" id="sideChatComposer">
+        <textarea
+          id="sideChatInput"
+          class="side-composer-input"
+          rows="1"
+          placeholder="Ask a quick side question… (/btw)"
+          aria-label="Message ephemeral side chat"
+        ></textarea>
+        <div class="side-composer-actions">
+          <button type="button" class="stop-btn hidden" id="sideChatStopBtn" aria-label="Stop side chat turn" title="Stop">
+            <svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+              <rect x="2" y="2" width="8" height="8" rx="1.5"/>
+            </svg>
+            <span>Stop</span>
+          </button>
+          <button type="button" class="send-btn side-send-btn" id="sideChatSendBtn" aria-label="Send side question" title="Send (Enter)">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 13V3M8 3L3.8 7.2M8 3L12.2 7.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </aside>
   </div>
 
-  <!-- Clean Work / Command Quick-Jump Modal (Cmd/Ctrl+K) -->
-  <div class="modal-backdrop" id="workBackdrop" role="dialog" aria-modal="true" aria-label="Quick switcher" aria-hidden="true">
+  <!-- Text-selection floating action for Ephemeral Side Chat -->
+    <aside class="browser-panel hidden" id="browserPanel" aria-label="Live interactive browser" aria-hidden="true">
+      <div class="browser-header">
+        <div class="browser-header-title">
+          <span class="browser-conn-dot" id="browserConnDot" aria-hidden="true"></span>
+          <span class="browser-title-text">Browser</span>
+          <span class="browser-status-badge" id="browserStatusBadge">Idle</span>
+        </div>
+        <div class="browser-header-controls">
+          <label class="sr-only" for="browserSessionSelect">Active browser session</label>
+          <select class="browser-session-select hidden" id="browserSessionSelect" title="Select browser session"></select>
+          <button type="button" class="icon-btn browser-icon-btn browser-pick-btn hidden" id="browserPickBtn" aria-label="Pick element from page" title="Pick element (⌖) to reference in chat" aria-pressed="false">
+            <span aria-hidden="true">⌖</span>
+          </button>
+          <button type="button" class="icon-btn browser-icon-btn hidden" id="browserBookmarksBtn" aria-label="Bookmarks and history" title="Bookmarks &amp; history" aria-expanded="false">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 2.8h8a.8.8 0 0 1 .8.8v9.8L8 10.6l-4.8 2.8V3.6a.8.8 0 0 1 .8-.8Z" stroke="currentColor" stroke-width="1.35" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn browser-icon-btn hidden" id="browserAskChatBtn" aria-label="Reference current page in chat" title="Reference page in chat">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M9.5 3.5H12.5V6.5M12.3 3.7L6.8 9.2M7 4H4.2A1.2 1.2 0 0 0 3 5.2v6.6A1.2 1.2 0 0 0 4.2 13h6.6a1.2 1.2 0 0 0 1.2-1.2V9" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <div class="browser-stream-mode-wrap">
+            <button type="button" class="quiet-inline-btn browser-stream-mode-btn" id="browserStreamModeBtn" aria-haspopup="menu" aria-expanded="false" title="Switch between Live Canvas and Real-Browser Stream">Stream ▾</button>
+            <div class="browser-stream-mode-popover hidden" id="browserStreamModePopover" role="menu" aria-label="Browser rendering mode">
+              <button type="button" class="browser-stream-opt active" role="menuitemradio" aria-checked="true" data-stream-mode="canvas">Live Canvas (CDP)</button>
+              <button type="button" class="browser-stream-opt" role="menuitemradio" aria-checked="false" data-stream-mode="selkies" data-stream-url="/__arena/selkies/">Real Browser · Selkies</button>
+              <button type="button" class="browser-stream-opt" role="menuitemradio" aria-checked="false" data-stream-mode="neko" data-stream-url="/__arena/neko/">Real Browser · Neko</button>
+              <button type="button" class="browser-stream-opt" role="menuitemradio" aria-checked="false" data-stream-mode="kasm" data-stream-url="/__arena/kasm/">Real Browser · Kasm</button>
+            </div>
+          </div>
+          <button type="button" class="icon-btn browser-icon-btn" id="browserExpandBtn" aria-label="Expand browser panel" title="Toggle wide theater view" aria-pressed="false">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M9.8 3H13v3.2M13 3L8.8 7.2M6.2 13H3V9.8M3 13l4.2-4.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn browser-icon-btn" id="browserNewBtn" aria-label="New browser session" title="New session or profile">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn browser-icon-btn" id="browserRefreshBtn" aria-label="Refresh browser sessions" title="Refresh sessions">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M13.2 8a5.2 5.2 0 1 1-1.35-3.5M13.2 2.8v2.6h-2.6" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn browser-icon-btn browser-stop-btn hidden" id="browserStopBtn" aria-label="Stop browser session" title="Stop current session">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="3.5" y="3.5" width="9" height="9" rx="1.6" stroke="currentColor" stroke-width="1.4"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn browser-icon-btn" id="browserCloseBtn" aria-label="Close browser panel" title="Collapse browser panel (Ctrl+Shift+B)">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <div class="browser-tabs hidden" id="browserTabBar" role="tablist" aria-label="Browser tabs">
+        <div class="browser-tabs-list" id="browserTabsList"></div>
+        <button type="button" class="icon-btn browser-tab-add" id="browserTabAddBtn" aria-label="New tab" title="Open new tab">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+            <path d="M8 3.2V12.8M3.2 8H12.8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+          </svg>
+        </button>
+      </div>
+
+      <div class="browser-ownership-bar hidden" id="browserOwnershipBar" aria-live="polite">
+        <div class="browser-ownership-left">
+          <span class="browser-ownership-pill is-agent" id="browserOwnershipPill">
+            <span class="browser-ownership-dot" aria-hidden="true"></span>
+            <span id="browserOwnershipText">Agent browsing</span>
+          </span>
+          <button type="button" class="browser-handback-btn hidden" id="browserHandbackBtn">Hand back to agent</button>
+        </div>
+        <div class="browser-ownership-right">
+          <button type="button" class="browser-zoom-pill hidden" id="browserZoomPill" title="Reset zoom (Cmd+0)">100%</button>
+        </div>
+      </div>
+
+      <div class="browser-bookmarks-popover hidden" id="browserBookmarksPopover" role="dialog" aria-label="Bookmarks and browsing history">
+        <div class="browser-bm-tabs">
+          <button type="button" class="browser-bm-tab is-active" id="browserBmTabBookmarks" data-bm-tab="bookmarks">Bookmarks</button>
+          <button type="button" class="browser-bm-tab" id="browserBmTabHistory" data-bm-tab="history">History</button>
+        </div>
+        <div class="browser-bm-list" id="browserBmList"></div>
+      </div>
+
+      <div class="browser-nav hidden" id="browserNavBar">
+        <div class="browser-nav-btns">
+          <button type="button" class="icon-btn browser-nav-btn" id="browserBackBtn" aria-label="Back" title="Back">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M10 3.5L5.5 8L10 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn browser-nav-btn" id="browserForwardBtn" aria-label="Forward" title="Forward">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <button type="button" class="icon-btn browser-nav-btn" id="browserReloadBtn" aria-label="Reload" title="Reload page (Cmd+R)">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M13 8a5 5 0 1 1-1.3-3.4M13 2.8v2.5h-2.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+        <form class="browser-url-form" id="browserUrlForm" autocomplete="off">
+          <div class="browser-omnibox-wrap" id="browserOmniboxWrap">
+            <label class="sr-only" for="browserUrlInput">Search or enter URL</label>
+            <div class="browser-url-display hidden" id="browserUrlDisplay" aria-hidden="true"></div>
+            <input type="text" class="browser-url-input" id="browserUrlInput" placeholder="Search or enter URL (Cmd+L)" spellcheck="false" autocomplete="off" />
+            <button type="button" class="browser-bookmark-star" id="browserBookmarkBtn" aria-label="Bookmark this page" title="Bookmark page (Cmd+D)" aria-pressed="false">☆</button>
+            <div class="browser-omnibox-dropdown hidden" id="browserOmniboxDropdown" role="listbox" aria-label="Omnibox suggestions"></div>
+          </div>
+          <button type="submit" class="quiet-inline-btn browser-go-btn" id="browserGoBtn">Go</button>
+        </form>
+      </div>
+
+      <div class="browser-error hidden" id="browserError" role="alert"></div>
+
+      <div class="browser-real-stream-wrap hidden" id="browserRealStreamWrap">
+        <div class="browser-real-stream-bar">
+          <span class="browser-real-stream-label" id="browserRealStreamLabel">Real-Browser Stream</span>
+          <div class="browser-real-stream-actions">
+            <a class="quiet-inline-btn" id="browserRealStreamNewTab" href="/__arena/selkies/" target="_blank" rel="noopener noreferrer">Open in new tab</a>
+            <button type="button" class="quiet-inline-btn" id="browserRealStreamBackBtn">Live Canvas</button>
+          </div>
+        </div>
+        <div class="browser-real-stream-frame-host" id="browserRealStreamHost"></div>
+      </div>
+
+      <div class="browser-viewport-wrap hidden" id="browserViewportWrap">
+        <div class="browser-viewport-stage" id="browserViewportStage" tabindex="0" role="application" aria-label="Interactive remote browser viewport">
+          <canvas class="browser-viewport-canvas hidden" id="browserViewportCanvas" aria-hidden="true"></canvas>
+          <img class="browser-viewport-img hidden" id="browserViewportImg" alt="Live remote browser viewport" draggable="false" />
+          <div class="browser-inspect-overlay hidden" id="browserInspectOverlay" aria-hidden="true">
+            <div class="browser-inspect-box" id="browserInspectBox">
+              <span class="browser-inspect-tag" id="browserInspectTag"></span>
+            </div>
+          </div>
+          <div class="browser-reconnect-chip hidden" id="browserReconnectChip" role="status" aria-live="polite">
+            <span class="browser-reconnect-dot" aria-hidden="true"></span>
+            <span id="browserReconnectText">Reconnecting…</span>
+            <button type="button" class="browser-reconnect-retry" id="browserReconnectRetryBtn">Retry</button>
+          </div>
+          <div class="browser-swipe-hint hidden" id="browserSwipeHint" aria-hidden="true"></div>
+          <div class="browser-viewport-placeholder" id="browserViewportPlaceholder">
+            <span class="browser-placeholder-label" id="browserPlaceholderText">Connecting to live viewport…</span>
+          </div>
+        </div>
+        <div class="browser-control-bar" id="browserControlBar">
+          <span class="browser-focus-pill" id="browserFocusPill">Interactive — click viewport to control</span>
+          <span class="browser-viewport-meta" id="browserViewportMeta"></span>
+        </div>
+      </div>
+
+      <div class="browser-empty" id="browserEmptyState">
+        <div class="browser-empty-card">
+          <div class="browser-empty-head">
+            <span class="browser-empty-title" id="browserEmptyTitle">Live Agent Browser</span>
+            <p class="browser-empty-desc" id="browserEmptyDesc">Watch the agent browse live alongside chat, or launch a session here for logins, 2FA, and SSO.</p>
+          </div>
+          <form class="browser-launch-form" id="browserLaunchForm" autocomplete="off">
+            <div class="browser-field">
+              <label class="browser-field-label" for="browserLaunchUrlInput">URL (optional)</label>
+              <input type="text" class="browser-field-input" id="browserLaunchUrlInput" placeholder="https://example.com" spellcheck="false" autocomplete="off" />
+            </div>
+            <div class="browser-field-row">
+              <div class="browser-field">
+                <label class="browser-field-label" for="browserLaunchProfileInput">Persistent profile</label>
+                <input type="text" class="browser-field-input" id="browserLaunchProfileInput" list="browserProfileSuggestions" placeholder="e.g. github, work" spellcheck="false" autocomplete="off" />
+                <datalist id="browserProfileSuggestions"></datalist>
+              </div>
+              <div class="browser-field">
+                <label class="browser-field-label" for="browserLaunchSessionInput">Session name</label>
+                <input type="text" class="browser-field-input" id="browserLaunchSessionInput" placeholder="default" spellcheck="false" autocomplete="off" />
+              </div>
+            </div>
+            <div class="browser-saved-profiles hidden" id="browserSavedProfiles"></div>
+            <div class="browser-launch-actions">
+              <button type="submit" class="btn-primary browser-launch-submit" id="browserLaunchSubmitBtn">Launch browser</button>
+              <button type="button" class="quiet-btn hidden" id="browserLaunchCancelBtn">Back to stream</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </aside>
+
+      </div>
+    </aside>
+    <div class="dock-backdrop" id="dockBackdrop" aria-hidden="true"></div>
+  </div>
+
+  <!-- Text-selection floating action for Ephemeral Side Chat -->
+  <button type="button" class="selection-side-pop hidden" id="selectionSideAskBtn">Ask in side chat</button>
+
+  <!-- Universal Command Palette & Quick-Jump Modal (Cmd/Ctrl+K) -->
+  <div class="modal-backdrop" id="workBackdrop" role="dialog" aria-modal="true" aria-label="Command palette" aria-hidden="true">
     <div class="work-modal">
-      <input type="text" class="work-search" id="workSearchInput" placeholder="Jump to Assistant, Work, space:slug, or delegation…" aria-label="Filter threads" />
+      <div class="work-search-row">
+        <input type="text" class="work-search" id="workSearchInput" placeholder="Jump to thread, space:slug, or run a command…" aria-label="Filter threads and commands" />
+        <kbd class="kbd-hint" aria-hidden="true">Esc</kbd>
+      </div>
       <div class="work-results" id="workResults"></div>
+      <div class="work-modal-footer" aria-hidden="true">
+        <span><kbd>↑↓</kbd> navigate</span>
+        <span><kbd>↵</kbd> run</span>
+        <span><kbd>⌘B</kbd> rail</span>
+        <span><kbd>⌘↵</kbd> send</span>
+      </div>
     </div>
   </div>
 
@@ -433,7 +900,64 @@
     </div>
   </div>
 
+  <!-- Initiative / Cluster Detail Sheet (D5 Brief-Rail drilldown) -->
+  <div class="drawer-backdrop" id="clusterSheetBackdrop" role="dialog" aria-modal="true" aria-label="Initiative details" aria-hidden="true">
+    <div class="side-drawer cluster-sheet" id="clusterSheet">
+      <div class="side-drawer-header">
+        <div class="side-drawer-title-group">
+          <span class="side-drawer-title" id="clusterSheetTitle">Initiative</span>
+          <span class="side-drawer-meta" id="clusterSheetMeta"></span>
+        </div>
+        <div class="side-drawer-actions">
+          <button type="button" class="quiet-btn" id="clusterSheetPinBtn" data-action="cluster-sheet-pin">Pin</button>
+          <button type="button" class="quiet-btn" id="clusterSheetTelemetryBtn" data-action="cluster-sheet-telemetry">Telemetry</button>
+          <button type="button" class="quiet-btn" id="clusterSheetArchiveBtn" data-action="cluster-sheet-archive">Archive</button>
+          <button type="button" class="icon-btn" id="closeClusterSheetBtn" aria-label="Close initiative sheet">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="cluster-sheet-toolbar hidden" id="clusterSheetToolbar">
+        <input type="search" class="cluster-sheet-search" id="clusterSheetSearch" placeholder="Filter tasks in this initiative…" aria-label="Filter initiative tasks" autocomplete="off" spellcheck="false" />
+      </div>
+      <div class="side-drawer-body cluster-sheet-list" id="clusterSheetList"></div>
+    </div>
+  </div>
+
+  <!-- Inline Markdown / Raw Artifact Reader Drawer -->
+  <div class="drawer-backdrop" id="artifactDrawerBackdrop" role="dialog" aria-modal="true" aria-label="Artifact reader" aria-hidden="true">
+    <div class="side-drawer artifact-drawer" id="artifactDrawer">
+      <div class="side-drawer-header">
+        <div class="side-drawer-title-group">
+          <span class="side-drawer-title" id="artifactDrawerTitle">Artifact</span>
+          <span class="side-drawer-meta" id="artifactDrawerMeta"></span>
+        </div>
+        <div class="side-drawer-actions">
+          <div class="segmented-toggle" id="artifactModeToggle" role="tablist" aria-label="Artifact view mode">
+            <button type="button" class="segmented-btn active" role="tab" aria-selected="true" id="artifactModeRendered" data-action="artifact-mode" data-mode="rendered">Rendered</button>
+            <button type="button" class="segmented-btn" role="tab" aria-selected="false" id="artifactModeRaw" data-action="artifact-mode" data-mode="raw">Raw</button>
+          </div>
+          <button type="button" class="quiet-btn" id="artifactCopyBtn" data-action="artifact-copy">Copy</button>
+          <button type="button" class="icon-btn" id="closeArtifactDrawerBtn" aria-label="Close artifact reader">
+            <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+      <div class="side-drawer-body artifact-drawer-body" id="artifactDrawerBody"></div>
+    </div>
+  </div>
+
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
+  <script src="/ade/context.js" defer></script>
+  <script src="/ade/intent.js" defer></script>
+  <script src="/ade/ledger.js" defer></script>
+  <script src="/ade/run_control.js" defer></script>
+  <script src="/ade/diff_checkpoints.js" defer></script>
+  <script src="/ade/bridge.js" defer></script>
   <script src="/app.js" defer></script>
 </body>
 </html>

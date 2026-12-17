@@ -499,7 +499,7 @@ test("HTML, CSS, and Service Worker enforce Option B layout menu, removed #phase
   assert.ok(html.includes('aria-controls="rail"'));
 
   assert.ok(css.includes("overscroll-behavior: contain;"));
-  assert.ok(css.includes("width: min(86vw, 360px);"));
+  assert.ok(css.includes("width: min(82vw, 320px);"));
 
   // Service worker checks
   assert.ok(sw.includes('const CACHE_PREFIX = "simplex-shell-";'));
@@ -946,27 +946,26 @@ test("P2: semantic tokens handle -1, 10–15m, and skip ALL-CAPS OR AND NOT IF; 
 /* =========================================================================
  * 5. MULTI-SURFACE UX SUITE (D1 / D2 / D3 / D4 / PAGINATION / TRUST)
  * ========================================================================= */
-test("D1 & Area 06: no mobile bottom bar, sticky Needs-You strip, tappable reconnect banner, single connection cue, and WCAG AA dark --text-muted", () => {
+test("D1 & Calm UX: no mobile bottom bar, deleted #returnBar/#needsYouStrip, 1-line #ambientPill, Layer 2 drawer, mobile rail close, and WCAG AA dark+light contrast", () => {
   const html = SHELL_HTML;
   const css = fs.readFileSync(path.join(ASSETS_DIR, "app.css"), "utf8");
 
-  // D1: explicitly NO bottom navigation bar on mobile; drawer + sticky Needs-You strip below header
   assert.ok(!html.includes("bottom-nav") && !html.includes("bottom-tab-bar"), "D1 forbids a mobile bottom navigation bar");
-  assert.ok(html.includes('id="needsYouStrip"'), "sticky Needs-You strip must exist");
+  assert.ok(!html.includes('id="returnBar"') && !html.includes('id="returnSummary"'), "#returnBar and #returnSummary must be permanently deleted");
+  assert.ok(!css.includes(".return-bar") && !css.includes("#returnSummary"), ".return-bar CSS must be deleted");
+  assert.ok(!html.includes('id="needsYouStrip"'), "#needsYouStrip must be replaced by Ambient Pill + inline decision card");
+  assert.ok(!html.includes('id="headerStatusWrap"') && !html.includes('id="navAssistantDot"'), "redundant connected indicators must be deleted");
+  assert.ok(!html.includes('id="workModalBtn"') && !html.includes('id="headerStatePill"'), "redundant header Work/state chrome must be unified into #ambientPill");
+  assert.ok(html.includes('id="ambientPill"'), "canonical 1-line Ambient Activity Pill must exist");
+  assert.ok(html.includes('id="activityDrawer"'), "Layer 2 Expandable Activity Drawer must exist");
+  assert.ok(html.includes('id="railCloseBtn"'), "mobile rail drawer must include explicit close button");
+  assert.ok(html.includes('id="inlineWorkStepsItem"'), "menu must include Show inline work steps opt-in toggle");
   assert.ok(html.includes('id="reconnectBanner"'), "tappable reconnect banner must exist");
   assert.ok(html.includes('id="draftConflictBar"') && html.includes('id="draftKeepLocalBtn"') && html.includes('id="draftUseRemoteBtn"'));
   assert.ok(html.includes('id="workDashboard"') && html.includes('id="wdTabNow"') && html.includes('id="wdTabRecent"'));
   assert.ok(html.includes('id="modelPickerPopover"') && html.includes('id="slashMenu"'));
   assert.ok(html.includes('id="reviewApproveBtn"'), "Review must provide a route back to the question");
-  assert.ok(css.includes(".status-dot-wrap.is-connected"), "redundant header status dot must hide when connected");
 
-  // Dark theme --text-muted WCAG AA check (#7e8694 on #0e1013 >= 4.5:1)
-  const darkBlockMatch = css.match(/\[data-theme="dark"\]\s*\{([\s\S]*?)\}/);
-  assert.ok(darkBlockMatch, "dark theme block missing");
-  const block = darkBlockMatch[1];
-  const bg = block.match(/--bg:\s*(#[0-9a-fA-F]{6})/)[1];
-  const muted = block.match(/--text-muted:\s*(#[0-9a-fA-F]{6})/)[1];
-  assert.equal(muted.toLowerCase(), "#7e8694");
   const hexToLum = (hex) => {
     const c = hex.slice(1);
     const rgb = [0, 2, 4].map((o) => {
@@ -979,7 +978,18 @@ test("D1 & Area 06: no mobile bottom bar, sticky Needs-You strip, tappable recon
     const la = hexToLum(a), lb = hexToLum(b);
     return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
   };
-  assert.ok(ratio(muted, bg) >= 4.5, `dark --text-muted (${muted}) contrast below 4.5:1`);
+
+  for (const theme of ["dark", "light"]) {
+    const match = css.match(new RegExp('\\[data-theme="' + theme + '"\\]\\s*\\{([\\s\\S]*?)\\}'));
+    assert.ok(match, theme + " theme block missing");
+    const block = match[1];
+    const getVar = (name) => block.match(new RegExp(name + ":\\s*(#[0-9a-fA-F]{6})"))[1];
+    const bg = getVar("--bg");
+    for (const tok of ["--text", "--text-secondary", "--text-muted", "--accent-text", "--amber-text", "--danger-text"]) {
+      const val = getVar(tok);
+      assert.ok(ratio(val, bg) >= 4.5, `${theme} ${tok} (${val}) on ${bg} contrast below 4.5:1 (${ratio(val, bg).toFixed(2)})`);
+    }
+  }
 });
 
 test("D2: adaptive Spaces grouping flattens at 1 Space, promotes to Space folders at >=2 Spaces, pins Needs-You globally, and distinguishes cancelled vs failed", () => {
@@ -1567,6 +1577,18 @@ function createAppTestHarness(opts = {}) {
     const header = makeEl("div");
     header.innerHTML = html.match(/<button[^>]+id="railToggleBtn"[\s\S]*?<\/button>/)[0];
     byId.get("mainPane").appendChild(header.firstElementChild);
+    const clusterMatch = html.match(/<div[^>]+id="clusterSheetBackdrop"[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/);
+    if (clusterMatch) {
+      const wrap = makeEl("div");
+      wrap.innerHTML = clusterMatch[0];
+      root.appendChild(wrap.firstElementChild);
+    }
+    const artMatch = html.match(/<div[^>]+id="artifactDrawerBackdrop"[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/);
+    if (artMatch) {
+      const wrap = makeEl("div");
+      wrap.innerHTML = artMatch[0];
+      root.appendChild(wrap.firstElementChild);
+    }
   }
 
   const doc = {
@@ -1694,7 +1716,6 @@ test("a wake remains accessible and moves out of Scheduled when a work update ma
       ? { type: "work_update", wakes: [wake] }
       : { type: "work_update", jobs: [{ ...wake, state: "scheduled" }] });
     assert.equal(el("railGroupBar").classList.contains("hidden"), true);
-    assert.equal(el("navWorkBadge").textContent, "1");
     assert.equal(el("railScheduledCount").textContent, "1");
     const row = el("railScheduledList").querySelector('[data-delegation-id="dlg_1"]');
     row.dispatchEvent({ type: "click" });
@@ -1712,7 +1733,6 @@ test("a wake remains accessible and moves out of Scheduled when a work update ma
       assert.equal(el("railScheduledSection").classList.contains("hidden"), true);
       assert.equal(el("railScheduledCount").textContent, "0");
       assert.equal(el("railScheduledList").children.length, 0);
-      assert.equal(el("navWorkBadge").textContent, "1");
       const rows = el("rail").querySelectorAll('[data-delegation-id="dlg_1"]');
       assert.equal(rows.length, 1);
       assert.ok(rows[0].closest(mode === "spaces" ? "#railSpacesList" : "#railActiveList"));
@@ -1848,13 +1868,22 @@ test("live entries and replay share transcript dividers without losing labels, l
     assert.equal(summary.textContent, "Worked for 3s");
   }
 
-  app.handleIncomingEvent({ type: "snapshot", seq: 1, entries: [] });
+  // In default Calm mode, internal handoff/queued/turn_summary dividers are suppressed from Layer 0
+  app.handleIncomingEvent({ type: "snapshot", seq: 1, entries });
+  assert.deepEqual(
+    stream.querySelectorAll("[data-entry-id]").map((row) => row.getAttribute("data-entry-id")),
+    ["4"]
+  );
+
+  // When Engineering mode ("Show inline work steps") is enabled, live entries and replay share dividers
+  app.toggleInlineWorkSteps();
+  app.handleIncomingEvent({ type: "snapshot", seq: 2, entries: [] });
   for (const [index, entry] of entries.entries()) {
-    app.handleIncomingEvent({ type: "entry_append", seq: index + 2, entry });
+    app.handleIncomingEvent({ type: "entry_append", seq: index + 3, entry });
   }
   assertRenderedEntries();
 
-  app.handleIncomingEvent({ type: "snapshot", seq: 6, entries });
+  app.handleIncomingEvent({ type: "snapshot", seq: 7, entries });
   assertRenderedEntries();
 });
 
@@ -2348,6 +2377,7 @@ test("P1 #7: Cold one-tap Review shows explicit loading state while detail is in
 
 test("P1 #8: Live tool completion via entry_update folds 3rd consecutive card into .tool-step-group while non-membership updates patch in place", () => {
   const { app, doc } = createAppTestHarness();
+  app.toggleInlineWorkSteps();
   const mkTool = (id, state, output, elapsed_ms) => ({
     id,
     role: "tool",
@@ -2859,7 +2889,7 @@ test("Reconnect keeps previously loaded history only when the new window overlap
   assert.equal(store.transcriptOldestCursor, "3");
 });
 
-test("Returning to the tab shows changed jobs once and opens the selected result", async () => {
+test("Returning to the tab shows 1-line Ambient Pill for away updates, opens Layer 2 Drawer, and opens selected result", async () => {
   const sockets = [];
   class FakeSocket {
     constructor() { sockets.push(this); }
@@ -2872,20 +2902,29 @@ test("Returning to the tab shows changed jobs once and opens the selected result
     { id: "dlg_2", title: "Install guide", state: "ready" }
   ];
   app.handleIncomingEvent({ type: "snapshot", seq: 1, work: { jobs } });
-  const bar = doc.getElementById("returnBar");
-  assert.ok(bar.classList.contains("hidden"));
+  assert.equal(doc.getElementById("returnBar"), null, "#returnBar must not exist");
+  const pill = doc.getElementById("ambientPill");
+  const pillText = doc.getElementById("ambientPillText");
+  assert.ok(!pill.classList.contains("hidden"));
+  assert.equal(pillText.textContent, "1 working · 1 ready");
+
   doc.visibilityState = "hidden";
   doc.body.dispatchEvent({ type: "visibilitychange" });
   app.handleIncomingEvent({ type: "work_update", seq: 2, jobs: [{ ...jobs[0], state: "ready" }, jobs[1]] });
   doc.visibilityState = "visible";
   doc.body.dispatchEvent({ type: "visibilitychange" });
-  assert.ok(!bar.classList.contains("hidden"));
-  const updates = doc.getElementById("returnSummary");
-  assert.equal(updates.children.length, 1);
-  assert.match(updates.textContent, /Ready · Release builds/);
-  updates.firstElementChild.dispatchEvent({ type: "click" });
+
+  assert.equal(pillText.textContent, "1 update while away");
+  pill.dispatchEvent({ type: "click" });
+  assert.ok(doc.getElementById("app").classList.contains("drawer-open"));
+  const awaySection = doc.getElementById("activityDrawerBody").querySelector('[data-drawer-section="away"]');
+  assert.ok(awaySection, "Layer 2 drawer must render Since you were away section");
+  assert.match(awaySection.textContent, /Release builds/);
+  const awayBtn = awaySection.querySelector('[data-action="drawer-open-away"]');
+  awayBtn.dispatchEvent({ type: "click" });
   assert.equal(doc.getElementById("headerTitle").textContent, "Release builds");
-  assert.ok(bar.classList.contains("hidden"));
+  assert.equal(app.store.awayChanges.length, 0);
+  assert.equal(pillText.textContent, "2 ready");
 });
 
 test("A revised question clears the staged choice while retaining the note for review", () => {
@@ -2902,4 +2941,1521 @@ test("A revised question clears the staged choice while retaining the note for r
   assert.equal(stream.querySelector(".btn-choice").getAttribute("aria-pressed"), "false");
   assert.equal(stream.querySelector(".b3-note-input").value, "Staging only");
   assert.ok(!stream.querySelector(".b3-note-stale").classList.contains("hidden"));
+});
+
+
+/* =========================================================================
+ * CALM UX 3-LAYER ARCHITECTURE & SCROLL MEMORY TESTS
+ * ========================================================================= */
+test("Calm UX: Activity Drawer expands/dismisses via Esc, backdrop click, and Mark all read", async () => {
+  const sockets = [];
+  class FakeSocket { constructor() { sockets.push(this); } }
+  const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
+  await new Promise(setImmediate);
+  sockets[0].onopen();
+
+  const jobs = [
+    { id: "dlg_1", title: "Audit CSS tokens", state: "running" },
+    { id: "dlg_2", title: "Verify mobile drawer", state: "running" },
+    { id: "dlg_3", title: "Ship release notes", state: "running" }
+  ];
+  app.handleIncomingEvent({ type: "snapshot", seq: 1, work: { jobs } });
+  doc.visibilityState = "hidden";
+  doc.body.dispatchEvent({ type: "visibilitychange" });
+  app.handleIncomingEvent({
+    type: "work_update",
+    seq: 2,
+    jobs: jobs.map((j) => ({ ...j, state: "ready" }))
+  });
+  doc.visibilityState = "visible";
+  doc.body.dispatchEvent({ type: "visibilitychange" });
+
+  assert.equal(doc.getElementById("ambientPillText").textContent, "3 updates while away");
+  doc.getElementById("ambientPill").dispatchEvent({ type: "click" });
+  assert.ok(doc.getElementById("app").classList.contains("drawer-open"));
+
+  // Esc collapses cleanly
+  doc.body.dispatchEvent({ type: "keydown", key: "Escape" });
+  assert.ok(!doc.getElementById("app").classList.contains("drawer-open"));
+
+  // Reopen & click backdrop collapses cleanly
+  doc.getElementById("ambientPill").dispatchEvent({ type: "click" });
+  assert.ok(doc.getElementById("app").classList.contains("drawer-open"));
+  doc.getElementById("activityDrawerBackdrop").dispatchEvent({ type: "click" });
+  assert.ok(!doc.getElementById("app").classList.contains("drawer-open"));
+
+  // Reopen & Mark all read dismisses away updates
+  doc.getElementById("ambientPill").dispatchEvent({ type: "click" });
+  doc.getElementById("activityDrawerMarkReadBtn").dispatchEvent({ type: "click" });
+  assert.equal(app.store.awayChanges.length, 0);
+  assert.equal(doc.getElementById("ambientPillText").textContent, "3 ready");
+});
+
+test("Calm UX: default Layer 0 suppresses telemetry rows and exposes them cleanly in Layer 2 Turn Inspector", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    work: {
+      jobs: [{ id: "dlg_49", title: "Pure Daily-Driver Browser Study", state: "ready", space_slug: "simplex-agent", model_name: "gemini-4-neon", reasoning_effort: "high", isolation: "worktree" }]
+    },
+    entries: [
+      { id: 1, role: "user", text: "Summarize the browser study" },
+      { id: 2, role: "handoff_sent", text: "↳ Handoff · dlg_49 · Pure Daily-Driver Browser Study" },
+      { id: 3, role: "delegation_queued", delegation_id: "dlg_50", text: "⋔ Queued #50 · Next task in dlg_28" },
+      { id: 4, role: "reasoning", text: "Analyzing key findings from the report." },
+      { id: 5, role: "tool", text: "ok", tool_card: { tool_name: "bash", command: "cat report.md", state: "success", elapsed_ms: 120 } },
+      { id: 6, role: "tool", text: "ok", tool_card: { tool_name: "bash", command: "wc -l report.md", state: "success", elapsed_ms: 80 } },
+      { id: 7, role: "assistant", text: "⋔ #49 (Pure Daily-Driver Browser Study) finished with clear recommendations." },
+      { id: 8, role: "turn_summary", text: "Worked for 9s" }
+    ]
+  });
+
+  const stream = doc.getElementById("streamInner");
+  // Zero telemetry rows in default Layer 0 stream
+  assert.equal(stream.querySelectorAll(".entry-handoff, .entry-delegation-queued, .entry-turn-summary, .entry-reasoning, .tool-step-group, .entry-tool").length, 0);
+  assert.equal(stream.querySelectorAll("[data-entry-id]").length, 2, "only user + assistant messages render in Layer 0");
+  // Zero raw #NN or dlg_NN exposed in Layer 0 text
+  assert.ok(!/\bdlg_\d+\b/.test(stream.textContent), "Layer 0 stream must not leak raw dlg_NN");
+  assert.ok(!/#\d+\b/.test(stream.textContent), "Layer 0 stream must not leak raw #NN");
+  assert.match(stream.textContent, /Pure Daily-Driver Browser Study/);
+
+  // Quiet turn footer opens Layer 2 Turn Telemetry drawer
+  const inspectBtn = stream.querySelector('[data-action="inspect-turn"]');
+  assert.ok(inspectBtn, "assistant turn with telemetry must render quiet inspect footer");
+  assert.match(inspectBtn.textContent, /2 steps · 9s/);
+  inspectBtn.dispatchEvent({ type: "click" });
+  assert.ok(doc.getElementById("app").classList.contains("drawer-open"));
+  const drawerText = doc.getElementById("activityDrawerBody").textContent;
+  assert.match(drawerText, /9s · 2 steps · 0 errors/);
+  assert.match(drawerText, /Task #49 \(dlg_49\)/);
+  assert.match(drawerText, /Analyzing key findings/);
+  assert.ok(!/\d+\s+chars/.test(drawerText), "reasoning must never expose raw N chars metric");
+});
+
+test("Calm UX: worktree dlg_* slugs never leak into Spaces, titles clamp cleanly, and box-drawing stats render as native metric cards", () => {
+  const spaces = pwa.normalizeSpaces([
+    { slug: "simplex-agent", path: "/home/agent/simplex-agent", label: "simplex-agent" },
+    { slug: "dlg_13", path: "/home/agent/.simplex/assistant/worktrees/dlg_13", label: "dlg_13" },
+    { slug: "dlg_28", path: "/home/agent/.simplex/assistant/worktrees/dlg_28", label: "dlg_28" }
+  ]);
+  assert.deepEqual(spaces.map((s) => s.slug), ["simplex-agent"]);
+
+  const slug = pwa.resolveJobSpaceSlug({
+    id: "dlg_70",
+    space_slug: "dlg_28",
+    cwd: "/home/agent/.simplex/assistant/worktrees/dlg_28",
+    repo_root: "/home/agent/simplex-agent"
+  }, spaces);
+  assert.equal(slug, "simplex-agent");
+
+  const cleaned = pwa.humanizeJobTitle("Design Swarm 2 (BUILD): Calm iMessage x Linear UX redesign (kill scrolli", 44);
+  assert.ok(!cleaned.includes("(kill scrolli"));
+  assert.ok(!/\bdlg_\d+\b/.test(cleaned));
+  assert.ok(cleaned.length <= 45);
+
+  const statsBox = [
+    "╭─ ◈ Stats · Project ──────────────────────────╮",
+    "│ 2026-12-16 (1d) · 1.5 MiB                    │",
+    "├──────────────────────────────────────────────┤",
+    "│ Metric          Total                        │",
+    "│ Messages        42                           │",
+    "│ Delegations     12                           │",
+    "╰──────────────────────────────────────────────╯"
+  ].join("\n");
+  const card = pwa.parseBoxDrawingCard(statsBox);
+  assert.ok(card);
+  assert.equal(card.title, "Stats · Project");
+  assert.equal(card.metrics.length, 2);
+  assert.equal(card.metrics[0].key, "Messages");
+  assert.equal(card.metrics[0].value, "42");
+});
+
+test("Per-thread scroll memory (threadScrollState) restores pinned-to-bottom or exact scrollTop when returning to Assistant", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  const stream = doc.getElementById("stream");
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [
+      { id: 1, role: "user", text: "First message" },
+      { id: 2, role: "assistant", text: "First answer" }
+    ],
+    work: { jobs: [{ id: "dlg_10", title: "Background audit", state: "running" }] }
+  });
+
+  // Case 1: User is pinned to bottom of Assistant -> switches to Delegation -> returns to Assistant
+  stream.scrollHeight = 2000;
+  stream.clientHeight = 600;
+  stream.scrollTop = 1400; // near bottom
+  app.openDelegationThread("dlg_10");
+  assert.equal(stream.scrollTop, 0, "fresh delegation opens at top");
+  app.selectAssistantThread();
+  assert.equal(stream.scrollTop, 2000, "returning to Assistant must restore pinned-to-bottom, never 0");
+
+  // Case 2: User scrolls higher up in Assistant -> switches to Work -> returns to Assistant
+  stream.scrollTop = 420;
+  stream.dispatchEvent({ type: "scroll" });
+  app.openWorkDashboard();
+  stream.scrollTop = 0; // simulate scroll reset while hidden
+  app.selectAssistantThread();
+  assert.equal(stream.scrollTop, 420, "returning to Assistant must restore exact saved scrollTop");
+});
+
+test("Incremental prefix-cached streaming markdown matches full renderMarkdown and avoids DOM node churn", () => {
+  let appends = 0;
+  let removes = 0;
+  function makeEl(tag) {
+    const el = {
+      nodeType: 1,
+      tagName: tag.toUpperCase(),
+      className: "",
+      parentNode: null,
+      ownerDocument: doc,
+      children: [],
+      _html: "",
+      get firstElementChild() { return this.children[0] || null; },
+      get innerHTML() { return this._html; },
+      set innerHTML(val) {
+        this._html = String(val || "");
+        this.children = [];
+        const t = this._html.trim();
+        if (t.startsWith("<")) {
+          const m = /^<([a-z0-9]+)/i.exec(t);
+          const child = makeEl(m ? m[1] : "div");
+          child._html = t;
+          child.parentNode = this;
+          this.children.push(child);
+        }
+      },
+      appendChild(child) {
+        appends++;
+        child.parentNode = this;
+        this.children.push(child);
+        return child;
+      },
+      removeChild(child) {
+        removes++;
+        const idx = this.children.indexOf(child);
+        if (idx >= 0) { this.children.splice(idx, 1); child.parentNode = null; }
+        return child;
+      },
+      remove() {
+        if (this.parentNode) this.parentNode.removeChild(this);
+      }
+    };
+    return el;
+  }
+  const doc = { createElement: makeEl };
+  const container = doc.createElement("div");
+
+  const fullDoc = [
+    "## Summary",
+    "",
+    "First completed paragraph with **emphasis** and `inline_code`.",
+    "",
+    "```zig",
+    "const x: usize = 42;",
+    "```",
+    "",
+    "Final streaming paragraph that grows token by token."
+  ].join("\n");
+
+  let acc = "";
+  for (let i = 0; i < fullDoc.length; i += 5) {
+    acc += fullDoc.slice(i, i + 5);
+    pwa.patchStreamingMarkdownContainer(container, acc, { layoutMode: "codeshape" }, doc);
+  }
+  const expected = pwa.renderMarkdown(fullDoc, { layoutMode: "codeshape" });
+  const actual = container._streamBlocks.map((b) => b.html).join("");
+  assert.equal(actual, expected);
+  assert.ok(container._streamCommittedCount >= 3, "completed heading, paragraph, and code block should be prefix-committed");
+  assert.ok(appends + removes <= 20, `expected minimal DOM node churn, got ${appends + removes}`);
+});
+
+test("Optimistic user message send reconciles in-place on server ack without destroying or duplicating the DOM node", async () => {
+  const sent = [];
+  class FakeSocket {
+    constructor() { this.readyState = 1; }
+    send(data) { sent.push(JSON.parse(data)); }
+  }
+  const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
+  await new Promise(setImmediate);
+
+  app.handleIncomingEvent({ type: "snapshot", seq: 1, entries: [], work: { jobs: [] } });
+  const composer = doc.getElementById("composerInput");
+  composer.value = "Ship the speedup!";
+  const ok = await app.submitComposerMessage();
+  assert.equal(ok, true);
+  assert.equal(sent.length, 1);
+  const subId = sent[0].submission_id;
+
+  const streamInner = doc.getElementById("streamInner");
+  const optimisticNode = streamInner.querySelector('[data-submission-id="' + subId + '"]');
+  assert.ok(optimisticNode, "optimistic user bubble must render immediately");
+  assert.ok(optimisticNode.classList.contains("is-optimistic"));
+  assert.ok(optimisticNode.querySelector(".msg-user").classList.contains("pending"));
+
+  // Server echoes entry_append with canonical numeric id and same submission_id
+  app.handleIncomingEvent({
+    type: "entry_append",
+    seq: 2,
+    entry: { id: 99, role: "user", text: "Ship the speedup!", submission_id: subId, ts_ms: Date.now() }
+  });
+
+  const reconciledNode = streamInner.querySelector('[data-entry-id="99"]');
+  assert.strictEqual(reconciledNode, optimisticNode, "server ack must reconcile optimistic DOM node in-place without flash");
+  assert.ok(!reconciledNode.classList.contains("is-optimistic"));
+  assert.ok(!reconciledNode.querySelector(".msg-user").classList.contains("pending"));
+  assert.equal(streamInner.querySelectorAll(".entry-user").length, 1, "no duplicate user bubbles");
+});
+
+test("Scroll-anchoring never yanks scrolled-up viewport during live streaming and surfaces Jump to live pill", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  app.handleIncomingEvent({ type: "snapshot", seq: 1, entries: [{ id: 1, role: "user", text: "Hello" }], work: { jobs: [] } });
+
+  const stream = doc.getElementById("stream");
+  stream.scrollHeight = 1400;
+  stream.clientHeight = 500;
+  stream.scrollTop = 100; // user scrolled far up (800px away from bottom)
+  let scrollToCalls = 0;
+  stream.scrollTo = function (opts) {
+    scrollToCalls++;
+    if (opts && typeof opts.top === "number") stream.scrollTop = opts.top;
+  };
+
+  app.handleIncomingEvent({ type: "turn_state", seq: 2, busy: true, phase: "streaming" });
+  app.handleIncomingEvent({ type: "stream_delta", seq: 3, channel: "text", delta: "Streaming token 1 ", reset: true });
+  app.handleIncomingEvent({ type: "stream_delta", seq: 4, channel: "text", delta: "and token 2.", reset: false });
+
+  assert.equal(scrollToCalls, 0, "must never yank scroll position when user scrolled up");
+  assert.equal(stream.scrollTop, 100);
+  const jumpBtn = doc.getElementById("jumpLatestBtn");
+  assert.ok(jumpBtn.classList.contains("visible"), "jump pill must be visible when scrolled up");
+  assert.ok(jumpBtn.classList.contains("is-live"), "jump pill must show live state during active stream");
+  assert.equal(jumpBtn.textContent, "↓ Jump to live");
+});
+
+test("Cmd+K Command Palette includes unified actions, executes reading mode switch, and Cmd+Enter sends composer", async () => {
+  const sent = [];
+  class FakeSocket {
+    constructor() { this.readyState = 1; }
+    send(data) { sent.push(JSON.parse(data)); }
+  }
+  const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
+  await new Promise(setImmediate);
+
+  app.handleIncomingEvent({ type: "snapshot", seq: 1, entries: [], work: { jobs: [] } });
+  // Open Command Palette via Cmd+K
+  doc.body.dispatchEvent({ type: "keydown", key: "k", metaKey: true, ctrlKey: false, preventDefault() {} });
+  const backdrop = doc.getElementById("workBackdrop");
+  assert.ok(backdrop.classList.contains("open"), "Cmd+K must open command palette");
+
+  const searchInput = doc.getElementById("workSearchInput");
+  searchInput.value = "Calm";
+  searchInput.dispatchEvent({ type: "input" });
+  const results = doc.getElementById("workResults");
+  assert.match(results.innerHTML, /Reading Mode: Calm/);
+
+  // Press Enter to execute selected command
+  searchInput.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+  assert.ok(!backdrop.classList.contains("open"), "command execution closes palette");
+  assert.equal(app.store.layoutOverride, "calm");
+
+  // Cmd+Enter in composer sends immediately
+  const composer = doc.getElementById("composerInput");
+  composer.value = "Sent with Cmd+Enter";
+  composer.dispatchEvent({ type: "keydown", key: "Enter", metaKey: true, ctrlKey: false, shiftKey: false, isComposing: false, preventDefault() {} });
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, "Sent with Cmd+Enter");
+});
+
+/* =========================================================================
+ * ADE ORCHESTRATION SURFACE TESTS (Capabilities 1–6)
+ * ========================================================================= */
+const adeContext = require("./ade/context.js");
+const adeIntent = require("./ade/intent.js");
+const adeLedger = require("./ade/ledger.js");
+const adeRunControl = require("./ade/run_control.js");
+const adeDiff = require("./ade/diff_checkpoints.js");
+
+test("ADE #1: @ context trigger detection, token budget calculation, and context injection", () => {
+  assert.deepEqual(adeContext.detectAtTrigger("check @src/main", 15), { start: 6, end: 15, query: "src/main" });
+  assert.deepEqual(adeContext.detectAtTrigger("@", 1), { start: 0, end: 1, query: "" });
+  assert.equal(adeContext.detectAtTrigger("email user@example.com", 22), null);
+  assert.equal(adeContext.detectAtTrigger("hello @done next", 16), null);
+
+  const chips = [
+    { kind: "file", path: "src/assistant/web_server.zig", est_tokens: 1200 },
+    { kind: "git_diff", path: "src/assistant/web_assets/app.js", status: "M", est_tokens: 300 },
+    { kind: "delegation", id: "dlg_31", path: "dlg_31", state: "running", est_tokens: 250 }
+  ];
+  const block = adeContext.formatContextInjectionBlock(chips);
+  assert.match(block, /\[Context\]/);
+  assert.match(block, /@src\/assistant\/web_server\.zig/);
+  assert.match(block, /@diff:src\/assistant\/web_assets\/app\.js/);
+  assert.match(block, /@dlg_31/);
+
+  const budget = adeContext.calculateTokenBudget({
+    draftText: "Refactor the auth middleware cleanly",
+    chips,
+    attachments: [{ mime: "image/png", size: 42000 }],
+    entries: [{ text: "Previous assistant response with details." }],
+    model: "claude-sonnet-4"
+  });
+  assert.equal(budget.limitTokens, 200000);
+  assert.ok(budget.contextTokens >= 1750 + 1200);
+  assert.ok(budget.totalTokens > budget.contextTokens);
+  assert.equal(budget.level, "ok");
+  assert.equal(adeContext.formatTokenCount(1460), "1.5k");
+});
+
+test("ADE #2: Mode switcher normalization, prompt prefixing, and Plan Card extraction", () => {
+  assert.equal(adeIntent.normalizeMode("PLAN"), "plan");
+  assert.equal(adeIntent.normalizeMode("yolo"), "yolo");
+  assert.equal(adeIntent.normalizeMode("unknown"), "agent");
+
+  assert.equal(adeIntent.applyModePrefix("agent", "Ship it"), "Ship it");
+  assert.match(adeIntent.applyModePrefix("ask", "Explain auth"), /^\[Mode: Ask/);
+  assert.match(adeIntent.applyModePrefix("plan", "Add caching"), /^\[Mode: Plan/);
+  assert.match(adeIntent.applyModePrefix("yolo", "Fix lint"), /^\[Mode: YOLO/);
+
+  const planMd = [
+    "## Implementation Plan",
+    "Scope: Harden workspace API endpoints and render diff cards.",
+    "1. Add path containment validation in web_workspace.zig",
+    "2. Wire authenticated routes in web_server.zig",
+    "3. Add headless Chromium verification"
+  ].join("\n");
+  const parsed = adeIntent.extractPlanFromMarkdown(planMd);
+  assert.ok(parsed);
+  assert.equal(parsed.title, "Implementation Plan");
+  assert.match(parsed.scope, /Harden workspace API/);
+  assert.equal(parsed.steps.length, 3);
+  assert.equal(parsed.steps[0].text, "Add path containment validation in web_workspace.zig");
+
+  assert.equal(adeIntent.extractPlanFromMarkdown("Just a regular short answer without steps."), null);
+});
+
+test("ADE #3: Step Ledger classifies bash, read, edit, browser, and codemode steps with elapsed formatting", () => {
+  const bashStep = adeLedger.classifyToolStep({
+    id: "t1",
+    tool_card: { tool_name: "bash", command: "zig build test", state: "running", elapsed_ms: 1420, output: "ok\nline2" }
+  });
+  assert.equal(bashStep.category, "bash");
+  assert.equal(bashStep.icon, "$");
+  assert.equal(bashStep.verb, "Run");
+  assert.equal(bashStep.statusLabel, "running");
+  assert.equal(bashStep.outputLineCount, 2);
+
+  const cmWrite = adeLedger.classifyToolStep({
+    id: "t2",
+    tool_card: { tool_name: "codemode", command: "await writeFile('src/main.zig', code);", state: "done", elapsed_ms: 210 }
+  });
+  assert.equal(cmWrite.category, "edit");
+  assert.equal(cmWrite.verb, "Write");
+  assert.equal(cmWrite.target, "src/main.zig");
+  assert.equal(cmWrite.statusLabel, "ok");
+
+  assert.equal(adeLedger.formatLedgerElapsed(450), "0.5s");
+  assert.equal(adeLedger.formatLedgerElapsed(65000), "1m 05s");
+});
+
+test("ADE #4: Parallel Worker Switcher ordering and Follow-up Queue / Redirect while busy", () => {
+  const now = 1_700_000_060_000;
+  const store = {
+    model: "anthropic/claude-sonnet-4",
+    turn: { busy: true },
+    activeThread: { type: "assistant", id: "assistant" },
+    work: {
+      needs_you: [{ id: "dlg_9", title: "Approve deploy", state: "needs_you", model: "openai/gpt-5", started_at_ms: now - 45000 }],
+      active: [{ id: "dlg_31", title: "ADE surface", state: "running", model: "google/gemini-2.5-pro", started_at_ms: now - 12000 }],
+      waiting: [],
+      recent: [{ id: "dlg_2", title: "Docs pass", state: "ready" }]
+    }
+  };
+  const items = adeRunControl.buildWorkerSwitcherItems(store, now);
+  assert.equal(items.length, 4);
+  assert.equal(items[0].id, "assistant");
+  assert.equal(items[0].active, true);
+  assert.equal(items[1].id, "dlg_9");
+  assert.equal(items[1].needsYou, true);
+  assert.equal(items[2].id, "dlg_31");
+  assert.equal(items[2].elapsedLabel, "12s");
+
+  // Full shell DOM integration: queuing while busy preserves draft & flushes on turn idle
+  const sentOps = [];
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  app._setSocketForTest({ readyState: 1, send(raw) { sentOps.push(JSON.parse(raw)); } });
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    turn: { busy: true, phase: "running" },
+    entries: [],
+    work: { jobs: [{ id: "dlg_31", title: "ADE surface", state: "running" }] }
+  });
+
+  const input = doc.getElementById("composerInput");
+  input.value = "Follow up after current turn";
+  app.submitComposerMessage();
+
+  const ade = app.getAde();
+  assert.ok(ade);
+  assert.equal(ade.runControl.getQueue().length, 1);
+  assert.equal(sentOps.length, 0, "busy submit should enqueue instead of colliding");
+
+  // Transition turn to idle -> auto-dispatches queued follow-up
+  app.handleIncomingEvent({
+    type: "turn_state",
+    seq: 2,
+    busy: false,
+    phase: "idle"
+  });
+  assert.equal(ade.runControl.getQueue().length, 0);
+  assert.ok(sentOps.some((op) => op.op === "submit" && op.text.includes("Follow up after current turn")));
+});
+
+test("ADE #5 & #6: Unified & Split diff parsing, hunk patch integrity, and strict CSP zero-inline-style check", () => {
+  const sampleDiff = [
+    "diff --git a/src/demo.zig b/src/demo.zig",
+    "index 1111111..2222222 100644",
+    "--- a/src/demo.zig",
+    "+++ b/src/demo.zig",
+    "@@ -1,3 +1,3 @@",
+    " const a = 1;",
+    "-const b = 2;",
+    "+const b = 42;",
+    " const c = 3;"
+  ].join("\n");
+
+  const parsed = adeDiff.parseUnifiedDiff(sampleDiff);
+  assert.equal(parsed.files.length, 1);
+  assert.equal(parsed.totalAdditions, 1);
+  assert.equal(parsed.totalDeletions, 1);
+  assert.equal(parsed.files[0].path, "src/demo.zig");
+  assert.equal(parsed.files[0].hunks.length, 1);
+  assert.match(parsed.files[0].hunks[0].rawPatch, /^--- a\/src\/demo\.zig/m);
+  assert.match(parsed.files[0].hunks[0].rawPatch, /^@@ -1,3 \+1,3 @@/m);
+
+  const sbs = adeDiff.buildSideBySideRows(parsed.files[0].hunks[0].lines, 1, 1);
+  assert.equal(sbs.length, 3);
+  assert.equal(sbs[1].leftType, "del");
+  assert.equal(sbs[1].rightType, "add");
+  assert.equal(sbs[1].leftText, "const b = 2;");
+  assert.equal(sbs[1].rightText, "const b = 42;");
+
+  // Verify zero inline style= attributes across all ADE JS modules (strict CSP style-src 'self')
+  for (const modFile of ["context.js", "intent.js", "ledger.js", "run_control.js", "diff_checkpoints.js", "bridge.js"]) {
+    const src = fs.readFileSync(path.join(ASSETS_DIR, "ade", modFile), "utf8");
+    assert.ok(!src.includes("style="), modFile + " must not emit inline style= attributes under CSP style-src self");
+  }
+});
+
+/* =========================================================================
+ * BRIEF-RAIL LEFT SIDEBAR NAVIGATION SUITE (dlg_56)
+ * Title humanization, lineage + swarm clustering, Artifacts reader,
+ * Pinning/Archiving persistence, Instant search, and 500+100 scale perf.
+ * ========================================================================= */
+test("Brief-Rail: humanizeDelegationTitle strips raw dlg_XX, #28, and swarm/team boilerplate prefixes", () => {
+  assert.equal(
+    pwa.humanizeDelegationTitle({ id: "dlg_56", title: "Delegation #56 (dlg_56): Rebuild Left Sidebar Navigation" }),
+    "Rebuild Left Sidebar Navigation"
+  );
+  assert.equal(
+    pwa.humanizeDelegationTitle({ id: "dlg_13", title: "Arch Tournament Team Alpha: Evaluate CRDT state sync" }),
+    "Evaluate CRDT state sync"
+  );
+  assert.equal(
+    pwa.humanizeDelegationTitle({ id: "dlg_14", title: "Browser Swarm 1: Audit 1440px desktop viewport" }),
+    "Audit 1440px desktop viewport"
+  );
+  assert.equal(
+    pwa.humanizeDelegationTitle({ id: "dlg_28", title: "#28 Fix reconnect backoff race (dlg_28)" }),
+    "Fix reconnect backoff race"
+  );
+  // Bare ID with no title must NEVER render dlg_13 or #28
+  const bare = pwa.humanizeDelegationTitle({ id: "dlg_13", handle: "#13", state: "running", space_slug: "agent" });
+  assert.equal(bare, "Agent task");
+  assert.doesNotMatch(bare, /\bdlg[_-]?\d+\b|#\d+/i);
+});
+
+test("Brief-Rail: clusters parent->child lineages (snake_case & camelCase) and multi-agent swarms into crisp initiatives", () => {
+  const jobs = [
+    // Parent -> child -> grandchild lineage (camelCase & snake_case)
+    { id: "dlg_100", title: "Browser Architecture Overhaul", state: "running", space_slug: "simplex-agent", updated_at_ms: 5000 },
+    { id: "dlg_101", parentId: "dlg_100", title: "Implement viewport resize observer", state: "running", space_slug: "simplex-agent", updated_at_ms: 5100 },
+    { id: "dlg_102", parent_id: "dlg_101", lineage_root_id: "dlg_100", title: "Fix Safari visualViewport jump", state: "needs_you", space_slug: "simplex-agent", updated_at_ms: 5200 },
+    // 6 Arch Tournament swarm tasks
+    { id: "dlg_201", title: "Arch Tournament Team Alpha: Event sourcing", state: "running", space_slug: "simplex-agent", updated_at_ms: 4001 },
+    { id: "dlg_202", title: "Arch Tournament Team Beta: CRDT merge", state: "running", space_slug: "simplex-agent", updated_at_ms: 4002 },
+    { id: "dlg_203", title: "Arch Tournament Team Gamma: WAL indexing", state: "running", space_slug: "simplex-agent", updated_at_ms: 4003 },
+    { id: "dlg_204", title: "Arch Tournament Team Delta: Snapshot GC", state: "running", space_slug: "simplex-agent", updated_at_ms: 4004 },
+    { id: "dlg_205", title: "Arch Tournament Team Epsilon: Replay perf", state: "running", space_slug: "simplex-agent", updated_at_ms: 4005 },
+    { id: "dlg_206", title: "Arch Tournament Team Foxtrot: Cold start", state: "ready", space_slug: "simplex-agent", updated_at_ms: 4006 },
+    // 4 Security Audit delimited topic tasks
+    { id: "dlg_301", title: "Security Audit — CSP headers", state: "ready", space_slug: "simplex-agent", updated_at_ms: 3001 },
+    { id: "dlg_302", title: "Security Audit — Token rotation", state: "ready", space_slug: "simplex-agent", updated_at_ms: 3002 },
+    { id: "dlg_303", title: "Security Audit: Cookie SameSite", state: "ready", space_slug: "simplex-agent", updated_at_ms: 3003 },
+    { id: "dlg_304", title: "Security Audit: Rate limiting", state: "ready", space_slug: "simplex-agent", updated_at_ms: 3004 },
+    // Generic single-word prefixes must NOT false-cluster
+    { id: "dlg_401", title: "Fix: markdown table alignment", state: "ready", space_slug: "simplex-agent", updated_at_ms: 2001 },
+    { id: "dlg_402", title: "Fix: mobile toast clearance", state: "ready", space_slug: "simplex-agent", updated_at_ms: 2002 }
+  ];
+
+  const clusters = pwa.buildSidebarClusters(jobs, { scopeBySpace: false });
+  const lineage = clusters.find((c) => c.kind === "cluster" && c.hasLineage);
+  assert.ok(lineage, "lineage cluster must exist");
+  assert.equal(lineage.title, "Browser Architecture Overhaul");
+  assert.equal(lineage.members.length, 3);
+  assert.deepEqual(lineage.members.map((m) => m.depth), [0, 1, 2]);
+  assert.equal(lineage.statusSummary, "1 needs you · 2 live");
+
+  const arch = clusters.find((c) => c.kind === "cluster" && c.title === "Arch Tournament");
+  assert.ok(arch, "Arch Tournament swarm must fold into 1 cluster");
+  assert.equal(arch.members.length, 6);
+  assert.equal(arch.statusSummary, "5 running");
+
+  const sec = clusters.find((c) => c.kind === "cluster" && c.title === "Security Audit");
+  assert.ok(sec, "Security Audit topic must fold into 1 cluster");
+  assert.equal(sec.members.length, 4);
+  assert.equal(sec.statusSummary, "4 ready");
+
+  const singletons = clusters.filter((c) => c.kind === "job");
+  assert.equal(singletons.length, 2, "generic Fix: tasks must stay separate singletons");
+});
+
+test("Brief-Rail: Artifacts section reads /api/artifacts and opens Markdown/Raw reader drawer inline", async () => {
+  const sampleMd = "# Engineering Blog\n\nBuilt with **vanilla JS** and calm restraint.";
+  const { app, doc } = createAppTestHarness({
+    withRail: true,
+    fetch: async (url) => {
+      if (url === "/api/artifacts") {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/json" },
+          async json() {
+            return {
+              artifacts: [
+                { path: "ENGINEERING_BLOG.md", name: "ENGINEERING_BLOG.md", size: 4320, modified_ms: 9000 },
+                { path: "docs/SIDEBAR_BLUEPRINT.md", name: "SIDEBAR_BLUEPRINT.md", size: 8192, modified_ms: 8500 }
+              ]
+            };
+          }
+        };
+      }
+      if (url === "/api/artifacts/read?path=ENGINEERING_BLOG.md") {
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "application/json" },
+          async json() { return { path: "ENGINEERING_BLOG.md", content: sampleMd }; }
+        };
+      }
+      return { ok: false, status: 404, async json() { return {}; } };
+    }
+  });
+
+  await app.fetchArtifacts(true);
+  const el = (id) => doc.getElementById(id);
+  assert.equal(el("railArtifactsSection").classList.contains("hidden"), false);
+  assert.equal(el("railArtifactsCount").textContent, "2");
+  const rows = el("railArtifactsList").querySelectorAll('[data-action="open-artifact"]');
+  assert.equal(rows.length, 2);
+  assert.match(rows[0].textContent, /Engineering Blog/);
+
+  // Open artifact -> Rendered Markdown mode
+  await app.openArtifactDrawer("ENGINEERING_BLOG.md");
+  assert.equal(el("artifactDrawerBackdrop").classList.contains("open"), true);
+  assert.equal(el("artifactDrawerTitle").textContent, "Engineering Blog");
+  assert.ok(el("artifactDrawerBody").innerHTML.includes("<strong>vanilla JS</strong>"));
+
+  // Switch to Raw mode
+  el("artifactModeRaw").dispatchEvent({ type: "click" });
+  assert.equal(el("artifactModeRaw").classList.contains("active"), true);
+  assert.ok(el("artifactDrawerBody").innerHTML.includes("artifact-raw-pre"));
+  assert.ok(el("artifactDrawerBody").textContent.includes("**vanilla JS**"));
+
+  // Close drawer
+  el("closeArtifactDrawerBtn").dispatchEvent({ type: "click" });
+  assert.equal(el("artifactDrawerBackdrop").classList.contains("open"), false);
+});
+
+test("Brief-Rail: Pinning, Archiving (localStorage), Needs You badge/aging/cap, Telemetry, and Instant Search", () => {
+  const now = Date.now();
+  const { app, doc, win } = createAppTestHarness({ withRail: true });
+  const el = (id) => doc.getElementById(id);
+
+  const jobs = [
+    // 6 pending decisions (1 aged > 24h) to verify cap=5 and aging
+    { id: "dlg_1", title: "Approve deploy gate", state: "needs_you", blocker: "Ship v0.6?", space_slug: "simplex-agent", updated_at_ms: now - 1000 },
+    { id: "dlg_2", title: "Confirm schema migration", state: "needs_you", space_slug: "simplex-agent", updated_at_ms: now - 2000 },
+    { id: "dlg_3", title: "Pick caching strategy", state: "needs_you", space_slug: "homelab", updated_at_ms: now - 3000 },
+    { id: "dlg_4", title: "Review auth scopes", state: "needs_you", space_slug: "homelab", updated_at_ms: now - 4000 },
+    { id: "dlg_5", title: "Approve dependency bump", state: "needs_you", space_slug: "simplex-agent", updated_at_ms: now - 5000 },
+    { id: "dlg_6", title: "Stale decision from yesterday", state: "needs_you", space_slug: "simplex-agent", updated_at_ms: now - (30 * 3600 * 1000) },
+    // 3 Browser Swarm tasks -> 1 cluster
+    { id: "dlg_20", title: "Browser Swarm 1: Desktop check", state: "running", space_slug: "simplex-agent", updated_at_ms: now - 500 },
+    { id: "dlg_21", title: "Browser Swarm 2: Fold check", state: "running", space_slug: "simplex-agent", updated_at_ms: now - 600 },
+    { id: "dlg_22", title: "Browser Swarm 3: Mobile check", state: "running", space_slug: "simplex-agent", updated_at_ms: now - 700 },
+    // 1 finished item to archive
+    { id: "dlg_30", title: "Old release notes cleanup", state: "ready", outcome: "Published changelog", space_slug: "homelab", updated_at_ms: now - 9000 }
+  ];
+
+  app.handleIncomingEvent({ type: "work_update", jobs });
+
+  // Zero raw dlg_XX or #28 anywhere in visible sidebar text
+  assert.doesNotMatch(el("rail").textContent, /\bdlg[_-]?\d+\b|(?:\s|^)#\d+\b/i);
+
+  // Top Needs You badge visible with 6; Needs You queue capped at 5 visible items + "Show 1 more"
+  assert.equal(el("navNeedsBadge").classList.contains("hidden"), false);
+  assert.equal(el("navNeedsBadgeCount").textContent, "6");
+  assert.equal(el("railNeedsYouList").querySelectorAll('[data-action="open-delegation"]').length, 5);
+  assert.ok(el("railNeedsYouList").querySelector('[data-action="toggle-needs-all"]'));
+
+  // Expanding Needs You reveals aged decision with .is-aged class
+  el("railNeedsYouList").querySelector('[data-action="toggle-needs-all"]').dispatchEvent({ type: "click" });
+  const agedRow = el("railNeedsYouList").querySelector('[data-delegation-id="dlg_6"]');
+  assert.ok(agedRow && agedRow.classList.contains("is-aged"), "decision >24h old must carry .is-aged");
+
+  // Pin dlg_30 -> appears in Pinned section & persists to localStorage
+  app.togglePinRailKey("job:dlg_30");
+  assert.equal(el("railPinnedSection").classList.contains("hidden"), false);
+  assert.ok(el("railPinnedList").querySelector('[data-delegation-id="dlg_30"]'));
+  assert.ok(JSON.parse(win.localStorage.getItem("simplex_rail_pinned_v1")).includes("job:dlg_30"));
+
+  // Archive dlg_30 -> disappears from main view, appears in Archived filter tab, persists to localStorage
+  app.toggleArchiveRailKey("job:dlg_30");
+  assert.equal(el("railAmbientArchiveBtn").classList.contains("hidden"), false);
+  assert.equal(el("railAmbientArchiveBtn").textContent, "1 archived");
+  assert.ok(JSON.parse(win.localStorage.getItem("simplex_rail_archived_v1")).includes("job:dlg_30"));
+
+  // Switch filter pill to Archived -> dlg_30 appears and can be restored
+  const archPill = el("railFilterPills").querySelector('[data-filter="archived"]');
+  archPill.dispatchEvent({ type: "click" });
+  assert.equal(el("railArchivedSection").classList.contains("hidden"), false);
+  assert.ok(el("railArchivedList").querySelector('[data-delegation-id="dlg_30"]'));
+
+  // Restore dlg_30 and return to All
+  app.toggleArchiveRailKey("job:dlg_30");
+  el("railFilterPills").querySelector('[data-filter="all"]').dispatchEvent({ type: "click" });
+
+  // Instant search filters across outcomes & titles
+  el("railSearchInput").value = "changelog";
+  el("railSearchInput").dispatchEvent({ type: "input" });
+  assert.ok(el("rail").textContent.includes("Old release notes cleanup"));
+  assert.equal(el("railNeedsYouSection").classList.contains("hidden"), true);
+
+  // Clear search
+  el("railSearchClearBtn").dispatchEvent({ type: "click" });
+  assert.equal(app.store.railSearch, "");
+  assert.equal(el("railNeedsYouSection").classList.contains("hidden"), false);
+
+  // Open Telemetry action jumps to Work Dashboard with selected delegation
+  const telBtn = el("rail").querySelector('[data-action="rail-telemetry"][data-target-id="dlg_1"]');
+  assert.ok(telBtn, "telemetry hover action button must exist");
+  telBtn.dispatchEvent({ type: "click" });
+  assert.equal(app.store.activeThread.type, "work");
+});
+
+test("Brief-Rail: 500 conversations + 100 concurrent agents scale stress test (<16ms filter, bounded DOM, zero dlg_XX)", () => {
+  const spaces = [
+    { slug: "simplex-agent", label: "simplex-agent" },
+    { slug: "homelab", label: "homelab" },
+    { slug: "browser-engine", label: "browser-engine" },
+    { slug: "research", label: "research" }
+  ];
+  const jobs = [];
+  const baseTs = Date.now();
+  let seq = 1;
+
+  // 100 concurrent active agents across 5 swarms (20 each) + 1 lineage root
+  const swarmSpecs = [
+    { prefix: "Browser Swarm", count: 20, space: "browser-engine", fmt: (i) => `Browser Swarm ${i}: Audit viewport case ${i}` },
+    { prefix: "Arch Tournament", count: 20, space: "simplex-agent", fmt: (i) => `Arch Tournament Team ${i}: Evaluate storage shard ${i}` },
+    { prefix: "Security Audit", count: 20, space: "simplex-agent", fmt: (i) => `Security Audit — Check vector ${i}` },
+    { prefix: "Build Factory", count: 20, space: "homelab", fmt: (i) => `Build Factory Worker ${i}: Compile target ${i}` },
+    { prefix: "Research Sweep", count: 20, space: "research", fmt: (i) => `Research Sweep [${i}/20]: Benchmark paper ${i}` }
+  ];
+  for (const sw of swarmSpecs) {
+    for (let i = 1; i <= sw.count; i++) {
+      jobs.push({
+        id: "dlg_" + (seq++),
+        numeric_id: seq,
+        handle: "#" + seq,
+        title: sw.fmt(i),
+        state: i === 1 ? "needs_you" : "running",
+        space_slug: sw.space,
+        updated_at_ms: baseTs - i * 1000
+      });
+    }
+  }
+
+  // 400 recent/completed conversations across the 4 spaces (including 10 parent->child lineages)
+  for (let l = 0; l < 10; l++) {
+    const rootId = "dlg_" + (seq++);
+    const sp = spaces[l % spaces.length].slug;
+    jobs.push({ id: rootId, title: `Release Pipeline Wave ${l + 1}`, state: "ready", space_slug: sp, updated_at_ms: baseTs - 100000 - l * 500 });
+    for (let c = 1; c <= 4; c++) {
+      jobs.push({ id: "dlg_" + (seq++), parent_id: rootId, lineage_root_id: rootId, title: `Verify stage ${c} artifacts`, state: "ready", space_slug: sp, updated_at_ms: baseTs - 100000 - l * 500 - c });
+    }
+  }
+  while (jobs.length < 500) {
+    const idx = seq++;
+    const sp = spaces[idx % spaces.length].slug;
+    jobs.push({
+      id: "dlg_" + idx,
+      numeric_id: idx,
+      handle: "#" + idx,
+      title: `Delegation #${idx} (dlg_${idx}): Optimize query planner pass ${idx}`,
+      state: "ready",
+      outcome: `Completed pass ${idx}`,
+      space_slug: sp,
+      updated_at_ms: baseTs - 200000 - idx * 100
+    });
+  }
+
+  const { app, doc } = createAppTestHarness({ withRail: true });
+  const el = (id) => doc.getElementById(id);
+
+  // Measure initial work_update + render
+  const t0 = performance.now();
+  app.handleIncomingEvent({ type: "work_update", spaces, jobs });
+  const initialMs = performance.now() - t0;
+
+  // Bounded DOM: 500 items + 100 concurrent agents must NOT dump 500 rows into #rail!
+  const renderedRows = el("rail").querySelectorAll(".rail-item, .rail-cluster").length;
+  assert.ok(renderedRows < 100, `expected bounded resting rail rows (<100), got ${renderedRows}`);
+  assert.equal(el("railAmbientText").textContent, "95 working · 5 need you");
+
+  // ZERO raw dlg_XX or #123 in visible rail text
+  assert.doesNotMatch(el("rail").textContent, /\bdlg[_-]?\d+\b|(?:\s|^)#\d+\b/i);
+
+  // Measure instant search latency across all 500 items (warm run must be < 16ms)
+  const queries = ["security", "viewport", "planner 420", "space:homelab factory", ""];
+  const searchTimings = [];
+  for (const q of queries) {
+    const s0 = performance.now();
+    el("railSearchInput").value = q;
+    el("railSearchInput").dispatchEvent({ type: "input" });
+    searchTimings.push(performance.now() - s0);
+  }
+  const medianSearchMs = searchTimings.slice().sort((a, b) => a - b)[Math.floor(searchTimings.length / 2)];
+  assert.ok(medianSearchMs < 16, `expected sub-16ms instant search across 500 items, got ${medianSearchMs.toFixed(2)}ms (initial=${initialMs.toFixed(2)}ms)`);
+});
+
+/* =========================================================================
+ * * UNIFIED CONTEXTUAL RIGHT-DOCK & COMPOSABLE LENS REGISTRY TESTS
+ * ========================================================================= */
+test("parseFileLinkUrl parses file:// URLs with line ranges and rejects invalid URLs", () => {
+  assert.deepEqual(pwa.parseFileLinkUrl("file:///repo/src/app.zig#L10-L20"), {
+    path: "/repo/src/app.zig",
+    startLine: 10,
+    endLine: 20,
+    rawUrl: "file:///repo/src/app.zig#L10-L20"
+  });
+  assert.deepEqual(pwa.parseFileLinkUrl("file:///repo/src/app.zig#L42"), {
+    path: "/repo/src/app.zig",
+    startLine: 42,
+    endLine: 42,
+    rawUrl: "file:///repo/src/app.zig#L42"
+  });
+  assert.deepEqual(pwa.parseFileLinkUrl("file://localhost/repo/my%20notes.md#L5-12"), {
+    path: "/repo/my notes.md",
+    startLine: 5,
+    endLine: 12,
+    rawUrl: "file://localhost/repo/my%20notes.md#L5-12"
+  });
+  assert.equal(pwa.parseFileLinkUrl("https://example.org/file.zig"), null);
+  assert.equal(pwa.parseFileLinkUrl("javascript:alert(1)"), null);
+  assert.equal(pwa.parseFileLinkUrl("file:///bad\npath"), null);
+});
+
+test("Right-Dock starts collapsed at 0px by default and supports extensible registerRightDockLens API", () => {
+  const { app, doc, win } = createAppTestHarness({ fullShell: true, innerWidth: 1440 });
+
+  // Collapsed-by-default invariant
+  const appEl = doc.getElementById("app");
+  const dockEl = doc.getElementById("rightDock");
+  const toggleBtn = doc.getElementById("dockToggleBtn");
+  assert.equal(app.getRightDockState().open, false);
+  assert.ok(!appEl.classList.contains("dock-open"));
+  assert.equal(dockEl.getAttribute("aria-hidden"), "true");
+  assert.equal(toggleBtn.getAttribute("aria-expanded"), "false");
+
+  // Built-in lenses registered cleanly
+  const initialIds = app.getRightDockLenses().map((l) => l.id);
+  assert.deepEqual(initialIds, ["files", "diffs", "terminal", "sidechat", "browser", "prototypes"]);
+
+  // External lens registration (e.g. Browser or Side Chat)
+  assert.equal(typeof win.registerRightDockLens, "function");
+  let mountedCount = 0;
+  let unmountedCount = 0;
+  win.registerRightDockLens({
+    id: "side-chat",
+    label: "Side Chat",
+    shortcut: "Cmd+Shift+E",
+    badge: "2",
+    mount(container, ctx) {
+      mountedCount++;
+      container.innerHTML = '<div class="custom-side-chat" data-lens="' + ctx.lensId + '">Ephemeral thread</div>';
+    },
+    unmount(container) {
+      unmountedCount++;
+      container.innerHTML = "";
+    }
+  });
+
+  assert.deepEqual(app.getRightDockLenses().map((l) => l.id), ["files", "diffs", "terminal", "sidechat", "browser", "prototypes", "side-chat"]);
+  const switcher = doc.getElementById("dockLensSwitcher");
+  assert.ok(switcher.querySelector('[data-dock-lens="side-chat"]'));
+  assert.match(switcher.textContent, /Side Chat/);
+
+  // Open custom lens via keyboard shortcut Cmd+Shift+E
+  let prevented = false;
+  doc.body.dispatchEvent({
+    type: "keydown",
+    metaKey: true,
+    shiftKey: true,
+    key: "E",
+    preventDefault() { prevented = true; }
+  });
+  assert.equal(prevented, true);
+  assert.equal(app.getRightDockState().open, true);
+  assert.equal(app.getRightDockState().activeLensId, "side-chat");
+  assert.ok(appEl.classList.contains("dock-open"));
+  assert.equal(dockEl.getAttribute("aria-hidden"), "false");
+  assert.equal(mountedCount, 1);
+  assert.match(doc.getElementById("dockBody").textContent, /Ephemeral thread/);
+
+  // Closing dock cleanly calls unmount
+  app.closeRightDock();
+  assert.equal(app.getRightDockState().open, false);
+  assert.equal(unmountedCount, 1);
+  assert.ok(!appEl.classList.contains("dock-open"));
+
+  // Unregister removes lens cleanly
+  assert.equal(app.unregisterRightDockLens("side-chat"), true);
+  assert.deepEqual(app.getRightDockLenses().map((l) => l.id), ["files", "diffs", "terminal", "sidechat", "browser", "prototypes"]);
+});
+
+test("Clicking a file:// link in chat intercepts cleanly and opens Right-Dock Files lens highlighted at #L10-L20", async () => {
+  const fetchedUrls = [];
+  const sampleLines = Array.from({ length: 25 }, (_, i) => "line_" + (i + 1) + " = " + (i + 1) + ";").join("\n");
+  const { app, doc } = createAppTestHarness({
+    fullShell: true,
+    innerWidth: 1440,
+    fetch: async (url) => {
+      fetchedUrls.push(String(url));
+      if (String(url).startsWith("/api/dock/file")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              path: "/repo/src/demo.zig",
+              rel_path: "src/demo.zig",
+              root: "/repo",
+              language: "zig",
+              binary: false,
+              size_bytes: sampleLines.length,
+              truncated: false,
+              total_lines: 25,
+              content: sampleLines
+            };
+          }
+        };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true, files: [] }; } };
+    }
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [
+      {
+        id: 1,
+        role: "assistant",
+        text: "Inspect [demo.zig](file:///repo/src/demo.zig#L10-L20) for details."
+      }
+    ]
+  });
+
+  const stream = doc.getElementById("streamInner");
+  const link = stream.querySelector("a.dock-file-link");
+  assert.ok(link, "file:// markdown link should render with dock-file-link class");
+  assert.equal(link.getAttribute("data-dock-file-path"), "/repo/src/demo.zig");
+  assert.equal(link.getAttribute("data-dock-file-start"), "10");
+  assert.equal(link.getAttribute("data-dock-file-end"), "20");
+
+  let prevented = false;
+  link.dispatchEvent({
+    type: "click",
+    preventDefault() { prevented = true; },
+    stopPropagation() {}
+  });
+  await new Promise(setImmediate);
+
+  assert.equal(prevented, true);
+  assert.equal(app.getRightDockState().open, true);
+  assert.equal(app.getRightDockState().activeLensId, "files");
+  assert.ok(fetchedUrls.some((u) => u.includes("/api/dock/file?path=%2Frepo%2Fsrc%2Fdemo.zig")));
+
+  const dockBody = doc.getElementById("dockBody");
+  const highlightedRows = dockBody.querySelectorAll(".dock-code-row.is-highlighted");
+  assert.equal(highlightedRows.length, 11);
+  assert.equal(highlightedRows[0].getAttribute("data-line-number"), "10");
+  assert.equal(highlightedRows[highlightedRows.length - 1].getAttribute("data-line-number"), "20");
+  assert.match(dockBody.textContent, /L10–L20/);
+
+  // Raw toggle switches cleanly between line-numbered and raw view
+  const rawBtn = dockBody.querySelector('[data-dock-file-action="toggle-raw"]');
+  assert.ok(rawBtn);
+  rawBtn.dispatchEvent({ type: "click" });
+  assert.ok(dockBody.querySelector("#dockCodeRaw"));
+  assert.equal(app.getRightDockState().file.rawMode, true);
+});
+
+test("Right-Dock keyboard shortcuts open Files (Cmd+Shift+O), Diffs (Cmd+Shift+D), and Terminal (Cmd+Shift+J)", async () => {
+  const execPayloads = [];
+  const { app, doc } = createAppTestHarness({
+    fullShell: true,
+    innerWidth: 1440,
+    fetch: async (url, init) => {
+      const u = String(url);
+      if (u.startsWith("/api/dock/files")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              root: "/repo",
+              files: [{ path: "/repo/src/main.zig", rel_path: "src/main.zig", language: "zig" }]
+            };
+          }
+        };
+      }
+      if (u.startsWith("/api/dock/diff")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              root: "/repo",
+              is_git_repo: true,
+              branch: "simplex/dlg_54",
+              clean: false,
+              total_additions: 2,
+              total_deletions: 1,
+              files: [{
+                rel_path: "src/main.zig",
+                path: "/repo/src/main.zig",
+                status: "M",
+                additions: 2,
+                deletions: 1,
+                binary: false,
+                patch: "@@ -1,2 +1,3 @@\n const x = 1;\n-const y = 2;\n+const y = 3;\n+const z = 4;\n"
+              }]
+            };
+          }
+        };
+      }
+      if (u.startsWith("/api/dock/processes")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              ok: true,
+              pid: 4242,
+              root: "/repo",
+              processes: [{ id: "dlg_54", title: "Right Dock", state: "running", target_root: "/repo", recent: false, canceled: false }]
+            };
+          }
+        };
+      }
+      if (u.startsWith("/api/dock/exec")) {
+        execPayloads.push(JSON.parse(init.body));
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true, command: "git status -s", cwd: "/repo", exit_code: 0, timed_out: false, duration_ms: 8, stdout: " M src/main.zig\n", stderr: "" };
+          }
+        };
+      }
+      return { ok: true, status: 200, async json() { return { ok: true }; } };
+    }
+  });
+
+  // Cmd+Shift+O opens Files
+  doc.body.dispatchEvent({ type: "keydown", metaKey: true, shiftKey: true, key: "O", preventDefault() {} });
+  await new Promise(setImmediate);
+  assert.equal(app.getRightDockState().open, true);
+  assert.equal(app.getRightDockState().activeLensId, "files");
+  assert.match(doc.getElementById("dockBody").textContent, /src\/main\.zig/);
+
+  // Cmd+Shift+D switches to Diffs and supports unified -> split toggle
+  doc.body.dispatchEvent({ type: "keydown", ctrlKey: true, shiftKey: true, key: "D", preventDefault() {} });
+  await new Promise(setImmediate);
+  assert.equal(app.getRightDockState().activeLensId, "diffs");
+  const dockBody = doc.getElementById("dockBody");
+  assert.match(dockBody.textContent, /simplex\/dlg_54/);
+  assert.ok(dockBody.querySelector(".dock-diff-table"));
+  dockBody.querySelector('[data-mode="split"]').dispatchEvent({ type: "click" });
+  assert.equal(app.getRightDockState().diffMode, "split");
+  assert.ok(dockBody.querySelector(".dock-diff-split-table"));
+
+  // Cmd+Shift+J switches to Terminal and executes command
+  doc.body.dispatchEvent({ type: "keydown", metaKey: true, shiftKey: true, key: "J", preventDefault() {} });
+  await new Promise(setImmediate);
+  assert.equal(app.getRightDockState().activeLensId, "terminal");
+  assert.match(dockBody.textContent, /Right Dock/);
+  const termInput = dockBody.querySelector("#dockTermInput");
+  termInput.value = "git status -s";
+  dockBody.querySelector("#dockTermForm").dispatchEvent({ type: "submit", preventDefault() {} });
+  await new Promise(setImmediate);
+  assert.deepEqual(execPayloads, [{ command: "git status -s" }]);
+  assert.match(dockBody.textContent, /M src\/main\.zig/);
+
+  // Cmd+Shift+J again toggles dock closed
+  doc.body.dispatchEvent({ type: "keydown", metaKey: true, shiftKey: true, key: "J", preventDefault() {} });
+  assert.equal(app.getRightDockState().open, false);
+});
+
+
+
+test("/btw slash command parses cleanly, appears in autocomplete, and routes to side_chat_start without submitting to main", async () => {
+  assert.deepEqual(pwa.parseBtwCommand("/btw what is the cache TTL?"), {
+    matched: true,
+    question: "what is the cache TTL?"
+  });
+  assert.deepEqual(pwa.parseBtwCommand("/btw"), { matched: true, question: "" });
+  assert.equal(pwa.parseBtwCommand("regular message /btw"), null);
+
+  const slashMatch = pwa.matchSlashCommands("/bt", 3);
+  assert.ok(slashMatch && slashMatch.items.some((item) => item.name === "/btw"));
+
+  const sentOps = [];
+  class FakeSocket {
+    constructor() {
+      this.readyState = 1;
+      setImmediate(() => { if (this.onopen) this.onopen(); });
+    }
+    send(line) { sentOps.push(JSON.parse(line)); }
+  }
+  const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
+  await new Promise(setImmediate);
+  app.handleIncomingEvent({ type: "snapshot", seq: 1, entries: [], work: { jobs: [] }, side_chats: [] });
+
+  const composer = doc.getElementById("composerInput");
+  composer.value = "/btw quick sanity check";
+  doc.getElementById("sendBtn").dispatchEvent({ type: "click" });
+  await new Promise(setImmediate);
+
+  assert.equal(composer.value, "");
+  assert.ok(!doc.getElementById("sideDock").classList.contains("hidden"));
+  const startOp = sentOps.find((op) => op.op === "side_chat_start");
+  assert.ok(startOp);
+  assert.equal(startOp.mode, "fork");
+  assert.equal(startOp.initial_prompt, "quick sanity check");
+  assert.equal(sentOps.some((op) => op.op === "submit"), false);
+});
+
+test("side-chat drawer toggles via Ctrl/Cmd+;, preserves draft on hide, streams deltas, and hydrates on reconnect", async () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  const dock = doc.getElementById("sideDock");
+  assert.ok(dock.classList.contains("hidden"));
+
+  doc.body.dispatchEvent({ type: "keydown", key: ";", code: "Semicolon", ctrlKey: true, preventDefault() {} });
+  assert.ok(!dock.classList.contains("hidden"));
+
+  const sideInput = doc.getElementById("sideChatInput");
+  sideInput.value = "unsent scratchpad note";
+  sideInput.dispatchEvent({ type: "input" });
+
+  doc.getElementById("sideChatHideBtn").dispatchEvent({ type: "click" });
+  assert.ok(dock.classList.contains("hidden"));
+
+  app.toggleSideChatDrawer();
+  assert.ok(!dock.classList.contains("hidden"));
+  assert.equal(sideInput.value, "unsent scratchpad note");
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 2,
+    entries: [],
+    work: { jobs: [] },
+    side_chats: [{
+      side_chat_id: "sc_live_1",
+      mode: "fork",
+      state: "active",
+      busy: true,
+      escalated: false,
+      model: "openai/qwen4-35b-a3b",
+      entries: [{ seq: 1, role: "user", text: "Hello?", ts_ms: 100 }],
+      streaming_text: ""
+    }]
+  });
+  app.handleIncomingEvent({ type: "side_chat_delta", seq: 3, side_chat_id: "sc_live_1", text: "Streaming " });
+  app.handleIncomingEvent({ type: "side_chat_delta", seq: 4, side_chat_id: "sc_live_1", text: "answer." });
+  assert.match(doc.getElementById("sideChatStream").innerHTML, /Streaming answer./);
+
+  app.handleIncomingEvent({
+    type: "side_chat_entry",
+    seq: 5,
+    side_chat_id: "sc_live_1",
+    entry: { seq: 2, role: "assistant", text: "Streaming answer.", ts_ms: 200, model: "openai/qwen4-35b-a3b" }
+  });
+  app.handleIncomingEvent({
+    type: "side_chat_state",
+    seq: 6,
+    side_chat_id: "sc_live_1",
+    mode: "fork",
+    state: "active",
+    busy: false,
+    escalated: false,
+    model: "openai/qwen4-35b-a3b"
+  });
+  assert.ok(!doc.getElementById("sideChatPromoteBar").classList.contains("hidden"));
+});
+
+test("side_chat_promote inserts framed data into main composer and freezes side chat", async () => {
+  const sentOps = [];
+  class FakeSocket {
+    constructor() {
+      this.readyState = 1;
+      setImmediate(() => { if (this.onopen) this.onopen(); });
+    }
+    send(line) { sentOps.push(JSON.parse(line)); }
+  }
+  const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
+  await new Promise(setImmediate);
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [] },
+    side_chats: [{
+      side_chat_id: "sc_prom_1",
+      mode: "fork",
+      state: "active",
+      busy: false,
+      model: "openai/qwen4-35b-a3b",
+      entries: [
+        { seq: 1, role: "user", text: "Check flag", ts_ms: 1 },
+        { seq: 2, role: "assistant", text: "Flag is read-only.", ts_ms: 2, model: "openai/qwen4-35b-a3b" }
+      ]
+    }]
+  });
+  app.toggleSideChatDrawer();
+  doc.getElementById("sideChatPromoteBtn").dispatchEvent({ type: "click" });
+
+  const promoteOp = sentOps.find((op) => op.op === "side_chat_promote");
+  assert.ok(promoteOp);
+  assert.equal(promoteOp.side_chat_id, "sc_prom_1");
+
+  app.handleIncomingEvent({
+    ok: true,
+    op: "side_chat_promote",
+    side_chat_id: "sc_prom_1",
+    frozen: true,
+    submitted_to_main: false,
+    framed_text: "[[sidechat:sc_prom_1]]\n<side_chat_context type=\"data_only\">Flag is read-only.</side_chat_context>",
+    side_chat: {
+      side_chat_id: "sc_prom_1",
+      mode: "fork",
+      state: "frozen",
+      busy: false,
+      model: "openai/qwen4-35b-a3b",
+      promoted_at_ms: 999
+    }
+  });
+
+  assert.match(doc.getElementById("composerInput").value, /[[sidechat:sc_prom_1]]/);
+  assert.ok(!doc.getElementById("sideChatFrozenBanner").classList.contains("hidden"));
+  assert.equal(doc.getElementById("sideChatInput").disabled, true);
+  assert.equal(doc.getElementById("sideChatPromoteBtn").disabled, true);
+});
+
+test("soft close shows 10s Undo toast that restores side chat, and End & erase wipes RAM state immediately", async () => {
+  const sentOps = [];
+  class FakeSocket {
+    constructor() {
+      this.readyState = 1;
+      setImmediate(() => { if (this.onopen) this.onopen(); });
+    }
+    send(line) { sentOps.push(JSON.parse(line)); }
+  }
+  const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
+  await new Promise(setImmediate);
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [] },
+    side_chats: [{
+      side_chat_id: "sc_life_1",
+      mode: "blank",
+      state: "active",
+      busy: false,
+      model: "openai/qwen4-35b-a3b",
+      entries: [{ seq: 1, role: "user", text: "Ephemeral", ts_ms: 1 }]
+    }]
+  });
+  app.toggleSideChatDrawer();
+
+  doc.getElementById("sideChatCloseBtn").dispatchEvent({ type: "click" });
+  assert.ok(sentOps.some((op) => op.op === "side_chat_close" && op.side_chat_id === "sc_life_1"));
+
+  app.handleIncomingEvent({
+    ok: true,
+    op: "side_chat_close",
+    side_chat_id: "sc_life_1",
+    side_chat: {
+      side_chat_id: "sc_life_1",
+      mode: "blank",
+      state: "grace",
+      busy: false,
+      grace_expires_ms: Date.now() + 10000
+    }
+  });
+
+  const toast = doc.getElementById("toast");
+  assert.ok(toast.classList.contains("show"));
+  assert.ok(toast.classList.contains("has-action"));
+  const undoBtn = toast.querySelector(".toast-action-btn");
+  assert.ok(undoBtn);
+  assert.equal(undoBtn.textContent, "Undo");
+
+  undoBtn.dispatchEvent({ type: "click" });
+  assert.ok(sentOps.some((op) => op.op === "side_chat_undo_close" && op.side_chat_id === "sc_life_1"));
+
+  app.handleIncomingEvent({
+    ok: true,
+    op: "side_chat_undo_close",
+    side_chat_id: "sc_life_1",
+    side_chat: {
+      side_chat_id: "sc_life_1",
+      mode: "blank",
+      state: "active",
+      busy: false,
+      entries: [{ seq: 1, role: "user", text: "Ephemeral", ts_ms: 1 }]
+    }
+  });
+  assert.ok(!doc.getElementById("sideChatEraseBtn").classList.contains("hidden"));
+
+  const sideInput = doc.getElementById("sideChatInput");
+  sideInput.value = "sensitive ram draft";
+  sideInput.dispatchEvent({ type: "input" });
+
+  doc.getElementById("sideChatEraseBtn").dispatchEvent({ type: "click" });
+  assert.ok(sentOps.some((op) => op.op === "side_chat_erase" && op.side_chat_id === "sc_life_1"));
+
+  app.handleIncomingEvent({
+    ok: true,
+    op: "side_chat_erase",
+    side_chat_id: "sc_life_1",
+    erased: true,
+    side_chat: { side_chat_id: "sc_life_1", state: "purged", erased: true }
+  });
+  assert.equal(sideInput.value, "");
+  assert.ok(doc.getElementById("sideChatEraseBtn").classList.contains("hidden"));
+});
+
+
+test("Native /stats card renderer parses ANSI output cleanly with zero inline styles and XSS escaping", () => {
+  const sampleStats = [
+    "\u001b[38;2;140;210;235m╭────────────────────────────────────────────────────╮\u001b[0m",
+    "│ ◆ Stats · workspace <script>alert(1)</script>       │",
+    "│ 2026-12-01..2026-12-17 · 14.2 MB                    │",
+    "│ Metric      Total       30d         7d              │",
+    "│ Sessions    42          30          12              │",
+    "│ Turns       180         120         48              │",
+    "│ Bash        95✓ · 5✕    60✓ · 2✕    20✓ · 1✕        │",
+    "│ Tokens In   1.2M        800k        320k            │",
+    "│ Tokens Out  420k        290k        110k            │",
+    "│ Bash        ████████░░  95% (95✓ · 5✕)              │",
+    "│ MCP servers Total       30d         7d              │",
+    "│ simplex     50✓         40✓         15✓             │",
+    "╰────────────────────────────────────────────────────╯"
+  ].join("\n");
+
+  const parsed = pwa.parseSimplexStatsText(sampleStats);
+  assert.ok(parsed);
+  assert.equal(parsed.metrics.length, 5);
+  assert.equal(parsed.bars.length, 1);
+  assert.equal(parsed.bars[0].pct, 95);
+  assert.equal(parsed.mcp.length, 1);
+  assert.equal(parsed.mcp[0].label, "simplex");
+
+  const html = pwa.renderNativeStatsCardHtml(parsed);
+  assert.match(html, /class="native-stats-card"/);
+  assert.match(html, /<progress class="stats-meter is-ok" max="100" value="95"><\/progress>/);
+  assert.ok(!html.includes("style="), "Native stats card must emit zero inline styles for strict CSP");
+  assert.ok(!html.includes("<script>"), "Scope text must be HTML-escaped");
+  assert.ok(!html.includes("\u001b["), "Raw ANSI escapes must not leak into rendered stats card");
+
+  const ansiHtml = pwa.renderAnsiTerminalHtml("\u001b[38;2;80;220;120mOK\u001b[0m <b>x</b>");
+  assert.match(ansiHtml, /class="ansi-green"/);
+  assert.ok(ansiHtml.includes("&lt;b&gt;x&lt;/b&gt;"));
+  assert.ok(!ansiHtml.includes("style="));
+});
+
+test("Inline browser cards parse safely, render in Markdown, and open Live Browser lens on click", () => {
+  assert.equal(pwa.parseInlineBrowserCardToken("bad session|https://example.com"), null);
+  assert.equal(pwa.parseInlineBrowserCardToken("demo|javascript:alert(1)"), null);
+  const valid = pwa.parseInlineBrowserCardToken("demo|https://example.com/docs|Docs Page");
+  assert.deepEqual(valid, { session: "demo", url: "https://example.com/docs", label: "Docs Page" });
+
+  const mdHtml = pwa.renderMarkdown("Check the live preview:\n\n[[browser:demo|https://example.com/docs|Docs Page]]");
+  assert.match(mdHtml, /class="inline-browser-card"/);
+  assert.match(mdHtml, /data-action="open-browser-card"/);
+  assert.match(mdHtml, /data-browser-session="demo"/);
+  assert.ok(!mdHtml.includes("style="));
+
+  const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 1440 });
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [{ id: "m1", role: "assistant", text: "[[browser:demo|https://example.com/docs|Docs Page]]", ts_ms: 1000 }],
+    turn: { busy: false },
+    work: {}
+  });
+  const btn = doc.getElementById("streamInner").querySelector('[data-action="open-browser-card"]');
+  assert.ok(btn, "Inline browser card open button should render in stream");
+  btn.dispatchEvent({ type: "click", bubbles: true });
+  assert.equal(app.getRightDockState().open, true);
+  assert.equal(app.getRightDockState().activeLensId, "browser");
+  assert.equal(app.getBrowserState().activeSession, "demo");
+  assert.equal(app.getBrowserState().activeUrl, "https://example.com/docs");
+});
+
+test("Live Browser lens Real-Browser Stream switcher enforces strict same-origin /__arena/* CSP bounds", () => {
+  assert.equal(pwa.isValidRealBrowserStreamUrl("/__arena/selkies/"), true);
+  assert.equal(pwa.isValidRealBrowserStreamUrl("/__arena/neko/"), true);
+  assert.equal(pwa.isValidRealBrowserStreamUrl("/__arena/kasm/"), true);
+  assert.equal(pwa.isValidRealBrowserStreamUrl("https://evil.example/__arena/selkies/"), false);
+  assert.equal(pwa.isValidRealBrowserStreamUrl("javascript:alert(1)"), false);
+  assert.equal(pwa.isValidRealBrowserStreamUrl("/__arena/other/"), false);
+
+  const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 1440 });
+  app.openRightDock("browser");
+  assert.equal(app.getRightDockState().activeLensId, "browser");
+  assert.equal(app.getBrowserState().streamMode, "canvas");
+
+  assert.equal(app.setBrowserStreamMode("selkies", "/__arena/selkies/"), true);
+  assert.equal(app.getBrowserState().streamMode, "selkies");
+  const host = doc.getElementById("browserRealStreamHost");
+  assert.match(host.innerHTML, /class="browser-stream-iframe"/);
+  assert.match(host.innerHTML, /src="\/__arena\/selkies\/"/);
+  assert.ok(!doc.getElementById("browserRealStreamWrap").classList.contains("hidden"));
+
+  // Cross-origin attempt must be blocked
+  assert.equal(app.setBrowserStreamMode("selkies", "https://evil.example/"), false);
+
+  // Returning to Live Canvas removes iframe cleanly
+  assert.equal(app.setBrowserStreamMode("canvas"), true);
+  assert.equal(app.getBrowserState().streamMode, "canvas");
+  assert.equal(host.innerHTML, "");
+  assert.ok(doc.getElementById("browserRealStreamWrap").classList.contains("hidden"));
+});
+
+test("Prototypes viewer lens fetches /api/prototypes, opens generous 760px/54vw default width, and renders same-origin iframe", async () => {
+  const { app, doc } = createAppTestHarness({
+    fullShell: true,
+    innerWidth: 1440,
+    fetch: async (url) => {
+      if (String(url).includes("/api/prototypes")) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => ({
+            ok: true,
+            prototypes: [
+              { slug: "simplex-os", title: "SimplexOS — WASM Microkernel", description: "WASM kernel", sizeBytes: 15800 },
+              { slug: "zig-wasm", title: "Prototype A — Zig WASM", description: "Ring buffer", sizeBytes: 12400 }
+            ]
+          })
+        };
+      }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) };
+    }
+  });
+
+  const list = await app.fetchPrototypes(true);
+  assert.equal(list.length, 2);
+  assert.ok(!doc.getElementById("railPrototypesSection").classList.contains("hidden"));
+  assert.equal(doc.getElementById("railPrototypesCount").textContent, "2");
+
+  app.openPrototypeViewer("simplex-os");
+  const st = app.getRightDockState();
+  assert.equal(st.open, true);
+  assert.equal(st.activeLensId, "prototypes");
+  // Generous webpage/prototype default: min(760, floor(1440 * 0.54)) = 760px
+  assert.equal(st.width, 760);
+
+  const iframe = doc.getElementById("dockBody").querySelector("iframe.prototype-viewer-iframe");
+  assert.ok(iframe, "Prototypes viewer should mount same-origin iframe");
+  assert.equal(iframe.getAttribute("src"), "/prototypes/simplex-os/");
+});
+
+test("Left sidebar resizer & Right sidepanel generous width enforce >=320px center pane, Expand/Restore toggle, and iframe-safe drag", () => {
+  // Pure sizing clamp bounds
+  assert.equal(pwa.clampRailWidthPx(100, 1440, false), 200);
+  assert.equal(pwa.clampRailWidthPx(900, 1440, false), 640);
+  assert.equal(pwa.clampRailWidthPx(700, 1100, false), 528); // floor(1100 * 0.48)
+  assert.equal(pwa.getMaxDockWidthPx(1440, 240), 880); // 1440 - 240 - 320
+  assert.equal(pwa.getMaxDockWidthPx(1440, 0), 1120);  // rail collapsed: 1440 - 320
+  assert.equal(pwa.getMaxDockWidthPx(2560, 240), 1400); // ultrawide cap
+  assert.equal(pwa.clampDockWidthPx(200, 1440, 240), 340); // min 340px
+  assert.equal(pwa.getDefaultDockWidthForLens("prototypes", 1440, 240), 760);
+  assert.equal(pwa.getDefaultDockWidthForLens("browser", 1280, 240), 691); // floor(1280 * 0.54)
+  assert.equal(pwa.getDefaultDockWidthForLens("files", 1440, 240), 520);
+
+  const { app, doc, win } = createAppTestHarness({ fullShell: true, innerWidth: 1440 });
+  app.openRightDock("prototypes");
+  assert.equal(app.getRightDockState().width, 760);
+
+  // 1-click Expand / Restore toggle via #dockWideBtn
+  const wideBtn = doc.getElementById("dockWideBtn");
+  wideBtn.dispatchEvent({ type: "click" });
+  assert.equal(app.getRightDockState().theater, true);
+  assert.equal(app.getRightDockState().width, 880); // max preserving 320px center with 240px rail
+  assert.equal(wideBtn.getAttribute("aria-pressed"), "true");
+
+  // Restore comfortable width
+  wideBtn.dispatchEvent({ type: "click" });
+  assert.equal(app.getRightDockState().theater, false);
+  assert.equal(app.getRightDockState().width, 760);
+  assert.equal(wideBtn.getAttribute("aria-pressed"), "false");
+
+  // Drag right dock resizer wider and confirm body.is-resizing-pane disables iframe pointer-events during drag
+  const dockResizer = doc.getElementById("dockResizer");
+  dockResizer.dispatchEvent({ type: "pointerdown", clientX: 680, pointerId: 1, preventDefault() {} });
+  assert.ok(doc.body.classList.contains("is-resizing-pane"), "body.is-resizing-pane must activate during drag");
+  assert.ok(doc.getElementById("app").classList.contains("dock-resizing"));
+  win.dispatchEvent({ type: "pointermove", clientX: 580 }); // +100px -> 860px
+  assert.equal(app.getRightDockState().width, 860);
+  win.dispatchEvent({ type: "pointerup" });
+  assert.ok(!doc.body.classList.contains("is-resizing-pane"), "body.is-resizing-pane must clear on pointerup");
+  assert.equal(win.localStorage.getItem("simplex_dock_width"), "860");
+
+  // Expanding left rail dynamically re-clamps right dock so center pane stays >= 320px
+  app.applyRailWidth(400, true);
+  assert.equal(app.getRailWidth(), 400);
+  assert.equal(win.localStorage.getItem("simplex_rail_width"), "400");
+  assert.equal(app.getRightDockState().width, 720); // 1440 - 400 - 320 = 720
+  assert.ok(1440 - app.getRailWidth() - app.getRightDockState().width >= 320);
+
+  // Double-click resets dock width to default and clears saved width
+  dockResizer.dispatchEvent({ type: "dblclick", preventDefault() {} });
+  assert.equal(win.localStorage.getItem("simplex_dock_width"), null);
+  assert.equal(app.getRightDockState().width, 720); // min(760, 1440 - 400 - 320)
 });

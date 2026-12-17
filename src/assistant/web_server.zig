@@ -8,9 +8,11 @@ const browser_bridge = @import("browser_bridge.zig");
 const control_socket = @import("control_socket.zig");
 const daemon_hub = @import("daemon_hub.zig");
 const image_mod = @import("../image.zig");
+const skills_mod = @import("../skills.zig");
 const runner_mod = @import("runner.zig");
 const store_mod = @import("store.zig");
 const web_dock = @import("web_dock.zig");
+const web_prototypes = @import("web_prototypes.zig");
 const web_workspace = @import("web_workspace.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
 const WakePipe = @import("../tui/wake_pipe.zig").WakePipe;
@@ -59,6 +61,13 @@ const security_headers =
 const asset_index_html = @embedFile("web_assets/index.html");
 const asset_app_css = @embedFile("web_assets/app.css");
 const asset_app_js = @embedFile("web_assets/app.js");
+const asset_ade_css = @embedFile("web_assets/ade.css");
+const asset_ade_context_js = @embedFile("web_assets/ade/context.js");
+const asset_ade_intent_js = @embedFile("web_assets/ade/intent.js");
+const asset_ade_ledger_js = @embedFile("web_assets/ade/ledger.js");
+const asset_ade_run_control_js = @embedFile("web_assets/ade/run_control.js");
+const asset_ade_diff_checkpoints_js = @embedFile("web_assets/ade/diff_checkpoints.js");
+const asset_ade_bridge_js = @embedFile("web_assets/ade/bridge.js");
 const asset_manifest = @embedFile("web_assets/manifest.webmanifest");
 const asset_sw_js = @embedFile("web_assets/sw.js");
 const asset_icon_svg = @embedFile("web_assets/icon.svg");
@@ -86,6 +95,8 @@ pub const Options = struct {
     tailscale_whois_ctx: ?*anyopaque = null,
     tailscale_whois_cache_ttl_ms: i64 = default_tailscale_whois_cache_ttl_ms,
     dock_workspace_roots: []const []const u8 = &.{},
+    prototypes_dir: ?[]const u8 = null,
+    skills_home_dir: ?[]const u8 = null,
     agent_browser_bin: ?[]const u8 = null,
     browser_profiles_dir: ?[]const u8 = null,
     browser_allowed_loopback_ports: []const u16 = &.{},
@@ -573,6 +584,9 @@ pub const WebServer = struct {
     allow_tailscale: bool = false,
     tailscale_allowed_users: [][]u8 = &.{},
     dock_workspace_roots: [][]u8 = &.{},
+    prototypes_dir: ?[]u8 = null,
+    prototypes_env_dir: ?[]u8 = null,
+    skills_home_dir: ?[]u8 = null,
     tailscale_whois_fn: ?TailscaleWhoisFn = null,
     tailscale_whois_ctx: ?*anyopaque = null,
     tailscale_whois_cache_ttl_ms: i64 = default_tailscale_whois_cache_ttl_ms,
@@ -666,6 +680,10 @@ pub const WebServer = struct {
         var static_assets = try StaticAssetCache.init(allocator);
         errdefer static_assets.deinit(allocator);
 
+        const owned_prototypes_dir: ?[]u8 = if (opts.prototypes_dir) |p| try allocator.dupe(u8, p) else null;
+        errdefer if (owned_prototypes_dir) |p| allocator.free(p);
+        const owned_skills_home_dir: ?[]u8 = if (opts.skills_home_dir) |p| try allocator.dupe(u8, p) else null;
+        errdefer if (owned_skills_home_dir) |p| allocator.free(p);
         const owned_browser_bin: ?[]u8 = if (opts.agent_browser_bin) |b| try allocator.dupe(u8, b) else null;
         errdefer if (owned_browser_bin) |b| allocator.free(b);
         const owned_profiles_dir: ?[]u8 = if (opts.browser_profiles_dir) |p| try allocator.dupe(u8, p) else null;
@@ -675,6 +693,7 @@ pub const WebServer = struct {
         var raw_home: ?[]const u8 = if (env_map) |env| env.get("HOME") else null;
         var raw_env_bin: ?[]const u8 = if (env_map) |env| env.get("AGENT_BROWSER_BIN") else null;
         var raw_loopback_ports: ?[]const u8 = if (env_map) |env| env.get("SIMPLEX_BROWSER_ALLOWED_LOOPBACK_PORTS") else null;
+        var raw_prototypes_dir: ?[]const u8 = if (env_map) |env| env.get("SIMPLEX_PROTOTYPES_DIR") else null;
         if (raw_home == null) {
             if (std.c.getenv("HOME")) |raw| raw_home = std.mem.span(raw);
         }
@@ -684,10 +703,15 @@ pub const WebServer = struct {
         if (raw_loopback_ports == null) {
             if (std.c.getenv("SIMPLEX_BROWSER_ALLOWED_LOOPBACK_PORTS")) |raw| raw_loopback_ports = std.mem.span(raw);
         }
+        if (raw_prototypes_dir == null) {
+            if (std.c.getenv("SIMPLEX_PROTOTYPES_DIR")) |raw| raw_prototypes_dir = std.mem.span(raw);
+        }
         const owned_home_dir: ?[]u8 = if (raw_home) |h| try allocator.dupe(u8, h) else null;
         errdefer if (owned_home_dir) |h| allocator.free(h);
         const owned_env_bin: ?[]u8 = if (raw_env_bin) |eb| try allocator.dupe(u8, eb) else null;
         errdefer if (owned_env_bin) |eb| allocator.free(eb);
+        const owned_prototypes_env_dir: ?[]u8 = if (raw_prototypes_dir) |pd| try allocator.dupe(u8, pd) else null;
+        errdefer if (owned_prototypes_env_dir) |pd| allocator.free(pd);
 
         var owned_loopback_ports: []u16 = &.{};
         if (opts.browser_allowed_loopback_ports.len > 0) {
@@ -716,6 +740,9 @@ pub const WebServer = struct {
             .allow_tailscale = opts.allow_tailscale,
             .tailscale_allowed_users = owned_allowed_users,
             .dock_workspace_roots = owned_dock_roots,
+            .prototypes_dir = owned_prototypes_dir,
+            .prototypes_env_dir = owned_prototypes_env_dir,
+            .skills_home_dir = owned_skills_home_dir,
             .tailscale_whois_fn = opts.tailscale_whois_fn,
             .tailscale_whois_ctx = opts.tailscale_whois_ctx,
             .tailscale_whois_cache_ttl_ms = opts.tailscale_whois_cache_ttl_ms,
@@ -785,6 +812,9 @@ pub const WebServer = struct {
         if (self.tailscale_allowed_users.len > 0) allocator.free(self.tailscale_allowed_users);
         for (self.dock_workspace_roots) |r| allocator.free(r);
         if (self.dock_workspace_roots.len > 0) allocator.free(self.dock_workspace_roots);
+        if (self.prototypes_dir) |p| allocator.free(p);
+        if (self.prototypes_env_dir) |p| allocator.free(p);
+        if (self.skills_home_dir) |p| allocator.free(p);
         if (self.agent_browser_bin) |b| allocator.free(b);
         if (self.browser_profiles_dir) |p| allocator.free(p);
         if (self.browser_home_dir) |h| allocator.free(h);
@@ -1561,6 +1591,20 @@ pub const WebServer = struct {
             return;
         }
 
+        if (web_prototypes.isPrototypeRoute(req.path)) {
+            if (!std.mem.eql(u8, req.method, "GET") and !std.mem.eql(u8, req.method, "HEAD")) {
+                self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
+                return;
+            }
+            const auth = self.authenticateRequest(conn, req, now);
+            if (auth.kind == .none) {
+                self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
+                return;
+            }
+            self.handleServePrototypeAsset(conn, req);
+            return;
+        }
+
         if (std.mem.startsWith(u8, req.path, "/api/")) {
             const auth = self.authenticateRequest(conn, req, now);
             if (auth.kind == .none) {
@@ -1684,6 +1728,18 @@ pub const WebServer = struct {
             }
             if (std.mem.eql(u8, req.path, "/api/artifacts")) {
                 self.sendSimpleJson(conn, 200, "OK", "{\"ok\":true,\"artifacts\":[]}", null);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/artifacts/read")) {
+                self.sendSimpleJson(conn, 404, "Not Found", "{\"ok\":false,\"error\":\"not_found\"}", null);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/prototypes")) {
+                self.handleListPrototypes(conn);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/skills")) {
+                self.handleListSkills(conn);
                 return;
             }
             if (std.mem.eql(u8, req.path, "/api/browser/sessions")) {
@@ -2022,6 +2078,264 @@ pub const WebServer = struct {
         }
 
         self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
+    }
+
+    fn resolvePrototypesBaseDir(self: *WebServer) error{OutOfMemory}!?[]u8 {
+        var extra_roots: std.ArrayList([]const u8) = .empty;
+        defer extra_roots.deinit(self.allocator);
+        for (self.dock_workspace_roots) |r| try extra_roots.append(self.allocator, r);
+        if (self.control.runner.opts.default_cwd) |cwd| try extra_roots.append(self.allocator, cwd);
+        return web_prototypes.resolvePrototypesDir(
+            self.allocator,
+            self.io,
+            self.prototypes_dir,
+            self.prototypes_env_dir,
+            extra_roots.items,
+        );
+    }
+
+    fn handleListSkills(self: *WebServer, conn: *ClientConn) void {
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd: []const u8 = blk: {
+            if (self.control.runner.opts.default_cwd) |dcwd| {
+                if (dcwd.len > 0) break :blk dcwd;
+            }
+            if (self.dock_workspace_roots.len > 0 and self.dock_workspace_roots[0].len > 0) {
+                break :blk self.dock_workspace_roots[0];
+            }
+            const len = std.Io.Dir.cwd().realPath(self.io, &cwd_buf) catch {
+                self.sendSimpleJson(conn, 200, "OK", "{\"ok\":true,\"skills\":[]}", null);
+                return;
+            };
+            break :blk cwd_buf[0..len];
+        };
+
+        var extra_dirs_owned: std.ArrayList([]u8) = .empty;
+        defer {
+            for (extra_dirs_owned.items) |d| self.allocator.free(d);
+            extra_dirs_owned.deinit(self.allocator);
+        }
+        var extra_dirs: std.ArrayList([]const u8) = .empty;
+        defer extra_dirs.deinit(self.allocator);
+
+        var owned_from_env: ?skills_mod.OwnedDiscoverOptions = null;
+        defer if (owned_from_env) |o| o.deinit(self.allocator);
+
+        var fallback_simplex_home: ?[]u8 = null;
+        defer if (fallback_simplex_home) |sh| self.allocator.free(sh);
+
+        var discover_opts: skills_mod.DiscoverOptions = .{ .cwd = cwd };
+        if (self.skills_home_dir == null and self.control.runner.opts.environ_map != null) {
+            owned_from_env = skills_mod.OwnedDiscoverOptions.fromPath(
+                self.allocator,
+                cwd,
+                self.control.runner.opts.environ_map.?,
+            ) catch {
+                self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+                return;
+            };
+            discover_opts = owned_from_env.?.asOptions();
+            for (discover_opts.extra_dirs) |d| {
+                extra_dirs.append(self.allocator, d) catch {
+                    self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+                    return;
+                };
+            }
+        } else {
+            const home_dir: ?[]const u8 = self.skills_home_dir orelse self.browser_home_dir;
+            discover_opts.home_dir = home_dir;
+            if (home_dir) |h| {
+                fallback_simplex_home = std.fs.path.join(self.allocator, &.{ h, ".simplex" }) catch {
+                    self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+                    return;
+                };
+                discover_opts.simplex_home_dir = fallback_simplex_home;
+            }
+            if (self.skills_home_dir == null) {
+                if (std.c.getenv("SIMPLEX_SKILLS_DIRS")) |raw_extra| {
+                    var it = std.mem.splitScalar(u8, std.mem.span(raw_extra), ':');
+                    while (it.next()) |piece| {
+                        const trimmed = std.mem.trim(u8, piece, " \t\r\n");
+                        if (trimmed.len > 0) {
+                            extra_dirs.append(self.allocator, trimmed) catch {
+                                self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+                                return;
+                            };
+                        }
+                    }
+                }
+            }
+        }
+
+        for (self.dock_workspace_roots) |root| {
+            if (root.len == 0 or std.mem.eql(u8, root, cwd)) continue;
+            const root_agents = std.fs.path.join(self.allocator, &.{ root, ".agents", "skills" }) catch continue;
+            extra_dirs_owned.append(self.allocator, root_agents) catch {
+                self.allocator.free(root_agents);
+                continue;
+            };
+            extra_dirs.append(self.allocator, root_agents) catch continue;
+
+            const root_simplex = std.fs.path.join(self.allocator, &.{ root, ".simplex", "skills" }) catch continue;
+            extra_dirs_owned.append(self.allocator, root_simplex) catch {
+                self.allocator.free(root_simplex);
+                continue;
+            };
+            extra_dirs.append(self.allocator, root_simplex) catch continue;
+        }
+        discover_opts.extra_dirs = extra_dirs.items;
+
+        var catalog = skills_mod.discover(self.allocator, self.io, discover_opts) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer catalog.deinit(self.allocator);
+
+        const SkillItemJson = struct {
+            name: []const u8,
+            description: []const u8,
+            scope: []const u8,
+        };
+        var items: std.ArrayList(SkillItemJson) = .empty;
+        defer items.deinit(self.allocator);
+
+        for (catalog.items) |skill| {
+            if (!skill.user_invocable) continue;
+            items.append(self.allocator, .{
+                .name = skill.name,
+                .description = skill.description,
+                .scope = skill.source.scope().label(),
+            }) catch {
+                self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+                return;
+            };
+        }
+
+        var json_out: std.Io.Writer.Allocating = .init(self.allocator);
+        defer json_out.deinit();
+        std.json.Stringify.value(.{
+            .ok = true,
+            .skills = items.items,
+        }, .{}, &json_out.writer) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        self.sendSimpleJson(conn, 200, "OK", json_out.written(), null);
+    }
+
+    fn handleListPrototypes(self: *WebServer, conn: *ClientConn) void {
+        const base_dir = self.resolvePrototypesBaseDir() catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer if (base_dir) |b| self.allocator.free(b);
+        const json = web_prototypes.listPrototypesJson(self.allocator, self.io, base_dir) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(json);
+        self.sendSimpleJson(conn, 200, "OK", json, null);
+    }
+
+    fn handleServePrototypeAsset(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const base_dir = self.resolvePrototypesBaseDir() catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer if (base_dir) |b| self.allocator.free(b);
+        var result = web_prototypes.readPrototypeAsset(self.allocator, self.io, base_dir, req.path) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer result.deinit(self.allocator);
+        switch (result) {
+            .forbidden => {
+                self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden\"}", null);
+                return;
+            },
+            .not_found => {
+                self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+                return;
+            },
+            .too_large => {
+                self.sendSimpleJson(conn, 413, "Payload Too Large", "{\"error\":\"too_large\"}", null);
+                return;
+            },
+            .redirect_location => |loc| {
+                const extra = std.fmt.allocPrint(self.allocator, "Location: {s}\r\n", .{loc}) catch {
+                    conn.closed = true;
+                    return;
+                };
+                defer self.allocator.free(extra);
+                self.sendPrototypeHttpResponse(conn, 302, "Found", "text/plain; charset=utf-8", "", 0, extra);
+                return;
+            },
+            .file => |f| {
+                const is_head = std.mem.eql(u8, req.method, "HEAD");
+                if (req.getHeader("If-None-Match")) |inm| {
+                    if (etagMatchesIfNoneMatch(inm, &f.etag)) {
+                        var extra_buf: [192]u8 = undefined;
+                        const extra = std.fmt.bufPrint(&extra_buf, "ETag: {s}\r\nCache-Control: no-cache\r\n", .{f.etag[0..]}) catch {
+                            conn.closed = true;
+                            return;
+                        };
+                        self.sendPrototypeHttpResponse(conn, 304, "Not Modified", f.content_type, "", 0, extra);
+                        return;
+                    }
+                }
+                var extra_buf: [192]u8 = undefined;
+                const extra = std.fmt.bufPrint(&extra_buf, "ETag: {s}\r\nCache-Control: no-cache\r\n", .{f.etag[0..]}) catch {
+                    conn.closed = true;
+                    return;
+                };
+                const body = if (is_head) "" else f.body;
+                self.sendPrototypeHttpResponse(conn, 200, "OK", f.content_type, body, f.body.len, extra);
+            },
+        }
+    }
+
+    fn sendPrototypeHttpResponse(
+        self: *WebServer,
+        conn: *ClientConn,
+        status: u16,
+        reason: []const u8,
+        content_type: []const u8,
+        body: []const u8,
+        content_length: usize,
+        extra_headers: ?[]const u8,
+    ) void {
+        const keep_alive = conn.current_keep_alive and statusAllowsKeepAlive(status);
+        const conn_hdr = if (keep_alive) "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n" else "Connection: close\r\n";
+        const extra = extra_headers orelse "";
+        var hdr_buf: [1792]u8 = undefined;
+        const header = std.fmt.bufPrint(
+            &hdr_buf,
+            "HTTP/1.1 {d} {s}\r\n" ++
+                "Content-Type: {s}\r\n" ++
+                "Content-Length: {d}\r\n" ++
+                "{s}" ++
+                web_prototypes.prototype_security_headers ++
+                "{s}\r\n",
+            .{ status, reason, content_type, content_length, conn_hdr, extra },
+        ) catch {
+            conn.closed = true;
+            return;
+        };
+        conn.write_buf.ensureUnusedCapacity(self.allocator, header.len + body.len) catch {
+            conn.closed = true;
+            return;
+        };
+        conn.write_buf.appendSliceAssumeCapacity(header);
+        if (body.len > 0) {
+            conn.write_buf.appendSliceAssumeCapacity(body);
+        }
+        if (keep_alive) {
+            conn.keep_alive_requests += 1;
+            conn.phase = .http_writing_keepalive;
+        } else {
+            conn.phase = .http_writing_close;
+        }
+        self.flushClientWrite(conn);
     }
 
     fn handleGetWorkspaceContext(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
@@ -4168,6 +4482,13 @@ const StaticAssetCache = struct {
     index_html: StaticAssetEntry,
     app_css: StaticAssetEntry,
     app_js: StaticAssetEntry,
+    ade_css: StaticAssetEntry,
+    ade_context_js: StaticAssetEntry,
+    ade_intent_js: StaticAssetEntry,
+    ade_ledger_js: StaticAssetEntry,
+    ade_run_control_js: StaticAssetEntry,
+    ade_diff_checkpoints_js: StaticAssetEntry,
+    ade_bridge_js: StaticAssetEntry,
     manifest: StaticAssetEntry,
     sw_js: StaticAssetEntry,
     icon_svg: StaticAssetEntry,
@@ -4180,6 +4501,13 @@ const StaticAssetCache = struct {
             .index_html = makeStaticEntry("text/html; charset=utf-8", "no-cache", asset_index_html, true),
             .app_css = makeStaticEntry("text/css; charset=utf-8", "public, max-age=0, must-revalidate", asset_app_css, true),
             .app_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_app_js, true),
+            .ade_css = makeStaticEntry("text/css; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_css, true),
+            .ade_context_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_context_js, true),
+            .ade_intent_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_intent_js, true),
+            .ade_ledger_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_ledger_js, true),
+            .ade_run_control_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_run_control_js, true),
+            .ade_diff_checkpoints_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_diff_checkpoints_js, true),
+            .ade_bridge_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_bridge_js, true),
             .manifest = makeStaticEntry("application/manifest+json", "public, max-age=0, must-revalidate", asset_manifest, true),
             .sw_js = makeStaticEntry("application/javascript; charset=utf-8", "no-cache", asset_sw_js, true),
             .icon_svg = makeStaticEntry("image/svg+xml", "public, max-age=0, must-revalidate", asset_icon_svg, true),
@@ -4198,6 +4526,13 @@ const StaticAssetCache = struct {
             &cache.index_html,
             &cache.app_css,
             &cache.app_js,
+            &cache.ade_css,
+            &cache.ade_context_js,
+            &cache.ade_intent_js,
+            &cache.ade_ledger_js,
+            &cache.ade_run_control_js,
+            &cache.ade_diff_checkpoints_js,
+            &cache.ade_bridge_js,
             &cache.manifest,
             &cache.sw_js,
             &cache.icon_svg,
@@ -4219,6 +4554,13 @@ const StaticAssetCache = struct {
             &self.index_html,
             &self.app_css,
             &self.app_js,
+            &self.ade_css,
+            &self.ade_context_js,
+            &self.ade_intent_js,
+            &self.ade_ledger_js,
+            &self.ade_run_control_js,
+            &self.ade_diff_checkpoints_js,
+            &self.ade_bridge_js,
             &self.manifest,
             &self.sw_js,
             &self.icon_svg,
@@ -4238,6 +4580,13 @@ const StaticAssetCache = struct {
         if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html")) return &self.index_html;
         if (std.mem.eql(u8, path, "/app.css")) return &self.app_css;
         if (std.mem.eql(u8, path, "/app.js")) return &self.app_js;
+        if (std.mem.eql(u8, path, "/ade.css")) return &self.ade_css;
+        if (std.mem.eql(u8, path, "/ade/context.js")) return &self.ade_context_js;
+        if (std.mem.eql(u8, path, "/ade/intent.js")) return &self.ade_intent_js;
+        if (std.mem.eql(u8, path, "/ade/ledger.js")) return &self.ade_ledger_js;
+        if (std.mem.eql(u8, path, "/ade/run_control.js")) return &self.ade_run_control_js;
+        if (std.mem.eql(u8, path, "/ade/diff_checkpoints.js")) return &self.ade_diff_checkpoints_js;
+        if (std.mem.eql(u8, path, "/ade/bridge.js")) return &self.ade_bridge_js;
         if (std.mem.eql(u8, path, "/manifest.webmanifest")) return &self.manifest;
         if (std.mem.eql(u8, path, "/sw.js")) return &self.sw_js;
         if (std.mem.eql(u8, path, "/icon.svg")) return &self.icon_svg;
@@ -8646,4 +8995,179 @@ test "web browser CLI jobs run off serveLoop without stalling /api/status and co
         if (line.len > 0) lines_count += 1;
     }
     try std.testing.expectEqual(@as(usize, 1), lines_count);
+}
+
+test "WebServer serves /api/prototypes, /prototypes/* with WASM+SAMEORIGIN, enforces auth/traversal, and preserves root DENY CSP" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "prototypes/zig-wasm");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "prototypes/zig-wasm/meta.json",
+        .data = "{\"title\":\"Zig WASM\",\"description\":\"Hybrid engine\",\"tags\":[\"wasm\"]}",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "prototypes/zig-wasm/index.html",
+        .data = "<!doctype html><title>Zig WASM</title>",
+    });
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "prototypes/zig-wasm/core.wasm",
+        .data = "\x00asm\x01\x00\x00\x00",
+    });
+
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_root);
+    const protos_dir = try std.fs.path.join(allocator, &.{ tmp_root, "prototypes" });
+    defer allocator.free(protos_dir);
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const token = "proto-test-secret-token-1234";
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+        .prototypes_dir = protos_dir,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /api/prototypes HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /prototypes/zig-wasm/core.wasm HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /api/prototypes HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n", .{ port, token });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"slug\":\"zig-wasm\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"title\":\"Zig WASM\"") != null);
+    }
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /prototypes/zig-wasm/core.wasm HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n", .{ port, token });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("application/wasm", resp.headerValue("Content-Type").?);
+        try std.testing.expectEqualStrings("SAMEORIGIN", resp.headerValue("X-Frame-Options").?);
+        try std.testing.expect(std.mem.indexOf(u8, resp.headerValue("Content-Security-Policy").?, "'wasm-unsafe-eval'") != null);
+        try std.testing.expectEqualStrings("\x00asm\x01\x00\x00\x00", resp.body);
+    }
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /prototypes/zig-wasm/../../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n", .{ port, token });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+    }
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET / HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("DENY", resp.headerValue("X-Frame-Options").?);
+        try std.testing.expect(std.mem.indexOf(u8, resp.headerValue("Content-Security-Policy").?, "wasm-unsafe-eval") == null);
+    }
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /ade/bridge.js HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept-Encoding: gzip\r\n\r\n", .{port});
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("gzip", resp.headerValue("Content-Encoding").?);
+        try std.testing.expect(resp.headerValue("ETag") != null);
+    }
+}
+
+test "WebServer GET /api/skills enforces auth and returns discovered global and workspace SKILL.md entries" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "home/.agents/skills/megacook");
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.agents/skills/megacook/SKILL.md", .data =
+        \\---
+        \\name: megacook
+        \\description: Rewrite a simple task into an ambitious prompt
+        \\---
+        \\# Megacook
+        \\
+    });
+
+    try tmp.dir.createDirPath(io, "workspace/.simplex/skills/deploy-check");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.simplex/skills/deploy-check/SKILL.md", .data =
+        \\---
+        \\name: deploy-check
+        \\description: Verify deployment safety gates
+        \\---
+        \\# Deploy check
+        \\
+    });
+
+    const tmp_root = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_root);
+    const home_dir = try std.fs.path.join(allocator, &.{ tmp_root, "home" });
+    defer allocator.free(home_dir);
+    const ws_dir = try std.fs.path.join(allocator, &.{ tmp_root, "workspace" });
+    defer allocator.free(ws_dir);
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+        .default_cwd = ws_dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const token = "skills-test-secret-token-1234";
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+        .skills_home_dir = home_dir,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /api/skills HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /api/skills HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n", .{ port, token });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"ok\":true") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"name\":\"megacook\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"scope\":\"global\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"name\":\"deploy-check\"") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"scope\":\"project\"") != null);
+    }
 }

@@ -1,0 +1,5 @@
+{
+  "name": "gpu-canvas",
+  "title": "Prototype B — Retained-Mode Canvas/GPU Scene-Graph Engine",
+  "description": "Custom retained layout + WebGL2/Canvas2D virtualized scene-graph renderer drawing all 10,000 messages, tool cards, ANSI terminal, and command palette with custom hit-testing, scroll physics, canvas text selection, and shadow ARIA mirror."
+}

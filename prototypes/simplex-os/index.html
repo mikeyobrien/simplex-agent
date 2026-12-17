@@ -1,0 +1,334 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>SimplexOS — Boot-from-URL WASM Microkernel</title>
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <link rel="stylesheet" href="./os.css">
+</head>
+<body>
+  <div id="os-root" class="os-root" data-mode="desktop">
+    <!-- Top Boot HUD & System Bar -->
+    <header class="os-topbar" role="banner">
+      <div class="topbar-left">
+        <div class="os-brand" title="SimplexOS Microkernel">
+          <span class="brand-glyph" aria-hidden="true"></span>
+          <span class="brand-name">SimplexOS</span>
+        </div>
+        <div class="hud-pill hud-kernel" id="hud-kernel" title="Compiled Zig 0.17.1 wasm32-freestanding microkernel">
+          <span class="dot dot-ok" id="hud-kernel-dot"></span>
+          <span id="hud-kernel-meta">booting kernel.wasm…</span>
+        </div>
+      </div>
+
+      <div class="topbar-center" aria-label="Identity and compute estate">
+        <div class="estate-pill" id="estate-pill">
+          <span class="estate-id">agent@simplex</span>
+          <span class="estate-sep" aria-hidden="true">·</span>
+          <button type="button" class="lane-chip active" data-estate-lane="0" title="Local browser WASM sandbox">local-wasm</button>
+          <button type="button" class="lane-chip" data-estate-lane="3" title="Miami edge gateway">advin-miami</button>
+          <button type="button" class="lane-chip" data-estate-lane="1" title="Homelab GPU node">reef</button>
+          <button type="button" class="lane-chip" data-estate-lane="4" title="Apple Silicon workstation">studio</button>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button type="button" class="hud-pill hud-caps" id="btn-caps-badge" title="Active shell capability token — click to open Capability Inspector">
+          <span class="caps-label">CAPS</span>
+          <span class="caps-flags" id="hud-caps-flags">R W S N U</span>
+        </button>
+        <button type="button" class="btn btn-accent" id="btn-cmdk" aria-keyshortcuts="Meta+K Control+K">
+          <span>Intent</span>
+          <kbd>⌘K</kbd>
+        </button>
+        <button type="button" class="btn" id="btn-snapshot" title="Save local-first OS snapshot">Snapshot</button>
+        <button type="button" class="btn btn-subtle" id="btn-reset" title="Time-travel reset to clean kernel boot">Reset</button>
+      </div>
+    </header>
+
+    <!-- Subbar: Ephemeral Intent Strip + Adaptive Pane Controls -->
+    <div class="os-subbar" role="region" aria-label="Intent synthesizer and workspace bar">
+      <div class="subbar-intents">
+        <span class="subbar-label">Synthesize</span>
+        <button type="button" class="chip-btn" data-quick-intent="compute telemetry">+ Compute Telemetry</button>
+        <button type="button" class="chip-btn" data-quick-intent="artifact diff">+ Artifact Diff</button>
+        <button type="button" class="chip-btn" data-quick-intent="capability inspector">+ Capability Inspector</button>
+        <button type="button" class="chip-btn" data-quick-intent="scratchpad">+ Scratchpad</button>
+      </div>
+
+      <div class="subbar-apps" id="subbar-app-tabs" aria-label="Running ephemeral micro-apps"></div>
+
+      <div class="subbar-fold-controls" id="fold-controls" aria-label="Dual-pane surface switcher">
+        <label class="fold-select-wrap">
+          <span>Left</span>
+          <select id="fold-left-select" class="select-xs">
+            <option value="vfs" selected>Namespace</option>
+            <option value="proc">Processes</option>
+            <option value="shell">Shell</option>
+            <option value="telemetry">Telemetry</option>
+            <option value="apps">Ephemeral Apps</option>
+          </select>
+        </label>
+        <label class="fold-select-wrap">
+          <span>Right</span>
+          <select id="fold-right-select" class="select-xs">
+            <option value="vfs">Namespace</option>
+            <option value="proc">Processes</option>
+            <option value="shell" selected>Shell</option>
+            <option value="telemetry">Telemetry</option>
+            <option value="apps">Ephemeral Apps</option>
+          </select>
+        </label>
+      </div>
+    </div>
+
+    <!-- Adaptive Spatial Compositor -->
+    <main id="compositor" class="os-compositor" role="main">
+      <!-- Surface 1: Plan 9 Namespace Explorer -->
+      <section class="os-surface" id="surface-vfs" data-surface="vfs" aria-label="Plan 9 Namespace Explorer">
+        <header class="surface-head">
+          <div class="surface-title-group">
+            <span class="surface-kicker">/vfs</span>
+            <h2 class="surface-title">Namespace Explorer</h2>
+          </div>
+          <div class="surface-actions">
+            <button type="button" class="btn-xs" id="btn-vfs-new">+ File</button>
+            <button type="button" class="btn-xs" id="btn-vfs-refresh">Refresh</button>
+            <button type="button" class="btn-xs btn-icon" data-maximize="vfs" title="Toggle focus">⤢</button>
+          </div>
+        </header>
+        <div class="vfs-roots" id="vfs-roots" role="tablist" aria-label="Namespace mounts">
+          <button type="button" class="ns-tab active" data-vfs-dir="/fs">/fs</button>
+          <button type="button" class="ns-tab" data-vfs-dir="/proc">/proc</button>
+          <button type="button" class="ns-tab" data-vfs-dir="/intent">/intent</button>
+          <button type="button" class="ns-tab" data-vfs-dir="/sys">/sys</button>
+          <button type="button" class="ns-tab" data-vfs-dir="/apps">/apps</button>
+          <button type="button" class="ns-tab ns-tab-live" data-vfs-dir="/artifacts">/artifacts</button>
+        </div>
+        <div class="vfs-body">
+          <div class="vfs-list" id="vfs-list" role="listbox" aria-label="Directory entries"></div>
+          <div class="vfs-viewer">
+            <div class="vfs-viewer-bar">
+              <code class="vfs-active-path" id="vfs-active-path">/fs/readme.txt</code>
+              <span class="vfs-meta" id="vfs-active-meta">rw</span>
+              <button type="button" class="btn-xs btn-accent" id="btn-vfs-save" hidden>Save (vfs_write)</button>
+            </div>
+            <textarea id="vfs-editor" class="vfs-editor" spellcheck="false" aria-label="File content"></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- Surface 2: Distributed Process Scheduler -->
+      <section class="os-surface" id="surface-proc" data-surface="proc" aria-label="Distributed Process Scheduler">
+        <header class="surface-head">
+          <div class="surface-title-group">
+            <span class="surface-kicker">/proc</span>
+            <h2 class="surface-title">Process Scheduler</h2>
+            <span class="badge-count" id="proc-count">0</span>
+          </div>
+          <div class="surface-actions">
+            <button type="button" class="btn-xs btn-icon" data-maximize="proc" title="Toggle focus">⤢</button>
+          </div>
+        </header>
+        <form class="proc-spawn-bar" id="proc-spawn-form">
+          <input type="text" id="proc-spawn-name" class="input-xs" placeholder="process name (e.g. indexer)" autocomplete="off">
+          <select id="proc-spawn-lane" class="select-xs" aria-label="Compute lane">
+            <option value="0">local-wasm</option>
+            <option value="1">homelab-reef</option>
+            <option value="2">cloud-frontier</option>
+            <option value="3">advin-miami</option>
+            <option value="4">studio</option>
+          </select>
+          <button type="submit" class="btn-xs btn-accent">Spawn</button>
+        </form>
+        <div class="proc-table-wrap">
+          <table class="proc-table">
+            <thead>
+              <tr>
+                <th>PID</th>
+                <th>Process</th>
+                <th>State</th>
+                <th>Lane</th>
+                <th>Caps</th>
+                <th>Controls</th>
+              </tr>
+            </thead>
+            <tbody id="proc-tbody"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <!-- Surface 3: OS Shell Terminal -->
+      <section class="os-surface" id="surface-shell" data-surface="shell" aria-label="OS Shell Terminal">
+        <header class="surface-head">
+          <div class="surface-title-group">
+            <span class="surface-kicker">tty0</span>
+            <h2 class="surface-title">Kernel Shell</h2>
+          </div>
+          <div class="surface-actions">
+            <button type="button" class="btn-xs" data-shell-quick="ls /proc">ls /proc</button>
+            <button type="button" class="btn-xs" data-shell-quick="cat /sys/caps">caps</button>
+            <button type="button" class="btn-xs" data-shell-quick="bench">bench</button>
+            <button type="button" class="btn-xs btn-icon" data-maximize="shell" title="Toggle focus">⤢</button>
+          </div>
+        </header>
+        <div class="shell-output" id="shell-output" role="log" aria-live="polite" tabindex="0"></div>
+        <form class="shell-form" id="shell-form">
+          <span class="shell-prompt" id="shell-prompt">simplex:/ $</span>
+          <input type="text" id="shell-input" class="shell-input" autocomplete="off" spellcheck="false" placeholder="help | ls /proc | cat /sys/caps | revoke write | bench" aria-label="Shell command">
+          <button type="submit" class="btn-xs btn-accent">Run</button>
+        </form>
+      </section>
+
+      <!-- Surface 4: Live Syscall & Compositor Telemetry -->
+      <section class="os-surface" id="surface-telemetry" data-surface="telemetry" aria-label="Live Syscall and Compositor Telemetry">
+        <header class="surface-head">
+          <div class="surface-title-group">
+            <span class="surface-kicker">/sys/perf</span>
+            <h2 class="surface-title">Syscall &amp; Compositor Telemetry</h2>
+          </div>
+          <div class="surface-actions">
+            <button type="button" class="btn-xs btn-accent" id="btn-bench-100k">Run 100k Syscalls</button>
+            <button type="button" class="btn-xs btn-icon" data-maximize="telemetry" title="Toggle focus">⤢</button>
+          </div>
+        </header>
+        <div class="telemetry-body">
+          <div class="kpi-grid">
+            <div class="kpi-card">
+              <div class="kpi-label">Frame Time</div>
+              <div class="kpi-val" id="kpi-fps">-- fps</div>
+              <div class="kpi-sub" id="kpi-framems">-- ms avg</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">WASM Heap</div>
+              <div class="kpi-val" id="kpi-heap">-- KB</div>
+              <div class="kpi-sub" id="kpi-linmem">-- KB linear</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Kernel Syscalls</div>
+              <div class="kpi-val" id="kpi-syscalls">0</div>
+              <div class="kpi-sub" id="kpi-eacces">0 EACCES</div>
+            </div>
+            <div class="kpi-card">
+              <div class="kpi-label">Peak Throughput</div>
+              <div class="kpi-val" id="kpi-bench-rate">Ready</div>
+              <div class="kpi-sub" id="kpi-bench-ms">Click to run 100k</div>
+            </div>
+          </div>
+
+          <div class="sparkline-wrap">
+            <div class="sparkline-head">
+              <span>Compositor Frame Budget (16.67 ms target)</span>
+              <span id="sparkline-p95" class="tabular">p95: -- ms</span>
+            </div>
+            <canvas id="frame-canvas" class="frame-canvas" width="420" height="58" aria-label="Frame time sparkline"></canvas>
+          </div>
+
+          <div class="ipc-feed-wrap">
+            <div class="ipc-head">
+              <span>IPC Ring-Buffer Audit Bus</span>
+              <span class="tabular" id="ipc-seq-label">seq #0</span>
+            </div>
+            <div class="ipc-feed" id="ipc-feed" role="log"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Surface 5: Ephemeral Intent Micro-App Stage (for Fold/Mobile pane mode & Desktop dock) -->
+      <section class="os-surface os-surface-apps" id="surface-apps" data-surface="apps" aria-label="Ephemeral Intent Micro-Apps">
+        <header class="surface-head">
+          <div class="surface-title-group">
+            <span class="surface-kicker">/intent/apps</span>
+            <h2 class="surface-title">Ephemeral Micro-Apps</h2>
+            <span class="badge-count" id="apps-count">0</span>
+          </div>
+          <div class="surface-actions">
+            <button type="button" class="btn-xs btn-accent" id="btn-apps-new">+ Synthesize (⌘K)</button>
+            <button type="button" class="btn-xs btn-icon" data-maximize="apps" title="Toggle focus">⤢</button>
+          </div>
+        </header>
+        <div class="apps-stage" id="apps-stage">
+          <div class="apps-empty" id="apps-empty">
+            <p class="apps-empty-title">No ephemeral micro-apps running</p>
+            <p class="apps-empty-sub">Press <kbd>⌘K</kbd> or pick an intent above to mint a scoped capability token, register a PID in <code>kernel.wasm</code>, and synthesize a live surface.</p>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Desktop Floating Ephemeral Window Layer -->
+    <div id="floating-layer" class="floating-layer" aria-label="Floating ephemeral windows"></div>
+
+    <!-- Mobile Bottom Switcher Dock -->
+    <nav class="mobile-dock" id="mobile-dock" aria-label="Mobile surface switcher">
+      <button type="button" class="dock-btn active" data-mobile-surface="vfs">VFS</button>
+      <button type="button" class="dock-btn" data-mobile-surface="proc">Proc</button>
+      <button type="button" class="dock-btn" data-mobile-surface="shell">Shell</button>
+      <button type="button" class="dock-btn" data-mobile-surface="telemetry">Perf</button>
+      <button type="button" class="dock-btn" data-mobile-surface="apps">Apps <span class="dock-badge" id="mobile-apps-badge">0</span></button>
+    </nav>
+
+    <!-- Cmd+K Intent Synthesizer Modal -->
+    <div id="intent-backdrop" class="palette-backdrop" hidden>
+      <div class="palette-modal" role="dialog" aria-modal="true" aria-labelledby="palette-title">
+        <div class="palette-head">
+          <span class="surface-kicker">/intent</span>
+          <h2 id="palette-title" class="palette-title">Intent Synthesizer</h2>
+          <button type="button" class="btn-xs" id="btn-palette-close">Esc</button>
+        </div>
+        <form id="intent-form" class="palette-form">
+          <input type="text" id="intent-input" class="palette-input" autocomplete="off" spellcheck="false" placeholder="Type an intent: compute telemetry, artifact diff, capability inspector, scratchpad, or custom app…">
+          <div class="palette-options">
+            <label class="palette-opt">
+              <span>Lane</span>
+              <select id="intent-lane" class="select-xs">
+                <option value="0">local-wasm</option>
+                <option value="1">homelab-reef</option>
+                <option value="2">cloud-frontier</option>
+                <option value="3">advin-miami</option>
+                <option value="4">studio</option>
+              </select>
+            </label>
+            <div class="palette-caps" aria-label="Scoped capabilities">
+              <label class="cap-check"><input type="checkbox" value="1" checked> READ</label>
+              <label class="cap-check"><input type="checkbox" value="2" checked> WRITE</label>
+              <label class="cap-check"><input type="checkbox" value="4"> SPAWN</label>
+              <label class="cap-check"><input type="checkbox" value="8"> NET</label>
+              <label class="cap-check"><input type="checkbox" value="16" checked> UI</label>
+            </div>
+            <button type="submit" class="btn btn-accent">Synthesize &amp; Spawn</button>
+          </div>
+        </form>
+        <div class="palette-presets" id="palette-presets">
+          <button type="button" class="preset-row" data-preset="compute telemetry">
+            <span class="preset-name">Compute Telemetry</span>
+            <span class="preset-desc">Live estate latency, kernel counters &amp; WASM throughput monitor</span>
+            <span class="preset-caps">R · N · U</span>
+          </button>
+          <button type="button" class="preset-row" data-preset="artifact diff">
+            <span class="preset-name">Artifact Diff</span>
+            <span class="preset-desc">Side-by-side live /api/artifacts &amp; VFS node reader + line diff</span>
+            <span class="preset-caps">R · N · U</span>
+          </button>
+          <button type="button" class="preset-row" data-preset="capability inspector">
+            <span class="preset-name">Capability Inspector</span>
+            <span class="preset-desc">Inspect minted tokens, grant/revoke masks &amp; trigger live EACCES tests</span>
+            <span class="preset-caps">R · W · S · U</span>
+          </button>
+          <button type="button" class="preset-row" data-preset="scratchpad">
+            <span class="preset-name">Scratchpad</span>
+            <span class="preset-desc">Local-first markdown scratchpad bound to /fs/scratch-&lt;pid&gt;.md</span>
+            <span class="preset-caps">R · W · U</span>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- Ephemeral Toast -->
+    <div id="os-toast" class="os-toast" role="status" aria-live="polite" hidden></div>
+  </div>
+
+  <script src="./os.js" defer></script>
+</body>
+</html>

@@ -1,0 +1,5 @@
+{
+  "name": "simplex-os",
+  "title": "SimplexOS — Boot-from-URL WASM Microkernel",
+  "description": "Real Zig 0.17.1 wasm32-freestanding microkernel (15.4 KiB raw / 6.4 KiB gz) with Plan 9 capability-secured namespace, distributed process scheduler, ephemeral intent app synthesizer, live /api/artifacts mount, and adaptive Desktop/Fold/Mobile spatial compositor."
+}

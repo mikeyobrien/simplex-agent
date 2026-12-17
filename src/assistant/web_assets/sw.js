@@ -1,10 +1,17 @@
 const CACHE_PREFIX = "simplex-shell-";
-const CACHE_NAME = CACHE_PREFIX + "v8";
+const CACHE_NAME = CACHE_PREFIX + "v10";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
   "/app.css",
   "/app.js",
+  "/ade.css",
+  "/ade/context.js",
+  "/ade/intent.js",
+  "/ade/ledger.js",
+  "/ade/run_control.js",
+  "/ade/diff_checkpoints.js",
+  "/ade/bridge.js",
   "/manifest.webmanifest",
   "/icon.svg",
   "/icon-192.png",
@@ -47,7 +54,7 @@ self.addEventListener("fetch", (event) => {
 
   if (url.origin !== self.location.origin) return;
 
-  if (url.pathname.startsWith("/api/") || url.pathname === "/api" || url.pathname.startsWith("/ws")) {
+  if (url.pathname.startsWith("/api/") || url.pathname === "/api" || url.pathname.startsWith("/ws") || url.pathname.startsWith("/prototypes/") || url.pathname === "/prototypes" || url.pathname.startsWith("/__arena/")) {
     return;
   }
 

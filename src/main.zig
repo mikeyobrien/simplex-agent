@@ -8086,6 +8086,7 @@ test {
     std.testing.refAllDecls(web_server_mod);
     std.testing.refAllDecls(@import("assistant/browser_bridge.zig"));
     std.testing.refAllDecls(@import("assistant/web_dock.zig"));
+    std.testing.refAllDecls(@import("assistant/web_prototypes.zig"));
     std.testing.refAllDecls(@import("assistant/web_workspace.zig"));
     std.testing.refAllDecls(attach_client_mod);
     std.testing.refAllDecls(assistant_store_mod);

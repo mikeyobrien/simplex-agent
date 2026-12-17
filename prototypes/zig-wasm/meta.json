@@ -1,0 +1,5 @@
+{
+  "name": "zig-wasm",
+  "title": "Prototype A — Zig WASM Core + Thin Hybrid DOM",
+  "description": "Zig 0.17.1 wasm32-freestanding ring buffer, fuzzy search, and O(log N) viewport slicer paired with a zero-dependency semantic DOM pool + Canvas terminal tile."
+}
