@@ -526,6 +526,13 @@ pub fn delegationErrorName(err: anyerror) []const u8 {
     };
 }
 
+pub const RunnerState = enum(u8) {
+    stopped,
+    running,
+    draining,
+    shutting_down,
+};
+
 pub const AssistantRunner = struct {
     allocator: Allocator,
     io: Io,
@@ -535,12 +542,14 @@ pub const AssistantRunner = struct {
     wake_pipe: WakePipe,
     scheduler_pipe: WakePipe,
     scheduler_thread: ?std.Thread = null,
+    scheduler_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     gc_thread_mutex: Io.Mutex = .init,
     gc_thread: ?std.Thread = null,
     gc_running: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     next_worktree_gc_ms: i64 = 0,
     control_socket_mutex: Io.Mutex = .init,
     control_socket: ?*control_socket_mod.Server = null,
+    lifecycle_state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(RunnerState.stopped)),
     shutdown: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     draining: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     workers_started: bool = false,
@@ -606,6 +615,55 @@ pub const AssistantRunner = struct {
 
     pub fn isSchedulerOwner(self: *const AssistantRunner) bool {
         return self.store.is_scheduler_owner;
+    }
+
+    pub fn runnerState(self: *const AssistantRunner) RunnerState {
+        return @fromBackingInt(@intCast(self.lifecycle_state.load(.acquire)));
+    }
+
+    fn setRunnerState(self: *AssistantRunner, next: RunnerState) void {
+        self.lifecycle_state.store(@backingInt(next), .release);
+        switch (next) {
+            .stopped => {
+                self.draining.store(false, .release);
+            },
+            .running => {
+                self.shutdown.store(false, .release);
+                self.draining.store(false, .release);
+            },
+            .draining => {
+                self.draining.store(true, .release);
+            },
+            .shutting_down => {
+                self.shutdown.store(true, .release);
+            },
+        }
+    }
+
+    fn isShuttingDown(self: *const AssistantRunner) bool {
+        return self.shutdown.load(.acquire) or self.runnerState() == .shutting_down;
+    }
+
+    fn hasGcThread(self: *AssistantRunner) bool {
+        self.gc_thread_mutex.lockUncancelable(self.io);
+        defer self.gc_thread_mutex.unlock(self.io);
+        return self.gc_thread != null;
+    }
+
+    fn hasOwnedBackgroundThreads(self: *AssistantRunner) bool {
+        return self.threads.items.len > 0 or self.scheduler_thread != null or self.hasGcThread();
+    }
+
+    fn hasLiveBackgroundThreads(self: *const AssistantRunner) bool {
+        return self.running_threads.load(.acquire) > 0 or
+            self.scheduler_running.load(.acquire) or
+            self.gc_running.load(.acquire);
+    }
+
+    fn joinAllBackgroundThreads(self: *AssistantRunner) void {
+        self.joinScheduler();
+        for (self.threads.items) |t| t.join();
+        self.threads.clearRetainingCapacity();
     }
 
     fn canClaimJob(ctx: *anyopaque, job_id: []const u8, boundary: store_mod.isolation.Boundary.Spec) bool {
@@ -1005,11 +1063,12 @@ pub const AssistantRunner = struct {
     }
 
     fn schedulerLoop(self: *AssistantRunner) void {
+        defer self.scheduler_running.store(false, .release);
         var seen_version: u64 = 0;
         if (self.opts.worktree_gc_enabled and self.opts.assistant_dir != null and self.opts.worktree_gc_interval_ms > 0) {
             self.next_worktree_gc_ms = self.store.nowMs() + @max(@as(i64, 0), self.opts.worktree_gc_boot_delay_ms);
         }
-        while (!self.shutdown.load(.acquire)) {
+        while (!self.isShuttingDown()) {
             self.scheduler_pipe.drain();
             const version = self.store.currentVersion();
             if (version != seen_version) {
@@ -1017,13 +1076,13 @@ pub const AssistantRunner = struct {
                 self.signalWake();
                 self.notifyControlSocketWorkUpdate();
             }
-            const tick = if (!self.draining.load(.acquire)) (self.tickWakes() catch null) else null;
-            self.maybeStartPeriodicWorktreeGc();
+            const tick = if (!self.draining.load(.acquire) and !self.isShuttingDown()) (self.tickWakes() catch null) else null;
+            if (!self.isShuttingDown()) self.maybeStartPeriodicWorktreeGc();
             const timeout_ms = if (tick) |result| blk: {
                 const due = result.next_due_ms orelse break :blk 1000;
                 break :blk @min(1000, @max(0, due -| self.store.nowMs()));
             } else 1000;
-            if (self.shutdown.load(.acquire)) break;
+            if (self.isShuttingDown()) break;
             if (self.scheduler_pipe.readFd()) |fd| {
                 var poll_fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
                 _ = std.posix.poll(&poll_fds, @intCast(timeout_ms)) catch continue;
@@ -1050,7 +1109,7 @@ pub const AssistantRunner = struct {
     fn maybeStartPeriodicWorktreeGc(self: *AssistantRunner) void {
         if (!self.opts.worktree_gc_enabled or self.opts.assistant_dir == null) return;
         if (self.opts.worktree_gc_interval_ms <= 0) return;
-        if (self.draining.load(.acquire) or self.shutdown.load(.acquire)) return;
+        if (self.runnerState() != .running or self.draining.load(.acquire) or self.isShuttingDown()) return;
         if (self.gc_running.load(.acquire)) return;
         const now_ms = self.store.nowMs();
         if (now_ms < self.next_worktree_gc_ms) return;
@@ -1062,7 +1121,7 @@ pub const AssistantRunner = struct {
         self.gc_thread_mutex.unlock(self.io);
         if (previous) |t| t.join();
 
-        if (self.shutdown.load(.acquire)) return;
+        if (self.runnerState() != .running or self.isShuttingDown()) return;
         self.gc_running.store(true, .release);
         const spawned = std.Thread.spawn(.{}, backgroundWorktreeGcLoop, .{self}) catch {
             self.gc_running.store(false, .release);
@@ -1075,21 +1134,24 @@ pub const AssistantRunner = struct {
 
     fn backgroundWorktreeGcLoop(self: *AssistantRunner) void {
         defer self.gc_running.store(false, .release);
-        if (self.shutdown.load(.acquire)) return;
+        if (self.isShuttingDown()) return;
         const dir = self.opts.assistant_dir orelse return;
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const assistant_dir_path = dir_buf[0..(dir.realPath(self.io, &dir_buf) catch return)];
+        if (self.isShuttingDown()) return;
 
         const extra_active = self.snapshotRunningWorktreePaths() catch return;
         defer worktree_gc.freeOwnedStringSlice(self.allocator, extra_active);
+        if (self.isShuttingDown()) return;
 
         const active_refs = self.allocator.alloc([]const u8, extra_active.len) catch return;
         defer self.allocator.free(active_refs);
         for (extra_active, active_refs) |p, *dst| dst.* = p;
+        if (self.isShuttingDown()) return;
 
         _ = worktree_gc.sweepWorktrees(self.allocator, self.io, assistant_dir_path, &self.store, .{
             .dry_run = false,
-            .fetch = true,
+            .fetch = !self.isShuttingDown(),
             .environ_map = self.opts.environ_map,
             .extra_active_paths = active_refs,
             .guard = self.worktreeGcGuard(),
@@ -1114,6 +1176,7 @@ pub const AssistantRunner = struct {
 
     fn isWorktreeActiveLocked(ctx: *anyopaque, path: []const u8) bool {
         const self: *AssistantRunner = @ptrCast(@alignCast(ctx));
+        if (self.isShuttingDown()) return true;
         for (self.store.jobs.items) |*job| {
             if (!worktree_gc.pathsMatch(self.io, job.boundary.worktreePath(), path)) continue;
             if (job.state.isActive()) return true;
@@ -1145,7 +1208,7 @@ pub const AssistantRunner = struct {
     }
 
     fn cleanupJobWorktreeBestEffort(self: *AssistantRunner, job_id: []const u8, is_cancelled: bool) void {
-        if (!self.opts.worktree_gc_enabled) return;
+        if (!self.opts.worktree_gc_enabled or self.isShuttingDown()) return;
         const dir = self.opts.assistant_dir orelse return;
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         const assistant_dir_path = dir_buf[0..(dir.realPath(self.io, &dir_buf) catch return)];
@@ -1215,8 +1278,19 @@ pub const AssistantRunner = struct {
     }
 
     pub fn setDraining(self: *AssistantRunner, draining: bool) void {
-        self.draining.store(draining, .release);
-        if (!draining) {
+        const current = self.runnerState();
+        if (draining) {
+            if (current == .running) {
+                self.setRunnerState(.draining);
+            } else if (current != .shutting_down) {
+                self.draining.store(true, .release);
+            }
+        } else {
+            if (current == .draining) {
+                self.setRunnerState(.running);
+            } else {
+                self.draining.store(false, .release);
+            }
             self.scheduler_pipe.notify();
         }
     }
@@ -1305,26 +1379,33 @@ pub const AssistantRunner = struct {
     }
 
     fn startWorkersInternal(self: *AssistantRunner, defer_control_bind: bool) !void {
-        if (self.workers_started) return;
+        if (self.workers_started or self.runnerState() != .stopped) return;
         if (!self.store.is_scheduler_owner) return;
-        self.shutdown.store(false, .release);
-        self.draining.store(false, .release);
+        self.setRunnerState(.running);
         const count = try self.budgets.poolSize();
         try self.threads.ensureTotalCapacity(self.allocator, count);
         errdefer {
             self.stopControlSocket();
-            self.shutdown.store(true, .release);
+            self.setRunnerState(.shutting_down);
             self.cancelAllActiveJobs();
-            self.joinScheduler();
-            for (self.threads.items) |t| t.join();
-            self.threads.clearRetainingCapacity();
+            self.joinAllBackgroundThreads();
+            self.workers_started = false;
+            self.setRunnerState(.stopped);
         }
         for (0..count) |_| {
-            const thread = try std.Thread.spawn(.{}, workerLoop, .{self});
+            _ = self.running_threads.fetchAdd(1, .release);
+            const thread = std.Thread.spawn(.{}, workerLoop, .{self}) catch |err| {
+                _ = self.running_threads.fetchSub(1, .release);
+                return err;
+            };
             self.threads.appendAssumeCapacity(thread);
         }
         self.store.setSchedulerNotifyFd(self.scheduler_pipe.write_fd);
-        self.scheduler_thread = try std.Thread.spawn(.{}, schedulerLoop, .{self});
+        self.scheduler_running.store(true, .release);
+        self.scheduler_thread = std.Thread.spawn(.{}, schedulerLoop, .{self}) catch |err| {
+            self.scheduler_running.store(false, .release);
+            return err;
+        };
         if (defer_control_bind) {
             try self.startControlSocketDeferred();
         } else {
@@ -1335,35 +1416,32 @@ pub const AssistantRunner = struct {
 
     pub fn stopWorkers(self: *AssistantRunner) void {
         self.stopControlSocket();
-        if (!self.workers_started) return;
-        self.shutdown.store(true, .release);
+        if (!self.workers_started and self.runnerState() == .stopped and !self.hasOwnedBackgroundThreads()) return;
+        self.setRunnerState(.shutting_down);
         self.cancelAllActiveJobs();
-        self.joinScheduler();
-        for (self.threads.items) |t| t.join();
-        self.threads.clearRetainingCapacity();
+        self.joinAllBackgroundThreads();
         self.workers_started = false;
+        self.setRunnerState(.stopped);
     }
 
     pub fn shutdownForExit(self: *AssistantRunner, timeout_ms: u64) bool {
         self.stopControlSocket();
-        if (!self.workers_started) return false;
-        self.shutdown.store(true, .release);
+        if (!self.workers_started and self.runnerState() == .stopped and !self.hasOwnedBackgroundThreads()) return false;
+        self.setRunnerState(.shutting_down);
         self.cancelAllActiveJobs();
-        self.joinScheduler();
+        self.scheduler_pipe.notify();
         const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, @intCast(timeout_ms));
-        while (self.running_threads.load(.acquire) > 0) {
+        while (self.hasLiveBackgroundThreads()) {
             if (std.Io.Clock.awake.now(self.io).toMilliseconds() >= deadline) {
                 if (self.hasActiveNonlocalJob() or self.unconfirmed_disconnect.load(.acquire)) std.process.exit(0);
-                for (self.threads.items) |t| t.detach();
-                self.threads.clearRetainingCapacity();
-                self.workers_started = false;
                 return true;
             }
+            self.scheduler_pipe.notify();
             self.io.sleep(.fromMilliseconds(10), .awake) catch {};
         }
-        for (self.threads.items) |t| t.join();
-        self.threads.clearRetainingCapacity();
+        self.joinAllBackgroundThreads();
         self.workers_started = false;
+        self.setRunnerState(.stopped);
         return false;
     }
 
@@ -1375,10 +1453,9 @@ pub const AssistantRunner = struct {
     }
 
     fn workerLoop(self: *AssistantRunner) void {
-        _ = self.running_threads.fetchAdd(1, .release);
         defer _ = self.running_threads.fetchSub(1, .release);
         var idle_ticks: usize = 0;
-        while (!self.shutdown.load(.acquire)) {
+        while (!self.isShuttingDown()) {
             if (self.draining.load(.acquire)) {
                 self.io.sleep(.fromMilliseconds(40), .awake) catch {};
                 continue;
@@ -2035,7 +2112,8 @@ pub const AssistantRunner = struct {
     }
 
     pub fn requestShutdown(self: *AssistantRunner) void {
-        self.shutdown.store(true, .release);
+        self.setRunnerState(.shutting_down);
+        self.scheduler_pipe.notify();
         self.cancelAllActiveJobs();
     }
 
@@ -8972,4 +9050,134 @@ test "background workers cannot overwrite assistant identity, auth, persistence,
     const user_after_fg = try asst_dir.readFileAlloc(io, "USER.md", allocator, .limited(1024));
     defer allocator.free(user_after_fg);
     try std.testing.expectEqualStrings("foreground-updated-user-md\n", user_after_fg);
+}
+
+test "AssistantRunner RunnerState transitions across start, drain, timeout shutdown without UAF, and clean stop" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const BlockingWorker = struct {
+        entered: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        release: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        fn complete(
+            ptr: *anyopaque,
+            alloc: Allocator,
+            call_io: Io,
+            request: provider_mod.ChatRequest,
+        ) ChatProvider.Error!provider_mod.ChatResponse {
+            _ = request;
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.entered.store(true, .release);
+            while (!self.release.load(.acquire)) {
+                call_io.sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+            return .{
+                .model = try alloc.dupe(u8, "test"),
+                .text = try alloc.dupe(u8, "finished after release"),
+            };
+        }
+
+        const vtable: ChatProvider.VTable = .{ .complete = complete };
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{
+                .ptr = self,
+                .vtable = &vtable,
+            };
+        }
+    };
+
+    var blocking = BlockingWorker{};
+    var runner = AssistantRunner.initInMemory(allocator, io, .{
+        .provider = blocking.chatProvider(),
+        .max_workers = 1,
+    });
+    defer {
+        blocking.release.store(true, .release);
+        runner.deinit();
+    }
+
+    try std.testing.expectEqual(RunnerState.stopped, runner.runnerState());
+
+    try runner.startWorkers();
+    try std.testing.expectEqual(RunnerState.running, runner.runnerState());
+
+    runner.setDraining(true);
+    try std.testing.expectEqual(RunnerState.draining, runner.runnerState());
+    try std.testing.expect(runner.isDraining());
+
+    runner.setDraining(false);
+    try std.testing.expectEqual(RunnerState.running, runner.runnerState());
+    try std.testing.expect(!runner.isDraining());
+
+    const job = try runner.store.createJob(.{
+        .title = "Slow local worker",
+        .goal = "Block until shutdown timeout fires",
+    });
+    defer job.deinit(allocator);
+
+    const enter_deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
+    while (!blocking.entered.load(.acquire)) {
+        if (std.Io.Clock.awake.now(io).toMilliseconds() >= enter_deadline) return error.TimedOut;
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+
+    const expected_pool_size = try runner.budgets.poolSize();
+    try std.testing.expectEqual(expected_pool_size, runner.threads.items.len);
+
+    const timed_out = runner.shutdownForExit(30);
+    try std.testing.expect(timed_out);
+    try std.testing.expectEqual(RunnerState.shutting_down, runner.runnerState());
+    try std.testing.expectEqual(expected_pool_size, runner.threads.items.len);
+    try std.testing.expect(runner.running_threads.load(.acquire) >= 1);
+
+    runner.setDraining(true);
+    try std.testing.expectEqual(RunnerState.shutting_down, runner.runnerState());
+
+    blocking.release.store(true, .release);
+    runner.stopWorkers();
+    try std.testing.expectEqual(RunnerState.stopped, runner.runnerState());
+    try std.testing.expectEqual(@as(usize, 0), runner.running_threads.load(.acquire));
+    try std.testing.expect(!runner.scheduler_running.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), runner.threads.items.len);
+}
+
+test "AssistantRunner worktree GC cooperates with shutdown and stops cleanly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{
+        .max_workers = 1,
+        .worktree_gc_enabled = true,
+        .worktree_gc_boot_delay_ms = 0,
+        .worktree_gc_interval_ms = 50,
+    });
+    defer runner.deinit();
+
+    const guard = runner.worktreeGcGuard();
+    guard.lock(guard.context);
+    const active_before = guard.is_active_locked(guard.context, "/nonexistent/worktree");
+    guard.unlock(guard.context);
+    try std.testing.expect(!active_before);
+
+    try runner.startWorkers();
+    try std.testing.expectEqual(RunnerState.running, runner.runnerState());
+
+    runner.requestShutdown();
+    try std.testing.expectEqual(RunnerState.shutting_down, runner.runnerState());
+
+    guard.lock(guard.context);
+    const active_during_shutdown = guard.is_active_locked(guard.context, "/nonexistent/worktree");
+    guard.unlock(guard.context);
+    try std.testing.expect(active_during_shutdown);
+
+    try std.testing.expect(!runner.shutdownForExit(2000));
+    try std.testing.expectEqual(RunnerState.stopped, runner.runnerState());
+    try std.testing.expect(!runner.gc_running.load(.acquire));
+    try std.testing.expect(!runner.scheduler_running.load(.acquire));
+    try std.testing.expectEqual(@as(usize, 0), runner.running_threads.load(.acquire));
 }
