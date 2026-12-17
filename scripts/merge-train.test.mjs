@@ -868,3 +868,111 @@ test("(e) live dev-hot-reload franken-UI proxy mismatch is caught by SHA-256 par
     fs.rmSync(repoDir, { recursive: true, force: true });
   }
 });
+
+test("(f) dev-hot-reload proxy (?dev= cache-bust + passthrough sw.js) verifies exact normalized SHA-256 and still catches stale index.html", async () => {
+  const { repoDir } = createFixtureRepo();
+  let mode = "stale_index";
+  const webRoot = path.join(repoDir, "src/assistant/web_assets");
+  const passthroughSw =
+    "// Simplex Dev Hot-Reload Passthrough Service Worker\n" +
+    "self.addEventListener('activate', (e) => e.waitUntil(caches.keys().then((k) => k.filter((x) => x.startsWith('simplex-shell-')))));\n";
+
+  const server = http.createServer((req, res) => {
+    const reqPath = (req.url || "/").split("?")[0];
+    const relAsset = reqPath === "/" ? "index.html" : reqPath.replace(/^\/+/, "");
+    const diskPath = path.join(webRoot, relAsset);
+    if (!fs.existsSync(diskPath)) {
+      res.writeHead(404);
+      res.end("not found");
+      return;
+    }
+    const baseHeaders = { "X-Simplex-Hot-Reload": "1" };
+    if (relAsset === "index.html") {
+      if (mode === "stale_index") {
+        res.writeHead(200, { ...baseHeaders, "Content-Type": "text/html; charset=utf-8" });
+        res.end("<!doctype html><html><body>stale binary shell</body></html>\n");
+        return;
+      }
+      const diskHtml = fs.readFileSync(diskPath, "utf8");
+      const busted = diskHtml
+        .replace(/src="\/app\.js"/g, 'src="/app.js?dev=1797546605315"')
+        .replace(/href="\/app\.css"/g, 'href="/app.css?dev=1797546605315"');
+      res.writeHead(200, { ...baseHeaders, "Content-Type": "text/html; charset=utf-8" });
+      res.end(busted);
+      return;
+    }
+    if (relAsset === "sw.js") {
+      res.writeHead(200, { ...baseHeaders, "Content-Type": "application/javascript" });
+      res.end(mode === "stale_sw" ? "const CACHE = 'simplex-shell-v0.1';" : passthroughSw);
+      return;
+    }
+    res.writeHead(200, baseHeaders);
+    res.end(fs.readFileSync(diskPath));
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const liveUrl = `http://127.0.0.1:${addr.port}`;
+
+  try {
+    gitIn(repoDir, ["checkout", "-b", "branch-hot", "main"]);
+    writeRel(
+      repoDir,
+      "src/assistant/web_assets/helper.js",
+      "export function ok() { return true; }\n"
+    );
+    commitAll(repoDir, "Clean hot-reload branch");
+    gitIn(repoDir, ["checkout", "main"]);
+
+    // 1. Stale binary index.html with X-Simplex-Hot-Reload: 1 MUST FAIL
+    const staleIdxRun = await runMergeTrainCliAsync(repoDir, [
+      "--base",
+      "main",
+      "--branches",
+      "branch-hot",
+      "--url",
+      liveUrl,
+    ]);
+    assert.strictEqual(staleIdxRun.exitCode, 1);
+    assert.ok(
+      staleIdxRun.verdict.failures.some(
+        (f) => f.code === "live_proxy_asset_mismatch" && f.message.includes("index.html")
+      )
+    );
+
+    // 2. Stale binary sw.js (not passthrough SW, not disk SW) MUST FAIL
+    mode = "stale_sw";
+    const staleSwRun = await runMergeTrainCliAsync(repoDir, [
+      "--base",
+      "main",
+      "--branches",
+      "branch-hot",
+      "--url",
+      liveUrl,
+    ]);
+    assert.strictEqual(staleSwRun.exitCode, 1);
+    assert.ok(
+      staleSwRun.verdict.failures.some(
+        (f) => f.code === "live_proxy_asset_mismatch" && f.message.includes("sw.js")
+      )
+    );
+
+    // 3. Valid dev-hot-reload proxy (?dev= cache-bust matching disk + passthrough sw.js) PASSES
+    mode = "synced";
+    const passRun = await runMergeTrainCliAsync(repoDir, [
+      "--base",
+      "main",
+      "--branches",
+      "branch-hot",
+      "--url",
+      liveUrl,
+    ]);
+    assert.strictEqual(passRun.exitCode, 0, JSON.stringify(passRun.verdict.failures, null, 2));
+    assert.strictEqual(passRun.verdict.verdict, "PASS");
+    assert.strictEqual(passRun.verdict.liveProxyParity.passed, true);
+    assert.strictEqual(passRun.verdict.liveProxyParity.mismatchCount, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});

@@ -1144,10 +1144,35 @@ export function extractGitRefSnapshot(repoRoot, ref) {
  * and a live HTTP server / dev-hot-reload proxy target so half-binary / half-disk
  * franken-UI mismatches fail hard immediately.
  */
+function normalizeHotReloadIndexHtml(html) {
+  return html
+    .replace(
+      /(href|src)=(["'])(\/(?:app\.css|annotations\.css|ade\.css|annotations\.js|app\.js|router\.js|(?:ade|terminal)\/[^"'?]+?\.js))\?dev=\d+\2/g,
+      "$1=$2$3$2"
+    )
+    .replace(/ {2}<script src="\/__dev\/client\.js" defer><\/script>\r?\n(?=<\/body>)/i, "")
+    .replace(
+      /<link([^>]*rel=["']manifest["'][^>]*?)\s+crossorigin="use-credentials"\s*\/>/gi,
+      "<link$1 />"
+    );
+}
+
+function isHotReloadPassthroughSw(text) {
+  return (
+    text.length > 0 &&
+    text.length < 2048 &&
+    text.startsWith("// Simplex Dev Hot-Reload Passthrough Service Worker") &&
+    text.includes("simplex-shell-") &&
+    !/addEventListener\s*\(\s*["']fetch["']/.test(text)
+  );
+}
+
 export async function auditLiveProxyParity(liveUrl, repoRoot, assetRelPaths, opts = {}) {
   const baseUrl = String(liveUrl || "").replace(/\/+$/, "");
   const webAssetsDir = path.join(repoRoot, "src", "assistant", "web_assets");
-  const headers = {};
+  const headers = {
+    "Accept-Encoding": "identity",
+  };
   if (opts.token) {
     headers.Authorization = `Bearer ${opts.token}`;
   } else if (opts.tokenFile && fs.existsSync(opts.tokenFile)) {
@@ -1177,7 +1202,28 @@ export async function auditLiveProxyParity(liveUrl, repoRoot, assetRelPaths, opt
       const resp = await fetch(target, { headers, signal: AbortSignal.timeout(5000) });
       const liveBuf = Buffer.from(await resp.arrayBuffer());
       const liveSha256 = crypto.createHash("sha256").update(liveBuf).digest("hex");
-      const ok = resp.status === 200 && liveSha256 === diskSha256;
+      const isHotReload = resp.headers.get("x-simplex-hot-reload") === "1";
+
+      let ok = resp.status === 200 && liveSha256 === diskSha256;
+      let parityMode = ok ? "exact_sha256" : "mismatch";
+
+      if (!ok && resp.status === 200 && isHotReload && relAsset === "index.html") {
+        const normalizedHtml = normalizeHotReloadIndexHtml(liveBuf.toString("utf8"));
+        const normalizedSha256 = crypto
+          .createHash("sha256")
+          .update(Buffer.from(normalizedHtml, "utf8"))
+          .digest("hex");
+        if (normalizedSha256 === diskSha256) {
+          ok = true;
+          parityMode = "hot_reload_normalized_sha256";
+        }
+      } else if (!ok && resp.status === 200 && isHotReload && relAsset === "sw.js") {
+        if (isHotReloadPassthroughSw(liveBuf.toString("utf8"))) {
+          ok = true;
+          parityMode = "hot_reload_passthrough_sw";
+        }
+      }
+
       checked.push({
         asset: relAsset,
         urlPath,
@@ -1186,6 +1232,8 @@ export async function auditLiveProxyParity(liveUrl, repoRoot, assetRelPaths, opt
         liveBytes: liveBuf.length,
         diskSha256,
         liveSha256,
+        hotReload: isHotReload,
+        parityMode,
         matched: ok,
       });
       if (!ok) {
