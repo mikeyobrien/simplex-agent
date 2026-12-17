@@ -11,8 +11,10 @@
   /* =====================================================================
    * CONSTANTS & UTILITIES
    * ===================================================================== */
-  const DRAFT_DEBOUNCE_MS = 150;
+  const DRAFT_DEBOUNCE_MS = 500;
+  const DRAFT_INFLIGHT_TIMEOUT_MS = 5000;
   const PING_INTERVAL_MS = 25000;
+  const PONG_TIMEOUT_MS = 60000;
   const RECONNECT_BASE_MS = 600;
   const RECONNECT_MAX_MS = 15000;
   const MOBILE_BREAKPOINT = 1024;
@@ -6252,6 +6254,84 @@
     return latest;
   }
 
+  /* =====================================================================
+   * EXPLICIT FRONTEND STATE MACHINES (ISM-17, ISM-18, ISM-23)
+   * ===================================================================== */
+  function deriveDraftSyncState(draft, hasDebounceTimer) {
+    if (!draft) return "clean";
+    if (draft.conflict) return "conflict";
+    if (draft.inflight) return "inflight";
+    if (hasDebounceTimer || draft.dirty) return "debouncing";
+    return "clean";
+  }
+
+  function createOverlayStack(layers) {
+    const ordered = Array.isArray(layers) ? layers.slice() : [];
+    return {
+      getOpenLayers: function () {
+        const open = [];
+        for (let i = 0; i < ordered.length; i++) {
+          const layer = ordered[i];
+          if (layer && typeof layer.isOpen === "function" && layer.isOpen()) {
+            open.push(layer.id);
+          }
+        }
+        return open;
+      },
+      handleEscape: function (e) {
+        for (let i = 0; i < ordered.length; i++) {
+          const layer = ordered[i];
+          if (!layer) continue;
+          const matches =
+            typeof layer.escapeMatch === "function"
+              ? layer.escapeMatch()
+              : typeof layer.isOpen === "function" && layer.isOpen();
+          if (!matches) continue;
+          if (layer.preventDefault !== false && e && typeof e.preventDefault === "function") {
+            e.preventDefault();
+          }
+          if (typeof layer.close === "function") layer.close("escape");
+          return layer.id;
+        }
+        return null;
+      },
+      handleOutsideClick: function (target) {
+        const closed = [];
+        for (let i = 0; i < ordered.length; i++) {
+          const layer = ordered[i];
+          if (!layer || !layer.outsideClick) continue;
+          if (typeof layer.isOpen === "function" && !layer.isOpen()) continue;
+          if (typeof layer.contains === "function" && layer.contains(target)) continue;
+          if (typeof layer.close === "function") layer.close("outside_click");
+          closed.push(layer.id);
+        }
+        return closed;
+      },
+      closeForRouteChange: function () {
+        const closed = [];
+        for (let i = 0; i < ordered.length; i++) {
+          const layer = ordered[i];
+          if (!layer || !layer.closeOnRouteChange) continue;
+          if (typeof layer.isOpen === "function" && !layer.isOpen()) continue;
+          if (typeof layer.close === "function") layer.close("route_change");
+          closed.push(layer.id);
+        }
+        return closed;
+      },
+      closeAll: function (reason) {
+        const closed = [];
+        for (let i = 0; i < ordered.length; i++) {
+          const layer = ordered[i];
+          if (!layer) continue;
+          if (typeof layer.isOpen === "function" && !layer.isOpen()) continue;
+          if (typeof layer.close === "function") layer.close(reason || "close_all");
+          closed.push(layer.id);
+        }
+        return closed;
+      },
+    };
+  }
+
   function createStore(clientId) {
     return {
       clientId: clientId || generateId("web"),
@@ -6316,6 +6396,7 @@
       sideChatUndoPending: null,
       work: normalizeWork(null),
       draft: {
+        syncState: "clean",
         text: "",
         cursor: 0,
         rev: 0,
@@ -6379,6 +6460,7 @@
     store.draft.text = nextText;
     store.draft.cursor = nextCursor;
     store.draft.dirty = nextText !== store.draft.server_text || Boolean(store.draft.conflict);
+    store.draft.syncState = deriveDraftSyncState(store.draft, false);
   }
 
   function markDraftSent(store, text, cursor) {
@@ -6392,7 +6474,9 @@
       text: sentText,
       cursor: sentCursor,
       base_rev: store.draft.rev,
+      sentAt: Date.now(),
     };
+    store.draft.syncState = deriveDraftSyncState(store.draft, false);
     return store.draft.inflight;
   }
 
@@ -6722,6 +6806,7 @@
         changed: changed,
         draftApplied: res.applied,
         draftAccepted: Boolean(msg.accepted),
+        draftNeedsFlush: Boolean(res.needsFlush),
         draftConflict: res.conflict || null,
       };
     }
@@ -7109,7 +7194,12 @@
       const res = applyDraftEvent(store, msg, false, false, false);
       if (res.applied) changed.push("draft");
       if (res.conflict) changed.push("draft_conflict");
-      return { changed: changed, draftApplied: res.applied, draftConflict: res.conflict || null };
+      return {
+        changed: changed,
+        draftApplied: res.applied,
+        draftNeedsFlush: Boolean(res.needsFlush),
+        draftConflict: res.conflict || null,
+      };
     }
 
     if (type === "submit_ack") {
@@ -7291,8 +7381,22 @@
       store.draft.conflict = false;
       store.draft.conflict_info = null;
       // Clear dirty ONLY if local editor still matches what server acknowledged
-      store.draft.dirty = store.draft.text !== text;
-      return { applied: false, conflict: null };
+      const stillDirty = store.draft.text !== text;
+      store.draft.dirty = stillDirty;
+      store.draft.syncState = deriveDraftSyncState(store.draft, false);
+      return { applied: false, conflict: null, needsFlush: stillDirty };
+    }
+
+    // ISM-17 self-origin immunity: a stale/pipelined rejection from our own clientId is NOT a foreign conflict.
+    if (origin && origin === store.clientId) {
+      store.draft.rev = rev;
+      store.draft.origin_client_id = origin;
+      store.draft.conflict = false;
+      store.draft.conflict_info = null;
+      const stillDirty = store.draft.text !== text;
+      store.draft.dirty = stillDirty;
+      store.draft.syncState = deriveDraftSyncState(store.draft, false);
+      return { applied: false, conflict: null, needsFlush: stillDirty };
     }
 
     // Rejected because another client advanced the server revision beyond our base_rev
@@ -7305,7 +7409,8 @@
       store.draft.dirty = false;
       store.draft.conflict = false;
       store.draft.conflict_info = null;
-      return { applied: changed, conflict: null };
+      store.draft.syncState = "clean";
+      return { applied: changed, conflict: null, needsFlush: false };
     }
 
     // Keep local draft and original base_rev untouched; surface conflict instead of rebasing stale text
@@ -7318,9 +7423,11 @@
       origin_label: originLabel,
     };
     store.draft.conflict_info = ackConflict;
+    store.draft.syncState = "conflict";
     return {
       applied: false,
       conflict: ackConflict,
+      needsFlush: false,
     };
   }
 
@@ -7347,8 +7454,11 @@
       store.draft.origin_client_id = origin;
       store.draft.inflight = null;
       store.draft.conflict = false;
-      store.draft.dirty = store.draft.text !== text;
-      return { applied: false, needsFlush: false, conflict: null };
+      store.draft.conflict_info = null;
+      const stillDirty = store.draft.text !== text;
+      store.draft.dirty = stillDirty;
+      store.draft.syncState = deriveDraftSyncState(store.draft, false);
+      return { applied: false, needsFlush: stillDirty, conflict: null };
     }
 
     // Never clobber in-flight submissions on reconnect
@@ -7365,13 +7475,26 @@
         store.draft.inflight = null;
         store.draft.dirty = false;
         store.draft.conflict = false;
+        store.draft.conflict_info = null;
+        store.draft.syncState = "clean";
         return { applied: false, needsFlush: false, conflict: null };
       }
 
       if (isSnapshot) {
+        if (origin && origin === store.clientId) {
+          store.draft.rev = rev;
+          store.draft.origin_client_id = origin;
+          store.draft.inflight = null;
+          store.draft.conflict = false;
+          store.draft.conflict_info = null;
+          store.draft.syncState = deriveDraftSyncState(store.draft, false);
+          return { applied: false, needsFlush: true, conflict: null };
+        }
         if (daemonChanged || rev === store.draft.rev) {
           // Server did NOT move past our original base revision -> flush our local edit (even "")
           store.draft.conflict = false;
+          store.draft.conflict_info = null;
+          store.draft.syncState = deriveDraftSyncState(store.draft, false);
           return { applied: false, needsFlush: true, conflict: null };
         }
         // Server moved to a newer revision from another client while we were offline:
@@ -7385,11 +7508,26 @@
           origin_label: originLabel,
         };
         store.draft.conflict_info = snapConflict;
+        store.draft.syncState = "conflict";
         return {
           applied: false,
           needsFlush: false,
           conflict: snapConflict,
         };
+      }
+
+      // ISM-17 prefix-echo self-origin conflict guard (restored from 1c95e11):
+      // when an origin-less echo is a non-empty prefix of our currently typed inflight draft,
+      // rebase rev cleanly and flush the dirty tail instead of false-conflicting.
+      if (!origin && store.draft.inflight && store.draft.text.startsWith(text) && text.length > 0) {
+        store.draft.rev = rev;
+        store.draft.inflight = null;
+        store.draft.conflict = false;
+        store.draft.conflict_info = null;
+        const stillDirty = store.draft.text !== text;
+        store.draft.dirty = stillDirty;
+        store.draft.syncState = deriveDraftSyncState(store.draft, false);
+        return { applied: false, needsFlush: stillDirty, conflict: null };
       }
 
       // Live update from another client while we have unsent local edits:
@@ -7405,7 +7543,8 @@
             origin_label: originLabel,
           }
         : null;
-      if (liveConflict) store.draft.conflict_info = liveConflict;
+      store.draft.conflict_info = liveConflict;
+      store.draft.syncState = deriveDraftSyncState(store.draft, false);
       return {
         applied: false,
         needsFlush: false,
@@ -7425,6 +7564,7 @@
     store.draft.dirty = false;
     store.draft.conflict = false;
     store.draft.conflict_info = null;
+    store.draft.syncState = "clean";
     return { applied: changed, needsFlush: false, conflict: null };
   }
 
@@ -7638,11 +7778,20 @@
     let modelPickerOpen = false;
     let modelsLoaded = false;
     const ghostTimers = new Map();
+    // Explicit ConnectionFsm (ISM-18):
+    // tag: "signed_out" | "offline" | "auth_gate" | "probing" | "connecting" | "connected" | "backoff"
+    const connFsm = {
+      tag: "auth_gate",
+      gen: 0,
+      timer: null,
+      attempt: 0,
+      lastPongMs: 0,
+    };
     let authProbeTimer = null;
-    let authProbeAttempt = 0;
     let authProbeInFlight = false;
     let pingTimer = null;
     let draftDebounceTimer = null;
+    let draftPendingFlush = false;
     let toastTimer = null;
     let signedOut = false;
     let authMethod = "";
@@ -8105,6 +8254,7 @@
 
     function isReviewSheetLoading() {
       if (!currentRoute || currentRoute.kind !== "delegation" || !currentRoute.review) return false;
+      if (currentRoute.resolution === "error") return false;
       const id = currentRoute.delegationId;
       if (id && store.delegationErrors.has(id) && !store.delegationLoading.has(id)) return false;
       if (currentRoute.resolution === "pending") return true;
@@ -8294,9 +8444,7 @@
         currentRoute && currentRoute.kind === "delegation" ? currentRoute.delegationId : "";
 
       if (!fromSearchInput) {
-        closeMenus();
-        closeWorkModal();
-        closeImageLightbox();
+        overlayStack.closeForRouteChange();
         editingAnchor = null;
       }
 
@@ -8587,26 +8735,366 @@
       }
     }
 
+    function isAdeDiffDrawerOpen() {
+      if (ade && ade.diffCheckpoints && typeof ade.diffCheckpoints.getState === "function") {
+        const st = ade.diffCheckpoints.getState();
+        if (st && st.panelOpen) return true;
+      }
+      const el =
+        doc && typeof doc.getElementById === "function"
+          ? doc.getElementById("adeDiffDrawer")
+          : null;
+      return Boolean(el && !el.classList.contains("hidden"));
+    }
+
+    function closeAdeDiffDrawer() {
+      if (ade && ade.diffCheckpoints) {
+        if (typeof ade.diffCheckpoints.closePanel === "function") {
+          ade.diffCheckpoints.closePanel();
+        } else if (
+          typeof ade.diffCheckpoints.getState === "function" &&
+          ade.diffCheckpoints.getState().panelOpen &&
+          typeof ade.diffCheckpoints.togglePanel === "function"
+        ) {
+          ade.diffCheckpoints.togglePanel();
+        }
+      }
+      const el =
+        doc && typeof doc.getElementById === "function"
+          ? doc.getElementById("adeDiffDrawer")
+          : null;
+      if (el) el.classList.add("hidden");
+    }
+
+    const overlayStack = createOverlayStack([
+      {
+        id: "selectionSideAskBtn",
+        isOpen: function () {
+          return Boolean(
+            selectedStreamQuote ||
+              (els.selectionSideAskBtn && !els.selectionSideAskBtn.classList.contains("hidden"))
+          );
+        },
+        close: function () {
+          hideSelectionSidePop();
+        },
+        closeOnRouteChange: true,
+      },
+      {
+        id: "slashMenu",
+        isOpen: function () {
+          return Boolean(slashMatch && slashMatch.items && slashMatch.items.length > 0);
+        },
+        close: function () {
+          hideSlashMenu();
+        },
+        closeOnRouteChange: true,
+      },
+      {
+        id: "adeAtPicker",
+        isOpen: function () {
+          const el =
+            doc && typeof doc.getElementById === "function"
+              ? doc.getElementById("atContextMenu")
+              : null;
+          return Boolean(el && !el.classList.contains("hidden"));
+        },
+        close: function () {
+          if (ade && ade.context && typeof ade.context.hidePicker === "function") {
+            ade.context.hidePicker();
+          } else {
+            const el =
+              doc && typeof doc.getElementById === "function"
+                ? doc.getElementById("atContextMenu")
+                : null;
+            if (el) el.classList.add("hidden");
+          }
+        },
+        closeOnRouteChange: true,
+      },
+      {
+        id: "modelPicker",
+        isOpen: function () {
+          return Boolean(modelPickerOpen);
+        },
+        outsideClick: true,
+        contains: function (target) {
+          return Boolean(
+            (els.modelPickerPopover &&
+              typeof els.modelPickerPopover.contains === "function" &&
+              els.modelPickerPopover.contains(target)) ||
+              target === els.modelLabel
+          );
+        },
+        close: function () {
+          closeModelPicker();
+        },
+        closeOnRouteChange: true,
+      },
+      {
+        id: "browserStreamMenu",
+        isOpen: function () {
+          return Boolean(browserState.streamMenuOpen);
+        },
+        outsideClick: true,
+        contains: function (target) {
+          return Boolean(
+            (els.browserStreamModePopover &&
+              typeof els.browserStreamModePopover.contains === "function" &&
+              els.browserStreamModePopover.contains(target)) ||
+              target === els.browserStreamModeBtn
+          );
+        },
+        close: function () {
+          browserState.streamMenuOpen = false;
+          renderBrowserPanel();
+        },
+        closeOnRouteChange: true,
+      },
+      {
+        id: "browserBookmarks",
+        isOpen: function () {
+          return Boolean(browserState.bookmarksOpen);
+        },
+        outsideClick: true,
+        contains: function (target) {
+          return Boolean(
+            (els.browserBookmarksPopover &&
+              typeof els.browserBookmarksPopover.contains === "function" &&
+              els.browserBookmarksPopover.contains(target)) ||
+              target === els.browserBookmarksBtn
+          );
+        },
+        close: function () {
+          browserState.bookmarksOpen = false;
+          renderBrowserPanel();
+        },
+        closeOnRouteChange: true,
+      },
+      {
+        id: "browserPicking",
+        isOpen: function () {
+          return Boolean(browserState.picking);
+        },
+        close: function () {
+          browserState.picking = false;
+          browserState.suppressNextMouseUp = false;
+          renderBrowserOwnershipBar();
+        },
+        closeOnRouteChange: true,
+      },
+      {
+        id: "artifactDrawer",
+        isOpen: function () {
+          return Boolean(
+            els.artifactDrawerBackdrop && els.artifactDrawerBackdrop.classList.contains("open")
+          );
+        },
+        close: function () {
+          closeArtifactDrawer();
+        },
+      },
+      {
+        id: "clusterSheet",
+        isOpen: function () {
+          return Boolean(
+            els.clusterSheetBackdrop && els.clusterSheetBackdrop.classList.contains("open")
+          );
+        },
+        close: function () {
+          closeClusterSheet();
+        },
+      },
+      {
+        id: "imageLightbox",
+        isOpen: function () {
+          return Boolean(
+            els.imageLightboxBackdrop && els.imageLightboxBackdrop.classList.contains("open")
+          );
+        },
+        close: function () {
+          closeImageLightbox();
+        },
+        closeOnRouteChange: true,
+      },
+      {
+        id: "workModal",
+        isOpen: function () {
+          return Boolean(els.workBackdrop && els.workBackdrop.classList.contains("open"));
+        },
+        close: function () {
+          closeWorkModal();
+        },
+        closeOnRouteChange: true,
+      },
+      {
+        id: "reviewInlineEditor",
+        isOpen: function () {
+          return Boolean(
+            els.reviewBackdrop && els.reviewBackdrop.classList.contains("open") && editingAnchor
+          );
+        },
+        close: function () {
+          editingAnchor = null;
+          renderReviewStage();
+        },
+      },
+      {
+        id: "reviewSheet",
+        isOpen: function () {
+          return Boolean(els.reviewBackdrop && els.reviewBackdrop.classList.contains("open"));
+        },
+        close: function (reason) {
+          if (reason === "sign_out") {
+            editingAnchor = null;
+            if (els.reviewBackdrop) {
+              els.reviewBackdrop.classList.remove("open");
+              els.reviewBackdrop.setAttribute("aria-hidden", "true");
+            }
+          } else {
+            closeReviewSheet();
+          }
+        },
+      },
+      {
+        id: "adeDiffDrawer",
+        isOpen: isAdeDiffDrawerOpen,
+        close: closeAdeDiffDrawer,
+        closeOnRouteChange: true,
+      },
+      {
+        id: "moreMenu",
+        isOpen: function () {
+          return Boolean(els.moreMenu && els.moreMenu.classList.contains("open"));
+        },
+        outsideClick: true,
+        preventDefault: false,
+        contains: function (target) {
+          return Boolean(
+            (els.moreMenu &&
+              typeof els.moreMenu.contains === "function" &&
+              els.moreMenu.contains(target)) ||
+              target === els.moreMenuBtn
+          );
+        },
+        close: function () {
+          closeMenus();
+        },
+        closeOnRouteChange: true,
+      },
+      {
+        id: "activityDrawer",
+        isOpen: function () {
+          return Boolean(activityDrawerOpen);
+        },
+        close: function () {
+          closeActivityDrawer();
+        },
+      },
+      {
+        id: "mobileRail",
+        isOpen: function () {
+          return Boolean(
+            win.innerWidth < MOBILE_BREAKPOINT &&
+              els.app &&
+              !els.app.classList.contains("rail-collapsed")
+          );
+        },
+        preventDefault: false,
+        close: function () {
+          toggleRail(true);
+        },
+      },
+      {
+        id: "rightDock",
+        isOpen: function () {
+          return Boolean(dockOpen);
+        },
+        escapeMatch: function () {
+          return Boolean(
+            dockOpen &&
+              (win.innerWidth < 1024 ||
+                dockTheater ||
+                (els.rightDock && doc.activeElement && els.rightDock.contains(doc.activeElement)))
+          );
+        },
+        close: function () {
+          closeRightDock();
+        },
+      },
+      {
+        id: "sideChatDrawer",
+        isOpen: function () {
+          return Boolean(store.sideChatOpen);
+        },
+        escapeMatch: function () {
+          return false;
+        },
+        close: function () {
+          setSideChatDrawerOpen(false);
+        },
+      },
+    ]);
+
     function clearAuthProbeTimer() {
       if (authProbeTimer) {
         win.clearTimeout(authProbeTimer);
         authProbeTimer = null;
       }
+      if (reconnectTimer) {
+        win.clearTimeout(reconnectTimer);
+        reconnectTimer = null;
+      }
+      if (connFsm.timer) {
+        win.clearTimeout(connFsm.timer);
+        connFsm.timer = null;
+      }
+      clearReconnectCountdown();
+    }
+
+    function resetConnectionBackoff() {
+      connFsm.attempt = 0;
+      store.reconnectAttempt = 0;
+    }
+
+    function isPongStale(nowMs) {
+      if (store.connection !== "connected") return false;
+      const last = store.lastPongAt || connFsm.lastPongMs || 0;
+      if (!last) return false;
+      return (nowMs || Date.now()) - last > PONG_TIMEOUT_MS;
+    }
+
+    function checkPongWatchdog(nowMs) {
+      if (signedOut || store.connection !== "connected") return false;
+      if (!isPongStale(nowMs)) return false;
+      closeSocket(false);
+      setConnectionStatus("reconnecting");
+      resetConnectionBackoff();
+      probeAuthAndReconnect();
+      return true;
     }
 
     function scheduleAuthProbe(fast) {
-      if (signedOut || authProbeTimer) return;
+      if (signedOut || connFsm.timer || authProbeTimer || reconnectTimer) return;
+      connFsm.tag = "backoff";
       setConnectionStatus("reconnecting");
+      const attempt = connFsm.attempt;
       const exp = fast
         ? 250
-        : Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(1.8, authProbeAttempt));
+        : Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(1.8, attempt));
       const jitter = fast ? 1 : 0.75 + Math.random() * 0.5;
       const delay = Math.round(exp * jitter);
-      authProbeAttempt = Math.min(authProbeAttempt + 1, 12);
-      authProbeTimer = win.setTimeout(function () {
+      connFsm.attempt = Math.min(attempt + 1, 12);
+      store.reconnectAttempt = connFsm.attempt;
+      const scheduledGen = connFsm.gen;
+      const t = win.setTimeout(function () {
         authProbeTimer = null;
+        connFsm.timer = null;
+        if (signedOut || connFsm.gen !== scheduledGen) return;
         probeAuthAndReconnect();
       }, delay);
+      authProbeTimer = t;
+      connFsm.timer = t;
     }
 
     function isNavigatorOffline() {
@@ -8614,8 +9102,9 @@
     }
 
     function handleOffline() {
+      connFsm.gen += 1;
+      connFsm.tag = "offline";
       clearAuthProbeTimer();
-      clearReconnectCountdown();
       closeSocket(false);
       setConnectionStatus("disconnected");
     }
@@ -8627,18 +9116,23 @@
         handleOffline();
         return;
       }
+      const probeGen = ++connFsm.gen;
+      connFsm.tag = "probing";
       authProbeInFlight = true;
       try {
         const resp = await win.fetch("/api/auth/check", {
           method: "GET",
           credentials: "same-origin",
         });
+        // ISM-18: signing out or superseding connGen mid-probe must NEVER resurrect the session
+        if (signedOut || probeGen !== connFsm.gen) return;
         if (resp.ok) {
           let authInfo = null;
           try {
             authInfo = await resp.json();
           } catch (_) {}
-          authProbeAttempt = 0;
+          if (signedOut || probeGen !== connFsm.gen) return;
+          resetConnectionBackoff();
           signedOut = false;
           applyAuthIdentity(authInfo && authInfo.method, authInfo && authInfo.user);
           hideAuthGate();
@@ -8650,7 +9144,8 @@
           return;
         }
         if (resp.status === 401) {
-          authProbeAttempt = 0;
+          resetConnectionBackoff();
+          connFsm.tag = "auth_gate";
           closeSocket(false);
           setConnectionStatus("disconnected");
           if (authMethod === "tailscale") {
@@ -8666,6 +9161,7 @@
         // Transient 5xx / proxy error: stay reconnecting with backoff
         scheduleAuthProbe(false);
       } catch (_) {
+        if (signedOut || probeGen !== connFsm.gen) return;
         // Network unreachable / offline: stay reconnecting with backoff, do not kick to auth gate
         if (!hasConnectedOnce) {
           setConnectionStatus("reconnecting");
@@ -8714,7 +9210,6 @@
         });
         if (resp.ok) {
           signedOut = false;
-          authProbeAttempt = 0;
           applyAuthIdentity("cookie", "");
           if (els.authTokenInput) els.authTokenInput.value = "";
           hideAuthGate();
@@ -8756,18 +9251,22 @@
         return;
       }
 
+      const bootGen = ++connFsm.gen;
+      connFsm.tag = "probing";
       try {
         const resp = await win.fetch("/api/auth/check", {
           method: "GET",
           credentials: "same-origin",
         });
+        if (signedOut || bootGen !== connFsm.gen) return;
         if (resp.ok) {
           let authInfo = null;
           try {
             authInfo = await resp.json();
           } catch (_) {}
+          if (signedOut || bootGen !== connFsm.gen) return;
           signedOut = false;
-          authProbeAttempt = 0;
+          resetConnectionBackoff();
           applyAuthIdentity(authInfo && authInfo.method, authInfo && authInfo.user);
           hideAuthGate();
           connectWebSocket();
@@ -8820,11 +9319,29 @@
       }
 
       signedOut = true;
+      connFsm.gen += 1;
+      connFsm.tag = "signed_out";
+      resetConnectionBackoff();
       applyAuthIdentity("", "");
       clearAuthProbeTimer();
       closeSocket(false);
       cancelPendingDraftSync();
       setConnectionStatus("disconnected");
+      // ISM-18: Tear down Terminal WS, Live Browser WS, ADE timers, and all overlays
+      if (win && win.SimplexTerminal && typeof win.SimplexTerminal.deactivate === "function") {
+        try {
+          win.SimplexTerminal.deactivate();
+        } catch (_) {}
+      }
+      try {
+        unmountBrowserLens();
+      } catch (_) {}
+      if (ade && typeof ade.destroy === "function") {
+        try {
+          ade.destroy();
+        } catch (_) {}
+      }
+      overlayStack.closeAll("sign_out");
 
       // Clear all private in-memory drafts, notes, previews, and transcript state
       store.entries = [];
@@ -8858,15 +9375,18 @@
       store.reviewNotes = [];
       store.openDisclosures.clear();
       store.draft = {
+        syncState: "clean",
         text: "",
         cursor: 0,
         rev: 0,
         server_text: "",
         server_rev: 0,
         origin_client_id: "",
+        origin_label: "",
         dirty: false,
         inflight: null,
         conflict: false,
+        conflict_info: null,
       };
       store.work = normalizeWork(null);
       if (els.composerInput) {
@@ -8919,6 +9439,16 @@
         win.clearTimeout(reconnectTimer);
         reconnectTimer = null;
       }
+      if (authProbeTimer) {
+        win.clearTimeout(authProbeTimer);
+        authProbeTimer = null;
+      }
+      if (connFsm.timer) {
+        win.clearTimeout(connFsm.timer);
+        connFsm.timer = null;
+      }
+      // ISM-18: always clear countdown timer when closing socket so it never leaks
+      clearReconnectCountdown();
       if (pingTimer) {
         win.clearInterval(pingTimer);
         pingTimer = null;
@@ -8927,6 +9457,8 @@
         const old = ws;
         ws = null;
         if (!allowReconnect) {
+          old.onopen = null;
+          old.onmessage = null;
           old.onclose = null;
           old.onerror = null;
         }
@@ -8937,23 +9469,31 @@
     }
 
     function scheduleReconnect(fast) {
-      if (signedOut || reconnectTimer) return;
+      if (signedOut || connFsm.timer || reconnectTimer || authProbeTimer) return;
+      connFsm.tag = "backoff";
       setConnectionStatus("reconnecting");
+      const attempt = connFsm.attempt;
       const exp = fast
         ? 150
-        : Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(1.8, store.reconnectAttempt));
+        : Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(1.8, attempt));
       const jitter = fast ? 1 : 0.75 + Math.random() * 0.5;
       const delay = Math.round(exp * jitter);
-      store.reconnectAttempt = Math.min(store.reconnectAttempt + 1, 12);
+      connFsm.attempt = Math.min(attempt + 1, 12);
+      store.reconnectAttempt = connFsm.attempt;
       clearReconnectCountdown();
       reconnectNextAt = Date.now() + delay;
       updateReconnectBannerText();
       reconnectCountdownTimer = win.setInterval(updateReconnectBannerText, 500);
-      reconnectTimer = win.setTimeout(function () {
+      const scheduledGen = connFsm.gen;
+      const t = win.setTimeout(function () {
         reconnectTimer = null;
+        connFsm.timer = null;
         clearReconnectCountdown();
+        if (signedOut || connFsm.gen !== scheduledGen) return;
         connectWebSocket();
       }, delay);
+      reconnectTimer = t;
+      connFsm.timer = t;
     }
 
     function connectWebSocket() {
@@ -8964,6 +9504,8 @@
         return;
       }
       closeSocket(false);
+      const sockGen = ++connFsm.gen;
+      connFsm.tag = "connecting";
       setConnectionStatus(hasConnectedOnce ? "reconnecting" : "disconnected");
 
       let socket;
@@ -8976,12 +9518,15 @@
       ws = socket;
 
       socket.onopen = function () {
-        if (ws !== socket) return;
+        if (ws !== socket || signedOut || connFsm.gen !== sockGen) return;
         const isReconnect = hasConnectedOnce;
         currentSocketIsReconnect = isReconnect;
         hasConnectedOnce = true;
-        store.reconnectAttempt = 0;
-        authProbeAttempt = 0;
+        resetConnectionBackoff();
+        connFsm.tag = "connected";
+        const now = Date.now();
+        store.lastPongAt = now;
+        connFsm.lastPongMs = now;
         setConnectionStatus("connected");
         if (isReconnect) {
           loadInstalledSkills();
@@ -8989,6 +9534,8 @@
 
         if (pingTimer) win.clearInterval(pingTimer);
         pingTimer = win.setInterval(function () {
+          if (ws !== socket || signedOut || connFsm.gen !== sockGen) return;
+          if (checkPongWatchdog(Date.now())) return;
           sendOp({ op: "ping" });
         }, PING_INTERVAL_MS);
       };
@@ -9583,15 +10130,18 @@
       if (changed.includes("daemon_restarting")) {
         setConnectionStatus("reconnecting");
       }
+      if (msg && msg.type === "pong") {
+        connFsm.lastPongMs = store.lastPongAt;
+      }
       if (res.draftNeedsFlush) {
-        markDraftSent(store, store.draft.text, store.draft.cursor);
-        sendOp({
-          op: "draft_update",
-          text: store.draft.text,
-          cursor: store.draft.cursor,
-          base_rev: store.draft.rev,
-          client_id: store.clientId,
-        });
+        flushDraftSync();
+      } else if (
+        draftPendingFlush &&
+        !store.draft.inflight &&
+        store.draft.dirty &&
+        !store.draft.conflict
+      ) {
+        flushDraftSync();
       }
       // A matching remote draft or acknowledgement can clear a conflict without changing the text.
       if (
@@ -9999,6 +10549,7 @@
     let activeArtifact = null;
     let artifactViewMode = "rendered";
     let artifactFetchGen = 0;
+    let artifactFetchError = null;
     let artifactsFetchedOnce = false;
     const artifactContentCache = new Map();
 
@@ -10261,7 +10812,13 @@
           store.prototypes = [];
           store.prototypesLoaded = true;
           dockProtoState.error = "";
+          // ISM-48: clear loading BEFORE rendering so empty state never freezes on "Loading prototypes…"
+          dockProtoState.loading = false;
+          prototypesFetchInFlight = false;
           renderRailPrototypes();
+          if (dockOpen && activeDockLensId === "prototypes" && els.dockBody) {
+            renderPrototypesLensBody(els.dockBody);
+          }
           return [];
         }
         const data = await resp.json();
@@ -10271,6 +10828,8 @@
         });
         store.prototypesLoaded = true;
         dockProtoState.error = "";
+        dockProtoState.loading = false;
+        prototypesFetchInFlight = false;
         renderRailPrototypes();
         if (dockOpen && activeDockLensId === "prototypes" && els.dockBody) {
           renderPrototypesLensBody(els.dockBody);
@@ -10278,7 +10837,12 @@
         return store.prototypes;
       } catch (_) {
         store.prototypesLoaded = true;
+        dockProtoState.loading = false;
+        prototypesFetchInFlight = false;
         renderRailPrototypes();
+        if (dockOpen && activeDockLensId === "prototypes" && els.dockBody) {
+          renderPrototypesLensBody(els.dockBody);
+        }
         return [];
       } finally {
         prototypesFetchInFlight = false;
@@ -10309,12 +10873,12 @@
 
       const cached = artifactContentCache.get(activeArtifact.path);
       if (cached === undefined) {
+        if (artifactFetchError && artifactFetchError.path === activeArtifact.path) {
+          els.artifactDrawerBody.innerHTML =
+            '<div class="artifact-status">' + escapeHtml(artifactFetchError.message) + "</div>";
+          return;
+        }
         els.artifactDrawerBody.innerHTML = '<div class="artifact-status">Loading artifact…</div>';
-        return;
-      }
-      if (cached && cached.error) {
-        els.artifactDrawerBody.innerHTML =
-          '<div class="artifact-status">' + escapeHtml(cached.error) + "</div>";
         return;
       }
       const text = typeof cached === "string" ? cached : String((cached && cached.content) || "");
@@ -10348,6 +10912,7 @@
 
       closeClusterSheet();
       activeArtifact = art;
+      artifactFetchError = null;
       artifactViewMode =
         art.ext === "md" || art.ext === "markdown" || art.kind === "markdown" ? "rendered" : "raw";
       if (typeof art.content === "string") {
@@ -10362,7 +10927,8 @@
 
       if (artifactContentCache.has(art.path)) return;
       if (typeof win.fetch !== "function") {
-        artifactContentCache.set(art.path, { error: "Artifact content unavailable." });
+        // ISM-51: never cache transient errors in artifactContentCache
+        artifactFetchError = { path: art.path, message: "Artifact content unavailable." };
         renderArtifactDrawer();
         return;
       }
@@ -10413,18 +10979,24 @@
           } else {
             text = typeof resp.text === "function" ? await resp.text() : String(await resp.json());
           }
+          if (gen !== artifactFetchGen) return;
+          artifactFetchError = null;
           artifactContentCache.set(art.path, text);
           renderArtifactDrawer();
           return;
         } catch (_) {}
       }
       if (gen === artifactFetchGen) {
-        artifactContentCache.set(art.path, { error: "Could not load " + art.name + "." });
+        // ISM-51: never poison artifactContentCache with { error } so reopening retries cleanly
+        artifactFetchError = { path: art.path, message: "Could not load " + art.name + "." };
         renderArtifactDrawer();
       }
     }
 
     function closeArtifactDrawer() {
+      // ISM-51: invalidate any in-flight artifact probe when closing the drawer
+      artifactFetchGen += 1;
+      artifactFetchError = null;
       if (!els.artifactDrawerBackdrop) return;
       els.artifactDrawerBackdrop.classList.remove("open");
       els.artifactDrawerBackdrop.setAttribute("aria-hidden", "true");
@@ -14326,7 +14898,9 @@
     }
 
     function resolveDraftKeepLocal() {
+      cancelPendingDraftSync();
       store.draft.rev = store.draft.server_rev;
+      store.draft.inflight = null;
       store.draft.conflict = false;
       store.draft.conflict_info = null;
       store.draft.dirty = true;
@@ -14336,25 +14910,22 @@
         ? els.composerInput.selectionStart || text.length
         : text.length;
       setLocalDraft(store, text, cursor);
-      markDraftSent(store, text, cursor);
-      sendOp({
-        op: "draft_update",
-        text: text,
-        cursor: cursor,
-        base_rev: store.draft.rev,
-        client_id: store.clientId,
-      });
+      flushDraftSync();
       showToast("Kept local draft");
     }
 
     function resolveDraftUseRemote() {
+      // ISM-17: cancel any armed debounce timer so it cannot overwrite the accepted remote draft
+      cancelPendingDraftSync();
       const remoteText = store.draft.server_text || "";
       store.draft.text = remoteText;
       store.draft.cursor = remoteText.length;
       store.draft.rev = store.draft.server_rev;
+      store.draft.inflight = null;
       store.draft.dirty = false;
       store.draft.conflict = false;
       store.draft.conflict_info = null;
+      store.draft.syncState = "clean";
       syncComposerFromStore();
       renderDraftConflictBar();
       showToast("Loaded remote draft");
@@ -14878,6 +15449,41 @@
       }
     }
 
+    function flushDraftSync() {
+      if (store.activeThread.type !== "assistant") return false;
+      if (!store.draft.dirty || store.draft.conflict) {
+        draftPendingFlush = false;
+        store.draft.syncState = deriveDraftSyncState(store.draft, Boolean(draftDebounceTimer));
+        return false;
+      }
+      const now = Date.now();
+      if (
+        store.draft.inflight &&
+        now - (store.draft.inflight.sentAt || 0) < DRAFT_INFLIGHT_TIMEOUT_MS
+      ) {
+        draftPendingFlush = true;
+        store.draft.syncState = "inflight";
+        return false;
+      }
+      draftPendingFlush = false;
+      const sent = sendOp({
+        op: "draft_update",
+        text: store.draft.text,
+        cursor: store.draft.cursor,
+        base_rev: store.draft.rev,
+        client_id: store.clientId,
+      });
+      if (!sent) {
+        store.draft.inflight = null;
+        draftPendingFlush = true;
+        store.draft.syncState = deriveDraftSyncState(store.draft, Boolean(draftDebounceTimer));
+        return false;
+      }
+      // Track inflight send WITHOUT clearing store.draft.dirty (cleared only on server ack)
+      markDraftSent(store, store.draft.text, store.draft.cursor);
+      return true;
+    }
+
     function scheduleDraftSync() {
       if (store.activeThread.type !== "assistant") return;
       const text = els.composerInput ? els.composerInput.value : "";
@@ -14886,20 +15492,19 @@
         : text.length;
       setLocalDraft(store, text, cursor);
 
+      // ISM-17: never schedule/send draft updates while in conflict state
+      if (store.draft.conflict) {
+        cancelPendingDraftSync();
+        store.draft.syncState = "conflict";
+        return;
+      }
+
       if (draftDebounceTimer) win.clearTimeout(draftDebounceTimer);
       draftDebounceTimer = win.setTimeout(function () {
         draftDebounceTimer = null;
-        if (store.activeThread.type !== "assistant") return;
-        // Track inflight send WITHOUT clearing store.draft.dirty (cleared only on server ack)
-        markDraftSent(store, store.draft.text, store.draft.cursor);
-        sendOp({
-          op: "draft_update",
-          text: store.draft.text,
-          cursor: store.draft.cursor,
-          base_rev: store.draft.rev,
-          client_id: store.clientId,
-        });
+        flushDraftSync();
       }, DRAFT_DEBOUNCE_MS);
+      store.draft.syncState = deriveDraftSyncState(store.draft, true);
     }
 
     function currentThreadId() {
@@ -15182,6 +15787,11 @@
 
     function renderReviewStage() {
       if (!els.reviewStage) return;
+      const prevInlineTa =
+        editingAnchor && doc && typeof doc.getElementById === "function"
+          ? doc.getElementById("inlineNoteTextarea")
+          : null;
+      const preservedInlineDraft = prevInlineTa ? prevInlineTa.value : null;
       if (isReviewSheetLoading()) {
         els.reviewStage.innerHTML =
           '<div class="review-loading" role="status">' +
@@ -15343,6 +15953,9 @@
 
       const ta = doc.getElementById("inlineNoteTextarea");
       if (ta) {
+        if (preservedInlineDraft !== null && preservedInlineDraft !== ta.value) {
+          ta.value = preservedInlineDraft;
+        }
         ta.focus();
         if (typeof ta.setSelectionRange === "function") {
           ta.setSelectionRange(ta.value.length, ta.value.length);
@@ -15416,6 +16029,10 @@
       if (draftDebounceTimer) {
         win.clearTimeout(draftDebounceTimer);
         draftDebounceTimer = null;
+      }
+      draftPendingFlush = false;
+      if (store && store.draft) {
+        store.draft.syncState = deriveDraftSyncState(store.draft, false);
       }
     }
 
@@ -16931,6 +17548,11 @@
     function closeRightDock() {
       if (!dockOpen) return false;
       unmountActiveDockLens();
+      // ISM-48: restore pre-theater width so closing in theater mode does not strand future opens wide
+      if (dockTheater && dockPreTheaterWidth != null) {
+        dockWidth = clampDockWidth(dockPreTheaterWidth);
+        dockPreTheaterWidth = null;
+      }
       dockOpen = false;
       dockTheater = false;
       activeDockLensPayload = null;
@@ -17214,11 +17836,14 @@
           dockFilesState.currentFile = data;
           dockFilesState.error = null;
         } else {
+          // ISM-51: clear currentFile on error to avoid contradictory data + error state
+          dockFilesState.currentFile = null;
           dockFilesState.error = (data && data.message) || "Unable to open file.";
         }
       } catch (_) {
         if (seq !== dockFilesState.fileReqSeq) return;
         dockFilesState.loadingFile = false;
+        dockFilesState.currentFile = null;
         dockFilesState.error = "Unable to fetch file.";
       }
       if (dockOpen && activeDockLensId === "files") renderFilesLensInto(container);
@@ -17324,6 +17949,8 @@
     }
 
     function unmountFilesLens(container) {
+      dockFilesState.fileReqSeq += 1;
+      dockFilesState.listReqSeq += 1;
       if (dockFilesState.searchTimer) {
         win.clearTimeout(dockFilesState.searchTimer);
         dockFilesState.searchTimer = null;
@@ -17590,6 +18217,7 @@
     }
 
     function unmountDiffLens(container) {
+      dockDiffState.reqSeq += 1;
       if (diffLensHandlers && container && typeof container.removeEventListener === "function") {
         container.removeEventListener("click", diffLensHandlers.onClick);
       }
@@ -17903,6 +18531,7 @@
     }
 
     function unmountTerminalLens(container) {
+      dockTermState.procReqSeq += 1;
       if (win && win.SimplexTerminal && typeof win.SimplexTerminal.deactivate === "function") {
         win.SimplexTerminal.deactivate();
       }
@@ -17921,8 +18550,20 @@
       termLensHandlers = null;
     }
 
+    let splitLensActiveDragCleanup = null;
+    let splitLensTermSlot = null;
+
+    function clearSplitLensDragListeners() {
+      if (typeof splitLensActiveDragCleanup === "function") {
+        const cleanup = splitLensActiveDragCleanup;
+        splitLensActiveDragCleanup = null;
+        cleanup();
+      }
+    }
+
     function mountSplitLens(container, ctx) {
       if (!container) return;
+      clearSplitLensDragListeners();
       container.textContent = "";
       const wrap = doc.createElement("div");
       wrap.className = "dock-split-wrap";
@@ -17948,6 +18589,7 @@
 
       const termSlot = doc.createElement("div");
       termSlot.className = "dock-split-slot dock-split-terminal-slot";
+      splitLensTermSlot = termSlot;
 
       wrap.appendChild(browserSlot);
       wrap.appendChild(resizer);
@@ -17956,7 +18598,8 @@
 
       if (typeof resizer.addEventListener === "function") {
         resizer.addEventListener("pointerdown", function (e) {
-          e.preventDefault();
+          if (e && typeof e.preventDefault === "function") e.preventDefault();
+          clearSplitLensDragListeners();
           const rect = wrap.getBoundingClientRect();
           const horiz = wrap.getAttribute("data-split-axis") === "horizontal";
           const onMove = function (ev) {
@@ -17971,17 +18614,26 @@
               win.SimplexTerminal.fit();
             }
           };
+          const removeDragListeners = function () {
+            if (win && typeof win.removeEventListener === "function") {
+              win.removeEventListener("pointermove", onMove);
+              win.removeEventListener("pointerup", onUp);
+              win.removeEventListener("pointercancel", onUp);
+            }
+          };
           const onUp = function () {
-            win.removeEventListener("pointermove", onMove);
-            win.removeEventListener("pointerup", onUp);
-            win.removeEventListener("pointercancel", onUp);
+            splitLensActiveDragCleanup = null;
+            removeDragListeners();
             if (win && win.SimplexTerminal && typeof win.SimplexTerminal.fit === "function") {
               win.SimplexTerminal.fit();
             }
           };
-          win.addEventListener("pointermove", onMove);
-          win.addEventListener("pointerup", onUp);
-          win.addEventListener("pointercancel", onUp);
+          splitLensActiveDragCleanup = removeDragListeners;
+          if (win && typeof win.addEventListener === "function") {
+            win.addEventListener("pointermove", onMove);
+            win.addEventListener("pointerup", onUp);
+            win.addEventListener("pointercancel", onUp);
+          }
         });
       }
 
@@ -17991,8 +18643,12 @@
     }
 
     function unmountSplitLens(container) {
+      // ISM-48: clean up active window pointer listeners and unmount the exact termSlot target
+      clearSplitLensDragListeners();
       unmountBrowserLens();
-      unmountTerminalLens(container);
+      const targetTermContainer = splitLensTermSlot || container;
+      splitLensTermSlot = null;
+      unmountTerminalLens(targetTermContainer);
       updateSplitAxisButtonUi();
     }
 
@@ -18139,6 +18795,9 @@
       ws: null,
       wsStatus: "idle", // "idle" | "connecting" | "live" | "reconnecting"
       wsSeq: 0,
+      wsGen: 0,
+      reconnectAttempt: 0,
+      suppressNextMouseUp: false,
       viewportWidth: 1280,
       viewportHeight: 800,
       scale: 2,
@@ -18294,12 +18953,15 @@
     }
 
     function closeBrowserStream(allowReconnect) {
+      browserState.wsGen += 1;
+      // ISM-21: reset lastFrameSeq on stream close/reconnect/session switch so lower-seq frames never stall
+      browserState.lastFrameSeq = 0;
       if (browserState.reconnectTimer) {
-        clearTimeout(browserState.reconnectTimer);
+        win.clearTimeout(browserState.reconnectTimer);
         browserState.reconnectTimer = null;
       }
       if (browserState.keepaliveTimer) {
-        clearInterval(browserState.keepaliveTimer);
+        win.clearInterval(browserState.keepaliveTimer);
         browserState.keepaliveTimer = null;
       }
       const sock = browserState.ws;
@@ -18314,6 +18976,7 @@
         } catch (_) {}
       }
       if (!allowReconnect) {
+        browserState.reconnectAttempt = 0;
         browserState.wsStatus = "idle";
       }
     }
@@ -18330,10 +18993,13 @@
 
     function paintBrowserFrameToCanvas(b64, seq) {
       if (!b64 || !els.browserViewportCanvas) return;
-      if (seq && seq < browserState.lastFrameSeq) return;
-      if (seq) browserState.lastFrameSeq = seq;
+      const frameSeq = typeof seq === "number" && seq > 0 ? seq : 0;
+      if (frameSeq && frameSeq < browserState.lastFrameSeq) return;
+      if (frameSeq) browserState.lastFrameSeq = frameSeq;
       const canvas = els.browserViewportCanvas;
       const fallbackImg = els.browserViewportImg;
+      const expectedSock = browserState.ws;
+      const expectedGen = browserState.wsGen;
       if (
         typeof win.createImageBitmap === "function" &&
         typeof win.atob === "function" &&
@@ -18347,7 +19013,13 @@
           win
             .createImageBitmap(blob)
             .then(function (bmp) {
-              if (!canvas) {
+              // ISM-21: drop bitmap if socket/session changed or a newer frame superseded this one
+              if (
+                !canvas ||
+                browserState.ws !== expectedSock ||
+                browserState.wsGen !== expectedGen ||
+                (frameSeq && frameSeq < browserState.lastFrameSeq)
+              ) {
                 if (bmp && typeof bmp.close === "function") bmp.close();
                 return;
               }
@@ -18364,9 +19036,19 @@
                   els.browserViewportPlaceholder.classList.add("hidden");
               }
               if (bmp && typeof bmp.close === "function") bmp.close();
-              sendBrowserWs({ type: "frame_ack", seq: seq || 0 });
+              sendBrowserWs({ type: "frame_ack", seq: frameSeq });
             })
-            .catch(function () {});
+            .catch(function () {
+              // ISM-21: recover and ack on decode error so frame pacing never stalls
+              if (browserState.ws !== expectedSock || browserState.wsGen !== expectedGen) return;
+              if (fallbackImg) {
+                fallbackImg.src = "data:image/jpeg;base64," + b64;
+                fallbackImg.classList.remove("hidden");
+                if (els.browserViewportPlaceholder)
+                  els.browserViewportPlaceholder.classList.add("hidden");
+              }
+              sendBrowserWs({ type: "frame_ack", seq: frameSeq });
+            });
           return;
         } catch (_) {}
       }
@@ -18375,7 +19057,7 @@
         fallbackImg.classList.remove("hidden");
         if (els.browserViewportPlaceholder) els.browserViewportPlaceholder.classList.add("hidden");
       }
-      sendBrowserWs({ type: "frame_ack", seq: seq || 0 });
+      sendBrowserWs({ type: "frame_ack", seq: frameSeq });
     }
 
     function syncBrowserViewportNow() {
@@ -18422,8 +19104,11 @@
       )
         return;
       browserState.resizeObserver = new win.ResizeObserver(function () {
-        if (browserState.viewportSyncTimer) clearTimeout(browserState.viewportSyncTimer);
-        browserState.viewportSyncTimer = setTimeout(syncBrowserViewportNow, 180);
+        if (browserState.viewportSyncTimer) win.clearTimeout(browserState.viewportSyncTimer);
+        browserState.viewportSyncTimer = win.setTimeout(function () {
+          browserState.viewportSyncTimer = null;
+          syncBrowserViewportNow();
+        }, 180);
       });
       browserState.resizeObserver.observe(els.browserViewportStage);
     }
@@ -18671,9 +19356,16 @@
 
     function connectBrowserStream(sessionName) {
       const target = String(sessionName || browserState.activeSession || "").trim();
-      if (!target || !browserState.open || browserState.streamMode !== "canvas") return;
-      closeBrowserStream(false);
+      if (!target || !browserState.open || browserState.streamMode !== "canvas" || signedOut)
+        return;
+      const switchingSession = browserState.activeSession && browserState.activeSession !== target;
+      closeBrowserStream(!switchingSession);
+      if (switchingSession) {
+        browserState.reconnectAttempt = 0;
+      }
       if (typeof win.WebSocket !== "function") return;
+      const connGen = ++browserState.wsGen;
+      browserState.lastFrameSeq = 0;
       browserState.activeSession = target;
       browserState.wsStatus = "connecting";
       renderBrowserPanel();
@@ -18681,27 +19373,59 @@
         const sock = new win.WebSocket(browserWsUrlForSession(win, target));
         browserState.ws = sock;
         sock.onopen = function () {
-          if (browserState.ws !== sock) return;
+          if (browserState.ws !== sock || browserState.wsGen !== connGen) return;
+          browserState.reconnectAttempt = 0;
+          browserState.lastFrameSeq = 0;
           browserState.wsStatus = "live";
           setBrowserError("");
           renderBrowserPanel();
           syncBrowserViewportNow();
         };
         sock.onmessage = function (ev) {
-          if (browserState.ws !== sock) return;
+          if (browserState.ws !== sock || browserState.wsGen !== connGen) return;
           try {
             handleBrowserStreamMessage(JSON.parse(ev.data));
           } catch (_) {}
         };
         sock.onerror = function () {
-          if (browserState.ws !== sock) return;
+          if (browserState.ws !== sock || browserState.wsGen !== connGen) return;
           browserState.wsStatus = "reconnecting";
           renderBrowserPanel();
         };
-        sock.onclose = function () {
-          if (browserState.ws !== sock) return;
+        sock.onclose = function (ev) {
+          if (browserState.ws !== sock || browserState.wsGen !== connGen) return;
           browserState.ws = null;
-          browserState.wsStatus = "idle";
+          browserState.lastFrameSeq = 0;
+          const code = ev && typeof ev.code === "number" ? ev.code : 0;
+          const shouldReconnect =
+            browserState.open &&
+            browserState.streamMode === "canvas" &&
+            browserState.activeSession === target &&
+            !signedOut &&
+            code !== 1000 &&
+            code !== 401 &&
+            code !== 404 &&
+            code !== 4401 &&
+            code !== 4404;
+          if (shouldReconnect) {
+            browserState.wsStatus = "reconnecting";
+            const delay = Math.min(8000, 600 * Math.pow(1.6, browserState.reconnectAttempt++));
+            if (browserState.reconnectTimer) win.clearTimeout(browserState.reconnectTimer);
+            browserState.reconnectTimer = win.setTimeout(function () {
+              browserState.reconnectTimer = null;
+              if (
+                browserState.wsGen === connGen &&
+                browserState.open &&
+                browserState.streamMode === "canvas" &&
+                browserState.activeSession === target &&
+                !signedOut
+              ) {
+                connectBrowserStream(target);
+              }
+            }, delay);
+          } else {
+            browserState.wsStatus = "idle";
+          }
           renderBrowserPanel();
         };
       } catch (err) {
@@ -19062,6 +19786,8 @@
           const pt = viewportPointFromEvent(e.clientX, e.clientY);
           if (browserState.picking && browserState.activeSession) {
             e.preventDefault();
+            // ISM-21: suppress paired mouseup so mouseReleased never leaks to remote page after pick
+            browserState.suppressNextMouseUp = true;
             browserState.picking = false;
             renderBrowserOwnershipBar();
             try {
@@ -19103,6 +19829,11 @@
           );
         });
         els.browserViewportStage.addEventListener("mouseup", function (e) {
+          if (browserState.suppressNextMouseUp) {
+            browserState.suppressNextMouseUp = false;
+            return;
+          }
+          if (browserState.picking) return;
           sendBrowserWs(
             buildBrowserMouseMessage(
               "mouseReleased",
@@ -19164,8 +19895,20 @@
 
     function unmountBrowserLens() {
       browserState.open = false;
+      browserState.picking = false;
+      browserState.suppressNextMouseUp = false;
       browserState.streamMenuOpen = false;
       browserState.bookmarksOpen = false;
+      if (browserState.viewportSyncTimer) {
+        win.clearTimeout(browserState.viewportSyncTimer);
+        browserState.viewportSyncTimer = null;
+      }
+      if (browserState.resizeObserver) {
+        try {
+          browserState.resizeObserver.disconnect();
+        } catch (_) {}
+        browserState.resizeObserver = null;
+      }
       closeBrowserStream(false);
       if (els.browserRealStreamHost) els.browserRealStreamHost.innerHTML = "";
       if (els.browserPanel) {
@@ -19249,8 +19992,19 @@
           openUrlInBrowser: function (url) {
             if (dockOpen && activeDockLensId === "split") {
               browserState.activeUrl = String(url || "");
+              activeDockLensPayload = { url: browserState.activeUrl };
               renderBrowserPanel();
-              return openRightDock("split", { url: url });
+              if (browserState.streamMode === "canvas" && browserState.activeSession) {
+                apiFetch("/api/browser/sessions/navigate", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({
+                    session: browserState.activeSession,
+                    url: browserState.activeUrl,
+                  }),
+                }).catch(function () {});
+              }
+              return true;
             }
             return openRightDock("browser", { url: url });
           },
@@ -19712,7 +20466,6 @@
       if (els.reconnectBanner) {
         els.reconnectBanner.addEventListener("click", function () {
           clearReconnectCountdown();
-          authProbeAttempt = 0;
           store.reconnectAttempt = 0;
           probeAuthAndReconnect();
         });
@@ -19923,21 +20676,11 @@
         });
       }
       doc.addEventListener("click", function (e) {
-        if (els.moreMenu && els.moreMenu.classList.contains("open")) {
-          if (!els.moreMenu.contains(e.target) && e.target !== els.moreMenuBtn) {
-            closeMenus();
-          }
-        }
-        if (modelPickerOpen && els.modelPickerPopover) {
-          if (!els.modelPickerPopover.contains(e.target) && e.target !== els.modelLabel) {
-            closeModelPicker();
-          }
-        }
+        overlayStack.handleOutsideClick(e.target);
       });
 
       if (els.authRetryBtn) {
         els.authRetryBtn.addEventListener("click", function () {
-          authProbeAttempt = 0;
           probeAuthAndReconnect();
         });
       }
@@ -19969,7 +20712,6 @@
         els.reconnectItem.addEventListener("click", function () {
           closeMenus();
           store.reconnectAttempt = 0;
-          authProbeAttempt = 0;
           probeAuthAndReconnect();
           showToast("Reconnecting…");
         });
@@ -21286,61 +22028,7 @@
           }
         }
         if (e.key === "Escape") {
-          if (els.artifactDrawerBackdrop && els.artifactDrawerBackdrop.classList.contains("open")) {
-            e.preventDefault();
-            closeArtifactDrawer();
-            return;
-          }
-          if (els.clusterSheetBackdrop && els.clusterSheetBackdrop.classList.contains("open")) {
-            e.preventDefault();
-            closeClusterSheet();
-            return;
-          }
-          if (els.imageLightboxBackdrop && els.imageLightboxBackdrop.classList.contains("open")) {
-            e.preventDefault();
-            closeImageLightbox();
-            return;
-          }
-          if (els.workBackdrop && els.workBackdrop.classList.contains("open")) {
-            e.preventDefault();
-            closeWorkModal();
-            return;
-          }
-          if (els.reviewBackdrop && els.reviewBackdrop.classList.contains("open")) {
-            e.preventDefault();
-            if (editingAnchor) {
-              editingAnchor = null;
-              renderReviewStage();
-            } else {
-              closeReviewSheet();
-            }
-            return;
-          }
-          if (els.moreMenu && els.moreMenu.classList.contains("open")) {
-            closeMenus();
-            return;
-          }
-          if (activityDrawerOpen) {
-            e.preventDefault();
-            closeActivityDrawer();
-            return;
-          }
-          if (
-            win.innerWidth < MOBILE_BREAKPOINT &&
-            els.app &&
-            !els.app.classList.contains("rail-collapsed")
-          ) {
-            toggleRail(true);
-            return;
-          }
-          if (
-            dockOpen &&
-            (win.innerWidth < 1024 ||
-              dockTheater ||
-              (els.rightDock && doc.activeElement && els.rightDock.contains(doc.activeElement)))
-          ) {
-            e.preventDefault();
-            closeRightDock();
+          if (overlayStack.handleEscape(e)) {
             return;
           }
           if (
@@ -21407,7 +22095,6 @@
         });
         win.addEventListener("online", function () {
           if (!signedOut && (store.connection !== "connected" || !ws || ws.readyState !== 1)) {
-            authProbeAttempt = 0;
             store.reconnectAttempt = 0;
             probeAuthAndReconnect();
           }
@@ -21417,11 +22104,23 @@
         doc.addEventListener("visibilitychange", function () {
           if (doc.visibilityState === "hidden" && receivedSnapshot && !awayWork)
             awayWork = store.work;
-          if (doc.visibilityState === "visible" && store.connection === "connected")
-            showReturnSummary();
-          if (doc.visibilityState === "visible" && !signedOut && store.connection !== "connected") {
-            authProbeAttempt = 0;
-            probeAuthAndReconnect();
+          if (doc.visibilityState === "visible" && !signedOut) {
+            if (store.connection === "connected") {
+              showReturnSummary();
+              const socketBroken = Boolean(
+                !ws || (typeof ws.readyState === "number" && ws.readyState !== 1)
+              );
+              if (isPongStale(Date.now()) || socketBroken) {
+                closeSocket(false);
+                resetConnectionBackoff();
+                probeAuthAndReconnect();
+              } else {
+                sendOp({ op: "ping" });
+              }
+            } else {
+              resetConnectionBackoff();
+              probeAuthAndReconnect();
+            }
           }
         });
       }
@@ -21509,8 +22208,70 @@
           activeUrl: browserState.activeUrl,
           picking: browserState.picking,
           humanControl: browserState.humanControl,
+          wsStatus: browserState.wsStatus,
+          lastFrameSeq: browserState.lastFrameSeq,
+          hasReconnectTimer: Boolean(browserState.reconnectTimer),
+          hasViewportSyncTimer: Boolean(browserState.viewportSyncTimer),
+          bookmarksOpen: browserState.bookmarksOpen,
+          streamMenuOpen: browserState.streamMenuOpen,
         };
       },
+      connectBrowserStream: connectBrowserStream,
+      paintBrowserFrameToCanvas: paintBrowserFrameToCanvas,
+      unmountBrowserLens: unmountBrowserLens,
+      getConnectionFsmState: function () {
+        return {
+          tag: connFsm.tag,
+          gen: connFsm.gen,
+          attempt: connFsm.attempt,
+          lastPongMs: connFsm.lastPongMs,
+          signedOut: signedOut,
+          hasReconnectCountdown: Boolean(reconnectCountdownTimer),
+          hasTimer: Boolean(connFsm.timer || reconnectTimer || authProbeTimer),
+        };
+      },
+      checkPongWatchdog: checkPongWatchdog,
+      getOpenOverlays: function () {
+        return overlayStack.getOpenLayers();
+      },
+      setBrowserOverlayFlagsForTest: function (flags) {
+        if (!flags) return;
+        if ("bookmarksOpen" in flags) browserState.bookmarksOpen = Boolean(flags.bookmarksOpen);
+        if ("streamMenuOpen" in flags) browserState.streamMenuOpen = Boolean(flags.streamMenuOpen);
+        if ("picking" in flags) browserState.picking = Boolean(flags.picking);
+        if ("activeSession" in flags)
+          browserState.activeSession = String(flags.activeSession || "");
+        if ("open" in flags) browserState.open = Boolean(flags.open);
+      },
+      setModelPickerOpenForTest: function (open) {
+        modelPickerOpen = Boolean(open);
+      },
+      setSelectionSideQuoteForTest: function (quote) {
+        selectedStreamQuote = String(quote || "");
+        if (els.selectionSideAskBtn) {
+          els.selectionSideAskBtn.classList.toggle("hidden", !selectedStreamQuote);
+        }
+      },
+      getArtifactCacheForTest: function () {
+        return artifactContentCache;
+      },
+      getDockFilesStateForTest: function () {
+        return {
+          currentFile: dockFilesState.currentFile,
+          error: dockFilesState.error,
+          loadingFile: dockFilesState.loadingFile,
+        };
+      },
+      getDockWidthForTest: function () {
+        return {
+          dockOpen: dockOpen,
+          dockTheater: dockTheater,
+          dockWidth: dockWidth,
+          dockPreTheaterWidth: dockPreTheaterWidth,
+        };
+      },
+      closeSocketForTest: closeSocket,
+      scheduleReconnectForTest: scheduleReconnect,
       openSideChatDrawer: openSideChatDrawer,
       toggleSideChatDrawer: toggleSideChatDrawer,
       setSideChatDrawerOpen: setSideChatDrawerOpen,
@@ -21624,6 +22385,10 @@
       parseBtwCommand: parseBtwCommand,
       normalizeSideChat: normalizeSideChat,
       getActiveSideChat: getActiveSideChat,
+      DRAFT_DEBOUNCE_MS: DRAFT_DEBOUNCE_MS,
+      PONG_TIMEOUT_MS: PONG_TIMEOUT_MS,
+      deriveDraftSyncState: deriveDraftSyncState,
+      createOverlayStack: createOverlayStack,
       Router: Router,
       createApp: createApp,
     };
