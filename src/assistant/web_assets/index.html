@@ -363,8 +363,7 @@
 
 
 
-      <!-- Parallel Worker Thread Switcher & Surgical Diff/Checkpoints Drawer -->
-      <nav class="ade-worker-bar hidden" id="adeWorkerBar" aria-label="Worker thread switcher"></nav>
+      <!-- Surgical Diff/Checkpoints Drawer -->
       <section class="ade-diff-drawer hidden" id="adeDiffDrawer" aria-label="Workspace diff and checkpoints"></section>
 
       <!-- Dedicated Main-Pane 2-Pane Work Dashboard (D3: Now | Recent + Space scoping) -->
@@ -445,7 +444,6 @@
           </div>
 
           <!-- Slash Command Autocomplete Popover -->
-          <div class="ade-queue-bar hidden" id="adeQueueBar" aria-label="Queued follow-up prompts"></div>
           <div class="ade-at-menu hidden" id="atContextMenu" role="listbox" aria-label="Workspace context picker"></div>
           <div class="slash-menu hidden" id="slashMenu" role="listbox" aria-label="Slash commands"></div>
 
@@ -469,7 +467,6 @@
                     <path d="M13.2 7.3L7.5 13a3.1 3.1 0 0 1-4.4-4.4l6.1-6.1a2 2 0 0 1 2.8 2.8l-5.9 5.9a.95.95 0 0 1-1.35-1.35l5.2-5.2" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/>
                   </svg>
                 </button>
-                <div class="ade-mode-switcher" id="adeModeSwitcher" role="radiogroup" aria-label="Execution mode"></div>
                 <div class="model-picker-wrap">
                   <button type="button" class="model-pill model-pill-btn" id="modelLabel" aria-haspopup="dialog" aria-expanded="false" title="Switch model or reasoning effort">Simplex</button>
                   <div class="model-picker-popover hidden" id="modelPickerPopover" role="dialog" aria-label="Model and reasoning effort">
@@ -489,7 +486,6 @@
 
               <div class="composer-actions">
                 <button type="button" class="quiet-btn hidden" id="deepenStartBtn" title="Deepen prompt">Deepen</button>
-                <button type="button" class="ade-redirect-btn hidden" id="adeRedirectBtn" title="Interrupt turn and redirect with current draft">Redirect</button>
                 <button type="button" class="stop-btn hidden" id="stopBtn" aria-label="Stop turn" title="Stop turn">
                   <svg width="12" height="12" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
                     <rect x="2" y="2" width="8" height="8" rx="1.5"/>
@@ -1015,9 +1011,7 @@
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script src="/ade/context.js" defer></script>
-  <script src="/ade/intent.js" defer></script>
   <script src="/ade/ledger.js" defer></script>
-  <script src="/ade/run_control.js" defer></script>
   <script src="/ade/diff_checkpoints.js" defer></script>
   <script src="/ade/bridge.js" defer></script>
   <script src="/router.js" defer></script>

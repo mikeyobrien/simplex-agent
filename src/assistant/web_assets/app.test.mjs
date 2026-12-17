@@ -4338,9 +4338,7 @@ test("Cmd+K Command Palette includes unified actions, executes reading mode swit
  * ADE ORCHESTRATION SURFACE TESTS (Capabilities 1–6)
  * ========================================================================= */
 const adeContext = require("./ade/context.js");
-const adeIntent = require("./ade/intent.js");
 const adeLedger = require("./ade/ledger.js");
-const adeRunControl = require("./ade/run_control.js");
 const adeDiff = require("./ade/diff_checkpoints.js");
 
 test("ADE #1: @ context trigger detection, token budget calculation, and context injection", () => {
@@ -4378,34 +4376,46 @@ test("ADE #1: @ context trigger detection, token budget calculation, and context
   assert.equal(adeContext.formatTokenCount(1460), "1.5k");
 });
 
-test("ADE #2: Mode switcher normalization, prompt prefixing, and Plan Card extraction", () => {
-  assert.equal(adeIntent.normalizeMode("PLAN"), "plan");
-  assert.equal(adeIntent.normalizeMode("yolo"), "yolo");
-  assert.equal(adeIntent.normalizeMode("unknown"), "agent");
+test("Regression: Ask/Plan/Agent/YOLO mode switcher is completely removed with zero [Mode: ...] prefixing", () => {
+  const indexHtml = fs.readFileSync(path.join(ASSETS_DIR, "index.html"), "utf8");
+  const swSource = fs.readFileSync(path.join(ASSETS_DIR, "sw.js"), "utf8");
+  assert.ok(!indexHtml.includes("adeModeSwitcher"), "index.html must not contain #adeModeSwitcher");
+  assert.ok(!indexHtml.includes("/ade/intent.js"), "index.html must not load /ade/intent.js");
+  assert.ok(!swSource.includes("/ade/intent.js"), "sw.js must not precache /ade/intent.js");
+  assert.equal(fs.existsSync(path.join(ASSETS_DIR, "ade", "intent.js")), false);
 
-  assert.equal(adeIntent.applyModePrefix("agent", "Ship it"), "Ship it");
-  assert.match(adeIntent.applyModePrefix("ask", "Explain auth"), /^\[Mode: Ask/);
-  assert.match(adeIntent.applyModePrefix("plan", "Add caching"), /^\[Mode: Plan/);
-  assert.match(adeIntent.applyModePrefix("yolo", "Fix lint"), /^\[Mode: YOLO/);
+  const sentOps = [];
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  app._setSocketForTest({
+    readyState: 1,
+    send(raw) {
+      sentOps.push(JSON.parse(raw));
+    },
+  });
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    turn: { busy: false, phase: "idle" },
+    entries: [],
+  });
 
-  const planMd = [
-    "## Implementation Plan",
-    "Scope: Harden workspace API endpoints and render diff cards.",
-    "1. Add path containment validation in web_workspace.zig",
-    "2. Wire authenticated routes in web_server.zig",
-    "3. Add headless Chromium verification",
-  ].join("\n");
-  const parsed = adeIntent.extractPlanFromMarkdown(planMd);
-  assert.ok(parsed);
-  assert.equal(parsed.title, "Implementation Plan");
-  assert.match(parsed.scope, /Harden workspace API/);
-  assert.equal(parsed.steps.length, 3);
-  assert.equal(parsed.steps[0].text, "Add path containment validation in web_workspace.zig");
+  const ade = app.getAde();
+  assert.ok(ade);
+  assert.equal(ade.intent, undefined, "orchestrator must not expose intent controller");
+  assert.equal(doc.getElementById("adeModeSwitcher"), null);
 
-  assert.equal(
-    adeIntent.extractPlanFromMarkdown("Just a regular short answer without steps."),
-    null
+  const input = doc.getElementById("composerInput");
+  input.value = "Explain auth flow";
+  app.submitComposerMessage();
+
+  assert.equal(sentOps.length, 1);
+  assert.equal(sentOps[0].op, "submit");
+  assert.equal(sentOps[0].text, "Explain auth flow");
+  assert.ok(
+    !sentOps[0].text.includes("[Mode:"),
+    "user message must never receive [Mode: ...] prefix"
   );
+  assert.equal("mode" in sentOps[0], false, "submit op must not include legacy client mode field");
 });
 
 test("ADE #3: Step Ledger classifies bash, read, edit, browser, and codemode steps with elapsed formatting", () => {
@@ -4443,45 +4453,22 @@ test("ADE #3: Step Ledger classifies bash, read, edit, browser, and codemode ste
   assert.equal(adeLedger.formatLedgerElapsed(65000), "1m 05s");
 });
 
-test("ADE #4: Parallel Worker Switcher ordering and Follow-up Queue / Redirect while busy", () => {
-  const now = 1_700_000_060_000;
-  const store = {
-    model: "anthropic/claude-sonnet-4",
-    turn: { busy: true },
-    activeThread: { type: "assistant", id: "assistant" },
-    work: {
-      needs_you: [
-        {
-          id: "dlg_9",
-          title: "Approve deploy",
-          state: "needs_you",
-          model: "openai/gpt-5",
-          started_at_ms: now - 45000,
-        },
-      ],
-      active: [
-        {
-          id: "dlg_31",
-          title: "ADE surface",
-          state: "running",
-          model: "google/gemini-2.5-pro",
-          started_at_ms: now - 12000,
-        },
-      ],
-      waiting: [],
-      recent: [{ id: "dlg_2", title: "Docs pass", state: "ready" }],
-    },
-  };
-  const items = adeRunControl.buildWorkerSwitcherItems(store, now);
-  assert.equal(items.length, 4);
-  assert.equal(items[0].id, "assistant");
-  assert.equal(items[0].active, true);
-  assert.equal(items[1].id, "dlg_9");
-  assert.equal(items[1].needsYou, true);
-  assert.equal(items[2].id, "dlg_31");
-  assert.equal(items[2].elapsedLabel, "12s");
+test("Regression: Client-side queue/steering layer is removed and busy submit dispatches directly", () => {
+  const indexHtml = fs.readFileSync(path.join(ASSETS_DIR, "index.html"), "utf8");
+  const swSource = fs.readFileSync(path.join(ASSETS_DIR, "sw.js"), "utf8");
+  assert.ok(!indexHtml.includes("adeQueueBar"), "index.html must not contain #adeQueueBar");
+  assert.ok(!indexHtml.includes("adeWorkerBar"), "index.html must not contain #adeWorkerBar");
+  assert.ok(!indexHtml.includes("adeRedirectBtn"), "index.html must not contain #adeRedirectBtn");
+  assert.ok(
+    !indexHtml.includes("/ade/run_control.js"),
+    "index.html must not load /ade/run_control.js"
+  );
+  assert.ok(
+    !swSource.includes("/ade/run_control.js"),
+    "sw.js must not precache /ade/run_control.js"
+  );
+  assert.equal(fs.existsSync(path.join(ASSETS_DIR, "ade", "run_control.js")), false);
 
-  // Full shell DOM integration: queuing while busy preserves draft & flushes on turn idle
   const sentOps = [];
   const { app, doc } = createAppTestHarness({ fullShell: true });
   app._setSocketForTest({
@@ -4498,26 +4485,19 @@ test("ADE #4: Parallel Worker Switcher ordering and Follow-up Queue / Redirect w
     work: { jobs: [{ id: "dlg_31", title: "ADE surface", state: "running" }] },
   });
 
-  const input = doc.getElementById("composerInput");
-  input.value = "Follow up after current turn";
-  app.submitComposerMessage();
-
   const ade = app.getAde();
   assert.ok(ade);
-  assert.equal(ade.runControl.getQueue().length, 1);
-  assert.equal(sentOps.length, 0, "busy submit should enqueue instead of colliding");
+  assert.equal(ade.runControl, undefined, "orchestrator must not expose runControl controller");
 
-  // Transition turn to idle -> auto-dispatches queued follow-up
-  app.handleIncomingEvent({
-    type: "turn_state",
-    seq: 2,
-    busy: false,
-    phase: "idle",
-  });
-  assert.equal(ade.runControl.getQueue().length, 0);
-  assert.ok(
-    sentOps.some((op) => op.op === "submit" && op.text.includes("Follow up after current turn"))
-  );
+  const input = doc.getElementById("composerInput");
+  input.value = "Send straight through while busy";
+  app.submitComposerMessage();
+
+  assert.equal(sentOps.length, 1, "busy submit must send directly through native submission path");
+  assert.equal(sentOps[0].op, "submit");
+  assert.equal(sentOps[0].text, "Send straight through while busy");
+  assert.equal("mode" in sentOps[0], false);
+  assert.equal(input.value, "");
 });
 
 test("ADE #5 & #6: Unified & Split diff parsing, hunk patch integrity, and strict CSP zero-inline-style check", () => {
@@ -4550,14 +4530,7 @@ test("ADE #5 & #6: Unified & Split diff parsing, hunk patch integrity, and stric
   assert.equal(sbs[1].rightText, "const b = 42;");
 
   // Verify zero inline style= attributes across all ADE JS modules (strict CSP style-src 'self')
-  for (const modFile of [
-    "context.js",
-    "intent.js",
-    "ledger.js",
-    "run_control.js",
-    "diff_checkpoints.js",
-    "bridge.js",
-  ]) {
+  for (const modFile of ["context.js", "ledger.js", "diff_checkpoints.js", "bridge.js"]) {
     const src = fs.readFileSync(path.join(ASSETS_DIR, "ade", modFile), "utf8");
     assert.ok(
       !src.includes("style="),
@@ -6938,4 +6911,171 @@ test("Skeptic: sign-out discards in-flight delegation fetches and dead ?selected
     "in-flight fetch must not repopulate store after signOut"
   );
   assert.equal(app.getCurrentUrl(), "/");
+});
+
+test("Skill autocomplete: /skill, /skill:, /skill mega, /megar fuzzy matching, and graceful empty/unavailable skills", () => {
+  const skills = [
+    {
+      name: "megacook",
+      description: "Rewrite a simple task as one outrageously ambitious, AI-pilled prompt",
+      scope: "user",
+    },
+    {
+      name: "megaroast",
+      description: "Give a brutally funny, evidence-backed critique of code or plans",
+      scope: "user",
+    },
+    {
+      name: "audit-sec",
+      description: "Run a security review checklist",
+      scope: "workspace",
+    },
+  ];
+
+  // 1. "/skill" includes built-in /skill command AND matching /skill:* entries
+  const mSkill = pwa.matchSlashCommands("/skill", 6, skills);
+  assert.ok(mSkill, "expected match for '/skill'");
+  assert.ok(mSkill.items.some((c) => c.name === "/skill"));
+  assert.ok(mSkill.items.some((c) => c.name === "/skill:megacook"));
+  assert.ok(mSkill.items.some((c) => c.name === "/skill:megaroast"));
+
+  // 2. "/skill:" lists all installed skills alphabetically
+  const mColonEmpty = pwa.matchSlashCommands("/skill:", 7, skills);
+  assert.ok(mColonEmpty, "expected match for '/skill:'");
+  assert.equal(mColonEmpty.start, 0);
+  assert.equal(mColonEmpty.end, 7);
+  assert.deepEqual(
+    mColonEmpty.items.map((c) => c.name),
+    ["/skill:audit-sec", "/skill:megacook", "/skill:megaroast"]
+  );
+
+  // 3. "/skill " (trailing space) lists all installed skills
+  const mSpaceEmpty = pwa.matchSlashCommands("/skill ", 7, skills);
+  assert.ok(mSpaceEmpty, "expected match for '/skill '");
+  assert.equal(mSpaceEmpty.items.length, 3);
+
+  // 4. "/skill mega" filters to megacook and megaroast only
+  const mSpaceMega = pwa.matchSlashCommands("/skill mega", 11, skills);
+  assert.ok(mSpaceMega, "expected match for '/skill mega'");
+  assert.equal(mSpaceMega.start, 0);
+  assert.equal(mSpaceMega.end, 11);
+  assert.deepEqual(
+    mSpaceMega.items.map((c) => c.name),
+    ["/skill:megacook", "/skill:megaroast"]
+  );
+
+  // 5. "/skill:me" filters via colon prefix
+  const mColonMe = pwa.matchSlashCommands("/skill:me", 9, skills);
+  assert.ok(mColonMe, "expected match for '/skill:me'");
+  assert.equal(mColonMe.items[0].name, "/skill:megacook");
+  assert.equal(mColonMe.items[1].name, "/skill:megaroast");
+
+  // 6. "/megar" matches /skill:megaroast in Mode B alongside built-in slash commands
+  const mFuzzy = pwa.matchSlashCommands("/megar", 6, skills);
+  assert.ok(mFuzzy, "expected match for '/megar'");
+  assert.equal(mFuzzy.items[0].name, "/skill:megaroast");
+  assert.equal(mFuzzy.items[0].isSkill, true);
+  assert.equal(mFuzzy.items[0].skillName, "megaroast");
+  assert.ok(mFuzzy.items[0].description.includes("evidence-backed"));
+
+  // 7. Substring & description matching ranks properly
+  const mSub = pwa.matchSlashCommands("/roast", 6, skills);
+  assert.ok(mSub);
+  assert.equal(mSub.items[0].name, "/skill:megaroast");
+  const mDesc = pwa.matchSlashCommands("/checklist", 10, skills);
+  assert.ok(mDesc);
+  assert.equal(mDesc.items[0].name, "/skill:audit-sec");
+
+  // 8. Graceful handling of empty, null, or undefined installedSkills
+  for (const empty of [[], null, undefined]) {
+    const mEmptyColon = pwa.matchSlashCommands("/skill:", 7, empty);
+    assert.ok(mEmptyColon);
+    assert.deepEqual(mEmptyColon.items, []);
+
+    const mEmptySlash = pwa.matchSlashCommands("/mod", 4, empty);
+    assert.ok(mEmptySlash);
+    assert.ok(mEmptySlash.items.some((c) => c.name === "/model"));
+  }
+});
+
+test("Skill autocomplete DOM integration: /api/skills loads, refreshes open menu, inserts trailing space, and handles unavailable endpoint gracefully", async () => {
+  let skillsAvailable = true;
+  let skillsFetchCount = 0;
+  const { app, doc } = createAppTestHarness({
+    fullShell: true,
+    fetch: async (url) => {
+      if (url === "/api/skills") {
+        skillsFetchCount += 1;
+        if (!skillsAvailable) {
+          return {
+            ok: false,
+            status: 503,
+            async json() {
+              return { error: "unavailable" };
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              skills: [
+                { name: "megacook", description: "Make a prompt cracked" },
+                { name: "megaroast", description: "Roast a diff ruthlessly" },
+              ],
+            };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {};
+        },
+      };
+    },
+  });
+
+  const input = doc.getElementById("composerInput");
+  input.setSelectionRange = (start, end) => {
+    input.selectionStart = start;
+    input.selectionEnd = end;
+  };
+  const slashMenu = doc.getElementById("slashMenu");
+
+  // Open menu for "/skill" before skills finish loading -> built-in /skill shows, no skills yet
+  input.value = "/skill";
+  input.selectionStart = input.value.length;
+  input.dispatchEvent({ type: "input" });
+  assert.ok(!slashMenu.classList.contains("hidden"));
+  assert.ok(!slashMenu.innerHTML.includes("/skill:megacook"));
+
+  // Load skills via /api/skills -> store updates and already-open slash menu re-renders with skills
+  await app.loadInstalledSkills();
+  assert.equal(skillsFetchCount, 1);
+  assert.equal(app.store.installedSkills.length, 2);
+  assert.match(slashMenu.innerHTML, /\/skill:megacook/);
+  assert.match(slashMenu.innerHTML, /\/skill:megaroast/);
+
+  input.value = "/megar";
+  input.selectionStart = input.value.length;
+  input.dispatchEvent({ type: "input" });
+  assert.ok(!slashMenu.classList.contains("hidden"), "slash menu should open for /megar");
+  assert.match(slashMenu.innerHTML, /\/skill:megaroast/);
+
+  // Selecting /skill:megaroast inserts trailing space and positions caret after it
+  const itemBtn = slashMenu.querySelector('[data-slash-cmd="/skill:megaroast"]');
+  assert.ok(itemBtn, "expected /skill:megaroast button in slash menu");
+  itemBtn.dispatchEvent({ type: "click" });
+  assert.equal(input.value, "/skill:megaroast ");
+  assert.equal(input.selectionStart, "/skill:megaroast ".length);
+  assert.ok(slashMenu.classList.contains("hidden"), "slash menu hides after selection");
+
+  // Unavailable /api/skills endpoint does not throw or wipe previously loaded skills
+  skillsAvailable = false;
+  await app.loadInstalledSkills();
+  assert.equal(skillsFetchCount, 2);
+  assert.equal(app.store.installedSkills.length, 2);
 });

@@ -204,7 +204,7 @@ test("clean shell responses including router.js and terminal assets are stored o
 
 test("activate retires previous simplex-shell caches and keeps the current one", async () => {
   const { listeners, deleted, buckets } = loadWorker(swSource, {
-    cacheKeys: ["simplex-shell-v7", "simplex-shell-v11", "unrelated"],
+    cacheKeys: ["simplex-shell-v7", "simplex-shell-v11", "simplex-shell-v12", "unrelated"],
   });
   let pending;
   listeners.get("activate")({
@@ -213,8 +213,8 @@ test("activate retires previous simplex-shell caches and keeps the current one",
     },
   });
   await pending;
-  assert.deepEqual(deleted, ["simplex-shell-v7"]);
-  assert.equal(buckets.has("simplex-shell-v11"), true);
+  assert.deepEqual(deleted, ["simplex-shell-v7", "simplex-shell-v11"]);
+  assert.equal(buckets.has("simplex-shell-v12"), true);
   assert.equal(buckets.has("unrelated"), true);
 });
 
@@ -223,10 +223,10 @@ test("offline navigation serves the cached shell and other misses return 503", a
     fetchImpl: async () => {
       throw new Error("offline");
     },
-    cacheKeys: ["simplex-shell-v11"],
+    cacheKeys: ["simplex-shell-v12"],
   });
   const shell = basicResponse("https://assistant.example/index.html");
-  loaded.buckets.get("simplex-shell-v11").set(cacheUrl("/index.html"), shell);
+  loaded.buckets.get("simplex-shell-v12").set(cacheUrl("/index.html"), shell);
 
   const deepLink = await handleFetch(loaded.listeners, {
     method: "GET",
@@ -249,4 +249,25 @@ test("offline navigation serves the cached shell and other misses return 503", a
   });
   assert.equal(asset.status, 503);
   assert.equal(asset.statusText, "Offline");
+});
+
+test("service worker shell precache excludes removed intent.js and run_control.js modules", async () => {
+  assert.ok(!swSource.includes("/ade/intent.js"), "sw.js must not precache /ade/intent.js");
+  assert.ok(
+    !swSource.includes("/ade/run_control.js"),
+    "sw.js must not precache /ade/run_control.js"
+  );
+  const { listeners, puts } = loadWorker(swSource);
+  for (const removed of ["/ade/intent.js", "/ade/run_control.js"]) {
+    let responded = false;
+    listeners.get("fetch")({
+      request: { url: origin + removed, method: "GET", mode: "same-origin" },
+      respondWith() {
+        responded = true;
+      },
+      waitUntil() {},
+    });
+    assert.equal(responded, false, removed + " must not be intercepted as a shell asset");
+  }
+  assert.deepEqual(puts, []);
 });

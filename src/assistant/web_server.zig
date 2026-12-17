@@ -65,9 +65,7 @@ const asset_router_js = @embedFile("web_assets/router.js");
 const asset_app_js = @embedFile("web_assets/app.js");
 const asset_ade_css = @embedFile("web_assets/ade.css");
 const asset_ade_context_js = @embedFile("web_assets/ade/context.js");
-const asset_ade_intent_js = @embedFile("web_assets/ade/intent.js");
 const asset_ade_ledger_js = @embedFile("web_assets/ade/ledger.js");
-const asset_ade_run_control_js = @embedFile("web_assets/ade/run_control.js");
 const asset_ade_diff_checkpoints_js = @embedFile("web_assets/ade/diff_checkpoints.js");
 const asset_ade_bridge_js = @embedFile("web_assets/ade/bridge.js");
 const asset_manifest = @embedFile("web_assets/manifest.webmanifest");
@@ -5118,9 +5116,7 @@ const StaticAssetCache = struct {
     app_js: StaticAssetEntry,
     ade_css: StaticAssetEntry,
     ade_context_js: StaticAssetEntry,
-    ade_intent_js: StaticAssetEntry,
     ade_ledger_js: StaticAssetEntry,
-    ade_run_control_js: StaticAssetEntry,
     ade_diff_checkpoints_js: StaticAssetEntry,
     ade_bridge_js: StaticAssetEntry,
     manifest: StaticAssetEntry,
@@ -5142,9 +5138,7 @@ const StaticAssetCache = struct {
             .app_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_app_js, true),
             .ade_css = makeStaticEntry("text/css; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_css, true),
             .ade_context_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_context_js, true),
-            .ade_intent_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_intent_js, true),
             .ade_ledger_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_ledger_js, true),
-            .ade_run_control_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_run_control_js, true),
             .ade_diff_checkpoints_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_diff_checkpoints_js, true),
             .ade_bridge_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_bridge_js, true),
             .manifest = makeStaticEntry("application/manifest+json", "public, max-age=0, must-revalidate", asset_manifest, true),
@@ -5172,9 +5166,7 @@ const StaticAssetCache = struct {
             &cache.app_js,
             &cache.ade_css,
             &cache.ade_context_js,
-            &cache.ade_intent_js,
             &cache.ade_ledger_js,
-            &cache.ade_run_control_js,
             &cache.ade_diff_checkpoints_js,
             &cache.ade_bridge_js,
             &cache.manifest,
@@ -5205,9 +5197,7 @@ const StaticAssetCache = struct {
             &self.app_js,
             &self.ade_css,
             &self.ade_context_js,
-            &self.ade_intent_js,
             &self.ade_ledger_js,
-            &self.ade_run_control_js,
             &self.ade_diff_checkpoints_js,
             &self.ade_bridge_js,
             &self.manifest,
@@ -5236,9 +5226,7 @@ const StaticAssetCache = struct {
         if (std.mem.eql(u8, path, "/app.js")) return &self.app_js;
         if (std.mem.eql(u8, path, "/ade.css")) return &self.ade_css;
         if (std.mem.eql(u8, path, "/ade/context.js")) return &self.ade_context_js;
-        if (std.mem.eql(u8, path, "/ade/intent.js")) return &self.ade_intent_js;
         if (std.mem.eql(u8, path, "/ade/ledger.js")) return &self.ade_ledger_js;
-        if (std.mem.eql(u8, path, "/ade/run_control.js")) return &self.ade_run_control_js;
         if (std.mem.eql(u8, path, "/ade/diff_checkpoints.js")) return &self.ade_diff_checkpoints_js;
         if (std.mem.eql(u8, path, "/ade/bridge.js")) return &self.ade_bridge_js;
         if (std.mem.eql(u8, path, "/manifest.webmanifest")) return &self.manifest;

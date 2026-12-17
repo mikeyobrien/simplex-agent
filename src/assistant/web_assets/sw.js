@@ -1,5 +1,5 @@
 const CACHE_PREFIX = "simplex-shell-";
-const CACHE_NAME = CACHE_PREFIX + "v11";
+const CACHE_NAME = CACHE_PREFIX + "v12";
 const SHELL_ASSETS = [
   "/",
   "/index.html",
@@ -8,9 +8,7 @@ const SHELL_ASSETS = [
   "/app.js",
   "/ade.css",
   "/ade/context.js",
-  "/ade/intent.js",
   "/ade/ledger.js",
-  "/ade/run_control.js",
   "/ade/diff_checkpoints.js",
   "/ade/bridge.js",
   "/terminal/ghostty-vt.wasm",

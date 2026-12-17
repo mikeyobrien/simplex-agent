@@ -5593,13 +5593,73 @@
     { name: "/status", args: "", description: "Show provider, model, and session counts" },
   ];
 
-  function matchSlashCommands(text, cursor) {
+  function buildSkillSlashItem(skill) {
+    const name = String(skill && skill.name ? skill.name : "").trim();
+    const desc = String(skill && skill.description ? skill.description : "").trim();
+    return {
+      name: "/skill:" + name,
+      args: "",
+      description: desc || "Invoke installed SKILL.md skill",
+      isSkill: true,
+      skillName: name,
+    };
+  }
+
+  function scoreSkillMatch(skill, query) {
+    const name = String(skill && skill.name ? skill.name : "")
+      .trim()
+      .toLowerCase();
+    if (!name) return -1;
+    const full = "skill:" + name;
+    const desc = String(skill && skill.description ? skill.description : "").toLowerCase();
+    if (!query) return 0;
+    if (name === query || full === query) return 0;
+    if (name.startsWith(query) || full.startsWith(query)) return 1;
+    if (name.includes(query) || full.includes(query)) return 2;
+    if (desc.includes(query)) return 3;
+    return -1;
+  }
+
+  function matchSlashCommands(text, cursor, installedSkills) {
     const raw = String(text || "");
     const pos = typeof cursor === "number" ? cursor : raw.length;
     if (raw.includes("\n")) return null;
     const trimmedStart = raw.replace(/^[ \t]+/, "");
     if (!trimmedStart.startsWith("/")) return null;
     const start = raw.length - trimmedStart.length;
+    const skills = Array.isArray(installedSkills) ? installedSkills : [];
+
+    // Mode A: "/skill <prefix>" or "/skill:<prefix>"
+    const skillPrefixMatch = /^\/skill(?:[ \t]+|:)([^ \t]*)/.exec(trimmedStart);
+    if (skillPrefixMatch) {
+      const end = start + skillPrefixMatch[0].length;
+      if (pos > start && pos <= end) {
+        const beforeCursor = raw.slice(start, pos);
+        const queryMatch = /^\/skill(?:[ \t]+|:)([^ \t]*)$/.exec(beforeCursor);
+        if (queryMatch) {
+          const skillQuery = (queryMatch[1] || "").toLowerCase();
+          const scoredSkills = [];
+          for (let i = 0; i < skills.length; i++) {
+            const s = skills[i];
+            const rank = scoreSkillMatch(s, skillQuery);
+            if (rank >= 0) scoredSkills.push({ cmd: buildSkillSlashItem(s), rank: rank });
+          }
+          scoredSkills.sort(function (a, b) {
+            if (a.rank !== b.rank) return a.rank - b.rank;
+            return a.cmd.name.localeCompare(b.cmd.name);
+          });
+          return {
+            start: start,
+            end: end,
+            query: skillQuery,
+            items: scoredSkills.slice(0, 8).map(function (s) {
+              return s.cmd;
+            }),
+          };
+        }
+      }
+    }
+
     const wsIdx = trimmedStart.search(/[ \t]/);
     const end = wsIdx === -1 ? raw.length : start + wsIdx;
     if (pos <= start || pos > end) return null;
@@ -5617,6 +5677,13 @@
       else if (bare.includes(query)) rank = 2;
       else if (cmd.description.toLowerCase().includes(query)) rank = 3;
       if (rank >= 0) scored.push({ cmd: cmd, rank: rank });
+    }
+    if (query) {
+      for (let i = 0; i < skills.length; i++) {
+        const s = skills[i];
+        const rank = scoreSkillMatch(s, query);
+        if (rank >= 0) scored.push({ cmd: buildSkillSlashItem(s), rank: rank });
+      }
     }
     scored.sort(function (a, b) {
       if (a.rank !== b.rank) return a.rank - b.rank;
@@ -6240,6 +6307,7 @@
       expandedToolGroups: new Set(),
       availableModels: [],
       availableEfforts: ["none", "minimal", "low", "medium", "high", "max"],
+      installedSkills: [],
       sideChats: new Map(),
       activeSideChatId: null,
       sideChatOpen: false,
@@ -8578,6 +8646,7 @@
           hydrateActiveRouteAfterAuth();
           fetchArtifacts();
           fetchPrototypes();
+          loadInstalledSkills();
           return;
         }
         if (resp.status === 401) {
@@ -8651,6 +8720,7 @@
           hideAuthGate();
           connectWebSocket();
           hydrateActiveRouteAfterAuth();
+          loadInstalledSkills();
           return true;
         }
         let errText = "Invalid or expired token.";
@@ -8704,6 +8774,7 @@
           hydrateActiveRouteAfterAuth();
           fetchArtifacts();
           fetchPrototypes();
+          loadInstalledSkills();
           return;
         }
         if (resp.status === 401) {
@@ -8764,6 +8835,7 @@
       store.transcriptGeneration = (store.transcriptGeneration || 0) + 1;
       store.pendingSubmissions.clear();
       store.failedSubmissions = [];
+      store.installedSkills = [];
       delegationFetchGen.clear();
       store.delegationDetails.clear();
       store.delegationLoading.clear();
@@ -8911,6 +8983,9 @@
         store.reconnectAttempt = 0;
         authProbeAttempt = 0;
         setConnectionStatus("connected");
+        if (isReconnect) {
+          loadInstalledSkills();
+        }
 
         if (pingTimer) win.clearInterval(pingTimer);
         pingTimer = win.setInterval(function () {
@@ -10087,6 +10162,19 @@
         if (win.localStorage) win.localStorage.setItem("simplex_rail_group_mode", next);
       } catch (_) {}
       renderRail();
+    }
+
+    async function loadInstalledSkills() {
+      if (signedOut || typeof win.fetch !== "function") return;
+      try {
+        const resp = await apiFetch("/api/skills", { method: "GET" });
+        if (!resp || !resp.ok) return;
+        const data = await resp.json();
+        if (data && Array.isArray(data.skills)) {
+          store.installedSkills = data.skills;
+          if (slashMatch) renderSlashMenu();
+        }
+      } catch (_) {}
     }
 
     async function fetchArtifacts(force) {
@@ -14318,7 +14406,11 @@
         hideSlashMenu();
         return;
       }
-      const match = matchSlashCommands(els.composerInput.value, els.composerInput.selectionStart);
+      const match = matchSlashCommands(
+        els.composerInput.value,
+        els.composerInput.selectionStart,
+        store.installedSkills
+      );
       if (!match || match.items.length === 0) {
         hideSlashMenu();
         return;
@@ -14353,7 +14445,7 @@
     function applySlashSelection(cmdName, cmdArgs) {
       if (!els.composerInput || !slashMatch) return;
       const val = els.composerInput.value;
-      const suffix = cmdArgs ? " " : "";
+      const suffix = cmdArgs || String(cmdName || "").startsWith("/skill:") ? " " : "";
       const next = val.slice(0, slashMatch.start) + cmdName + suffix + val.slice(slashMatch.end);
       els.composerInput.value = next;
       const caret = slashMatch.start + cmdName.length + suffix.length;
@@ -15768,21 +15860,9 @@
       const adePrep =
         ade && !isDirectRetry
           ? ade.prepareSubmission(combined, attachments, {
-              mode: options.mode,
-              bypassQueue: Boolean(options.bypassQueue),
               skipContextChips: Boolean(options.skipContextChips),
-              skipModePrefix: Boolean(options.skipModePrefix),
             })
-          : { queued: false, text: combined, mode: options.mode || "agent", hadChips: false };
-      if (adePrep && adePrep.queued) {
-        if (els.composerInput) {
-          els.composerInput.value = "";
-          autoResizeComposer();
-        }
-        clearPendingAttachments();
-        renderComposerControls();
-        return true;
-      }
+          : { text: combined, hadChips: false };
       const finalText = adePrep && adePrep.text != null ? adePrep.text : combined;
       if (!finalText && attachments.length === 0) return;
 
@@ -15796,9 +15876,6 @@
         submission_id: submissionId,
         client_id: store.clientId,
       };
-      if (adePrep && adePrep.mode && adePrep.mode !== "agent") {
-        submitOp.mode = adePrep.mode;
-      }
       if (attachments.length > 0) {
         submitOp.attachments = attachments;
       }
@@ -19473,38 +19550,6 @@
           renderComposerControls();
           scheduleDraftSync();
         },
-        selectAssistantThread: selectAssistantThread,
-        openDelegationThread: openDelegationThread,
-        cancelTurn: function (opts) {
-          if (sendOp({ op: "cancel_turn", client_id: store.clientId })) {
-            if (!(opts && opts.silent)) showToast("Stopping turn…");
-          }
-        },
-        submitDirect: function (text, opts) {
-          const o = opts || {};
-          submitComposerMessage({
-            overrideText: text,
-            overrideAttachments: o.attachments || [],
-            bypassQueue: true,
-            skipContextChips: true,
-            skipModePrefix: true,
-            mode: o.mode || "agent",
-          });
-          if (o.clearComposer && els.composerInput) {
-            els.composerInput.value = "";
-            autoResizeComposer();
-            renderComposerControls();
-          }
-        },
-        fillComposer: function (text) {
-          if (!els.composerInput) return;
-          els.composerInput.value = text;
-          autoResizeComposer();
-          renderComposerControls();
-          try {
-            els.composerInput.focus();
-          } catch (_) {}
-        },
         showToast: showToast,
       });
       return ade;
@@ -21403,6 +21448,7 @@
       openDelegationThread: openDelegationThread,
       renderRail: renderRail,
       fetchArtifacts: fetchArtifacts,
+      loadInstalledSkills: loadInstalledSkills,
       openArtifactDrawer: openArtifactDrawer,
       closeArtifactDrawer: closeArtifactDrawer,
       openClusterSheet: openClusterSheet,
@@ -21552,6 +21598,8 @@
       filterWorkDashboardJobs: filterWorkDashboardJobs,
       isFoldableCompletedToolEntry: isFoldableCompletedToolEntry,
       buildStreamSegments: buildStreamSegments,
+      buildSkillSlashItem: buildSkillSlashItem,
+      scoreSkillMatch: scoreSkillMatch,
       matchSlashCommands: matchSlashCommands,
       prependTranscriptPage: prependTranscriptPage,
       compareJobsNewestFirst: compareJobsNewestFirst,
