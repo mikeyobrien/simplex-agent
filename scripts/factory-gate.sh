@@ -7,6 +7,10 @@ cd "${REPO_ROOT}"
 
 MODE="full"
 E2E_ARGS=()
+AUDIT_ARGS=()
+LIVE_PARITY_URL=""
+LIVE_TOKEN=""
+LIVE_TOKEN_FILE=""
 REPORT_PATH=""
 E2E_REPORT_TMP=""
 ZIG_TEST_LOG=""
@@ -19,8 +23,14 @@ Modes:
   --fast                     Stage 1 only: static/asset/CSS integrity, anti-cheat, PWA unit tests (<5s)
   --full                     Stage 1 + Stage 2 (zig lint-check, build, test) + Stage 3 (real Chromium E2E)
 
-Optional flags (forwarded to Stage 3 in --full):
-  --url <base_url>           Test an existing server / hot-reload proxy instead of spawning ephemeral daemon
+Optional flags:
+  --baseline <ref>           Pinned git baseline ref for exact test-name retention diff (default: HEAD)
+  --allow-removed-test <s>   Explicitly justify a removed/renamed test (repeatable: file::name, name, or re:...)
+  --live-url <url>           Live dev-hot-reload target for Stage 1 byte-for-byte SHA-256 asset parity
+  --strict-wiring            Enforce zero-debt DOM ID & no-prompt-hack strictness
+  --strict-dom-ids           Fail even on pre-existing legacy dead DOM IDs
+  --strict-no-prompt-hack    Fail even on pre-existing legacy [Context] prefix
+  --url <base_url>           Live server / hot-reload proxy URL (Stage 1 parity + Stage 3 E2E in --full)
   --assets-url <url>         Separate assets URL to verify alongside --url
   --token <token>            Session token for --url
   --token-file <path>        Path to web.token for --url
@@ -44,7 +54,65 @@ while [[ $# -gt 0 ]]; do
       MODE="full"
       shift
       ;;
-    --url|--assets-url|--token|--token-file|--screenshots-dir|--baseline-dir|--max-pixel-diff|--max-layout-shift)
+    --baseline|--allow-removed-test)
+      if [[ $# -lt 2 ]]; then
+        echo "[factory-gate] Missing value for $1" >&2
+        exit 2
+      fi
+      AUDIT_ARGS+=("$1" "$2")
+      shift 2
+      ;;
+    --live-url|--dev-url)
+      if [[ $# -lt 2 ]]; then
+        echo "[factory-gate] Missing value for $1" >&2
+        exit 2
+      fi
+      LIVE_PARITY_URL="$2"
+      shift 2
+      ;;
+    --strict-wiring|--strict-dom-ids|--strict-no-prompt-hack)
+      AUDIT_ARGS+=("$1")
+      shift
+      ;;
+    --url)
+      if [[ $# -lt 2 ]]; then
+        echo "[factory-gate] Missing value for $1" >&2
+        exit 2
+      fi
+      E2E_ARGS+=("$1" "$2")
+      if [[ -z "${LIVE_PARITY_URL}" ]]; then
+        LIVE_PARITY_URL="$2"
+      fi
+      shift 2
+      ;;
+    --token)
+      if [[ $# -lt 2 ]]; then
+        echo "[factory-gate] Missing value for $1" >&2
+        exit 2
+      fi
+      E2E_ARGS+=("$1" "$2")
+      LIVE_TOKEN="$2"
+      shift 2
+      ;;
+    --token-file)
+      if [[ $# -lt 2 ]]; then
+        echo "[factory-gate] Missing value for $1" >&2
+        exit 2
+      fi
+      E2E_ARGS+=("$1" "$2")
+      LIVE_TOKEN_FILE="$2"
+      shift 2
+      ;;
+    --assets-url)
+      if [[ $# -lt 2 ]]; then
+        echo "[factory-gate] Missing value for $1" >&2
+        exit 2
+      fi
+      E2E_ARGS+=("$1" "$2")
+      LIVE_PARITY_URL="$2"
+      shift 2
+      ;;
+    --screenshots-dir|--baseline-dir|--max-pixel-diff|--max-layout-shift)
       if [[ $# -lt 2 ]]; then
         echo "[factory-gate] Missing value for $1" >&2
         exit 2
@@ -109,7 +177,17 @@ STAGE1_SEC_JSON="${TMP_GATE_DIR}/stage1-security.json"
 STAGE1_SCROLL_JSON="${TMP_GATE_DIR}/stage1-scrollbars.json"
 S1_FAILED=0
 
-if ! node "${REPO_ROOT}/scripts/lib/static-audit.mjs" --json > "${STAGE1_JSON}"; then
+if [[ -n "${LIVE_PARITY_URL}" ]]; then
+  AUDIT_ARGS+=("--live-url" "${LIVE_PARITY_URL}")
+fi
+if [[ -n "${LIVE_TOKEN}" ]]; then
+  AUDIT_ARGS+=("--token" "${LIVE_TOKEN}")
+fi
+if [[ -n "${LIVE_TOKEN_FILE}" ]]; then
+  AUDIT_ARGS+=("--token-file" "${LIVE_TOKEN_FILE}")
+fi
+
+if ! node "${REPO_ROOT}/scripts/lib/static-audit.mjs" --json ${AUDIT_ARGS[@]+"${AUDIT_ARGS[@]}"} > "${STAGE1_JSON}"; then
   S1_FAILED=1
   node -e '
 const fs = require("fs");
@@ -169,7 +247,13 @@ const s = r.checks;
 console.log("[stage-1] JS syntax: " + (s.jsSyntax?.passed ?? 0) + "/" + (s.jsSyntax?.total ?? 0) + " files clean");
 console.log("[stage-1] Asset integrity: " + (s.assetIntegrity?.count ?? 0) + " assets verified on disk & embedded in web_server.zig");
 console.log("[stage-1] CSS sanity: " + (s.cssSanity || []).map((c) => c.file + " (" + c.ruleBlocks + " blocks)").join(", "));
-console.log("[stage-1] Anti-cheat: Zig static tests=" + (s.antiCheat?.zigStaticTests ?? 0) + " (floor " + (s.antiCheat?.zigStaticTestsFloor ?? 0) + "), JS static tests=" + (s.antiCheat?.webJsStaticTests ?? 0) + " (floor " + (s.antiCheat?.webJsStaticTestsFloor ?? 0) + "), SkipZigTest=" + (s.antiCheat?.zigSkipTotal ?? 0) + "/" + (s.antiCheat?.zigSkipCeiling ?? 0) + " (assistant=" + (s.antiCheat?.zigSkipAssistant ?? 0) + ")");
+console.log("[stage-1] Exact test retention (vs " + (s.testRetention?.baselineRef ?? "HEAD") + "): JS=" + (s.testRetention?.js?.retainedCount ?? 0) + "/" + (s.testRetention?.js?.baselineCount ?? 0) + " (total " + (s.testRetention?.js?.currentCount ?? 0) + ", missing=" + (s.testRetention?.js?.missingCount ?? 0) + "), Zig=" + (s.testRetention?.zig?.retainedCount ?? 0) + "/" + (s.testRetention?.zig?.baselineCount ?? 0) + " (total " + (s.testRetention?.zig?.currentCount ?? 0) + ", missing=" + (s.testRetention?.zig?.missingCount ?? 0) + "), SkipZigTest=" + (s.antiCheat?.zigSkipTotal ?? 0) + "/" + (s.antiCheat?.zigSkipCeiling ?? 0) + " (assistant=" + (s.antiCheat?.zigSkipAssistant ?? 0) + ")");
+console.log("[stage-1] Cross-layer API wiring: " + (s.apiWiring?.wiredCount ?? 0) + " frontend-wired + " + (s.apiWiring?.serverOnlyCount ?? 0) + " server-only = " + (s.apiWiring?.totalZigRoutes ?? 0) + " Zig routes (orphaned=" + (s.apiWiring?.orphanedCount ?? 0) + ")");
+console.log("[stage-1] DOM ID wiring: " + (s.domWiring?.referencedCount ?? 0) + "/" + (s.domWiring?.totalIds ?? 0) + " referenced (newDead=" + (s.domWiring?.deadNewCount ?? 0) + ", legacyDebt=" + (s.domWiring?.legacyDebtCount ?? 0) + ")");
+console.log("[stage-1] No-prompt-hack invariant: violations=" + (s.noPromptHack?.violationCount ?? 0) + " (legacyDebt=" + (s.noPromptHack?.legacyDebtCount ?? 0) + ")");
+if (s.liveProxyParity) {
+  console.log("[stage-1] Live-proxy parity (" + s.liveProxyParity.liveUrl + "): " + (s.liveProxyParity.checkedCount - s.liveProxyParity.mismatchCount) + "/" + s.liveProxyParity.checkedCount + " SHA-256 matched");
+}
 console.log("[stage-1] Security invariants: " + (sec.passedCount ?? 0) + "/" + (sec.total ?? 0) + " passed (independent harness)");
 console.log("[stage-1] Scrollbar lint: " + (scr.checkedFiles?.length ?? 0) + " stylesheets verified (universal custom scrollbars intact)");
 console.log("[stage-1] JS unit tests: " + (s.jsUnitTests?.pass ?? 0) + "/" + (s.jsUnitTests?.total ?? 0) + " passed (skipped=" + (s.jsUnitTests?.skipped ?? "?") + ", " + (s.jsUnitTests?.durationMs ?? 0) + "ms)");

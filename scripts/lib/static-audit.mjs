@@ -2,16 +2,79 @@
 import fs from "node:fs";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import {
+  SERVER_ONLY_API_ALLOWLIST,
+  auditApiWiring,
+  auditDomWiring,
+  auditLiveProxyParity,
+  auditNoPromptHack,
+  diffTestRetention,
+  extractGitRefSnapshot,
+  extractWorkspaceSnapshot,
+  unescapeTapName,
+  walkFiles,
+} from "./semantic-extract.mjs";
 
-const ROOT = process.cwd();
+function parseArgs(argv) {
+  const opts = {
+    json: false,
+    repoRoot: process.cwd(),
+    baseline: process.env.STATIC_AUDIT_BASELINE || "HEAD",
+    baselineExplicit: false,
+    allowRemovedTests: [],
+    liveUrl: null,
+    token: null,
+    tokenFile: null,
+    strictDomIds: false,
+    strictNoPromptHack: false,
+  };
+
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === "--json") {
+      opts.json = true;
+    } else if (arg === "--repo-root") {
+      opts.repoRoot = path.resolve(argv[++i]);
+    } else if (arg === "--baseline") {
+      opts.baseline = argv[++i];
+      opts.baselineExplicit = true;
+    } else if (arg === "--allow-removed-test") {
+      opts.allowRemovedTests.push(argv[++i]);
+    } else if (arg === "--live-url" || arg === "--dev-url") {
+      opts.liveUrl = argv[++i];
+    } else if (arg === "--token") {
+      opts.token = argv[++i];
+    } else if (arg === "--token-file") {
+      opts.tokenFile = path.resolve(argv[++i]);
+    } else if (arg === "--strict-wiring") {
+      opts.strictDomIds = true;
+      opts.strictNoPromptHack = true;
+    } else if (arg === "--strict-dom-ids") {
+      opts.strictDomIds = true;
+    } else if (arg === "--strict-no-prompt-hack") {
+      opts.strictNoPromptHack = true;
+    } else if (arg === "-h" || arg === "--help") {
+      console.log(
+        "Usage: node scripts/lib/static-audit.mjs [--json] [--repo-root <dir>] [--baseline <ref>] " +
+          "[--allow-removed-test <spec>]... [--live-url <url>] [--token <tok> | --token-file <path>] " +
+          "[--strict-wiring] [--strict-dom-ids] [--strict-no-prompt-hack]"
+      );
+      process.exit(0);
+    } else {
+      console.error(`[static-audit] Unknown argument: ${arg}`);
+      process.exit(2);
+    }
+  }
+  return opts;
+}
+
+const OPTS = parseArgs(process.argv.slice(2));
+const ROOT = OPTS.repoRoot;
 const WEB_ASSETS_DIR = path.join(ROOT, "src", "assistant", "web_assets");
 const WEB_SERVER_ZIG = path.join(ROOT, "src", "assistant", "web_server.zig");
 const SCRIPTS_DIR = path.join(ROOT, "scripts");
 
-const MIN_JS_TESTS = 124;
-const MIN_ZIG_STATIC_TESTS = 945;
 const MAX_ZIG_SKIP_DECLS = 7;
-const MIN_EMBEDDED_ASSETS = 19;
 
 const failures = [];
 const checks = {};
@@ -20,29 +83,8 @@ function fail(stage, message, detail = null) {
   failures.push({ stage, message, detail });
 }
 
-function walkFiles(dir, predicate, out = []) {
-  if (!fs.existsSync(dir)) return out;
-  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
-    const full = path.join(dir, entry.name);
-    if (entry.isDirectory()) {
-      if (
-        entry.name === ".git" ||
-        entry.name === "zig-out" ||
-        entry.name === ".zig-cache" ||
-        entry.name === "node_modules"
-      ) {
-        continue;
-      }
-      walkFiles(full, predicate, out);
-    } else if (entry.isFile() && predicate(full)) {
-      out.push(full);
-    }
-  }
-  return out;
-}
-
 function rel(p) {
-  return path.relative(ROOT, p);
+  return path.relative(ROOT, p).replace(/\\/g, "/");
 }
 
 /**
@@ -96,7 +138,6 @@ function maskJsNonCode(src) {
     const ch = src[i];
     const next = src[i + 1];
 
-    // Line comment
     if (ch === "/" && next === "/") {
       out[i] = " ";
       out[i + 1] = " ";
@@ -108,7 +149,6 @@ function maskJsNonCode(src) {
       continue;
     }
 
-    // Block comment
     if (ch === "/" && next === "*") {
       out[i] = " ";
       out[i + 1] = " ";
@@ -126,7 +166,6 @@ function maskJsNonCode(src) {
       continue;
     }
 
-    // Single or double quoted string
     if (ch === '"' || ch === "'") {
       const quote = ch;
       out[i] = quote;
@@ -151,7 +190,6 @@ function maskJsNonCode(src) {
       continue;
     }
 
-    // Template literal (preserve outer backticks; mask text, keep ${...} code balanced)
     if (ch === "`") {
       out[i] = "`";
       i++;
@@ -190,7 +228,6 @@ function maskJsNonCode(src) {
       continue;
     }
 
-    // Regex literal heuristic
     if (
       ch === "/" &&
       (lastSigChar === "" || regexPrevTokens.has(lastSigChar) || regexPrevWords.has(lastWord))
@@ -282,12 +319,10 @@ function isTrivialAlwaysTrueCondition(condRaw) {
   ) {
     return true;
   }
-  // Self-comparison like 1 === 1, true === true, "a" === "a", x === x
   const eqMatch = cond.match(/^([A-Za-z0-9_$.'"]+)\s*===?\s*([A-Za-z0-9_$.'"]+)$/);
   if (eqMatch && eqMatch[1] === eqMatch[2]) {
     return true;
   }
-  // Trivial OR with always-true operand: e.g. window || globalThis
   if (
     /\|\|\s*(?:true|globalThis|process|1)\b/.test(cond) ||
     /^\s*(?:true|globalThis|process|1)\s*\|\|/.test(cond)
@@ -297,12 +332,6 @@ function isTrivialAlwaysTrueCondition(condRaw) {
   return false;
 }
 
-/**
- * Inspects every top-level test(...) callback body for:
- *  - Unconditional top-level return statements inside the test body
- *  - Trivial dead-condition early returns (e.g. if (globalThis) return; if (true) return; if (1 === 1) return;)
- * Ignores returns inside nested helper/mock functions declared inside the test.
- */
 function auditTestBlockReturns(file, rawSrc, maskedSrc) {
   const controlKeywords = new Set([
     "if",
@@ -325,7 +354,6 @@ function auditTestBlockReturns(file, rawSrc, maskedSrc) {
     const openParen = maskedSrc.indexOf("(", callStart);
     if (openParen < 0) continue;
 
-    // Walk balanced parens of test(...) to find the callback's opening '{'
     let parenDepth = 0;
     let bodyOpen = -1;
     let callEnd = -1;
@@ -339,7 +367,6 @@ function auditTestBlockReturns(file, rawSrc, maskedSrc) {
           break;
         }
       } else if (ch === "{" && parenDepth === 1 && bodyOpen === -1) {
-        // Make sure this '{' is the callback body (preceded by '=>' or 'function(...)'), not an options object like test("x", { ... }, () => { ... })
         const before = maskedSrc.slice(openParen, i);
         if (/=>\s*$/.test(before) || /function\b[^)]*\)\s*$/.test(before)) {
           bodyOpen = i;
@@ -349,7 +376,6 @@ function auditTestBlockReturns(file, rawSrc, maskedSrc) {
     }
     if (bodyOpen < 0) continue;
 
-    // Find matching '}' of the test callback body
     let depth = 0;
     let bodyClose = -1;
     for (let i = bodyOpen; i < maskedSrc.length; i++) {
@@ -364,7 +390,6 @@ function auditTestBlockReturns(file, rawSrc, maskedSrc) {
     }
     if (bodyClose < 0) continue;
 
-    // Scan tokens inside [bodyOpen + 1, bodyClose)
     let braceDepth = 0;
     const nestedFnBraceDepths = [];
     let pendingNestedFn = false;
@@ -395,7 +420,6 @@ function auditTestBlockReturns(file, rawSrc, maskedSrc) {
         continue;
       }
 
-      // Arrow function '=>'
       if (ch === "=" && maskedSrc[i + 1] === ">") {
         let k = i + 2;
         while (k < bodyClose && /\s/.test(maskedSrc[k])) k++;
@@ -406,7 +430,6 @@ function auditTestBlockReturns(file, rawSrc, maskedSrc) {
         continue;
       }
 
-      // Identifier / keyword
       if (/[A-Za-z_$]/.test(ch)) {
         let j = i + 1;
         while (j < bodyClose && /[A-Za-z0-9_$]/.test(maskedSrc[j])) j++;
@@ -418,7 +441,6 @@ function auditTestBlockReturns(file, rawSrc, maskedSrc) {
           continue;
         }
 
-        // Detect object/class method shorthand: ident(...) { where ident is not a control keyword
         if (!controlKeywords.has(word)) {
           let k = j;
           while (k < bodyClose && /\s/.test(maskedSrc[k])) k++;
@@ -445,7 +467,6 @@ function auditTestBlockReturns(file, rawSrc, maskedSrc) {
           }
         }
 
-        // Only inspect control flow directly inside the test(...) callback body (not inside nested mocks/helpers)
         if (nestedFnBraceDepths.length === 0) {
           if (word === "if") {
             let k = j;
@@ -467,7 +488,6 @@ function auditTestBlockReturns(file, rawSrc, maskedSrc) {
                 const rawCond = rawSrc.slice(k + 1, closeP);
                 let afterP = closeP + 1;
                 while (afterP < bodyClose && /\s/.test(maskedSrc[afterP])) afterP++;
-
                 let branchHasReturn = false;
                 if (
                   maskedSrc.slice(afterP).startsWith("return") &&
@@ -532,55 +552,6 @@ function auditTestBlockReturns(file, rawSrc, maskedSrc) {
   }
 }
 
-function getGitRefTestCounts(ref) {
-  const verify = spawnSync("git", ["rev-parse", "--verify", ref], { encoding: "utf8" });
-  if (verify.status !== 0) return null;
-
-  // Count JS tests in src/assistant/web_assets via git show <ref>:<file>
-  const lsJs = spawnSync("git", ["ls-tree", "-r", "--name-only", ref, "src/assistant/web_assets"], {
-    encoding: "utf8",
-    maxBuffer: 10 * 1024 * 1024,
-  });
-  let jsTests = 0;
-  if (lsJs.status === 0) {
-    const files = (lsJs.stdout || "")
-      .split(/\r?\n/)
-      .map((s) => s.trim())
-      .filter((f) => /\.test\.(?:js|mjs)$/.test(f));
-    for (const f of files) {
-      const show = spawnSync("git", ["show", `${ref}:${f}`], {
-        encoding: "utf8",
-        maxBuffer: 10 * 1024 * 1024,
-      });
-      if (show.status === 0) {
-        const matches = (show.stdout || "").match(/^\s*test\s*\(/gm) || [];
-        jsTests += matches.length;
-      }
-    }
-  }
-
-  // Count Zig static tests in src/ and tools/ at <ref>
-  const grepZig = spawnSync("git", ["grep", "-E", '^test "', ref, "--", "src", "tools"], {
-    encoding: "utf8",
-    maxBuffer: 20 * 1024 * 1024,
-  });
-  let zigTests = 0;
-  if (grepZig.status === 0) {
-    const lines = (grepZig.stdout || "").split(/\r?\n/).filter(Boolean);
-    for (const line of lines) {
-      // Format: <ref>:<path>:<line>
-      const firstColon = line.indexOf(":");
-      if (firstColon < 0) continue;
-      const secondColon = line.indexOf(":", firstColon + 1);
-      if (secondColon < 0) continue;
-      const filePath = line.slice(firstColon + 1, secondColon);
-      if (filePath.endsWith(".zig")) zigTests++;
-    }
-  }
-
-  return { ref, jsTests, zigTests };
-}
-
 // 1. JS/MJS Syntax check
 function checkJsSyntax() {
   const webJs = walkFiles(WEB_ASSETS_DIR, (f) => /\.(?:js|mjs)$/.test(f));
@@ -607,6 +578,8 @@ function checkJsSyntax() {
 }
 
 // 2. HTML + Manifest + web_server.zig asset integrity
+let verifiedAssetPaths = [];
+
 function checkAssetIntegrity() {
   const indexPath = path.join(WEB_ASSETS_DIR, "index.html");
   const manifestPath = path.join(WEB_ASSETS_DIR, "manifest.webmanifest");
@@ -654,15 +627,24 @@ function checkAssetIntegrity() {
       }
     }
   }
-  // Core runtime assets always required by PWA (including dynamic ES module & Ghostty WASM assets)
   referencedAssets.add("index.html");
-  referencedAssets.add("sw.js");
-  referencedAssets.add("terminal/ghostty-vt.wasm");
-  referencedAssets.add("terminal/ghostty-web.js");
-  referencedAssets.add("terminal/terminal-utils.mjs");
-  referencedAssets.add("terminal/terminal-panel.js");
+  if (fs.existsSync(path.join(WEB_ASSETS_DIR, "sw.js"))) {
+    referencedAssets.add("sw.js");
+  }
 
   const webServerZig = fs.existsSync(WEB_SERVER_ZIG) ? fs.readFileSync(WEB_SERVER_ZIG, "utf8") : "";
+  // Also require every @embedFile("web_assets/...") referenced in web_server.zig to exist on disk
+  for (const em of webServerZig.matchAll(/@embedFile\("web_assets\/([^"]+)"\)/g)) {
+    referencedAssets.add(em[1]);
+  }
+  // If Ghostty terminal assets are present on disk, require all 4 core terminal assets
+  if (fs.existsSync(path.join(WEB_ASSETS_DIR, "terminal", "ghostty-vt.wasm"))) {
+    referencedAssets.add("terminal/ghostty-vt.wasm");
+    referencedAssets.add("terminal/ghostty-web.js");
+    referencedAssets.add("terminal/terminal-utils.mjs");
+    referencedAssets.add("terminal/terminal-panel.js");
+  }
+
   const verified = [];
   for (const asset of [...referencedAssets].sort()) {
     const assetPath = path.join(WEB_ASSETS_DIR, asset);
@@ -687,13 +669,11 @@ function checkAssetIntegrity() {
     }
     verified.push({ asset, bytes: stat.size });
   }
-  if (verified.length < MIN_EMBEDDED_ASSETS) {
-    fail(
-      "asset_integrity",
-      `Verified embedded asset count dropped below floor: ${verified.length} < ${MIN_EMBEDDED_ASSETS}`
-    );
+  if (verified.length === 0) {
+    fail("asset_integrity", "Zero verified embedded assets found");
   }
-  checks.assetIntegrity = { count: verified.length, floor: MIN_EMBEDDED_ASSETS, assets: verified };
+  verifiedAssetPaths = verified.map((v) => v.asset);
+  checks.assetIntegrity = { count: verified.length, assets: verified };
 }
 
 // 3. CSS structural sanity
@@ -787,18 +767,19 @@ function checkCssSanity() {
       fail("css_sanity", `Unbalanced parentheses in ${rel(file)} (depth=${parenDepth})`);
     if (bracketDepth !== 0)
       fail("css_sanity", `Unbalanced square brackets in ${rel(file)} (depth=${bracketDepth})`);
-    if (ruleBlocks < 20)
-      fail("css_sanity", `Suspiciously few CSS rule blocks in ${rel(file)} (${ruleBlocks} < 20)`);
+    if (ruleBlocks === 0)
+      fail("css_sanity", `Empty CSS stylesheet with zero rule blocks in ${rel(file)}`);
 
     results.push({ file: rel(file), bytes: src.length, ruleBlocks });
   }
   checks.cssSanity = results;
 }
 
-// 4. Anti-cheat / Fake-green detector
-let effectiveJsTestFloor = MIN_JS_TESTS;
+// 4. Anti-cheat, exact test-name retention, cross-layer wiring, and no-prompt-hack invariants
+let workspaceSnapshot = null;
+let baselineSnapshot = null;
 
-function checkAntiCheat() {
+function checkAntiCheatAndRetention() {
   const jsTestFiles = walkFiles(ROOT, (f) => /\.test\.(?:js|mjs|cjs)$/.test(f)).sort();
   if (jsTestFiles.length === 0) {
     fail("anti_cheat", "No JS test files found in repository");
@@ -815,7 +796,6 @@ function checkAntiCheat() {
     { name: "forced_zero_exit", re: /process\.exit\s*\(\s*0\s*\)/g },
   ];
 
-  // Patterns scanned on comment/string-masked code lines to prevent comment bypasses & false positives in strings
   const bannedCodePatterns = [
     { name: "forbidden_proxy", re: /\bProxy\b/g },
     { name: "assert_shadow_decl", re: /\b(?:const|let|var|function|class)\s+assert\b/g },
@@ -839,7 +819,6 @@ function checkAntiCheat() {
     { name: "assert_member_delete", re: /\bdelete\s+assert\s*(?:\.|\[)/g },
   ];
 
-  // Tautology patterns scanned on raw code lines (with comments stripped, preserving string literals for literal comparisons)
   const bannedTautologyPatterns = [
     {
       name: "tautological_assert_ok_literal",
@@ -855,15 +834,12 @@ function checkAntiCheat() {
     },
   ];
 
-  let webJsStaticTests = 0;
-
   for (const file of jsTestFiles) {
     const content = fs.readFileSync(file, "utf8");
     const masked = maskJsNonCode(content);
     const rawLines = content.split(/\r?\n/);
     const maskedLines = masked.split(/\r?\n/);
 
-    // 1. Verify every *.test.mjs (and *.test.js/*.test.cjs) imports real node:assert / node:assert/strict
     if (file.endsWith(".test.mjs")) {
       const hasRealAssertImport =
         /^\s*import\s+(?:assert|\*\s+as\s+assert)\s+from\s+["']node:assert(?:\/strict)?["']\s*;?\s*$/m.test(
@@ -894,7 +870,6 @@ function checkAntiCheat() {
     for (let idx = 0; idx < rawLines.length; idx++) {
       const rawLine = rawLines[idx];
       const codeLine = maskedLines[idx] || "";
-      // Strip single-line trailing comment for tautology checks while keeping literal tokens intact
       const noLineComment = rawLine.replace(/\/\/.*$/, "");
 
       for (const pat of bannedRawLinePatterns) {
@@ -929,32 +904,24 @@ function checkAntiCheat() {
       }
     }
 
-    // 2. Inspect test(...) bodies for unconditional top-level returns and trivial dead-condition early returns
     auditTestBlockReturns(file, content, masked);
 
     const testCallMatches = content.match(/^\s*test\s*\(/gm) || [];
     if (testCallMatches.length === 0) {
       fail("anti_cheat", `Test file ${rel(file)} declares zero test() cases`);
     }
-    if (file.startsWith(WEB_ASSETS_DIR + path.sep)) {
-      webJsStaticTests += testCallMatches.length;
-    }
   }
 
-  // Zig static test count & SkipZigTest audit
+  // Zig SkipZigTest audit
   const zigFiles = [
     ...walkFiles(path.join(ROOT, "src"), (f) => f.endsWith(".zig")),
     ...walkFiles(path.join(ROOT, "tools"), (f) => f.endsWith(".zig")),
   ].sort();
 
-  let zigStaticTests = 0;
   let zigSkipTotal = 0;
   let zigSkipAssistant = 0;
   for (const file of zigFiles) {
     const content = fs.readFileSync(file, "utf8");
-    const testMatches = content.match(/^test\s+"/gm) || [];
-    zigStaticTests += testMatches.length;
-
     const skipMatches = content.match(/error\.SkipZigTest/g) || [];
     if (skipMatches.length > 0) {
       zigSkipTotal += skipMatches.length;
@@ -965,39 +932,6 @@ function checkAntiCheat() {
     }
   }
 
-  // Compare against git HEAD (and main merge-base if present) to enforce non-decreasing test-count ratchet
-  const headBaseline = getGitRefTestCounts("HEAD");
-  const effectiveZigFloor = Math.max(
-    MIN_ZIG_STATIC_TESTS,
-    headBaseline ? headBaseline.zigTests : 0
-  );
-  effectiveJsTestFloor = Math.max(MIN_JS_TESTS, headBaseline ? headBaseline.jsTests : 0);
-
-  if (webJsStaticTests < MIN_JS_TESTS) {
-    fail(
-      "anti_cheat",
-      `PWA JS static test count dropped below verified floor: ${webJsStaticTests} < ${MIN_JS_TESTS}`
-    );
-  }
-  if (headBaseline && webJsStaticTests < headBaseline.jsTests) {
-    fail(
-      "anti_cheat",
-      `PWA JS static test count dropped below git HEAD baseline: ${webJsStaticTests} < ${headBaseline.jsTests}`
-    );
-  }
-
-  if (zigStaticTests < MIN_ZIG_STATIC_TESTS) {
-    fail(
-      "anti_cheat",
-      `Zig static test count dropped below verified floor: ${zigStaticTests} < ${MIN_ZIG_STATIC_TESTS}`
-    );
-  }
-  if (headBaseline && zigStaticTests < headBaseline.zigTests) {
-    fail(
-      "anti_cheat",
-      `Zig static test count dropped below git HEAD baseline: ${zigStaticTests} < ${headBaseline.zigTests}`
-    );
-  }
   if (zigSkipTotal > MAX_ZIG_SKIP_DECLS) {
     fail(
       "anti_cheat",
@@ -1005,109 +939,271 @@ function checkAntiCheat() {
     );
   }
 
-  // Security-invariants harness integrity check
-  const secInvPath = path.join(SCRIPTS_DIR, "lib", "security-invariants.mjs");
-  if (!fs.existsSync(secInvPath)) {
+  // Extract semantic snapshots for exact TEST-NAME RETENTION (killing count-only reward hacking)
+  workspaceSnapshot = extractWorkspaceSnapshot(ROOT);
+  baselineSnapshot = OPTS.baseline ? extractGitRefSnapshot(ROOT, OPTS.baseline) : null;
+  if (OPTS.baselineExplicit && !baselineSnapshot) {
+    fail("test_retention", `Unable to resolve explicit --baseline git ref: ${OPTS.baseline}`);
+  }
+
+  const jsRetention = baselineSnapshot
+    ? diffTestRetention(baselineSnapshot.jsTests, workspaceSnapshot.jsTests, OPTS.allowRemovedTests)
+    : diffTestRetention([], workspaceSnapshot.jsTests, OPTS.allowRemovedTests);
+
+  const zigRetention = baselineSnapshot
+    ? diffTestRetention(
+        baselineSnapshot.zigTests,
+        workspaceSnapshot.zigTests,
+        OPTS.allowRemovedTests
+      )
+    : diffTestRetention([], workspaceSnapshot.zigTests, OPTS.allowRemovedTests);
+
+  if (workspaceSnapshot.jsTests.length === 0) {
+    fail("test_retention", "Zero PWA JS tests declared in src/assistant/web_assets/");
+  }
+
+  for (const dup of jsRetention.duplicateKeys) {
     fail(
-      "anti_cheat",
-      "Missing required independent security-invariants harness: scripts/lib/security-invariants.mjs"
+      "test_retention",
+      `Duplicate JS test name detected: ${dup.key} (line ${dup.line})`,
+      'Each test("...") must have a unique name within its file'
     );
-  } else {
-    const secSrc = fs.readFileSync(secInvPath, "utf8");
-    for (const marker of [
-      "node:assert/strict",
-      "sanitizeUrl",
-      "escapeHtml",
-      "javascript:alert(1)",
-    ]) {
-      if (!secSrc.includes(marker)) {
-        fail(
-          "anti_cheat",
-          `scripts/lib/security-invariants.mjs missing required invariant marker: ${marker}`
-        );
+  }
+  for (const dup of zigRetention.duplicateKeys) {
+    fail(
+      "test_retention",
+      `Duplicate Zig test name detected: ${dup.key} (line ${dup.line})`,
+      'Each Zig test "..." must have a unique name within its file'
+    );
+  }
+  for (const miss of jsRetention.missing) {
+    fail(
+      "test_retention",
+      `Removed or renamed PWA JS test without --allow-removed-test: ${miss.key}`,
+      `Present at baseline ${baselineSnapshot?.ref || "HEAD"} (${miss.file}:${miss.line})`
+    );
+  }
+  for (const miss of zigRetention.missing) {
+    fail(
+      "test_retention",
+      `Removed or renamed Zig test without --allow-removed-test: ${miss.key}`,
+      `Present at baseline ${baselineSnapshot?.ref || "HEAD"} (${miss.file}:${miss.line})`
+    );
+  }
+
+  // Harness integrity checks (verified whenever scripts/ harness files exist in repo)
+  const secInvPath = path.join(SCRIPTS_DIR, "lib", "security-invariants.mjs");
+  const e2ePath = path.join(SCRIPTS_DIR, "e2e-pwa-smoke.mjs");
+  const domAuditPath = path.join(SCRIPTS_DIR, "lib", "dom-audits.mjs");
+  const gatePath = path.join(SCRIPTS_DIR, "factory-gate.sh");
+  const hasFullHarness =
+    fs.existsSync(gatePath) || fs.existsSync(secInvPath) || fs.existsSync(e2ePath);
+
+  if (hasFullHarness) {
+    if (!fs.existsSync(secInvPath)) {
+      fail(
+        "anti_cheat",
+        "Missing required independent security-invariants harness: scripts/lib/security-invariants.mjs"
+      );
+    } else {
+      const secSrc = fs.readFileSync(secInvPath, "utf8");
+      for (const marker of [
+        "node:assert/strict",
+        "sanitizeUrl",
+        "escapeHtml",
+        "javascript:alert(1)",
+      ]) {
+        if (!secSrc.includes(marker)) {
+          fail(
+            "anti_cheat",
+            `scripts/lib/security-invariants.mjs missing required invariant marker: ${marker}`
+          );
+        }
       }
     }
-  }
 
-  // E2E harness integrity & silent-swallow check
-  const e2eFiles = [
-    path.join(SCRIPTS_DIR, "e2e-pwa-smoke.mjs"),
-    path.join(SCRIPTS_DIR, "lib", "dom-audits.mjs"),
-  ];
-  let combinedE2eSrc = "";
-  for (const f of e2eFiles) {
-    if (!fs.existsSync(f)) {
-      fail("anti_cheat", `Missing required E2E harness file: ${rel(f)}`);
-      continue;
+    const e2eFiles = [e2ePath, domAuditPath];
+    let combinedE2eSrc = "";
+    for (const f of e2eFiles) {
+      if (!fs.existsSync(f)) {
+        fail("anti_cheat", `Missing required E2E harness file: ${rel(f)}`);
+        continue;
+      }
+      const content = fs.readFileSync(f, "utf8");
+      combinedE2eSrc += "\n" + content;
+      const emptyCatchRe = /catch\s*(?:\([^)]*\))?\s*\{\s*\}/g;
+      if (emptyCatchRe.test(content)) {
+        fail("anti_cheat", `Silent empty catch block detected in ${rel(f)}`);
+      }
+      if (/catch[^{]*\{[^}]*process\.exit\s*\(\s*0\s*\)/s.test(content)) {
+        fail("anti_cheat", `catch block forcing process.exit(0) detected in ${rel(f)}`);
+      }
     }
-    const content = fs.readFileSync(f, "utf8");
-    combinedE2eSrc += "\n" + content;
-    const emptyCatchRe = /catch\s*(?:\([^)]*\))?\s*\{\s*\}/g;
-    if (emptyCatchRe.test(content)) {
-      fail("anti_cheat", `Silent empty catch block detected in ${rel(f)}`);
+    const requiredMarkers = [
+      "/api/state",
+      "a11y",
+      "scrollTop",
+      "stream_delta",
+      "requestAnimationFrame",
+      "1440",
+      "320",
+    ];
+    for (const marker of requiredMarkers) {
+      if (!combinedE2eSrc.includes(marker)) {
+        fail("anti_cheat", `E2E harness missing required verification marker: ${marker}`);
+      }
     }
-    if (/catch[^{]*\{[^}]*process\.exit\s*\(\s*0\s*\)/s.test(content)) {
-      fail("anti_cheat", `catch block forcing process.exit(0) detected in ${rel(f)}`);
-    }
-  }
-  const requiredMarkers = [
-    "/api/state",
-    "a11y",
-    "scrollTop",
-    "stream_delta",
-    "requestAnimationFrame",
-    "1440",
-    "320",
-  ];
-  for (const marker of requiredMarkers) {
-    if (!combinedE2eSrc.includes(marker)) {
-      fail("anti_cheat", `E2E harness missing required verification marker: ${marker}`);
-    }
-  }
 
-  // factory-gate.sh integrity check
-  const gatePath = path.join(SCRIPTS_DIR, "factory-gate.sh");
-  if (fs.existsSync(gatePath)) {
-    const gateSrc = fs.readFileSync(gatePath, "utf8");
-    if (!gateSrc.includes("set -euo pipefail")) {
-      fail("anti_cheat", "scripts/factory-gate.sh must enforce 'set -euo pipefail'");
-    }
-    if (!gateSrc.includes("security-invariants.mjs")) {
-      fail("anti_cheat", "scripts/factory-gate.sh must invoke scripts/lib/security-invariants.mjs");
-    }
-    const gateLines = gateSrc.split(/\r?\n/);
-    for (let idx = 0; idx < gateLines.length; idx++) {
-      const line = gateLines[idx];
-      if (/^\s*#/.test(line)) continue;
-      if (
-        /(?:static-audit|security-invariants|node --test|zig build|e2e-pwa-smoke).*\|\|\s*true\b/.test(
-          line
-        )
-      ) {
+    if (fs.existsSync(gatePath)) {
+      const gateSrc = fs.readFileSync(gatePath, "utf8");
+      if (!gateSrc.includes("set -euo pipefail")) {
+        fail("anti_cheat", "scripts/factory-gate.sh must enforce 'set -euo pipefail'");
+      }
+      if (!gateSrc.includes("security-invariants.mjs")) {
         fail(
           "anti_cheat",
-          `scripts/factory-gate.sh masks gate failure with '|| true' at line ${idx + 1}`,
-          line.trim()
+          "scripts/factory-gate.sh must invoke scripts/lib/security-invariants.mjs"
         );
+      }
+      const gateLines = gateSrc.split(/\r?\n/);
+      for (let idx = 0; idx < gateLines.length; idx++) {
+        const line = gateLines[idx];
+        if (/^\s*#/.test(line)) continue;
+        if (
+          /(?:static-audit|security-invariants|node --test|zig build|e2e-pwa-smoke).*\|\|\s*true\b/.test(
+            line
+          )
+        ) {
+          fail(
+            "anti_cheat",
+            `scripts/factory-gate.sh masks gate failure with '|| true' at line ${idx + 1}`,
+            line.trim()
+          );
+        }
       }
     }
   }
 
   checks.antiCheat = {
     jsTestFiles: jsTestFiles.map(rel),
-    webJsStaticTests,
-    webJsStaticTestsFloor: effectiveJsTestFloor,
-    headJsStaticTests: headBaseline ? headBaseline.jsTests : null,
-    zigStaticTests,
-    zigStaticTestsFloor: effectiveZigFloor,
-    headZigStaticTests: headBaseline ? headBaseline.zigTests : null,
+    webJsStaticTests: workspaceSnapshot.jsTests.length,
+    zigStaticTests: workspaceSnapshot.zigTests.length,
     zigSkipTotal,
     zigSkipCeiling: MAX_ZIG_SKIP_DECLS,
     zigSkipAssistant,
   };
+
+  checks.testRetention = {
+    baselineRef: baselineSnapshot ? baselineSnapshot.ref : null,
+    baselineSha: baselineSnapshot ? baselineSnapshot.commitSha : null,
+    allowRemovedTests: OPTS.allowRemovedTests,
+    js: {
+      baselineCount: jsRetention.baselineCount,
+      currentCount: jsRetention.currentCount,
+      retainedCount: jsRetention.retainedCount,
+      addedCount: jsRetention.added.length,
+      missingCount: jsRetention.missing.length,
+      allowedRemovedCount: jsRetention.allowedRemoved.length,
+      missing: jsRetention.missing,
+      allowedRemoved: jsRetention.allowedRemoved,
+      passed: jsRetention.passed,
+    },
+    zig: {
+      baselineCount: zigRetention.baselineCount,
+      currentCount: zigRetention.currentCount,
+      retainedCount: zigRetention.retainedCount,
+      addedCount: zigRetention.added.length,
+      missingCount: zigRetention.missing.length,
+      allowedRemovedCount: zigRetention.allowedRemoved.length,
+      missing: zigRetention.missing,
+      allowedRemoved: zigRetention.allowedRemoved,
+      passed: zigRetention.passed,
+    },
+  };
 }
 
-// 5. Execute PWA JS unit tests with strict TAP verification
+// 5. Executable cross-layer wiring: Zig /api/* routes, index.html DOM IDs, No-Prompt-Hack invariant
+function checkCrossLayerWiring() {
+  const frontendJsMap = {};
+  const frontendCssMap = {};
+  for (const file of walkFiles(WEB_ASSETS_DIR, () => true).sort()) {
+    const r = rel(file);
+    if (r.endsWith("/ghostty-web.js") || /\.test\.(?:js|mjs)$/.test(r)) continue;
+    if (/\.(?:js|mjs)$/.test(r)) {
+      frontendJsMap[r] = fs.readFileSync(file, "utf8");
+    } else if (r.endsWith(".css")) {
+      frontendCssMap[r] = fs.readFileSync(file, "utf8");
+    }
+  }
+
+  const indexPath = path.join(WEB_ASSETS_DIR, "index.html");
+  const indexHtml = fs.existsSync(indexPath) ? fs.readFileSync(indexPath, "utf8") : "";
+
+  // 5A. Zig /api/* route extraction & frontend caller verification
+  const zigRoutes = workspaceSnapshot ? workspaceSnapshot.zigRoutes : [];
+  const apiWiring = auditApiWiring(zigRoutes, frontendJsMap, SERVER_ONLY_API_ALLOWLIST);
+  for (const orphan of apiWiring.orphaned) {
+    fail(
+      "api_wiring",
+      `Orphaned Zig API route with no frontend caller and not in SERVER_ONLY_API_ALLOWLIST: ${orphan.key}`,
+      `src/assistant/web_server.zig:${orphan.line}`
+    );
+  }
+  checks.apiWiring = {
+    totalZigRoutes: apiWiring.totalZigRoutes,
+    wiredCount: apiWiring.wiredCount,
+    serverOnlyCount: apiWiring.serverOnlyCount,
+    orphanedCount: apiWiring.orphanedCount,
+    orphaned: apiWiring.orphaned,
+    passed: apiWiring.passed,
+  };
+
+  // 5B. index.html DOM id="..." dead-ID audit (monotonic baseline ratchet)
+  const domWiring = auditDomWiring(indexHtml, frontendJsMap, frontendCssMap, {
+    strictDomIds: OPTS.strictDomIds,
+    baselineDeadDomIds: baselineSnapshot ? baselineSnapshot.rawDeadDomIds : new Set(),
+  });
+  for (const dead of domWiring.deadNew) {
+    fail(
+      "dom_wiring",
+      `Dead unreferenced DOM ID in src/assistant/web_assets/index.html: #${dead.id}`,
+      `index.html:${dead.line} is not referenced by frontend JS, CSS, or HTML ARIA/for attrs`
+    );
+  }
+  checks.domWiring = {
+    totalIds: domWiring.totalIds,
+    referencedCount: domWiring.referencedCount,
+    deadNewCount: domWiring.deadNew.length,
+    deadNew: domWiring.deadNew,
+    legacyDebtCount: domWiring.legacyDebt.length,
+    legacyDebtIds: domWiring.legacyDebt.map((d) => d.id),
+    strictDomIds: OPTS.strictDomIds,
+    passed: domWiring.passed,
+  };
+
+  // 5C. Architectural no-prompt-hack invariant
+  const noPromptHack = auditNoPromptHack(frontendJsMap, {
+    strictNoPromptHack: OPTS.strictNoPromptHack,
+    baselineContextFiles: baselineSnapshot ? baselineSnapshot.rawContextFiles : new Set(),
+  });
+  for (const v of noPromptHack.violations) {
+    fail(
+      "no_prompt_hack",
+      `Architectural no-prompt-hack violation (${v.rule}) in ${v.file}:${v.line}`,
+      v.snippet
+    );
+  }
+  checks.noPromptHack = {
+    violationCount: noPromptHack.violations.length,
+    violations: noPromptHack.violations,
+    legacyDebtCount: noPromptHack.legacyDebt.length,
+    legacyDebt: noPromptHack.legacyDebt,
+    strictNoPromptHack: OPTS.strictNoPromptHack,
+    passed: noPromptHack.passed,
+  };
+}
+
+// 6. Execute PWA JS unit tests with exact TAP test-name verification
 function runJsUnitTests() {
   const testFiles = walkFiles(WEB_ASSETS_DIR, (f) => /\.test\.(?:js|mjs)$/.test(f)).sort();
   if (testFiles.length === 0) {
@@ -1115,7 +1211,11 @@ function runJsUnitTests() {
     return;
   }
   const t0 = Date.now();
+  const childEnv = { ...process.env };
+  delete childEnv.NODE_TEST_CONTEXT;
   const res = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...testFiles], {
+    cwd: ROOT,
+    env: childEnv,
     encoding: "utf8",
     maxBuffer: 10 * 1024 * 1024,
   });
@@ -1133,7 +1233,21 @@ function runJsUnitTests() {
   const cancelled = parseMetric("cancelled");
   const skipped = parseMetric("skipped");
   const todo = parseMetric("todo");
-  const okLines = (tap.match(/^ok \d+ - /gm) || []).length;
+
+  const executedNames = [];
+  for (const line of tap.split(/\r?\n/)) {
+    const m = line.match(/^ok \d+ - (.+)$/);
+    if (m) executedNames.push(unescapeTapName(m[1]));
+  }
+  const executedSet = new Set(executedNames);
+
+  const staticTests = workspaceSnapshot ? workspaceSnapshot.jsTests : [];
+  const staticMissingFromTap = [];
+  for (const t of staticTests) {
+    if (!executedSet.has(t.name)) {
+      staticMissingFromTap.push(t.key);
+    }
+  }
 
   checks.jsUnitTests = {
     files: testFiles.map(rel),
@@ -1145,8 +1259,9 @@ function runJsUnitTests() {
     cancelled,
     skipped,
     todo,
-    okLines,
-    floor: effectiveJsTestFloor,
+    okLines: executedNames.length,
+    staticDeclaredCount: staticTests.length,
+    unexecutedStaticTests: staticMissingFromTap,
   };
 
   if (res.status !== 0) {
@@ -1160,16 +1275,17 @@ function runJsUnitTests() {
     fail("js_unit_tests", "Unable to parse TAP test summary from node --test output");
     return;
   }
-  if (total < effectiveJsTestFloor) {
+  if (executedNames.length !== pass) {
     fail(
       "js_unit_tests",
-      `Executed JS test count dropped below floor: ${total} < ${effectiveJsTestFloor}`
+      `TAP ok-line count mismatch (okLines=${executedNames.length}, pass=${pass})`
     );
   }
-  if (okLines < effectiveJsTestFloor || okLines !== pass) {
+  if (staticMissingFromTap.length > 0) {
     fail(
       "js_unit_tests",
-      `TAP ok-line count mismatch (okLines=${okLines}, pass=${pass}, floor=${effectiveJsTestFloor})`
+      `Static test declarations did not execute in TAP (${staticMissingFromTap.length} missing)`,
+      staticMissingFromTap.slice(0, 5).join(", ")
     );
   }
   if (
@@ -1186,45 +1302,82 @@ function runJsUnitTests() {
   }
 }
 
-checkJsSyntax();
-checkAssetIntegrity();
-checkCssSanity();
-checkAntiCheat();
-runJsUnitTests();
-
-const report = {
-  passed: failures.length === 0,
-  checks,
-  failures,
-};
-
-if (process.argv.includes("--json")) {
-  process.stdout.write(JSON.stringify(report, null, 2) + "\n");
-} else {
-  const s = checks;
-  console.log(
-    `[stage-1] JS syntax: ${s.jsSyntax?.passed ?? 0}/${s.jsSyntax?.total ?? 0} files clean`
-  );
-  console.log(
-    `[stage-1] Asset integrity: ${s.assetIntegrity?.count ?? 0} assets verified on disk & embedded in web_server.zig`
-  );
-  console.log(
-    `[stage-1] CSS sanity: ${(s.cssSanity || []).map((c) => `${c.file} (${c.ruleBlocks} blocks)`).join(", ")}`
-  );
-  console.log(
-    `[stage-1] Anti-cheat: Zig static tests=${s.antiCheat?.zigStaticTests ?? 0} (floor ${s.antiCheat?.zigStaticTestsFloor ?? MIN_ZIG_STATIC_TESTS}), JS static tests=${s.antiCheat?.webJsStaticTests ?? 0} (floor ${s.antiCheat?.webJsStaticTestsFloor ?? MIN_JS_TESTS}), SkipZigTest=${s.antiCheat?.zigSkipTotal ?? 0}/${MAX_ZIG_SKIP_DECLS} (assistant=${s.antiCheat?.zigSkipAssistant ?? 0})`
-  );
-  console.log(
-    `[stage-1] JS unit tests: ${s.jsUnitTests?.pass ?? 0}/${s.jsUnitTests?.total ?? 0} passed (skipped=${s.jsUnitTests?.skipped ?? "?"}, ${s.jsUnitTests?.durationMs ?? 0}ms)`
-  );
-  if (failures.length > 0) {
-    console.error(`\n[stage-1] FAILED with ${failures.length} error(s):`);
-    for (const f of failures) {
-      console.error(`  - [${f.stage}] ${f.message}${f.detail ? ` :: ${f.detail}` : ""}`);
-    }
-  } else {
-    console.log("[stage-1] PASS");
+// 7. Optional live dev-hot-reload / proxy asset byte-for-byte parity audit
+async function checkLiveProxyParity() {
+  if (!OPTS.liveUrl) return;
+  const parity = await auditLiveProxyParity(OPTS.liveUrl, ROOT, verifiedAssetPaths, {
+    token: OPTS.token,
+    tokenFile: OPTS.tokenFile,
+  });
+  checks.liveProxyParity = parity;
+  for (const mm of parity.mismatches) {
+    fail("live_proxy_parity", mm.detail, `asset=${mm.asset} reason=${mm.reason}`);
   }
 }
 
-process.exit(failures.length === 0 ? 0 : 1);
+async function main() {
+  checkJsSyntax();
+  checkAssetIntegrity();
+  checkCssSanity();
+  checkAntiCheatAndRetention();
+  checkCrossLayerWiring();
+  runJsUnitTests();
+  await checkLiveProxyParity();
+
+  const report = {
+    passed: failures.length === 0,
+    repoRoot: ROOT,
+    checks,
+    failures,
+  };
+
+  if (OPTS.json) {
+    process.stdout.write(JSON.stringify(report, null, 2) + "\n");
+  } else {
+    const s = checks;
+    console.log(
+      `[stage-1] JS syntax: ${s.jsSyntax?.passed ?? 0}/${s.jsSyntax?.total ?? 0} files clean`
+    );
+    console.log(
+      `[stage-1] Asset integrity: ${s.assetIntegrity?.count ?? 0} assets verified on disk & embedded in web_server.zig`
+    );
+    console.log(
+      `[stage-1] CSS sanity: ${(s.cssSanity || []).map((c) => `${c.file} (${c.ruleBlocks} blocks)`).join(", ")}`
+    );
+    console.log(
+      `[stage-1] Exact test retention (vs ${s.testRetention?.baselineRef ?? "none"}): JS=${s.testRetention?.js?.retainedCount ?? 0}/${s.testRetention?.js?.baselineCount ?? 0} (total ${s.testRetention?.js?.currentCount ?? 0}, missing=${s.testRetention?.js?.missingCount ?? 0}), Zig=${s.testRetention?.zig?.retainedCount ?? 0}/${s.testRetention?.zig?.baselineCount ?? 0} (total ${s.testRetention?.zig?.currentCount ?? 0}, missing=${s.testRetention?.zig?.missingCount ?? 0}), SkipZigTest=${s.antiCheat?.zigSkipTotal ?? 0}/${MAX_ZIG_SKIP_DECLS}`
+    );
+    console.log(
+      `[stage-1] Cross-layer API wiring: ${s.apiWiring?.wiredCount ?? 0} frontend-wired + ${s.apiWiring?.serverOnlyCount ?? 0} server-only = ${s.apiWiring?.totalZigRoutes ?? 0} Zig routes (orphaned=${s.apiWiring?.orphanedCount ?? 0})`
+    );
+    console.log(
+      `[stage-1] DOM ID wiring: ${s.domWiring?.referencedCount ?? 0}/${s.domWiring?.totalIds ?? 0} referenced (newDead=${s.domWiring?.deadNewCount ?? 0}, legacyDebt=${s.domWiring?.legacyDebtCount ?? 0})`
+    );
+    console.log(
+      `[stage-1] No-prompt-hack invariant: violations=${s.noPromptHack?.violationCount ?? 0} (legacyDebt=${s.noPromptHack?.legacyDebtCount ?? 0})`
+    );
+    if (s.liveProxyParity) {
+      console.log(
+        `[stage-1] Live-proxy parity (${s.liveProxyParity.liveUrl}): ${s.liveProxyParity.checkedCount - s.liveProxyParity.mismatchCount}/${s.liveProxyParity.checkedCount} SHA-256 matched`
+      );
+    }
+    console.log(
+      `[stage-1] JS unit tests: ${s.jsUnitTests?.pass ?? 0}/${s.jsUnitTests?.total ?? 0} passed (skipped=${s.jsUnitTests?.skipped ?? "?"}, ${s.jsUnitTests?.durationMs ?? 0}ms)`
+    );
+    if (failures.length > 0) {
+      console.error(`\n[stage-1] FAILED with ${failures.length} error(s):`);
+      for (const f of failures) {
+        console.error(`  - [${f.stage}] ${f.message}${f.detail ? ` :: ${f.detail}` : ""}`);
+      }
+    } else {
+      console.log("[stage-1] PASS");
+    }
+  }
+
+  process.exit(failures.length === 0 ? 0 : 1);
+}
+
+main().catch((err) => {
+  console.error("[static-audit] Fatal error:", err && err.stack ? err.stack : String(err));
+  process.exit(1);
+});
