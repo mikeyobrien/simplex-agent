@@ -8735,37 +8735,6 @@
       }
     }
 
-    function isAdeDiffDrawerOpen() {
-      if (ade && ade.diffCheckpoints && typeof ade.diffCheckpoints.getState === "function") {
-        const st = ade.diffCheckpoints.getState();
-        if (st && st.panelOpen) return true;
-      }
-      const el =
-        doc && typeof doc.getElementById === "function"
-          ? doc.getElementById("adeDiffDrawer")
-          : null;
-      return Boolean(el && !el.classList.contains("hidden"));
-    }
-
-    function closeAdeDiffDrawer() {
-      if (ade && ade.diffCheckpoints) {
-        if (typeof ade.diffCheckpoints.closePanel === "function") {
-          ade.diffCheckpoints.closePanel();
-        } else if (
-          typeof ade.diffCheckpoints.getState === "function" &&
-          ade.diffCheckpoints.getState().panelOpen &&
-          typeof ade.diffCheckpoints.togglePanel === "function"
-        ) {
-          ade.diffCheckpoints.togglePanel();
-        }
-      }
-      const el =
-        doc && typeof doc.getElementById === "function"
-          ? doc.getElementById("adeDiffDrawer")
-          : null;
-      if (el) el.classList.add("hidden");
-    }
-
     const overlayStack = createOverlayStack([
       {
         id: "selectionSideAskBtn",
@@ -8787,28 +8756,6 @@
         },
         close: function () {
           hideSlashMenu();
-        },
-        closeOnRouteChange: true,
-      },
-      {
-        id: "adeAtPicker",
-        isOpen: function () {
-          const el =
-            doc && typeof doc.getElementById === "function"
-              ? doc.getElementById("atContextMenu")
-              : null;
-          return Boolean(el && !el.classList.contains("hidden"));
-        },
-        close: function () {
-          if (ade && ade.context && typeof ade.context.hidePicker === "function") {
-            ade.context.hidePicker();
-          } else {
-            const el =
-              doc && typeof doc.getElementById === "function"
-                ? doc.getElementById("atContextMenu")
-                : null;
-            if (el) el.classList.add("hidden");
-          }
         },
         closeOnRouteChange: true,
       },
@@ -8955,12 +8902,6 @@
             closeReviewSheet();
           }
         },
-      },
-      {
-        id: "adeDiffDrawer",
-        isOpen: isAdeDiffDrawerOpen,
-        close: closeAdeDiffDrawer,
-        closeOnRouteChange: true,
       },
       {
         id: "moreMenu",
@@ -15382,7 +15323,6 @@
         return;
       }
       const files = Array.from(fileList);
-      if (ade) ade.onFilesAttached(files);
       for (const file of files) {
         if (store.pendingAttachments.length >= MAX_ATTACHMENTS) {
           showToast("Maximum " + MAX_ATTACHMENTS + " attachments per message.");
@@ -15409,11 +15349,9 @@
       if (els.stopBtn) {
         els.stopBtn.classList.toggle("hidden", !(isAssistant && store.turn.busy));
       }
-      const hasAdeChips = Boolean(ade && ade.hasContextChips());
       if (els.sendBtn) {
         els.sendBtn.disabled =
-          hasUploading ||
-          !(hasInput || hasNotes || (isAssistant && (readyAttachments.length > 0 || hasAdeChips)));
+          hasUploading || !(hasInput || hasNotes || (isAssistant && readyAttachments.length > 0));
       }
       renderPendingAttachments();
       renderDeepenControls();
@@ -16474,13 +16412,7 @@
             .map(function (a) {
               return a.meta;
             });
-      const adePrep =
-        ade && !isDirectRetry
-          ? ade.prepareSubmission(combined, attachments, {
-              skipContextChips: Boolean(options.skipContextChips),
-            })
-          : { text: combined, hadChips: false };
-      const finalText = adePrep && adePrep.text != null ? adePrep.text : combined;
+      const finalText = combined;
       if (!finalText && attachments.length === 0) return;
 
       const submissionId = options.reuseSubmissionId || generateId("sub");
@@ -16549,7 +16481,6 @@
         submission_id: submissionId,
         pending: true,
       });
-      if (ade && !isDirectRetry) ade.afterSubmitSent();
 
       if (!isDirectRetry) {
         if (els.composerInput) {
@@ -20291,19 +20222,6 @@
       ade = adeApi.createAdeOrchestrator({
         doc: doc,
         win: win,
-        getStore: function () {
-          return store;
-        },
-        getComposerInput: function () {
-          return els.composerInput;
-        },
-        apiFetch: apiFetch,
-        renderComposerControls: renderComposerControls,
-        onComposerMutated: function () {
-          autoResizeComposer();
-          renderComposerControls();
-          scheduleDraftSync();
-        },
         showToast: showToast,
       });
       return ade;
@@ -21485,11 +21403,9 @@
           autoResizeComposer();
           renderComposerControls();
           renderSlashMenu();
-          if (ade) ade.onComposerInput();
           scheduleDraftSync();
         });
         els.composerInput.addEventListener("keydown", function (e) {
-          if (ade && ade.onComposerKeydown(e)) return;
           if (slashMatch && slashMatch.items.length > 0) {
             if (e.key === "ArrowDown") {
               e.preventDefault();

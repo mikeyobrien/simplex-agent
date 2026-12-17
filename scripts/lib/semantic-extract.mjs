@@ -20,7 +20,31 @@ import { spawnSync } from "node:child_process";
 export const SERVER_ONLY_API_ALLOWLIST = new Map([
   ["GET /api/status", "CLI/daemon health probe & E2E security/concurrency check"],
   ["GET /api/snapshot", "HTTP snapshot fallback & E2E concurrency probe (PWA uses WS snapshot)"],
+  [
+    "GET /api/workspace/context",
+    "Server-side workspace context search API for CLI/external ADE clients (PWA @Context removed)",
+  ],
   ["GET /api/workspace/file", "Server-side workspace file read API for CLI/external ADE clients"],
+  [
+    "GET /api/workspace/diff",
+    "Server-side workspace diff API for CLI/external ADE clients (PWA uses Right-Dock /api/dock/diff)",
+  ],
+  [
+    "GET /api/workspace/checkpoints",
+    "Server-side workspace checkpoints list API for CLI/external ADE clients (PWA duplicate drawer removed)",
+  ],
+  [
+    "POST /api/workspace/diff/hunk",
+    "Server-side workspace diff hunk apply/revert API for CLI/external ADE clients",
+  ],
+  [
+    "POST /api/workspace/checkpoints",
+    "Server-side workspace checkpoint capture API for CLI/external ADE clients",
+  ],
+  [
+    "POST /api/workspace/checkpoints/restore",
+    "Server-side workspace checkpoint restore API for CLI/external ADE clients",
+  ],
   ["POST /api/config/model", "Backwards-compatible alias for POST /api/model"],
   ["POST /api/submit", "HTTP turn-submit fallback & E2E unauth probe (PWA uses WS op: submit)"],
   ["POST /api/cancel", "HTTP turn-cancel fallback (PWA uses WS op: cancel_turn)"],
@@ -55,13 +79,11 @@ export const LEGACY_DEAD_DOM_IDS = new Set([
 ]);
 
 /**
- * Pre-existing [Context] prompt-prefix occurrence prior to Track 6 hardening.
- * Enforced via a MONOTONIC RATCHET:
- *  - Only tolerated in this exact file when ALREADY present at baseline ref AND
- *    --strict-no-prompt-hack is off.
- *  - Zero legacy debt for [Mode: or store.turn.busy submit interception.
+ * Legacy [Context] prompt-prefix allowlist — tightened to ZERO debt forever
+ * after removing src/assistant/web_assets/ade/context.js (matching [Mode: and
+ * store.turn.busy submit interception).
  */
-export const LEGACY_CONTEXT_PREFIX_FILES = new Set(["src/assistant/web_assets/ade/context.js"]);
+export const LEGACY_CONTEXT_PREFIX_FILES = new Set([]);
 
 export function walkFiles(dir, predicate, out = []) {
   if (!fs.existsSync(dir)) return out;
@@ -795,7 +817,7 @@ function findSubmitFunctionRanges(cleanSrc) {
 /**
  * Enforces the architectural no-prompt-hack invariant across non-test frontend JS:
  *  1. Bans client-side [Mode: prompt-prefix wrappers (ZERO legacy debt)
- *  2. Bans client-side [Context] prompt-prefix wrappers (monotonic legacy debt for ade/context.js)
+ *  2. Bans client-side [Context] prompt-prefix wrappers (ZERO legacy debt)
  *  3. Bans store.turn.busy submit interception inside composer submit handlers (ZERO legacy debt)
  */
 export function auditNoPromptHack(frontendJsMap, opts = {}) {

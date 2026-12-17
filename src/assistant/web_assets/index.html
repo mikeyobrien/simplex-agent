@@ -270,7 +270,6 @@
             </span>
           </button>
           <button type="button" class="cmd-k-trigger" id="cmdPaletteBtn" aria-label="Command palette (⌘K)" title="Command palette (⌘K)"><kbd>⌘K</kbd></button>
-          <button type="button" class="ade-changes-btn hidden" id="adeChangesBtn" aria-expanded="false" title="Inspect workspace diff and checkpoints">Changes</button>
 
           <button type="button" class="icon-btn dock-toggle-btn" id="dockToggleBtn" aria-label="Toggle workspace dock (⌘⇧O)" title="Toggle workspace dock (⌘⇧O)" aria-controls="rightDock" aria-expanded="false">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
@@ -363,9 +362,6 @@
 
 
 
-      <!-- Surgical Diff/Checkpoints Drawer -->
-      <section class="ade-diff-drawer hidden" id="adeDiffDrawer" aria-label="Workspace diff and checkpoints"></section>
-
       <!-- Dedicated Main-Pane 2-Pane Work Dashboard (D3: Now | Recent + Space scoping) -->
       <section class="work-dashboard hidden" id="workDashboard" aria-label="Work Dashboard">
         <div class="wd-toolbar">
@@ -444,13 +440,11 @@
           </div>
 
           <!-- Slash Command Autocomplete Popover -->
-          <div class="ade-at-menu hidden" id="atContextMenu" role="listbox" aria-label="Workspace context picker"></div>
           <div class="slash-menu hidden" id="slashMenu" role="listbox" aria-label="Slash commands"></div>
 
           <div class="composer-box" id="composerBox">
             <input type="file" id="attachFileInput" class="hidden" multiple />
             <div class="composer-drop-hint" id="composerDropHint" aria-hidden="true">Drop files to attach</div>
-            <div class="ade-working-set-bar hidden" id="adeWorkingSetBar" aria-label="Working set and token budget"></div>
             <div class="composer-element-chips hidden" id="composerElementChips" aria-label="Picked browser elements"></div>
             <div class="composer-attachments hidden" id="composerAttachments" aria-label="Pending attachments"></div>
             <textarea
@@ -1010,9 +1004,7 @@
   </div>
 
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
-  <script src="/ade/context.js" defer></script>
   <script src="/ade/ledger.js" defer></script>
-  <script src="/ade/diff_checkpoints.js" defer></script>
   <script src="/ade/bridge.js" defer></script>
   <script src="/router.js" defer></script>
   <script src="/app.js" defer></script>

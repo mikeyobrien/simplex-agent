@@ -4337,43 +4337,81 @@ test("Cmd+K Command Palette includes unified actions, executes reading mode swit
 /* =========================================================================
  * ADE ORCHESTRATION SURFACE TESTS (Capabilities 1–6)
  * ========================================================================= */
-const adeContext = require("./ade/context.js");
 const adeLedger = require("./ade/ledger.js");
-const adeDiff = require("./ade/diff_checkpoints.js");
 
-test("ADE #1: @ context trigger detection, token budget calculation, and context injection", () => {
-  assert.deepEqual(adeContext.detectAtTrigger("check @src/main", 15), {
-    start: 6,
-    end: 15,
-    query: "src/main",
+test("Regression: @Context (ade/context.js) is completely removed with zero [Context] prefixing on online send and offline retry", () => {
+  const indexHtml = fs.readFileSync(path.join(ASSETS_DIR, "index.html"), "utf8");
+  const swSource = fs.readFileSync(path.join(ASSETS_DIR, "sw.js"), "utf8");
+  const adeCss = fs.readFileSync(path.join(ASSETS_DIR, "ade.css"), "utf8");
+  assert.ok(!indexHtml.includes("atContextMenu"), "index.html must not contain #atContextMenu");
+  assert.ok(
+    !indexHtml.includes("adeWorkingSetBar"),
+    "index.html must not contain #adeWorkingSetBar"
+  );
+  assert.ok(!indexHtml.includes("/ade/context.js"), "index.html must not load /ade/context.js");
+  assert.ok(!swSource.includes("/ade/context.js"), "sw.js must not precache /ade/context.js");
+  assert.ok(!adeCss.includes(".ade-ctx-"), "ade.css must not contain .ade-ctx-* rules");
+  assert.ok(!adeCss.includes(".ade-at-"), "ade.css must not contain .ade-at-* rules");
+  assert.ok(
+    !adeCss.includes(".ade-working-set-"),
+    "ade.css must not contain .ade-working-set-* rules"
+  );
+  assert.equal(fs.existsSync(path.join(ASSETS_DIR, "ade", "context.js")), false);
+
+  const sentOps = [];
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  app._setSocketForTest({
+    readyState: 1,
+    send(raw) {
+      sentOps.push(JSON.parse(raw));
+    },
   });
-  assert.deepEqual(adeContext.detectAtTrigger("@", 1), { start: 0, end: 1, query: "" });
-  assert.equal(adeContext.detectAtTrigger("email user@example.com", 22), null);
-  assert.equal(adeContext.detectAtTrigger("hello @done next", 16), null);
-
-  const chips = [
-    { kind: "file", path: "src/assistant/web_server.zig", est_tokens: 1200 },
-    { kind: "git_diff", path: "src/assistant/web_assets/app.js", status: "M", est_tokens: 300 },
-    { kind: "delegation", id: "dlg_31", path: "dlg_31", state: "running", est_tokens: 250 },
-  ];
-  const block = adeContext.formatContextInjectionBlock(chips);
-  assert.match(block, /\[Context\]/);
-  assert.match(block, /@src\/assistant\/web_server\.zig/);
-  assert.match(block, /@diff:src\/assistant\/web_assets\/app\.js/);
-  assert.match(block, /@dlg_31/);
-
-  const budget = adeContext.calculateTokenBudget({
-    draftText: "Refactor the auth middleware cleanly",
-    chips,
-    attachments: [{ mime: "image/png", size: 42000 }],
-    entries: [{ text: "Previous assistant response with details." }],
-    model: "claude-sonnet-4",
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    turn: { busy: false, phase: "idle" },
+    entries: [],
   });
-  assert.equal(budget.limitTokens, 200000);
-  assert.ok(budget.contextTokens >= 1750 + 1200);
-  assert.ok(budget.totalTokens > budget.contextTokens);
-  assert.equal(budget.level, "ok");
-  assert.equal(adeContext.formatTokenCount(1460), "1.5k");
+
+  const ade = app.getAde();
+  assert.ok(ade);
+  assert.equal(ade.context, undefined, "orchestrator must not expose context controller");
+  assert.equal(ade.prepareSubmission, undefined, "orchestrator must not expose prepareSubmission");
+  assert.equal(doc.getElementById("atContextMenu"), null);
+  assert.equal(doc.getElementById("adeWorkingSetBar"), null);
+
+  // Online send must dispatch exact user text even with @path tokens
+  const input = doc.getElementById("composerInput");
+  input.value = "Inspect @src/main.zig cleanly";
+  app.submitComposerMessage();
+
+  assert.equal(sentOps.length, 1);
+  assert.equal(sentOps[0].op, "submit");
+  assert.equal(sentOps[0].text, "Inspect @src/main.zig cleanly");
+  assert.ok(!sentOps[0].text.includes("[Context]"), "online submit must never prepend [Context]");
+
+  // Offline send + reconnect retry must also dispatch exact user text with zero [Context] prefixing
+  app._setSocketForTest({
+    readyState: 3,
+    send() {},
+  });
+  input.value = "Retry @src/assistant/web_server.zig offline";
+  app.submitComposerMessage();
+  assert.equal(app.store.failedSubmissions.length, 1);
+  assert.equal(app.store.failedSubmissions[0].text, "Retry @src/assistant/web_server.zig offline");
+  const failedId = app.store.failedSubmissions[0].submission_id;
+
+  app._setSocketForTest({
+    readyState: 1,
+    send(raw) {
+      sentOps.push(JSON.parse(raw));
+    },
+  });
+  app.retryFailedSubmission(failedId);
+  assert.equal(sentOps.length, 2);
+  assert.equal(sentOps[1].op, "submit");
+  assert.equal(sentOps[1].text, "Retry @src/assistant/web_server.zig offline");
+  assert.ok(!sentOps[1].text.includes("[Context]"), "offline retry must never prepend [Context]");
 });
 
 test("Regression: Ask/Plan/Agent/YOLO mode switcher is completely removed with zero [Mode: ...] prefixing", () => {
@@ -4500,37 +4538,39 @@ test("Regression: Client-side queue/steering layer is removed and busy submit di
   assert.equal(input.value, "");
 });
 
-test("ADE #5 & #6: Unified & Split diff parsing, hunk patch integrity, and strict CSP zero-inline-style check", () => {
-  const sampleDiff = [
-    "diff --git a/src/demo.zig b/src/demo.zig",
-    "index 1111111..2222222 100644",
-    "--- a/src/demo.zig",
-    "+++ b/src/demo.zig",
-    "@@ -1,3 +1,3 @@",
-    " const a = 1;",
-    "-const b = 2;",
-    "+const b = 42;",
-    " const c = 3;",
-  ].join("\n");
+test("Regression: Duplicate #adeDiffDrawer / #adeChangesBtn (ade/diff_checkpoints.js) is completely removed and remaining ADE modules keep strict CSP", () => {
+  const indexHtml = fs.readFileSync(path.join(ASSETS_DIR, "index.html"), "utf8");
+  const swSource = fs.readFileSync(path.join(ASSETS_DIR, "sw.js"), "utf8");
+  const adeCss = fs.readFileSync(path.join(ASSETS_DIR, "ade.css"), "utf8");
+  assert.ok(!indexHtml.includes("adeChangesBtn"), "index.html must not contain #adeChangesBtn");
+  assert.ok(!indexHtml.includes("adeDiffDrawer"), "index.html must not contain #adeDiffDrawer");
+  assert.ok(
+    !indexHtml.includes("/ade/diff_checkpoints.js"),
+    "index.html must not load /ade/diff_checkpoints.js"
+  );
+  assert.ok(
+    !swSource.includes("/ade/diff_checkpoints.js"),
+    "sw.js must not precache /ade/diff_checkpoints.js"
+  );
+  assert.ok(!adeCss.includes(".ade-changes-"), "ade.css must not contain .ade-changes-* rules");
+  assert.ok(!adeCss.includes(".ade-diff-"), "ade.css must not contain .ade-diff-* rules");
+  assert.ok(!adeCss.includes(".ade-cp-"), "ade.css must not contain .ade-cp-* rules");
+  assert.equal(fs.existsSync(path.join(ASSETS_DIR, "ade", "diff_checkpoints.js")), false);
 
-  const parsed = adeDiff.parseUnifiedDiff(sampleDiff);
-  assert.equal(parsed.files.length, 1);
-  assert.equal(parsed.totalAdditions, 1);
-  assert.equal(parsed.totalDeletions, 1);
-  assert.equal(parsed.files[0].path, "src/demo.zig");
-  assert.equal(parsed.files[0].hunks.length, 1);
-  assert.match(parsed.files[0].hunks[0].rawPatch, /^--- a\/src\/demo\.zig/m);
-  assert.match(parsed.files[0].hunks[0].rawPatch, /^@@ -1,3 \+1,3 @@/m);
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  const ade = app.getAde();
+  assert.ok(ade);
+  assert.equal(
+    ade.diffCheckpoints,
+    undefined,
+    "orchestrator must not expose diffCheckpoints controller"
+  );
+  assert.equal(doc.getElementById("adeChangesBtn"), null);
+  assert.equal(doc.getElementById("adeDiffDrawer"), null);
+  assert.ok(doc.getElementById("rightDock"), "native Right-Dock workspace must remain intact");
 
-  const sbs = adeDiff.buildSideBySideRows(parsed.files[0].hunks[0].lines, 1, 1);
-  assert.equal(sbs.length, 3);
-  assert.equal(sbs[1].leftType, "del");
-  assert.equal(sbs[1].rightType, "add");
-  assert.equal(sbs[1].leftText, "const b = 2;");
-  assert.equal(sbs[1].rightText, "const b = 42;");
-
-  // Verify zero inline style= attributes across all ADE JS modules (strict CSP style-src 'self')
-  for (const modFile of ["context.js", "ledger.js", "diff_checkpoints.js", "bridge.js"]) {
+  // Verify zero inline style= attributes across remaining ADE JS modules (strict CSP style-src 'self')
+  for (const modFile of ["ledger.js", "bridge.js"]) {
     const src = fs.readFileSync(path.join(ASSETS_DIR, "ade", modFile), "utf8");
     assert.ok(
       !src.includes("style="),
@@ -7387,14 +7427,6 @@ test("ISM-23: OverlayStack routes Escape & outside-click for popovers/pickers/dr
   pressEsc();
   assert.equal(cancelCount(), 0, "Escape with modelPickerOpen must not send cancel_turn");
   assert.ok(!app.getOpenOverlays().includes("modelPicker"));
-
-  const adeDiff = doc.getElementById("adeDiffDrawer");
-  if (adeDiff) {
-    adeDiff.classList.remove("hidden");
-    pressEsc();
-    assert.equal(cancelCount(), 0, "Escape with adeDiffDrawer open must not send cancel_turn");
-    assert.ok(adeDiff.classList.contains("hidden"));
-  }
 
   app.setBrowserOverlayFlagsForTest({ bookmarksOpen: true });
   pressEsc();
