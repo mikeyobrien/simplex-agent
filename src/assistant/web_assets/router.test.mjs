@@ -22,13 +22,21 @@ function createMockBrowser(initialUrl = "/") {
     location: {
       protocol: "https:",
       host: "simplex.test",
-      get pathname() { return currentParts().pathname; },
-      get search() { return currentParts().search; },
-      hash: start.hash || ""
+      get pathname() {
+        return currentParts().pathname;
+      },
+      get search() {
+        return currentParts().search;
+      },
+      hash: start.hash || "",
     },
     history: {
-      get length() { return entries.length; },
-      get state() { return entries[index].state; },
+      get length() {
+        return entries.length;
+      },
+      get state() {
+        return entries[index].state;
+      },
       pushState(state, _title, url) {
         pushCount += 1;
         const u = new URL(url, "https://simplex.test");
@@ -52,7 +60,7 @@ function createMockBrowser(initialUrl = "/") {
         index += 1;
         dispatchPopState();
         return true;
-      }
+      },
     },
     addEventListener(type, fn) {
       if (!listeners.has(type)) listeners.set(type, new Set());
@@ -60,7 +68,7 @@ function createMockBrowser(initialUrl = "/") {
     },
     removeEventListener(type, fn) {
       if (listeners.has(type)) listeners.get(type).delete(fn);
-    }
+    },
   };
 
   function dispatchPopState() {
@@ -71,23 +79,38 @@ function createMockBrowser(initialUrl = "/") {
 
   return {
     win,
-    get entries() { return entries.map((e) => e.url); },
-    get index() { return index; },
-    get pushCount() { return pushCount; },
-    get replaceCount() { return replaceCount; }
+    get entries() {
+      return entries.map((e) => e.url);
+    },
+    get index() {
+      return index;
+    },
+    get pushCount() {
+      return pushCount;
+    },
+    get replaceCount() {
+      return replaceCount;
+    },
   };
 }
 
 test("slugifyTitle normalizes Unicode, diacritics, punctuation, double-dashes, and truncates cleanly", () => {
-  assert.equal(Router.slugifyTitle("Page history & idiomatic URL slugs"), "page-history-idiomatic-url-slugs");
+  assert.equal(
+    Router.slugifyTitle("Page history & idiomatic URL slugs"),
+    "page-history-idiomatic-url-slugs"
+  );
   assert.equal(Router.slugifyTitle("Café résumé naïve — Über"), "cafe-resume-naive-uber");
   assert.equal(Router.slugifyTitle("Fix foo -- bar --- baz!"), "fix-foo-bar-baz");
-  assert.equal(Router.slugifyTitle("Release v0.17.1 (linux/x86_64)"), "release-v0-17-1-linux-x86-64");
+  assert.equal(
+    Router.slugifyTitle("Release v0.17.1 (linux/x86_64)"),
+    "release-v0-17-1-linux-x86-64"
+  );
   assert.equal(Router.slugifyTitle("🚀🔥🎉"), "");
   assert.equal(Router.slugifyTitle("日本語タスク"), "");
   assert.equal(Router.slugifyTitle("   "), "");
 
-  const longTitle = "Refactor the canonical history router boundary for deterministic cold reload hydration and back forward traversal";
+  const longTitle =
+    "Refactor the canonical history router boundary for deterministic cold reload hydration and back forward traversal";
   const slug = Router.slugifyTitle(longTitle);
   assert.ok(slug.length <= Router.MAX_TITLE_SLUG_LEN, "slug must respect max length");
   assert.ok(!slug.endsWith("-"), "slug must not end with dash");
@@ -144,31 +167,58 @@ test("parseUrl handles canonical routes, aliases, nested review links, malformed
 
 test("resolveRoute disambiguates colliding bare slugs, resolves stale/renamed slugs, and preserves nested review tab", () => {
   const jobs = [
-    { id: "dlg_10", numeric_id: 10, handle: "#10", title: "Deploy staging", state: "running", space_slug: "alpha" },
-    { id: "dlg_11", numeric_id: 11, handle: "#11", title: "Deploy staging", state: "ready", space_slug: "beta" },
-    { id: "dlg_42", numeric_id: 42, handle: "#42", title: "New OAuth Callback", state: "ready", space_slug: "alpha" }
+    {
+      id: "dlg_10",
+      numeric_id: 10,
+      handle: "#10",
+      title: "Deploy staging",
+      state: "running",
+      space_slug: "alpha",
+    },
+    {
+      id: "dlg_11",
+      numeric_id: 11,
+      handle: "#11",
+      title: "Deploy staging",
+      state: "ready",
+      space_slug: "beta",
+    },
+    {
+      id: "dlg_42",
+      numeric_id: 42,
+      handle: "#42",
+      title: "New OAuth Callback",
+      state: "ready",
+      space_slug: "alpha",
+    },
   ];
   const tabsFn = () => [
     { id: "tab_diff", title: "Code Diff", kind: "diff" },
     { id: "tab_output", title: "Outcome", kind: "doc" },
-    { id: "tab_transcript", title: "Transcript", kind: "sections" }
+    { id: "tab_transcript", title: "Transcript", kind: "sections" },
   ];
   const detailsMap = new Map([["dlg_42", { id: "dlg_42", title: "New OAuth Callback" }]]);
   const ctx = {
     jobs,
-    spaces: [{ slug: "alpha", label: "Alpha" }, { slug: "beta", label: "Beta" }],
+    spaces: [
+      { slug: "alpha", label: "Alpha" },
+      { slug: "beta", label: "Beta" },
+    ],
     detailsMap,
     errorsMap: new Map(),
     loadingSet: new Set(),
     receivedSnapshot: true,
-    buildReviewTabs: tabsFn
+    buildReviewTabs: tabsFn,
   };
 
   // Colliding bare slug -> ambiguous (never silently guesses!)
   const amb = Router.resolveRoute(Router.parseUrl("/work/deploy-staging"), ctx);
   assert.equal(amb.kind, "delegation");
   assert.equal(amb.resolution, "ambiguous");
-  assert.deepEqual(amb.ambiguousMatches.map((j) => j.id), ["dlg_10", "dlg_11"]);
+  assert.deepEqual(
+    amb.ambiguousMatches.map((j) => j.id),
+    ["dlg_10", "dlg_11"]
+  );
   assert.equal(amb.canonicalUrl, null);
 
   // Unique bare slug -> resolved + canonicalized
@@ -178,7 +228,10 @@ test("resolveRoute disambiguates colliding bare slugs, resolves stale/renamed sl
   assert.equal(uniq.canonicalUrl, "/work/new-oauth-callback--dlg_42");
 
   // Renamed/stale slug with nested review tab -> resolved via --dlg_42 and preserves /review/transcript
-  const staleNested = Router.resolveRoute(Router.parseUrl("/work/old-broken-title--dlg_42/review/transcript"), ctx);
+  const staleNested = Router.resolveRoute(
+    Router.parseUrl("/work/old-broken-title--dlg_42/review/transcript"),
+    ctx
+  );
   assert.equal(staleNested.resolution, "resolved");
   assert.equal(staleNested.delegationId, "dlg_42");
   assert.equal(staleNested.review.tabId, "tab_transcript");
@@ -205,7 +258,7 @@ test("review tab slugs disambiguate colliding artifact titles and resolve rename
     { id: "tab_diff", title: "Code Diff", kind: "diff" },
     { id: "art_0", title: "index.js", kind: "doc" },
     { id: "art_1", title: "index.js", kind: "doc" },
-    { id: "tab_transcript", title: "Transcript", kind: "sections" }
+    { id: "tab_transcript", title: "Transcript", kind: "sections" },
   ];
 
   assert.equal(Router.buildReviewTabSlug(tabs[0]), "code-diff");
@@ -296,7 +349,14 @@ test("isSpaNavigableUrl accepts clean internal routes and rejects API, WS, cross
 test("navigate pre-canonicalizes aliases via resolveCanonicalUrl so alias-to-current never pushes duplicate history entries", () => {
   const browser = createMockBrowser("/");
   const jobs = [
-    { id: "dlg_42", numeric_id: 42, handle: "#42", title: "New OAuth Callback", state: "ready", space_slug: "alpha" }
+    {
+      id: "dlg_42",
+      numeric_id: 42,
+      handle: "#42",
+      title: "New OAuth Callback",
+      state: "ready",
+      space_slug: "alpha",
+    },
   ];
   const ctx = {
     jobs,
@@ -304,13 +364,13 @@ test("navigate pre-canonicalizes aliases via resolveCanonicalUrl so alias-to-cur
     detailsMap: new Map(),
     errorsMap: new Map(),
     loadingSet: new Set(),
-    receivedSnapshot: true
+    receivedSnapshot: true,
   };
   const router = Router.createRouter(browser.win, {
     resolveCanonicalUrl(parsed) {
       const resolved = Router.resolveRoute(parsed, ctx);
       return resolved && resolved.canonicalUrl ? resolved.canonicalUrl : null;
-    }
+    },
   });
   router.start();
 
@@ -341,14 +401,17 @@ test("navigate pre-canonicalizes aliases via resolveCanonicalUrl so alias-to-cur
 test("Work query ?selected= avoids double-decoding % and drops missing selections only after snapshot arrives", () => {
   const parsedPct = Router.parseUrl("/work?selected=100%25-done--dlg_5");
   assert.equal(parsedPct.kind, "work");
-  assert.ok(parsedPct.selectedRef, "percent-encoded literal % in ?selected= must not fail double decode");
+  assert.ok(
+    parsedPct.selectedRef,
+    "percent-encoded literal % in ?selected= must not fail double decode"
+  );
   assert.equal(parsedPct.selectedRef.id, "dlg_5");
 
   // Before snapshot: preserve unknown ?selected= so cold-boot deep links wait for hydration
   const preSnap = Router.resolveRoute(Router.parseUrl("/work?selected=deleted-task--dlg_999"), {
     jobs: [],
     spaces: [],
-    receivedSnapshot: false
+    receivedSnapshot: false,
   });
   assert.equal(preSnap.dropMissingSelected, false);
   assert.equal(preSnap.canonicalUrl, "/work?selected=deleted-task--dlg_999");
@@ -357,7 +420,7 @@ test("Work query ?selected= avoids double-decoding % and drops missing selection
   const postSnap = Router.resolveRoute(Router.parseUrl("/work?selected=deleted-task--dlg_999"), {
     jobs: [{ id: "dlg_1", title: "Live job", state: "running" }],
     spaces: [],
-    receivedSnapshot: true
+    receivedSnapshot: true,
   });
   assert.equal(postSnap.dropMissingSelected, true);
   assert.equal(postSnap.selectedId, "");

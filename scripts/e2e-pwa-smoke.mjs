@@ -14,7 +14,7 @@ import {
   SCROLL_UP_EXPR,
   INJECT_MALFORMED_AND_STREAM_EXPR,
   READ_SCROLL_ANCHOR_EXPR,
-  INJECT_CORRUPT_SNAPSHOT_EXPR
+  INJECT_CORRUPT_SNAPSHOT_EXPR,
 } from "./lib/dom-audits.mjs";
 
 function parseArgs(argv) {
@@ -30,7 +30,7 @@ function parseArgs(argv) {
     maxPixelDiff: 0.02,
     maxLayoutShift: 8,
     reportPath: null,
-    agentBrowser: process.env.AGENT_BROWSER || "/home/agent/.local/bin/agent-browser"
+    agentBrowser: process.env.AGENT_BROWSER || "/home/agent/.local/bin/agent-browser",
   };
 
   for (let i = 0; i < argv.length; i++) {
@@ -50,7 +50,7 @@ function parseArgs(argv) {
     else if (arg === "--help" || arg === "-h") {
       console.log(
         "Usage: e2e-pwa-smoke.mjs [--binary path] [--url url] [--assets-url url] [--token tok | --token-file path] " +
-        "[--screenshots-dir dir] [--baseline-dir dir] [--update-baseline] [--max-pixel-diff 0.02] [--max-layout-shift 8] [--report file]"
+          "[--screenshots-dir dir] [--baseline-dir dir] [--update-baseline] [--max-pixel-diff 0.02] [--max-layout-shift 8] [--report file]"
       );
       process.exit(0);
     } else {
@@ -99,7 +99,7 @@ function rawHttpProbe(targetUrl, extraHeaders = {}) {
         path: parsed.pathname + parsed.search,
         method: "GET",
         headers: extraHeaders,
-        timeout: 8000
+        timeout: 8000,
       },
       (res) => {
         const chunks = [];
@@ -108,7 +108,7 @@ function rawHttpProbe(targetUrl, extraHeaders = {}) {
           resolve({
             status: res.statusCode,
             headers: res.headers,
-            body: Buffer.concat(chunks).toString("utf8")
+            body: Buffer.concat(chunks).toString("utf8"),
           });
         });
       }
@@ -130,7 +130,7 @@ function runAgentBrowser(abPath, session, args, extraGlobalFlags = []) {
   const res = spawnSync(abPath, fullArgs, {
     encoding: "utf8",
     maxBuffer: 20 * 1024 * 1024,
-    timeout: 45000
+    timeout: 45000,
   });
   if (res.error) {
     throw new Error(`agent-browser spawn error (${args.join(" ")}): ${res.error.message}`);
@@ -138,14 +138,18 @@ function runAgentBrowser(abPath, session, args, extraGlobalFlags = []) {
   const stdout = (res.stdout || "").trim();
   const stderr = (res.stderr || "").trim();
   if (res.status !== 0) {
-    throw new Error(`agent-browser failed (${args.join(" ")}, exit ${res.status}): ${stdout || stderr}`);
+    throw new Error(
+      `agent-browser failed (${args.join(" ")}, exit ${res.status}): ${stdout || stderr}`
+    );
   }
   if (extraGlobalFlags.includes("--json") || args.includes("--json")) {
     const lines = stdout.split(/\r?\n/).filter((l) => l.trim().startsWith("{"));
     const jsonLine = lines[lines.length - 1] || stdout;
     const parsed = JSON.parse(jsonLine);
     if (parsed && parsed.success === false) {
-      throw new Error(`agent-browser command error (${args.join(" ")}): ${parsed.error || "unknown error"}`);
+      throw new Error(
+        `agent-browser command error (${args.join(" ")}): ${parsed.error || "unknown error"}`
+      );
     }
     return parsed;
   }
@@ -170,7 +174,7 @@ async function runSecurityAndAssetProbes(baseUrl, assetsBaseUrl, token) {
     { method: "GET", path: "/api/transcript" },
     { method: "GET", path: "/api/models" },
     { method: "GET", path: "/api/auth/check" },
-    { method: "POST", path: "/api/submit", body: JSON.stringify({ text: "unauth probe" }) }
+    { method: "POST", path: "/api/submit", body: JSON.stringify({ text: "unauth probe" }) },
   ];
 
   const unauthResults = {};
@@ -178,11 +182,13 @@ async function runSecurityAndAssetProbes(baseUrl, assetsBaseUrl, token) {
     const resp = await fetch(`${baseUrl}${ep.path}`, {
       method: ep.method,
       headers: ep.body ? { "Content-Type": "application/json" } : {},
-      body: ep.body
+      body: ep.body,
     });
     unauthResults[`${ep.method} ${ep.path}`] = resp.status;
     if (resp.status !== 401) {
-      failures.push(`Security gate failed: unauthenticated ${ep.method} ${ep.path} returned ${resp.status}, expected 401`);
+      failures.push(
+        `Security gate failed: unauthenticated ${ep.method} ${ep.path} returned ${resp.status}, expected 401`
+      );
     }
   }
 
@@ -192,32 +198,36 @@ async function runSecurityAndAssetProbes(baseUrl, assetsBaseUrl, token) {
     Connection: "Upgrade",
     Upgrade: "websocket",
     "Sec-WebSocket-Version": "13",
-    "Sec-WebSocket-Key": wsKey
+    "Sec-WebSocket-Key": wsKey,
   });
   unauthResults["WS /ws"] = wsProbe.status;
   if (wsProbe.status !== 401) {
-    failures.push(`Security gate failed: unauthenticated WS /ws returned ${wsProbe.status}, expected 401`);
+    failures.push(
+      `Security gate failed: unauthenticated WS /ws returned ${wsProbe.status}, expected 401`
+    );
   }
 
   // Bad Bearer token MUST return 401
   const badAuthResp = await fetch(`${baseUrl}/api/status`, {
-    headers: { Authorization: "Bearer invalid-factory-probe-token-0000" }
+    headers: { Authorization: "Bearer invalid-factory-probe-token-0000" },
   });
   unauthResults["BAD_BEARER /api/status"] = badAuthResp.status;
   if (badAuthResp.status !== 401) {
-    failures.push(`Security gate failed: bad Bearer token returned ${badAuthResp.status}, expected 401`);
+    failures.push(
+      `Security gate failed: bad Bearer token returned ${badAuthResp.status}, expected 401`
+    );
   }
 
   // Valid Bearer token MUST return 200
   const authCheckResp = await fetch(`${baseUrl}/api/auth/check`, {
-    headers: { Authorization: `Bearer ${token}` }
+    headers: { Authorization: `Bearer ${token}` },
   });
   const authStatusResp = await fetch(`${baseUrl}/api/status`, {
-    headers: { Authorization: `Bearer ${token}` }
+    headers: { Authorization: `Bearer ${token}` },
   });
   const authResults = {
     "GET /api/auth/check": authCheckResp.status,
-    "GET /api/status": authStatusResp.status
+    "GET /api/status": authStatusResp.status,
   };
   if (authCheckResp.status !== 200) {
     failures.push(`Authenticated /api/auth/check returned ${authCheckResp.status}, expected 200`);
@@ -243,12 +253,17 @@ async function runSecurityAndAssetProbes(baseUrl, assetsBaseUrl, token) {
   } catch (err) {
     failures.push(`/manifest.webmanifest invalid JSON: ${err.message}`);
   }
-  assetChecks.push({ path: "/manifest.webmanifest", status: manifestResp.status, mime: manifestMime, bytes: manifestText.length });
+  assetChecks.push({
+    path: "/manifest.webmanifest",
+    status: manifestResp.status,
+    mime: manifestMime,
+    bytes: manifestText.length,
+  });
 
   const expectedStaticAssets = [
     { path: "/app.css", mimeRe: /text\/css/i },
     { path: "/app.js", mimeRe: /javascript/i },
-    { path: "/sw.js", mimeRe: /javascript/i }
+    { path: "/sw.js", mimeRe: /javascript/i },
   ];
   for (const icon of manifestJson?.icons || []) {
     if (icon && typeof icon.src === "string") {
@@ -273,16 +288,31 @@ async function runSecurityAndAssetProbes(baseUrl, assetsBaseUrl, token) {
   return {
     security: { unauthResults, authResults },
     assets: assetChecks,
-    failures
+    failures,
   };
 }
 
 async function runConcurrencyBurst(baseUrl, token) {
   const tasks = [];
   for (let i = 0; i < 4; i++) {
-    tasks.push({ kind: "auth", expect: 200, url: `${baseUrl}/api/status`, headers: { Authorization: `Bearer ${token}` } });
-    tasks.push({ kind: "auth", expect: 200, url: `${baseUrl}/api/snapshot`, headers: { Authorization: `Bearer ${token}` } });
-    tasks.push({ kind: "auth", expect: 200, url: `${baseUrl}/api/models`, headers: { Authorization: `Bearer ${token}` } });
+    tasks.push({
+      kind: "auth",
+      expect: 200,
+      url: `${baseUrl}/api/status`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    tasks.push({
+      kind: "auth",
+      expect: 200,
+      url: `${baseUrl}/api/snapshot`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    tasks.push({
+      kind: "auth",
+      expect: 200,
+      url: `${baseUrl}/api/models`,
+      headers: { Authorization: `Bearer ${token}` },
+    });
     tasks.push({ kind: "unauth", expect: 401, url: `${baseUrl}/api/status`, headers: {} });
     tasks.push({ kind: "unauth", expect: 401, url: `${baseUrl}/api/state`, headers: {} });
   }
@@ -295,7 +325,13 @@ async function runConcurrencyBurst(baseUrl, token) {
     tasks.map(async (t) => {
       const resp = await fetch(t.url, { headers: t.headers });
       const body = await resp.text();
-      return { kind: t.kind, url: t.url, expect: t.expect, status: resp.status, bytes: body.length };
+      return {
+        kind: t.kind,
+        url: t.url,
+        expect: t.expect,
+        status: resp.status,
+        bytes: body.length,
+      };
     })
   );
   const durationMs = Date.now() - t0;
@@ -307,7 +343,7 @@ async function runConcurrencyBurst(baseUrl, token) {
     unauth401Count: settled.filter((r) => r.kind === "unauth" && r.status === 401).length,
     static200Count: settled.filter((r) => r.kind === "static" && r.status === 200).length,
     mismatched,
-    passed: mismatched.length === 0
+    passed: mismatched.length === 0,
   };
 }
 
@@ -325,11 +361,11 @@ function summarizeAxe(axeResult) {
       id: v.id,
       impact: v.impact,
       help: v.help,
-      nodes: (v.nodes || []).map((n) => ({ target: n.target, html: (n.html || "").slice(0, 160) }))
+      nodes: (v.nodes || []).map((n) => ({ target: n.target, html: (n.html || "").slice(0, 160) })),
     })),
     moderateOrMinor: violations
       .filter((v) => v.impact !== "serious" && v.impact !== "critical")
-      .map((v) => ({ id: v.id, impact: v.impact, nodeCount: v.nodeCount }))
+      .map((v) => ({ id: v.id, impact: v.impact, nodeCount: v.nodeCount })),
   };
 }
 
@@ -386,7 +422,10 @@ async function main() {
   const closeBrowser = () => {
     if (!browserOpened) return;
     browserOpened = false;
-    const closeRes = spawnSync(abPath, ["--session", sessionId, "close"], { encoding: "utf8", timeout: 15000 });
+    const closeRes = spawnSync(abPath, ["--session", sessionId, "close"], {
+      encoding: "utf8",
+      timeout: 15000,
+    });
     if (closeRes.status !== 0 && closeRes.stderr) {
       cleanupWarnings.push(`agent-browser close warning: ${closeRes.stderr.trim()}`);
     }
@@ -421,7 +460,7 @@ async function main() {
       wsConnected: false,
       pageErrors: [],
       consoleErrors: [],
-      failedRequests: []
+      failedRequests: [],
     },
     viewports: {},
     resilience: null,
@@ -429,7 +468,7 @@ async function main() {
     daemonHealth: null,
     screenshots: {},
     failures: [],
-    cleanupWarnings: []
+    cleanupWarnings: [],
   };
 
   try {
@@ -455,11 +494,11 @@ async function main() {
           "--web-bind",
           "127.0.0.1",
           "--web-port",
-          String(port)
+          String(port),
         ],
         {
           stdio: ["ignore", outFd, errFd],
-          env: { ...process.env, NO_COLOR: "1" }
+          env: { ...process.env, NO_COLOR: "1" },
         }
       );
       fs.closeSync(outFd);
@@ -475,7 +514,9 @@ async function main() {
       for (let i = 0; i < 150; i++) {
         if (daemonExited) {
           const errLog = fs.existsSync(daemonErrPath) ? fs.readFileSync(daemonErrPath, "utf8") : "";
-          throw new Error(`Ephemeral daemon exited prematurely (code=${daemonExitCode}, sig=${daemonExitSignal}): ${errLog}`);
+          throw new Error(
+            `Ephemeral daemon exited prematurely (code=${daemonExitCode}, sig=${daemonExitSignal}): ${errLog}`
+          );
         }
         if (fs.existsSync(tokenPath)) {
           const candidate = fs.readFileSync(tokenPath, "utf8").trim();
@@ -561,20 +602,28 @@ async function main() {
       );
     }
 
-    const loginErrors = runAgentBrowser(abPath, sessionId, ["errors"], ["--json"])?.data?.errors || [];
-    const loginConsole = (runAgentBrowser(abPath, sessionId, ["console"], ["--json"])?.data?.messages || [])
-      .filter((m) => (m.type || m.level) === "error");
-    const loginNetReqs = runAgentBrowser(abPath, sessionId, ["network", "requests"], ["--json"])?.data?.requests || [];
+    const loginErrors =
+      runAgentBrowser(abPath, sessionId, ["errors"], ["--json"])?.data?.errors || [];
+    const loginConsole = (
+      runAgentBrowser(abPath, sessionId, ["console"], ["--json"])?.data?.messages || []
+    ).filter((m) => (m.type || m.level) === "error");
+    const loginNetReqs =
+      runAgentBrowser(abPath, sessionId, ["network", "requests"], ["--json"])?.data?.requests || [];
     const loginUnexpectedFailed = loginNetReqs.filter((r) => {
       if (typeof r.status !== "number" || r.status < 400) return false;
       // On unauthenticated page load, GET /api/auth/check -> 401 is the expected auth check
-      if (r.status === 401 && typeof r.url === "string" && r.url.endsWith("/api/auth/check")) return false;
+      if (r.status === 401 && typeof r.url === "string" && r.url.endsWith("/api/auth/check"))
+        return false;
       return true;
     });
-    if (loginErrors.length > 0) failures.push(`Page errors on login screen: ${JSON.stringify(loginErrors)}`);
-    if (loginConsole.length > 0) failures.push(`Console errors on login screen: ${JSON.stringify(loginConsole)}`);
+    if (loginErrors.length > 0)
+      failures.push(`Page errors on login screen: ${JSON.stringify(loginErrors)}`);
+    if (loginConsole.length > 0)
+      failures.push(`Console errors on login screen: ${JSON.stringify(loginConsole)}`);
     if (loginUnexpectedFailed.length > 0) {
-      failures.push(`Unexpected >=400 requests on login screen: ${JSON.stringify(loginUnexpectedFailed.map((r) => ({ url: r.url, status: r.status })))}`);
+      failures.push(
+        `Unexpected >=400 requests on login screen: ${JSON.stringify(loginUnexpectedFailed.map((r) => ({ url: r.url, status: r.status })))}`
+      );
     }
 
     // 3D. Authenticate & verify PWA shell + live WebSocket connection
@@ -599,22 +648,52 @@ async function main() {
           wsCount: (window.__factoryWsList || []).length
         })`
       );
-      if (lastShellState.gateHidden && lastShellState.wsReadyState === 1 && lastShellState.railStatus === "Connected") {
+      if (
+        lastShellState.gateHidden &&
+        lastShellState.wsReadyState === 1 &&
+        lastShellState.railStatus === "Connected"
+      ) {
         authReady = true;
         break;
       }
     }
     report.browser.wsConnected = authReady;
     if (!authReady) {
-      failures.push(`Authenticated PWA shell / WebSocket failed to connect: ${JSON.stringify(lastShellState)}`);
+      failures.push(
+        `Authenticated PWA shell / WebSocket failed to connect: ${JSON.stringify(lastShellState)}`
+      );
     }
 
     // 3E. Multi-Viewport Layout, Bounding-Box, Overlap, A11y/Contrast & Screenshots
     const viewports = [
-      { key: "desktop-1440x900", width: 1440, height: 900, expectRail: true, shot: "02-shell-desktop-1440x900.png" },
-      { key: "fold-768x900", width: 768, height: 900, expectRail: false, shot: "02b-shell-fold-768x900.png" },
-      { key: "mobile-390x844", width: 390, height: 844, expectRail: false, shot: "03-shell-mobile-390x844.png" },
-      { key: "mobile-320x568", width: 320, height: 568, expectRail: false, shot: "04-shell-mobile-320x568.png" }
+      {
+        key: "desktop-1440x900",
+        width: 1440,
+        height: 900,
+        expectRail: true,
+        shot: "02-shell-desktop-1440x900.png",
+      },
+      {
+        key: "fold-768x900",
+        width: 768,
+        height: 900,
+        expectRail: false,
+        shot: "02b-shell-fold-768x900.png",
+      },
+      {
+        key: "mobile-390x844",
+        width: 390,
+        height: 844,
+        expectRail: false,
+        shot: "03-shell-mobile-390x844.png",
+      },
+      {
+        key: "mobile-320x568",
+        width: 320,
+        height: 568,
+        expectRail: false,
+        shot: "04-shell-mobile-320x568.png",
+      },
     ];
 
     const recordedLayoutBounds = {};
@@ -626,7 +705,11 @@ async function main() {
       runAgentBrowser(abPath, sessionId, ["screenshot", shotPath]);
       report.screenshots[vp.key] = shotPath;
 
-      const domAudit = evalJson(abPath, sessionId, buildViewportAuditExpression(vp.key, vp.expectRail));
+      const domAudit = evalJson(
+        abPath,
+        sessionId,
+        buildViewportAuditExpression(vp.key, vp.expectRail)
+      );
       const axeAudit = summarizeAxe(runAgentBrowser(abPath, sessionId, ["a11y"], ["--json"]));
 
       recordedLayoutBounds[vp.key] = {};
@@ -637,32 +720,48 @@ async function main() {
       report.viewports[vp.key] = {
         ...domAudit,
         axe: axeAudit,
-        screenshot: shotPath
+        screenshot: shotPath,
       };
 
       if (!domAudit.overflow.passed) {
-        failures.push(`[${vp.key}] Horizontal overflow detected: ${domAudit.overflow.overflowPx}px (scrollWidth=${domAudit.overflow.docScrollWidth} > innerWidth=${vp.width})`);
+        failures.push(
+          `[${vp.key}] Horizontal overflow detected: ${domAudit.overflow.overflowPx}px (scrollWidth=${domAudit.overflow.docScrollWidth} > innerWidth=${vp.width})`
+        );
       }
       if (domAudit.calmUxInvariants && !domAudit.calmUxInvariants.passed) {
-        failures.push(`[${vp.key}] Calm UX / Three-Zone ADE invariant violation: ${JSON.stringify(domAudit.calmUxInvariants)}`);
+        failures.push(
+          `[${vp.key}] Calm UX / Three-Zone ADE invariant violation: ${JSON.stringify(domAudit.calmUxInvariants)}`
+        );
       }
       if (domAudit.missingCoreElements.length > 0) {
-        failures.push(`[${vp.key}] Missing/invisible core UI elements: ${domAudit.missingCoreElements.map((e) => e.key).join(", ")}`);
+        failures.push(
+          `[${vp.key}] Missing/invisible core UI elements: ${domAudit.missingCoreElements.map((e) => e.key).join(", ")}`
+        );
       }
       if (domAudit.clippedControls.length > 0) {
-        failures.push(`[${vp.key}] Clipped primary interactive controls: ${JSON.stringify(domAudit.clippedControls)}`);
+        failures.push(
+          `[${vp.key}] Clipped primary interactive controls: ${JSON.stringify(domAudit.clippedControls)}`
+        );
       }
       if (domAudit.overlappingPairs.length > 0) {
-        failures.push(`[${vp.key}] Overlapping sibling interactive elements: ${JSON.stringify(domAudit.overlappingPairs)}`);
+        failures.push(
+          `[${vp.key}] Overlapping sibling interactive elements: ${JSON.stringify(domAudit.overlappingPairs)}`
+        );
       }
       if (domAudit.builtInA11y.unnamedControls.length > 0) {
-        failures.push(`[${vp.key}] Interactive controls missing accessible names: ${JSON.stringify(domAudit.builtInA11y.unnamedControls)}`);
+        failures.push(
+          `[${vp.key}] Interactive controls missing accessible names: ${JSON.stringify(domAudit.builtInA11y.unnamedControls)}`
+        );
       }
       if (domAudit.builtInA11y.headingSkips.length > 0) {
-        failures.push(`[${vp.key}] Heading hierarchy skipped levels: ${JSON.stringify(domAudit.builtInA11y.headingSkips)}`);
+        failures.push(
+          `[${vp.key}] Heading hierarchy skipped levels: ${JSON.stringify(domAudit.builtInA11y.headingSkips)}`
+        );
       }
       if (domAudit.builtInA11y.seriousContrastFailures.length > 0) {
-        failures.push(`[${vp.key}] Serious WCAG contrast failures (<3.0:1): ${JSON.stringify(domAudit.builtInA11y.seriousContrastFailures)}`);
+        failures.push(
+          `[${vp.key}] Serious WCAG contrast failures (<3.0:1): ${JSON.stringify(domAudit.builtInA11y.seriousContrastFailures)}`
+        );
       }
       if (axeAudit.seriousOrCriticalCount > 0) {
         failures.push(
@@ -675,7 +774,11 @@ async function main() {
     runAgentBrowser(abPath, sessionId, ["set", "viewport", "1440", "900"]);
     runAgentBrowser(abPath, sessionId, ["wait", "250"]);
 
-    runAgentBrowser(abPath, sessionId, ["fill", "#composerInput", "Factory verification interactive draft"]);
+    runAgentBrowser(abPath, sessionId, [
+      "fill",
+      "#composerInput",
+      "Factory verification interactive draft",
+    ]);
     runAgentBrowser(abPath, sessionId, ["click", "#moreMenuBtn"]);
     runAgentBrowser(abPath, sessionId, ["wait", "200"]);
     const interactiveShot = path.join(screenshotsDir, "05-interactive-desktop-1440x900.png");
@@ -732,17 +835,23 @@ async function main() {
       streamRenderedFinalEntry: anchorAfterRes.streamRenderedFinalEntry,
       jumpLatestVisible: anchorAfterRes.jumpLatestVisible,
       corruptSnapshotHandled: Boolean(corruptSnapRes.ok),
-      stayedAnchored: liveStreamStayedAnchored && stayedAnchored
+      stayedAnchored: liveStreamStayedAnchored && stayedAnchored,
     };
 
     if (!popRes.ok || !scrollUpRes.ok || !injectRes.ok) {
-      failures.push(`Resilience setup failed: ${JSON.stringify({ popRes, scrollUpRes, injectRes })}`);
+      failures.push(
+        `Resilience setup failed: ${JSON.stringify({ popRes, scrollUpRes, injectRes })}`
+      );
     } else {
       if (!wasScrolledUp) {
-        failures.push(`Scroll-anchor test did not establish scrolled-up reading position (maxScrollBefore=${injectRes.maxScrollBefore}, anchorBefore=${injectRes.anchorBefore})`);
+        failures.push(
+          `Scroll-anchor test did not establish scrolled-up reading position (maxScrollBefore=${injectRes.maxScrollBefore}, anchorBefore=${injectRes.anchorBefore})`
+        );
       }
       if (!liveStreamHostRendered) {
-        failures.push(`Live stream_delta chunks did not render into #liveStreamHost before entry_append`);
+        failures.push(
+          `Live stream_delta chunks did not render into #liveStreamHost before entry_append`
+        );
       }
       if (!liveStreamStayedAnchored) {
         failures.push(
@@ -750,7 +859,9 @@ async function main() {
         );
       }
       if (!contentGrew || !anchorAfterRes.streamRenderedFinalEntry) {
-        failures.push(`Streamed chunks failed to render into conversation stream (contentGrew=${contentGrew}, rendered=${anchorAfterRes.streamRenderedFinalEntry})`);
+        failures.push(
+          `Streamed chunks failed to render into conversation stream (contentGrew=${contentGrew}, rendered=${anchorAfterRes.streamRenderedFinalEntry})`
+        );
       }
       if (!stayedAnchored) {
         failures.push(
@@ -761,9 +872,11 @@ async function main() {
 
     // Collect final browser errors, console errors, and network failures
     const abErrors = runAgentBrowser(abPath, sessionId, ["errors"], ["--json"])?.data?.errors || [];
-    const abConsoleErrors = (runAgentBrowser(abPath, sessionId, ["console"], ["--json"])?.data?.messages || [])
-      .filter((m) => (m.type || m.level) === "error");
-    const abNetReqs = runAgentBrowser(abPath, sessionId, ["network", "requests"], ["--json"])?.data?.requests || [];
+    const abConsoleErrors = (
+      runAgentBrowser(abPath, sessionId, ["console"], ["--json"])?.data?.messages || []
+    ).filter((m) => (m.type || m.level) === "error");
+    const abNetReqs =
+      runAgentBrowser(abPath, sessionId, ["network", "requests"], ["--json"])?.data?.requests || [];
     const failedNetReqs = abNetReqs
       .filter((r) => typeof r.status === "number" && r.status >= 400)
       .map((r) => ({ method: r.method, url: r.url, status: r.status }));
@@ -785,12 +898,18 @@ async function main() {
       failures.push(`Console errors detected: ${JSON.stringify(report.browser.consoleErrors)}`);
     }
     if (failedNetReqs.length > 0) {
-      failures.push(`Failed HTTP >=400 asset/API requests after auth: ${JSON.stringify(failedNetReqs)}`);
+      failures.push(
+        `Failed HTTP >=400 asset/API requests after auth: ${JSON.stringify(failedNetReqs)}`
+      );
     }
 
     // Save layout-bounds.json alongside screenshots
     const layoutBoundsPath = path.join(screenshotsDir, "layout-bounds.json");
-    fs.writeFileSync(layoutBoundsPath, JSON.stringify(recordedLayoutBounds, null, 2) + "\n", "utf8");
+    fs.writeFileSync(
+      layoutBoundsPath,
+      JSON.stringify(recordedLayoutBounds, null, 2) + "\n",
+      "utf8"
+    );
 
     // 3G. Visual & Layout Regression Diff Gate (optional --baseline-dir)
     if (opts.baselineDir) {
@@ -798,13 +917,18 @@ async function main() {
       const baselineLayoutPath = path.join(opts.baselineDir, "layout-bounds.json");
       if (opts.updateBaseline) {
         const updatedFiles = [];
-        for (const [name, shotPath] of Object.entries(report.screenshots)) {
+        for (const [_name, shotPath] of Object.entries(report.screenshots)) {
           const dst = path.join(opts.baselineDir, path.basename(shotPath));
           fs.copyFileSync(shotPath, dst);
           updatedFiles.push(path.basename(shotPath));
         }
         fs.copyFileSync(layoutBoundsPath, baselineLayoutPath);
-        report.visualDiff = { mode: "updated_baseline", baselineDir: opts.baselineDir, files: updatedFiles, passed: true };
+        report.visualDiff = {
+          mode: "updated_baseline",
+          baselineDir: opts.baselineDir,
+          files: updatedFiles,
+          passed: true,
+        };
       } else {
         const pixelDiffs = [];
         let allVisualPassed = true;
@@ -812,7 +936,12 @@ async function main() {
           const basePath = path.join(opts.baselineDir, path.basename(shotPath));
           if (!fs.existsSync(basePath)) {
             allVisualPassed = false;
-            pixelDiffs.push({ name, file: path.basename(shotPath), passed: false, reason: `Missing baseline screenshot: ${basePath}` });
+            pixelDiffs.push({
+              name,
+              file: path.basename(shotPath),
+              passed: false,
+              reason: `Missing baseline screenshot: ${basePath}`,
+            });
             failures.push(`Visual baseline missing: ${basePath}`);
             continue;
           }
@@ -829,7 +958,9 @@ async function main() {
           layoutDiff = diffLayoutBounds(baseBounds, recordedLayoutBounds, opts.maxLayoutShift);
           if (!layoutDiff.passed) {
             allVisualPassed = false;
-            failures.push(`Layout bounds regression exceeded ${opts.maxLayoutShift}px (observed ${layoutDiff.maxShiftObserved}px)`);
+            failures.push(
+              `Layout bounds regression exceeded ${opts.maxLayoutShift}px (observed ${layoutDiff.maxShiftObserved}px)`
+            );
           }
         }
         report.visualDiff = {
@@ -839,11 +970,10 @@ async function main() {
           maxLayoutShift: opts.maxLayoutShift,
           pixelDiffs,
           layoutDiff,
-          passed: allVisualPassed
+          passed: allVisualPassed,
         };
       }
     }
-
   } catch (err) {
     failures.push(`Fatal E2E harness error: ${err && err.stack ? err.stack : String(err)}`);
   } finally {
@@ -863,7 +993,7 @@ async function main() {
         /integer overflow/i,
         /index out of bounds/i,
         /assertion failed/i,
-        /thread \d+ panic/i
+        /thread \d+ panic/i,
       ];
       const matchedPanics = [];
       for (const re of panicPatterns) {
@@ -871,7 +1001,9 @@ async function main() {
       }
 
       const stderrLines = stderrText.split(/\r?\n/);
-      const firstPanicIdx = stderrLines.findIndex((line) => panicPatterns.some((re) => re.test(line)));
+      const firstPanicIdx = stderrLines.findIndex((line) =>
+        panicPatterns.some((re) => re.test(line))
+      );
       let panicLines = [];
       if (firstPanicIdx >= 0) {
         panicLines = stderrLines
@@ -900,13 +1032,18 @@ async function main() {
         matchedPanics,
         panicLines,
         preservedStderrLog: null,
-        passed: matchedPanics.length === 0 && !crashedUnexpectedly
+        passed: matchedPanics.length === 0 && !crashedUnexpectedly,
       };
       if (matchedPanics.length > 0) {
-        const excerpt = panicLines.length > 0 ? `\n    ${panicLines.slice(0, 12).join("\n    ")}` : "";
-        failures.push(`Daemon stderr contained crash/panic signature(s): ${matchedPanics.join(", ")}${excerpt}`);
+        const excerpt =
+          panicLines.length > 0 ? `\n    ${panicLines.slice(0, 12).join("\n    ")}` : "";
+        failures.push(
+          `Daemon stderr contained crash/panic signature(s): ${matchedPanics.join(", ")}${excerpt}`
+        );
       } else if (crashedUnexpectedly) {
-        failures.push(`Ephemeral daemon exited unexpectedly during E2E run (code=${daemonExitCode}, signal=${daemonExitSignal})`);
+        failures.push(
+          `Ephemeral daemon exited unexpectedly during E2E run (code=${daemonExitCode}, signal=${daemonExitSignal})`
+        );
       }
     }
 
@@ -968,14 +1105,20 @@ async function main() {
   }
 
   // Human-readable summary
-  console.log(`[stage-3] Target: ${report.targetUrl || "n/a"} (${report.mode}, ${report.durationMs}ms)`);
+  console.log(
+    `[stage-3] Target: ${report.targetUrl || "n/a"} (${report.mode}, ${report.durationMs}ms)`
+  );
   if (report.security) {
     console.log(`[stage-3] Security probes: ${JSON.stringify(report.security.unauthResults)}`);
   }
   if (report.concurrency) {
-    console.log(`[stage-3] Concurrency burst: ${report.concurrency.totalRequests} parallel reqs (${report.concurrency.auth200Count}x200 auth, ${report.concurrency.unauth401Count}x401 unauth, ${report.concurrency.static200Count}x200 static) in ${report.concurrency.durationMs}ms`);
+    console.log(
+      `[stage-3] Concurrency burst: ${report.concurrency.totalRequests} parallel reqs (${report.concurrency.auth200Count}x200 auth, ${report.concurrency.unauth401Count}x401 unauth, ${report.concurrency.static200Count}x200 static) in ${report.concurrency.durationMs}ms`
+    );
   }
-  console.log(`[stage-3] Browser: wsConnected=${report.browser.wsConnected}, pageErrors=${report.browser.pageErrors.length}, consoleErrors=${report.browser.consoleErrors.length}, failedReqs=${report.browser.failedRequests.length}`);
+  console.log(
+    `[stage-3] Browser: wsConnected=${report.browser.wsConnected}, pageErrors=${report.browser.pageErrors.length}, consoleErrors=${report.browser.consoleErrors.length}, failedReqs=${report.browser.failedRequests.length}`
+  );
   for (const [vpKey, vp] of Object.entries(report.viewports)) {
     console.log(
       `[stage-3] Viewport ${vpKey}: overflow=${vp.overflow.overflowPx}px, clipped=${vp.clippedControls.length}, overlaps=${vp.overlappingPairs.length}, axeSerious=${vp.axe.seriousOrCriticalCount}, minContrast=${vp.builtInA11y.minContrastRatio ?? "n/a"}:1`
@@ -987,12 +1130,18 @@ async function main() {
     );
   }
   if (report.visualDiff) {
-    console.log(`[stage-3] Visual diff (${report.visualDiff.mode}): passed=${report.visualDiff.passed}`);
+    console.log(
+      `[stage-3] Visual diff (${report.visualDiff.mode}): passed=${report.visualDiff.passed}`
+    );
   }
   if (report.daemonHealth) {
-    console.log(`[stage-3] Daemon health: panics=${report.daemonHealth.matchedPanics.length}, crashedUnexpectedly=${Boolean(report.daemonHealth.crashedUnexpectedly)}, stderrBytes=${report.daemonHealth.stderrBytes}`);
+    console.log(
+      `[stage-3] Daemon health: panics=${report.daemonHealth.matchedPanics.length}, crashedUnexpectedly=${Boolean(report.daemonHealth.crashedUnexpectedly)}, stderrBytes=${report.daemonHealth.stderrBytes}`
+    );
     if (report.daemonHealth.panicLines && report.daemonHealth.panicLines.length > 0) {
-      console.error(`[stage-3] Daemon panic/traceback excerpt (${report.daemonHealth.panicLines.length} line(s)):`);
+      console.error(
+        `[stage-3] Daemon panic/traceback excerpt (${report.daemonHealth.panicLines.length} line(s)):`
+      );
       for (const pl of report.daemonHealth.panicLines.slice(0, 12)) {
         console.error(`    ${pl}`);
       }
@@ -1005,7 +1154,9 @@ async function main() {
     console.error(`[stage-3] Preserved daemon stderr log at: ${report.preservedStderrLog}`);
   }
   if (keepTempScreenshotsOnFail && report.failureScreenshotsDir) {
-    console.error(`[stage-3] Diagnostic failure screenshots preserved at: ${report.failureScreenshotsDir}`);
+    console.error(
+      `[stage-3] Diagnostic failure screenshots preserved at: ${report.failureScreenshotsDir}`
+    );
   }
 
   if (!report.passed) {

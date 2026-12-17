@@ -27,15 +27,25 @@ test("apostrophes I'll and don't never trigger &#39; number corruption across mo
   assert.ok(csHtml.includes('<span class="cs-tok-neg">can’t</span>'));
 
   const calmHtml = pwa.renderMarkdown(input, { layoutMode: "calm" });
-  assert.doesNotMatch(calmHtml, /cs-tok-(kw|neg|num)/, "calm mode must stay free of word-level semantic colors");
+  assert.doesNotMatch(
+    calmHtml,
+    /cs-tok-(kw|neg|num)/,
+    "calm mode must stay free of word-level semantic colors"
+  );
 });
 
 test("literal code span whitespace is preserved verbatim across all layout modes", () => {
   const input = "Use `a   b` exactly and ``c  `  d``.";
   for (const mode of ["plain", "calm", "codeshape"]) {
     const html = pwa.renderMarkdown(input, { layoutMode: mode });
-    assert.ok(html.includes("<code>a   b</code>"), `mode=${mode} collapsed spaces in code span: ${html}`);
-    assert.ok(html.includes("<code>c  `  d</code>"), `mode=${mode} broke double-backtick code span: ${html}`);
+    assert.ok(
+      html.includes("<code>a   b</code>"),
+      `mode=${mode} collapsed spaces in code span: ${html}`
+    );
+    assert.ok(
+      html.includes("<code>c  `  d</code>"),
+      `mode=${mode} broke double-backtick code span: ${html}`
+    );
   }
 });
 
@@ -43,9 +53,18 @@ test("fallback link labels do not double-escape ampersands and reject unsafe sch
   const input = "Visit [Tom & Jo](relative) or [Bad](javascript:alert(1)).";
   for (const mode of ["plain", "calm", "codeshape"]) {
     const html = pwa.renderMarkdown(input, { layoutMode: mode });
-    assert.ok(html.includes("Tom &amp; Jo"), `mode=${mode} missing single-escaped ampersand: ${html}`);
-    assert.ok(!html.includes("Tom &amp;amp; Jo"), `mode=${mode} double-escaped fallback link: ${html}`);
-    assert.ok(!html.includes("<a "), `mode=${mode} must not render link for relative/javascript URL`);
+    assert.ok(
+      html.includes("Tom &amp; Jo"),
+      `mode=${mode} missing single-escaped ampersand: ${html}`
+    );
+    assert.ok(
+      !html.includes("Tom &amp;amp; Jo"),
+      `mode=${mode} double-escaped fallback link: ${html}`
+    );
+    assert.ok(
+      !html.includes("<a "),
+      `mode=${mode} must not render link for relative/javascript URL`
+    );
   }
 });
 
@@ -74,8 +93,14 @@ test("active emphasis carries cleanly across CodeShape sentence and clause split
   const csHtml = pwa.renderMarkdown(input, { layoutMode: "codeshape" });
   const lines = csHtml.match(/<span class="cs-line[^>]*>.*?<\/span>/g) || [];
   assert.equal(lines.length, 2, `expected 2 shaped lines, got: ${csHtml}`);
-  assert.ok(lines[0].includes("<strong>First.</strong>"), `line 0 missing balanced strong: ${lines[0]}`);
-  assert.ok(lines[1].includes("<strong>Second.</strong>"), `line 1 missing balanced strong: ${lines[1]}`);
+  assert.ok(
+    lines[0].includes("<strong>First.</strong>"),
+    `line 0 missing balanced strong: ${lines[0]}`
+  );
+  assert.ok(
+    lines[1].includes("<strong>Second.</strong>"),
+    `line 1 missing balanced strong: ${lines[1]}`
+  );
 
   const italicAndDel = "*Alpha sentence. Beta sentence.* ~~Old one. Old two.~~";
   const calmHtml = pwa.renderMarkdown(italicAndDel, { layoutMode: "calm" });
@@ -86,13 +111,18 @@ test("active emphasis carries cleanly across CodeShape sentence and clause split
 });
 
 test("bare dlg_N handles convert to pills only in ordinary text nodes, never in code spans or links", () => {
-  const input = "Check `dlg_7` and [details](/jobs/dlg_7) and [dlg_7](/jobs/dlg_7) but open dlg_7 now.";
+  const input =
+    "Check `dlg_7` and [details](/jobs/dlg_7) and [dlg_7](/jobs/dlg_7) but open dlg_7 now.";
   for (const mode of ["plain", "calm", "codeshape"]) {
     const html = pwa.renderMarkdown(input, { layoutMode: mode });
     assert.ok(html.includes("<code>dlg_7</code>"), `mode=${mode} touched dlg_7 inside code`);
     assert.ok(html.includes('href="/jobs/dlg_7"'), `mode=${mode} touched dlg_7 inside link href`);
     const pillMatches = html.match(/data-delegation-id="dlg_7"/g) || [];
-    assert.equal(pillMatches.length, 1, `mode=${mode} should convert only bare ordinary-text dlg_7: ${html}`);
+    assert.equal(
+      pillMatches.length,
+      1,
+      `mode=${mode} should convert only bare ordinary-text dlg_7: ${html}`
+    );
   }
 });
 
@@ -102,13 +132,19 @@ test("escape and code-span-aware GFM table preserves pipes in code spans, escape
     "| --- | --- |",
     "| `x|y` | gone |",
     "| left\\|right | ok |",
-    "| c1 | c2 | extra |"
+    "| c1 | c2 | extra |",
   ].join("\n");
 
   const html = pwa.renderMarkdown(md, { layoutMode: "codeshape" });
-  assert.ok(html.includes("<td><code>x|y</code></td><td>gone</td>"), `pipe inside code broke table: ${html}`);
+  assert.ok(
+    html.includes("<td><code>x|y</code></td><td>gone</td>"),
+    `pipe inside code broke table: ${html}`
+  );
   assert.ok(html.includes("<td>left|right</td><td>ok</td>"), `escaped pipe broke table: ${html}`);
-  assert.ok(html.includes("<td>extra</td>"), `malformed extra cell was silently discarded: ${html}`);
+  assert.ok(
+    html.includes("<td>extra</td>"),
+    `malformed extra cell was silently discarded: ${html}`
+  );
 });
 
 test("nested lists, <ol start='3'>, mixed child lists, continuations, and CodeShape inside <li>", () => {
@@ -117,17 +153,26 @@ test("nested lists, <ol start='3'>, mixed child lists, continuations, and CodeSh
     "",
     "   Continuation paragraph inside item 3.",
     "   - Nested unordered bullet with 50% speed.",
-    "4. Fourth item."
+    "4. Fourth item.",
   ].join("\n");
 
   const csHtml = pwa.renderMarkdown(md, { layoutMode: "codeshape" });
   assert.ok(csHtml.includes('<ol start="3">'), `missing preserved start=3: ${csHtml}`);
   assert.ok(csHtml.includes("<ul>"), `missing nested mixed list: ${csHtml}`);
-  assert.ok(csHtml.includes('<p class="cs-para cs-mode-codeshape"><span class="cs-line cs-d0 cs-sent-start">Continuation paragraph inside item <span class="cs-tok-num">3</span>.</span></p>'), `missing continuation paragraph: ${csHtml}`);
+  assert.ok(
+    csHtml.includes(
+      '<p class="cs-para cs-mode-codeshape"><span class="cs-line cs-d0 cs-sent-start">Continuation paragraph inside item <span class="cs-tok-num">3</span>.</span></p>'
+    ),
+    `missing continuation paragraph: ${csHtml}`
+  );
   const calmListHtml = pwa.renderMarkdown(md, { layoutMode: "calm" });
   assert.ok(calmListHtml.includes("Continuation paragraph inside item 3."));
-  assert.ok(csHtml.includes('<span class="cs-line cs-d0 cs-sent-start">First item sentence.</span>'));
-  assert.ok(csHtml.includes('<span class="cs-line cs-d0 cs-sent-start">Second item sentence.</span>'));
+  assert.ok(
+    csHtml.includes('<span class="cs-line cs-d0 cs-sent-start">First item sentence.</span>')
+  );
+  assert.ok(
+    csHtml.includes('<span class="cs-line cs-d0 cs-sent-start">Second item sentence.</span>')
+  );
   assert.ok(csHtml.includes('<span class="cs-tok-num">50%</span>'));
 });
 
@@ -135,7 +180,10 @@ test("multiline blockquotes preserve multiple paragraphs and H1-H6 render cleanl
   const quoteMd = "> First\n>\n> Second";
   for (const mode of ["plain", "calm", "codeshape"]) {
     const html = pwa.renderMarkdown(quoteMd, { layoutMode: mode });
-    assert.match(html, /^<blockquote>.*<p[^>]*>.*First.*<\/p><p[^>]*>.*Second.*<\/p><\/blockquote>$/s);
+    assert.match(
+      html,
+      /^<blockquote>.*<p[^>]*>.*First.*<\/p><p[^>]*>.*Second.*<\/p><\/blockquote>$/s
+    );
   }
 
   const headingsMd = [
@@ -144,7 +192,7 @@ test("multiline blockquotes preserve multiple paragraphs and H1-H6 render cleanl
     "### H3",
     "#### H4",
     "##### H5",
-    "###### H6 with `code`"
+    "###### H6 with `code`",
   ].join("\n");
   const hHtml = pwa.renderMarkdown(headingsMd, { layoutMode: "codeshape" });
   for (let level = 1; level <= 6; level++) {
@@ -154,7 +202,8 @@ test("multiline blockquotes preserve multiple paragraphs and H1-H6 render cleanl
 });
 
 test("identifier-safe semantic tokens protect paths, versions, and hex IDs while matching numeric+unit whole", () => {
-  const md = "Check src/if/42/file at v0.3.4 (commit 49a10ab) with 50%, 10MB, 100ms, and 3.5% gain.";
+  const md =
+    "Check src/if/42/file at v0.3.4 (commit 49a10ab) with 50%, 10MB, 100ms, and 3.5% gain.";
   const csHtml = pwa.renderMarkdown(md, { layoutMode: "codeshape" });
 
   assert.ok(csHtml.includes("src/if/42/file"), `file path was split/colored: ${csHtml}`);
@@ -184,25 +233,44 @@ test("visible-width CodeShape splitting handles link punctuation, preserves dash
   assert.equal(pillLines[0].text, "Status of #1 is ready now.");
 
   // No "Small —" orphan on dash break; preserve en-dash glyph
-  const dashSent = "Small — and then we explain the full architecture carefully without leaving a dangling prefix.";
+  const dashSent =
+    "Small — and then we explain the full architecture carefully without leaving a dangling prefix.";
   const dashLines = pwa.shapeParagraphClauses(dashSent, "codeshape");
-  assert.ok(!dashLines.some((l) => l.text.trim() === "Small —"), `dangling Small — orphan: ${JSON.stringify(dashLines.map(l => l.text))}`);
+  assert.ok(
+    !dashLines.some((l) => l.text.trim() === "Small —"),
+    `dangling Small — orphan: ${JSON.stringify(dashLines.map((l) => l.text))}`
+  );
 
-  const enDashSent = "This explains the first part clearly – and then describes the second part in plenty of detail.";
+  const enDashSent =
+    "This explains the first part clearly – and then describes the second part in plenty of detail.";
   const enDashLines = pwa.shapeParagraphClauses(enDashSent, "codeshape");
-  assert.ok(enDashLines.some((l) => l.text.includes("–")), "en-dash glyph must be preserved");
-  assert.ok(!enDashLines.some((l) => l.text.includes("—")), "en-dash must not be converted to em-dash");
+  assert.ok(
+    enDashLines.some((l) => l.text.includes("–")),
+    "en-dash glyph must be preserved"
+  );
+  assert.ok(
+    !enDashLines.some((l) => l.text.includes("—")),
+    "en-dash must not be converted to em-dash"
+  );
 
   // No "OK." orphan after parenthetical chunk boundary
-  const parenSent = "We updated the pipeline (with full typed inline AST support for every span) OK.";
+  const parenSent =
+    "We updated the pipeline (with full typed inline AST support for every span) OK.";
   const parenLines = pwa.shapeParagraphClauses(parenSent, "codeshape");
-  assert.ok(!parenLines.some((l) => l.text.trim() === "OK."), `dangling OK. orphan: ${JSON.stringify(parenLines.map(l => l.text))}`);
+  assert.ok(
+    !parenLines.some((l) => l.text.trim() === "OK."),
+    `dangling OK. orphan: ${JSON.stringify(parenLines.map((l) => l.text))}`
+  );
 });
 
 test("diff code blocks render single-spaced spans without newline gaps between lines", () => {
   const md = "```diff\n@@ -1,2 +1,2 @@\n-old\n+new\n```";
   const html = pwa.renderMarkdown(md, { layoutMode: "codeshape" });
-  assert.ok(html.includes('</span><span class="code-diff-line diff-del">-old</span><span class="code-diff-line diff-add">+new</span>'));
+  assert.ok(
+    html.includes(
+      '</span><span class="code-diff-line diff-del">-old</span><span class="code-diff-line diff-add">+new</span>'
+    )
+  );
   assert.ok(!html.includes('</span>\n<span class="code-diff-line'));
 });
 
@@ -213,12 +281,16 @@ test("two-client draft sync tracks acks separately, preserves offline deletion, 
   const store = pwa.createStore("client_a");
 
   // Initial snapshot sets acknowledged server draft at rev 5
-  pwa.applyServerEvent(store, {
-    type: "snapshot",
-    seq: 1,
-    entries: [],
-    draft: { text: "Server draft", cursor: 12, rev: 5, origin_client_id: "client_b" }
-  }, { isReconnect: false });
+  pwa.applyServerEvent(
+    store,
+    {
+      type: "snapshot",
+      seq: 1,
+      entries: [],
+      draft: { text: "Server draft", cursor: 12, rev: 5, origin_client_id: "client_b" },
+    },
+    { isReconnect: false }
+  );
   assert.equal(store.draft.text, "Server draft");
   assert.equal(store.draft.rev, 5);
   assert.equal(store.draft.dirty, false);
@@ -233,12 +305,16 @@ test("two-client draft sync tracks acks separately, preserves offline deletion, 
   assert.equal(store.draft.dirty, true);
 
   // Reconnect snapshot where server is still at rev 5 -> flush offline "" deletion using base_rev 5
-  const reconnectRes = pwa.applyServerEvent(store, {
-    type: "snapshot",
-    seq: 2,
-    entries: [],
-    draft: { text: "Server draft", cursor: 12, rev: 5, origin_client_id: "client_b" }
-  }, { isReconnect: true });
+  const reconnectRes = pwa.applyServerEvent(
+    store,
+    {
+      type: "snapshot",
+      seq: 2,
+      entries: [],
+      draft: { text: "Server draft", cursor: 12, rev: 5, origin_client_id: "client_b" },
+    },
+    { isReconnect: true }
+  );
   assert.equal(store.draft.text, "");
   assert.equal(store.draft.rev, 5);
   assert.equal(reconnectRes.draftNeedsFlush, true);
@@ -251,19 +327,23 @@ test("two-client draft sync tracks acks separately, preserves offline deletion, 
     rev: 6,
     cursor: 0,
     text: "",
-    origin_client_id: "client_a"
+    origin_client_id: "client_a",
   });
   assert.equal(store.draft.rev, 6);
   assert.equal(store.draft.dirty, false);
 
   // Now client A edits locally while offline, and client B advances server to rev 7
   pwa.setLocalDraft(store, "Local offline edit", 18);
-  const conflictRes = pwa.applyServerEvent(store, {
-    type: "snapshot",
-    seq: 5,
-    entries: [],
-    draft: { text: "Client B newer draft", cursor: 20, rev: 7, origin_client_id: "client_b" }
-  }, { isReconnect: true });
+  const conflictRes = pwa.applyServerEvent(
+    store,
+    {
+      type: "snapshot",
+      seq: 5,
+      entries: [],
+      draft: { text: "Client B newer draft", cursor: 20, rev: 7, origin_client_id: "client_b" },
+    },
+    { isReconnect: true }
+  );
   assert.equal(store.draft.text, "Local offline edit", "local edits preserved");
   assert.equal(store.draft.rev, 6, "base_rev must NOT silently rebase to rev 7");
   assert.equal(store.draft.server_rev, 7);
@@ -281,7 +361,7 @@ test("lost-ack reconciliation confirms matched snapshot entries and marks unmatc
     local_id: "local_sub_ok",
     ts_ms: 1000,
     acked: false,
-    entry_seen: false
+    entry_seen: false,
   });
   store.pendingSubmissions.set("sub_lost", {
     submission_id: "sub_lost",
@@ -290,20 +370,28 @@ test("lost-ack reconciliation confirms matched snapshot entries and marks unmatc
     local_id: "local_sub_lost",
     ts_ms: 2000,
     acked: false,
-    entry_seen: false
+    entry_seen: false,
   });
 
-  const res = pwa.applyServerEvent(store, {
-    type: "snapshot",
-    seq: 10,
-    entries: [
-      { id: 42, role: "user", text: "Delivered message", submission_id: "sub_ok", ts_ms: 1005 }
-    ]
-  }, { isReconnect: true });
+  const res = pwa.applyServerEvent(
+    store,
+    {
+      type: "snapshot",
+      seq: 10,
+      entries: [
+        { id: 42, role: "user", text: "Delivered message", submission_id: "sub_ok", ts_ms: 1005 },
+      ],
+    },
+    { isReconnect: true }
+  );
 
   assert.equal(store.pendingSubmissions.size, 0, "both pending items resolved");
   assert.equal(store.failedSubmissions.length, 1);
-  assert.equal(store.failedSubmissions[0].submission_id, "sub_lost", "same submission_id preserved for idempotent retry");
+  assert.equal(
+    store.failedSubmissions[0].submission_id,
+    "sub_lost",
+    "same submission_id preserved for idempotent retry"
+  );
   assert.equal(store.failedSubmissions[0].status, "delivery_unknown");
   assert.equal(res.lostAckSubmissions.length, 1);
 });
@@ -316,7 +404,7 @@ test("sidebar newest-first comparator is a strict total ordering across mixed ti
     { id: "dlg_10", numeric_id: 10 },
     { id: "dlg_4", numeric_id: 4, updated_at_ms: 9000 },
     { id: "dlg_alpha", numeric_id: -1 },
-    { id: "dlg_beta", numeric_id: -1 }
+    { id: "dlg_beta", numeric_id: -1 },
   ];
 
   // Verify irreflexivity, antisymmetry, and transitivity on all triples
@@ -336,16 +424,22 @@ test("sidebar newest-first comparator is a strict total ordering across mixed ti
     }
   }
 
-  const sorted = jobs.slice().sort(pwa.compareJobsNewestFirst).map((j) => j.id);
+  const sorted = jobs
+    .slice()
+    .sort(pwa.compareJobsNewestFirst)
+    .map((j) => j.id);
   assert.deepEqual(sorted, ["dlg_4", "dlg_3", "dlg_1", "dlg_10", "dlg_2", "dlg_beta", "dlg_alpha"]);
 
   // Active state rank stays primary
   const active = [
     { id: "dlg_9", numeric_id: 9, state: "paused", updated_at_ms: 99999 },
     { id: "dlg_1", numeric_id: 1, state: "running", updated_at_ms: 1000 },
-    { id: "dlg_2", numeric_id: 2, state: "queued", updated_at_ms: 5000 }
+    { id: "dlg_2", numeric_id: 2, state: "queued", updated_at_ms: 5000 },
   ];
-  assert.deepEqual(active.sort(pwa.compareActiveJobs).map((j) => j.id), ["dlg_1", "dlg_2", "dlg_9"]);
+  assert.deepEqual(
+    active.sort(pwa.compareActiveJobs).map((j) => j.id),
+    ["dlg_1", "dlg_2", "dlg_9"]
+  );
 });
 
 test("Reading layout localOverride ?? daemonLayout persists across snapshots and keeps tool reasoning independent", () => {
@@ -358,7 +452,7 @@ test("Reading layout localOverride ?? daemonLayout persists across snapshots and
     seq: 1,
     layout_mode: "clauses",
     tool_reasoning_mode: "codeshape",
-    entries: []
+    entries: [],
   });
   assert.equal(store.daemonLayoutMode, "clauses");
   assert.equal(store.layoutMode, "clauses");
@@ -371,13 +465,17 @@ test("Reading layout localOverride ?? daemonLayout persists across snapshots and
   assert.equal(store.toolReasoningMode, "codeshape", "tool reasoning mode remains independent");
 
   // Reconnect snapshot and turn_state with different daemon mode must NOT clobber local override
-  pwa.applyServerEvent(store, {
-    type: "snapshot",
-    seq: 2,
-    layout_mode: "plain",
-    tool_reasoning_mode: "compact",
-    entries: []
-  }, { isReconnect: true });
+  pwa.applyServerEvent(
+    store,
+    {
+      type: "snapshot",
+      seq: 2,
+      layout_mode: "plain",
+      tool_reasoning_mode: "compact",
+      entries: [],
+    },
+    { isReconnect: true }
+  );
   assert.equal(store.daemonLayoutMode, "plain");
   assert.equal(store.layoutMode, "calm");
   assert.equal(store.toolReasoningMode, "compact");
@@ -386,7 +484,7 @@ test("Reading layout localOverride ?? daemonLayout persists across snapshots and
     type: "turn_state",
     seq: 3,
     layout_mode: "codeshape",
-    busy: false
+    busy: false,
   });
   assert.equal(store.daemonLayoutMode, "codeshape");
   assert.equal(store.layoutMode, "calm");
@@ -402,10 +500,7 @@ test("user messages starting with [SCHEDULED WAKE] or Handoff sent stay role use
     pwa.normalizeEntryRole("user", "[SCHEDULED WAKE] test prompt", [], { submission_id: "sub_1" }),
     "user"
   );
-  assert.equal(
-    pwa.normalizeEntryRole("user", "Handoff sent · my note", [], {}),
-    "user"
-  );
+  assert.equal(pwa.normalizeEntryRole("user", "Handoff sent · my note", [], {}), "user");
   // Explicit daemon origin/event_kind still classifies as system handoff
   assert.equal(
     pwa.normalizeEntryRole("user", "[SCHEDULED WAKE] timer", [], { event_kind: "scheduled_wake" }),
@@ -429,14 +524,14 @@ test("user messages starting with [SCHEDULED WAKE] or Handoff sent stay role use
     local_id: "local_sub_wake",
     ts_ms: 1000,
     acked: true,
-    entry_seen: false
+    entry_seen: false,
   });
   store.entries.push({
     id: "local_sub_wake",
     role: "user",
     text: "[SCHEDULED WAKE] user typed this",
     submission_id: "sub_wake",
-    pending: true
+    pending: true,
   });
   const res = pwa.applyServerEvent(store, {
     type: "entry_append",
@@ -444,8 +539,8 @@ test("user messages starting with [SCHEDULED WAKE] or Handoff sent stay role use
       id: 99,
       role: "user",
       text: "[SCHEDULED WAKE] user typed this",
-      submission_id: "sub_wake"
-    }
+      submission_id: "sub_wake",
+    },
   });
   assert.equal(res.reconciledSubmission, "sub_wake");
   assert.equal(store.entries.length, 1);
@@ -462,12 +557,12 @@ test("approval note drafts persist keyed by delegation ID + revision and warn on
   assert.deepEqual(pwa.getApprovalNoteDraft(store, "dlg_5", rev1), {
     text: "Please run lint first",
     revChanged: false,
-    storedRevKey: "2:1"
+    storedRevKey: "2:1",
   });
   assert.deepEqual(pwa.getApprovalNoteDraft(store, "dlg_5", rev2), {
     text: "Please run lint first",
     revChanged: true,
-    storedRevKey: "2:1"
+    storedRevKey: "2:1",
   });
 
   // Typing more after revision change keeps revChanged warning until explicitly cleared or submitted
@@ -475,7 +570,7 @@ test("approval note drafts persist keyed by delegation ID + revision and warn on
   assert.deepEqual(pwa.getApprovalNoteDraft(store, "dlg_5", rev2), {
     text: "Please run lint first and check diff",
     revChanged: true,
-    storedRevKey: "2:1"
+    storedRevKey: "2:1",
   });
 
   pwa.clearApprovalNoteDraft(store, "dlg_5");
@@ -490,7 +585,10 @@ test("HTML, CSS, and Service Worker enforce Option B layout menu, removed #phase
   const css = fs.readFileSync(path.join(ASSETS_DIR, "app.css"), "utf8");
   const sw = fs.readFileSync(path.join(ASSETS_DIR, "sw.js"), "utf8");
 
-  assert.ok(!html.includes('id="phaseLabel"'), "redundant #phaseLabel must be removed from index.html");
+  assert.ok(
+    !html.includes('id="phaseLabel"'),
+    "redundant #phaseLabel must be removed from index.html"
+  );
   assert.ok(!css.includes(".phase-pill"), "unused .phase-pill rule must be removed from app.css");
   assert.ok(html.includes('id="layoutFollowItem"'));
   assert.ok(html.includes('id="layoutPlainItem"'));
@@ -509,7 +607,8 @@ test("HTML, CSS, and Service Worker enforce Option B layout menu, removed #phase
 });
 
 test("cross-clause emphasis keeps balanced HTML tags on every split clause line", () => {
-  const md = "**We refactored the inline parser because the old placeholder approach corrupted apostrophes and broke balanced links.**";
+  const md =
+    "**We refactored the inline parser because the old placeholder approach corrupted apostrophes and broke balanced links.**";
   const html = pwa.renderMarkdown(md, { layoutMode: "codeshape" });
   const inner = html.replace(/^<p[^>]*>/, "").replace(/<\/p>$/, "");
   const lines = inner.split("\n").filter(Boolean);
@@ -540,7 +639,8 @@ test("light-theme --cs-num and --text-muted meet >= 4.5:1 WCAG AA contrast on li
     return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
   };
   const ratio = (a, b) => {
-    const la = hexToLum(a), lb = hexToLum(b);
+    const la = hexToLum(a),
+      lb = hexToLum(b);
     return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
   };
   const bg = getVar("--bg");
@@ -559,7 +659,7 @@ test("P0: 4-space indented code blocks at top level, inside list items, and insi
     "    const x = 1;",
     "      const y = 2;",
     "",
-    "    **not bold** and -1"
+    "    **not bold** and -1",
   ].join("\n");
 
   for (const mode of ["plain", "calm", "codeshape"]) {
@@ -568,7 +668,10 @@ test("P0: 4-space indented code blocks at top level, inside list items, and insi
       html.includes("<pre><code>const x = 1;\n  const y = 2;\n\n**not bold** and -1</code></pre>"),
       `mode=${mode} flattened or corrupted top-level 4-space code block: ${html}`
     );
-    assert.ok(!html.includes("<strong>not bold</strong>"), `mode=${mode} parsed markdown inside indented code`);
+    assert.ok(
+      !html.includes("<strong>not bold</strong>"),
+      `mode=${mode} parsed markdown inside indented code`
+    );
   }
 
   // 6-space code block after a blank line inside a list item (2 list spaces + 4 code spaces)
@@ -576,7 +679,7 @@ test("P0: 4-space indented code blocks at top level, inside list items, and insi
     "- List item intro.",
     "",
     "      const inside = true;",
-    "        nestedCall();"
+    "        nestedCall();",
   ].join("\n");
 
   for (const mode of ["plain", "calm", "codeshape"]) {
@@ -592,8 +695,8 @@ test("P0: 4-space indented code blocks at top level, inside list items, and insi
   for (const mode of ["plain", "calm", "codeshape"]) {
     const html = pwa.renderMarkdown(quoteCode, { layoutMode: mode });
     assert.ok(
-      html.includes("<blockquote><div class=\"code-block\">") &&
-      html.includes("<pre><code>quoted_fn()\nsecond_line()</code></pre>"),
+      html.includes('<blockquote><div class="code-block">') &&
+        html.includes("<pre><code>quoted_fn()\nsecond_line()</code></pre>"),
       `mode=${mode} failed indented code block inside blockquote: ${html}`
     );
   }
@@ -602,7 +705,10 @@ test("P0: 4-space indented code blocks at top level, inside list items, and insi
   const cont = "Paragraph line\n    continuation text";
   for (const mode of ["plain", "calm", "codeshape"]) {
     const html = pwa.renderMarkdown(cont, { layoutMode: mode });
-    assert.ok(!html.includes("<pre><code>"), `mode=${mode} wrongly interrupted paragraph with indented code: ${html}`);
+    assert.ok(
+      !html.includes("<pre><code>"),
+      `mode=${mode} wrongly interrupted paragraph with indented code: ${html}`
+    );
   }
 });
 
@@ -643,7 +749,10 @@ test("P0: terminal backslash at EOF is preserved, backslash runs are counted, an
   // Backslash inside inline code span is never altered
   for (const mode of ["plain", "calm", "codeshape"]) {
     const html = pwa.renderMarkdown("Run `C:\\`\nnext", { layoutMode: mode });
-    assert.ok(html.includes("<code>C:\\</code>"), `mode=${mode} altered backslash inside inline code: ${html}`);
+    assert.ok(
+      html.includes("<code>C:\\</code>"),
+      `mode=${mode} altered backslash inside inline code: ${html}`
+    );
   }
 });
 
@@ -679,16 +788,26 @@ test("P1: mode-consistent inline Markdown and flanking delimiter runs (***b***, 
   for (const mode of ["plain", "calm", "codeshape"]) {
     const html = pwa.renderMarkdown("_a_ and snake_case_identifiers", { layoutMode: mode });
     assert.ok(html.includes("<em>a</em>"), `mode=${mode} failed _a_: ${html}`);
-    assert.ok(html.includes("snake_case_identifiers"), `mode=${mode} mangled snake_case_identifiers: ${html}`);
+    assert.ok(
+      html.includes("snake_case_identifiers"),
+      `mode=${mode} mangled snake_case_identifiers: ${html}`
+    );
     const emMatches = html.match(/<em>/g) || [];
-    assert.equal(emMatches.length, 1, `mode=${mode} wrongly matched underscore inside snake_case_identifiers: ${html}`);
+    assert.equal(
+      emMatches.length,
+      1,
+      `mode=${mode} wrongly matched underscore inside snake_case_identifiers: ${html}`
+    );
   }
 
   // Emphasis spans cleanly across soft line breaks (**X\nY**) in ALL three modes
   for (const mode of ["plain", "calm", "codeshape"]) {
     const html = pwa.renderMarkdown("**X\nY**", { layoutMode: mode });
     assert.ok(!html.includes("**"), `mode=${mode} left literal ** across soft break: ${html}`);
-    assert.ok(html.includes("<strong>"), `mode=${mode} missing <strong> across soft break: ${html}`);
+    assert.ok(
+      html.includes("<strong>"),
+      `mode=${mode} missing <strong> across soft break: ${html}`
+    );
   }
 
   // Emphasis spans cleanly across hard breaks (**one  \ntwo**) in ALL three modes
@@ -700,8 +819,14 @@ test("P1: mode-consistent inline Markdown and flanking delimiter runs (***b***, 
     assert.ok(!html.includes("**"), `mode=${mode} left literal ** across hard break: ${html}`);
     const lines = html.match(/<span class="cs-line[^>]*>.*?<\/span>/g) || [];
     assert.equal(lines.length, 2, `mode=${mode} expected 2 lines for hard break in bold: ${html}`);
-    assert.ok(lines[0].includes("<strong>one</strong>"), `line 0 missing balanced strong: ${lines[0]}`);
-    assert.ok(lines[1].includes("<strong>two</strong>"), `line 1 missing balanced strong: ${lines[1]}`);
+    assert.ok(
+      lines[0].includes("<strong>one</strong>"),
+      `line 0 missing balanced strong: ${lines[0]}`
+    );
+    assert.ok(
+      lines[1].includes("<strong>two</strong>"),
+      `line 1 missing balanced strong: ${lines[1]}`
+    );
   }
 });
 
@@ -724,10 +849,14 @@ test("P1: streaming preserves completed-block DOM node identity & link focus des
         ownerDocument: doc,
         children: [],
         _rawHtml: "",
-        get firstElementChild() { return this.children[0] || null; },
+        get firstElementChild() {
+          return this.children[0] || null;
+        },
         get innerHTML() {
           if (this.children.length > 0) {
-            return this.children.map((c) => c._outerHtml || normalizeBrowserHtml(c._rawHtml)).join("");
+            return this.children
+              .map((c) => c._outerHtml || normalizeBrowserHtml(c._rawHtml))
+              .join("");
           }
           return normalizeBrowserHtml(this._rawHtml);
         },
@@ -767,7 +896,7 @@ test("P1: streaming preserves completed-block DOM node identity & link focus des
         },
         remove() {
           if (this.parentNode) this.parentNode.removeChild(this);
-        }
+        },
       };
       return el;
     }
@@ -780,41 +909,96 @@ test("P1: streaming preserves completed-block DOM node identity & link focus des
 
   // Frame 1: paragraph 1 (with link + apostrophe + hard break) + partial paragraph 2
   const p1 = "Don't miss [docs](https://example.com)  \nright here.";
-  pwa.patchStreamingMarkdownContainer(proseContainer, p1 + "\n\nSecond par", { layoutMode: "codeshape" }, doc);
+  pwa.patchStreamingMarkdownContainer(
+    proseContainer,
+    p1 + "\n\nSecond par",
+    { layoutMode: "codeshape" },
+    doc
+  );
   assert.equal(proseContainer.children.length, 2);
   const firstParaNode = proseContainer.children[0];
   const firstLinkNode = firstParaNode._linkNode;
   firstLinkNode.focused = true;
 
   // Frame 2: more deltas stream into paragraph 2
-  pwa.patchStreamingMarkdownContainer(proseContainer, p1 + "\n\nSecond paragraph keeps growing.", { layoutMode: "codeshape" }, doc);
+  pwa.patchStreamingMarkdownContainer(
+    proseContainer,
+    p1 + "\n\nSecond paragraph keeps growing.",
+    { layoutMode: "codeshape" },
+    doc
+  );
   assert.equal(proseContainer.children.length, 2);
-  assert.strictEqual(proseContainer.children[0], firstParaNode, "completed paragraph 1 DOM node must keep identity");
-  assert.strictEqual(proseContainer.children[0]._linkNode, firstLinkNode, "focused link inside paragraph 1 must survive streaming");
+  assert.strictEqual(
+    proseContainer.children[0],
+    firstParaNode,
+    "completed paragraph 1 DOM node must keep identity"
+  );
+  assert.strictEqual(
+    proseContainer.children[0]._linkNode,
+    firstLinkNode,
+    "focused link inside paragraph 1 must survive streaming"
+  );
   assert.equal(proseContainer.children[0]._linkNode.focused, true);
 
   // Frame 3: identical text re-patched (browser innerHTML differs due to &#39; -> ') -> zero replacement
   const secondParaNode = proseContainer.children[1];
-  pwa.patchStreamingMarkdownContainer(proseContainer, p1 + "\n\nSecond paragraph keeps growing.", { layoutMode: "codeshape" }, doc);
+  pwa.patchStreamingMarkdownContainer(
+    proseContainer,
+    p1 + "\n\nSecond paragraph keeps growing.",
+    { layoutMode: "codeshape" },
+    doc
+  );
   assert.strictEqual(proseContainer.children[0], firstParaNode);
-  assert.strictEqual(proseContainer.children[1], secondParaNode, "unchanged trailing block must not be rebuilt");
+  assert.strictEqual(
+    proseContainer.children[1],
+    secondParaNode,
+    "unchanged trailing block must not be rebuilt"
+  );
 
   // Frame 4: paragraph 3 starts -> both paragraph 1 and paragraph 2 stay untouched
-  pwa.patchStreamingMarkdownContainer(proseContainer, p1 + "\n\nSecond paragraph keeps growing.\n\nThird block.", { layoutMode: "codeshape" }, doc);
+  pwa.patchStreamingMarkdownContainer(
+    proseContainer,
+    p1 + "\n\nSecond paragraph keeps growing.\n\nThird block.",
+    { layoutMode: "codeshape" },
+    doc
+  );
   assert.equal(proseContainer.children.length, 3);
   assert.strictEqual(proseContainer.children[0], firstParaNode);
   assert.strictEqual(proseContainer.children[1], secondParaNode);
 
   // Streaming reasoning container uses the exact same stable prefix retention
   const reasoningContainer = doc.createElement("div");
-  pwa.patchStreamingMarkdownContainer(reasoningContainer, "Step 1 done.\n\nStep 2 thinking", { layoutMode: "plain" }, doc);
+  pwa.patchStreamingMarkdownContainer(
+    reasoningContainer,
+    "Step 1 done.\n\nStep 2 thinking",
+    { layoutMode: "plain" },
+    doc
+  );
   const firstReasonNode = reasoningContainer.children[0];
-  pwa.patchStreamingMarkdownContainer(reasoningContainer, "Step 1 done.\n\nStep 2 thinking harder...", { layoutMode: "plain" }, doc);
-  assert.strictEqual(reasoningContainer.children[0], firstReasonNode, "completed reasoning block must keep identity");
+  pwa.patchStreamingMarkdownContainer(
+    reasoningContainer,
+    "Step 1 done.\n\nStep 2 thinking harder...",
+    { layoutMode: "plain" },
+    doc
+  );
+  assert.strictEqual(
+    reasoningContainer.children[0],
+    firstReasonNode,
+    "completed reasoning block must keep identity"
+  );
 
   // Switching layoutMode mid-stream re-renders cleanly
-  pwa.patchStreamingMarkdownContainer(proseContainer, p1 + "\n\nSecond paragraph keeps growing.\n\nThird block.", { layoutMode: "plain" }, doc);
-  assert.notStrictEqual(proseContainer.children[0], firstParaNode, "layout mode switch should update block rendering");
+  pwa.patchStreamingMarkdownContainer(
+    proseContainer,
+    p1 + "\n\nSecond paragraph keeps growing.\n\nThird block.",
+    { layoutMode: "plain" },
+    doc
+  );
+  assert.notStrictEqual(
+    proseContainer.children[0],
+    firstParaNode,
+    "layout mode switch should update block rendering"
+  );
 });
 
 test("P1: multiline tool reasoning preserves explicit lines and caps displayed rows while keeping codemode exempt", () => {
@@ -825,7 +1009,10 @@ test("P1: multiline tool reasoning preserves explicit lines and caps displayed r
     { toolReasoningMode: "codeshape", toolReasoningLines: 4 }
   );
   assert.equal(twoLine.hasReasoning, true);
-  assert.ok(!twoLine.html.includes("line one line two"), `explicit newline was merged: ${twoLine.html}`);
+  assert.ok(
+    !twoLine.html.includes("line one line two"),
+    `explicit newline was merged: ${twoLine.html}`
+  );
   const csSpans = twoLine.html.match(/<span class="cs-line[^>]*>.*?<\/span>/g) || [];
   assert.equal(csSpans.length, 2, `expected 2 displayed rows: ${twoLine.html}`);
 
@@ -835,7 +1022,10 @@ test("P1: multiline tool reasoning preserves explicit lines and caps displayed r
     "echo hi",
     { toolReasoningMode: "codeshape", toolReasoningLines: 2 }
   );
-  assert.ok(capped.html.includes("tool-line-ellipsis"), `missing ellipsis on capped row: ${capped.html}`);
+  assert.ok(
+    capped.html.includes("tool-line-ellipsis"),
+    `missing ellipsis on capped row: ${capped.html}`
+  );
   const overflowCount = (capped.html.match(/tool-line-overflow/g) || []).length;
   assert.equal(overflowCount, 1, `expected exactly 1 overflow row beyond cap 2: ${capped.html}`);
 
@@ -845,7 +1035,10 @@ test("P1: multiline tool reasoning preserves explicit lines and caps displayed r
     "codemode",
     { toolReasoningMode: "codeshape", toolReasoningLines: 2 }
   );
-  assert.ok(!codemodeRes.html.includes("tool-line-overflow"), "codemode must remain exempt from line cap");
+  assert.ok(
+    !codemodeRes.html.includes("tool-line-overflow"),
+    "codemode must remain exempt from line cap"
+  );
   assert.ok(!codemodeRes.html.includes("tool-line-ellipsis"));
 
   // Compact mode also preserves explicit lines and caps displayed rows (except codemode)
@@ -863,7 +1056,7 @@ test("P2: GFM table alignment, setext H2 vs HR, task list checkboxes, and tight 
   const tableMd = [
     "| Left | Center | Right | Default |",
     "| :--- | :---: | ---: | --- |",
-    "| a | b | c | d |"
+    "| a | b | c | d |",
   ].join("\n");
   const tableHtml = pwa.renderMarkdown(tableMd, { layoutMode: "codeshape" });
   assert.ok(tableHtml.includes('<th class="md-align-left">Left</th>'));
@@ -882,7 +1075,10 @@ test("P2: GFM table alignment, setext H2 vs HR, task list checkboxes, and tight 
   // Setext H2 (Title\n---) before standalone HR (---)
   const setextMd = "Section Title\n---\n\n---";
   for (const mode of ["plain", "calm", "codeshape"]) {
-    assert.equal(pwa.renderMarkdown(setextMd, { layoutMode: mode }), "<h2>Section Title</h2><hr />");
+    assert.equal(
+      pwa.renderMarkdown(setextMd, { layoutMode: mode }),
+      "<h2>Section Title</h2><hr />"
+    );
   }
   assert.equal(pwa.renderMarkdown("Top Title\n===", { layoutMode: "plain" }), "<h1>Top Title</h1>");
 
@@ -890,28 +1086,59 @@ test("P2: GFM table alignment, setext H2 vs HR, task list checkboxes, and tight 
   const taskMd = "- [x] Shipped\n- [ ] Pending\n- [x](https://example.com)";
   for (const mode of ["plain", "calm", "codeshape"]) {
     const html = pwa.renderMarkdown(taskMd, { layoutMode: mode });
-    assert.ok(html.includes('<ul class="md-task-list">'), `mode=${mode} missing md-task-list: ${html}`);
-    assert.ok(html.includes('<input type="checkbox" class="md-task-checkbox" disabled checked />'), `mode=${mode} missing checked box: ${html}`);
-    assert.ok(html.includes('<input type="checkbox" class="md-task-checkbox" disabled />'), `mode=${mode} missing unchecked box: ${html}`);
-    assert.ok(html.includes('<a href="https://example.com"'), `mode=${mode} misparsed link [x](url) as task checkbox: ${html}`);
+    assert.ok(
+      html.includes('<ul class="md-task-list">'),
+      `mode=${mode} missing md-task-list: ${html}`
+    );
+    assert.ok(
+      html.includes('<input type="checkbox" class="md-task-checkbox" disabled checked />'),
+      `mode=${mode} missing checked box: ${html}`
+    );
+    assert.ok(
+      html.includes('<input type="checkbox" class="md-task-checkbox" disabled />'),
+      `mode=${mode} missing unchecked box: ${html}`
+    );
+    assert.ok(
+      html.includes('<a href="https://example.com"'),
+      `mode=${mode} misparsed link [x](url) as task checkbox: ${html}`
+    );
   }
 
   // Tight vs loose list spacing
   for (const mode of ["plain", "calm", "codeshape"]) {
     const tightHtml = pwa.renderMarkdown("- one\n- two", { layoutMode: mode });
     const looseHtml = pwa.renderMarkdown("- one\n\n- two", { layoutMode: mode });
-    assert.ok(!tightHtml.includes("<p"), `mode=${mode} tight list should not wrap items in <p>: ${tightHtml}`);
-    assert.ok(looseHtml.includes("<p") && looseHtml.includes("md-li-loose"), `mode=${mode} loose list should wrap items in <p> with md-li-loose: ${looseHtml}`);
+    assert.ok(
+      !tightHtml.includes("<p"),
+      `mode=${mode} tight list should not wrap items in <p>: ${tightHtml}`
+    );
+    assert.ok(
+      looseHtml.includes("<p") && looseHtml.includes("md-li-loose"),
+      `mode=${mode} loose list should wrap items in <p> with md-li-loose: ${looseHtml}`
+    );
   }
 });
 
 test("P2: semantic tokens handle -1, 10–15m, and skip ALL-CAPS OR AND NOT IF; nbsp and Unicode widths are preserved", () => {
-  const semMd = "Exit -1 after 10–15m or 10-15ms with OR AND NOT IF while utf-8 and foo-1 and 2026-12-08 stay plain.";
+  const semMd =
+    "Exit -1 after 10–15m or 10-15ms with OR AND NOT IF while utf-8 and foo-1 and 2026-12-08 stay plain.";
   const csHtml = pwa.renderMarkdown(semMd, { layoutMode: "codeshape" });
-  assert.ok(csHtml.includes('<span class="cs-tok-num">-1</span>'), `missing signed -1 token: ${csHtml}`);
-  assert.ok(csHtml.includes('<span class="cs-tok-num">10–15m</span>'), `missing 10–15m range token: ${csHtml}`);
-  assert.ok(csHtml.includes('<span class="cs-tok-num">10-15ms</span>'), `missing 10-15ms range token: ${csHtml}`);
-  assert.ok(csHtml.includes("with OR AND NOT IF"), `ALL-CAPS OR AND NOT IF must not be colored: ${csHtml}`);
+  assert.ok(
+    csHtml.includes('<span class="cs-tok-num">-1</span>'),
+    `missing signed -1 token: ${csHtml}`
+  );
+  assert.ok(
+    csHtml.includes('<span class="cs-tok-num">10–15m</span>'),
+    `missing 10–15m range token: ${csHtml}`
+  );
+  assert.ok(
+    csHtml.includes('<span class="cs-tok-num">10-15ms</span>'),
+    `missing 10-15ms range token: ${csHtml}`
+  );
+  assert.ok(
+    csHtml.includes("with OR AND NOT IF"),
+    `ALL-CAPS OR AND NOT IF must not be colored: ${csHtml}`
+  );
   assert.doesNotMatch(csHtml, /cs-tok-(?:kw|neg)">(?:OR|AND|NOT|IF)</);
   assert.ok(csHtml.includes("utf-8"), `utf-8 corrupted: ${csHtml}`);
   assert.ok(csHtml.includes("foo-1"), `foo-1 corrupted: ${csHtml}`);
@@ -921,7 +1148,10 @@ test("P2: semantic tokens handle -1, 10–15m, and skip ALL-CAPS OR AND NOT IF; 
   const nbspMd = "Keep 10\u00a0ms and A\u00a0B together.";
   for (const mode of ["plain", "calm", "codeshape"]) {
     const html = pwa.renderMarkdown(nbspMd, { layoutMode: mode });
-    assert.ok(html.includes("\u00a0ms") && html.includes("A\u00a0B"), `mode=${mode} collapsed \u00a0 to ASCII space: ${html}`);
+    assert.ok(
+      html.includes("\u00a0ms") && html.includes("A\u00a0B"),
+      `mode=${mode} collapsed \u00a0 to ASCII space: ${html}`
+    );
   }
 
   // Grapheme / CJK-aware visible width measurement
@@ -931,17 +1161,23 @@ test("P2: semantic tokens handle -1, 10–15m, and skip ALL-CAPS OR AND NOT IF; 
   assert.equal(pwa.measureVisibleWidth("界👩‍💻e\u0301"), 5);
 
   // Decomposed e\u0301 counts as 1 column so 50 of them stay <= 56-col target width (single unsplit line)
-  const decomposedSentence = ("e\u0301".repeat(20) + " because " + "e\u0301".repeat(20));
+  const decomposedSentence = "e\u0301".repeat(20) + " because " + "e\u0301".repeat(20);
   const decompLines = pwa.shapeParagraphClauses(decomposedSentence, "codeshape");
-  assert.equal(decompLines.length, 1, `decomposed e\u0301 overcounted width and split early: ${JSON.stringify(decompLines.map(l => l.text))}`);
+  assert.equal(
+    decompLines.length,
+    1,
+    `decomposed e\u0301 overcounted width and split early: ${JSON.stringify(decompLines.map((l) => l.text))}`
+  );
   assert.equal(decompLines[0].visibleLen, 49);
 
   // Wide CJK counts as 2 columns so 15 CJK chars + connector + 15 CJK chars exceeds 56-col target width and splits
   const cjkSentence = "界".repeat(15) + " because " + "界".repeat(15);
   const cjkLines = pwa.shapeParagraphClauses(cjkSentence, "codeshape");
-  assert.ok(cjkLines.length >= 2, `wide CJK undercounted width and failed to split: ${JSON.stringify(cjkLines.map(l => l.text))}`);
+  assert.ok(
+    cjkLines.length >= 2,
+    `wide CJK undercounted width and failed to split: ${JSON.stringify(cjkLines.map((l) => l.text))}`
+  );
 });
-
 
 /* =========================================================================
  * 5. MULTI-SURFACE UX SUITE (D1 / D2 / D3 / D4 / PAGINATION / TRUST)
@@ -950,21 +1186,56 @@ test("D1 & Calm UX: no mobile bottom bar, deleted #returnBar/#needsYouStrip, 1-l
   const html = SHELL_HTML;
   const css = fs.readFileSync(path.join(ASSETS_DIR, "app.css"), "utf8");
 
-  assert.ok(!html.includes("bottom-nav") && !html.includes("bottom-tab-bar"), "D1 forbids a mobile bottom navigation bar");
-  assert.ok(!html.includes('id="returnBar"') && !html.includes('id="returnSummary"'), "#returnBar and #returnSummary must be permanently deleted");
-  assert.ok(!css.includes(".return-bar") && !css.includes("#returnSummary"), ".return-bar CSS must be deleted");
-  assert.ok(!html.includes('id="needsYouStrip"'), "#needsYouStrip must be replaced by Ambient Pill + inline decision card");
-  assert.ok(!html.includes('id="headerStatusWrap"') && !html.includes('id="navAssistantDot"'), "redundant connected indicators must be deleted");
-  assert.ok(!html.includes('id="workModalBtn"') && !html.includes('id="headerStatePill"'), "redundant header Work/state chrome must be unified into #ambientPill");
+  assert.ok(
+    !html.includes("bottom-nav") && !html.includes("bottom-tab-bar"),
+    "D1 forbids a mobile bottom navigation bar"
+  );
+  assert.ok(
+    !html.includes('id="returnBar"') && !html.includes('id="returnSummary"'),
+    "#returnBar and #returnSummary must be permanently deleted"
+  );
+  assert.ok(
+    !css.includes(".return-bar") && !css.includes("#returnSummary"),
+    ".return-bar CSS must be deleted"
+  );
+  assert.ok(
+    !html.includes('id="needsYouStrip"'),
+    "#needsYouStrip must be replaced by Ambient Pill + inline decision card"
+  );
+  assert.ok(
+    !html.includes('id="headerStatusWrap"') && !html.includes('id="navAssistantDot"'),
+    "redundant connected indicators must be deleted"
+  );
+  assert.ok(
+    !html.includes('id="workModalBtn"') && !html.includes('id="headerStatePill"'),
+    "redundant header Work/state chrome must be unified into #ambientPill"
+  );
   assert.ok(html.includes('id="ambientPill"'), "canonical 1-line Ambient Activity Pill must exist");
   assert.ok(html.includes('id="activityDrawer"'), "Layer 2 Expandable Activity Drawer must exist");
-  assert.ok(html.includes('id="railCloseBtn"'), "mobile rail drawer must include explicit close button");
-  assert.ok(html.includes('id="inlineWorkStepsItem"'), "menu must include Show inline work steps opt-in toggle");
+  assert.ok(
+    html.includes('id="railCloseBtn"'),
+    "mobile rail drawer must include explicit close button"
+  );
+  assert.ok(
+    html.includes('id="inlineWorkStepsItem"'),
+    "menu must include Show inline work steps opt-in toggle"
+  );
   assert.ok(html.includes('id="reconnectBanner"'), "tappable reconnect banner must exist");
-  assert.ok(html.includes('id="draftConflictBar"') && html.includes('id="draftKeepLocalBtn"') && html.includes('id="draftUseRemoteBtn"'));
-  assert.ok(html.includes('id="workDashboard"') && html.includes('id="wdTabNow"') && html.includes('id="wdTabRecent"'));
+  assert.ok(
+    html.includes('id="draftConflictBar"') &&
+      html.includes('id="draftKeepLocalBtn"') &&
+      html.includes('id="draftUseRemoteBtn"')
+  );
+  assert.ok(
+    html.includes('id="workDashboard"') &&
+      html.includes('id="wdTabNow"') &&
+      html.includes('id="wdTabRecent"')
+  );
   assert.ok(html.includes('id="modelPickerPopover"') && html.includes('id="slashMenu"'));
-  assert.ok(html.includes('id="reviewApproveBtn"'), "Review must provide a route back to the question");
+  assert.ok(
+    html.includes('id="reviewApproveBtn"'),
+    "Review must provide a route back to the question"
+  );
 
   const hexToLum = (hex) => {
     const c = hex.slice(1);
@@ -975,7 +1246,8 @@ test("D1 & Calm UX: no mobile bottom bar, deleted #returnBar/#needsYouStrip, 1-l
     return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
   };
   const ratio = (a, b) => {
-    const la = hexToLum(a), lb = hexToLum(b);
+    const la = hexToLum(a),
+      lb = hexToLum(b);
     return (Math.max(la, lb) + 0.05) / (Math.min(la, lb) + 0.05);
   };
 
@@ -985,9 +1257,19 @@ test("D1 & Calm UX: no mobile bottom bar, deleted #returnBar/#needsYouStrip, 1-l
     const block = match[1];
     const getVar = (name) => block.match(new RegExp(name + ":\\s*(#[0-9a-fA-F]{6})"))[1];
     const bg = getVar("--bg");
-    for (const tok of ["--text", "--text-secondary", "--text-muted", "--accent-text", "--amber-text", "--danger-text"]) {
+    for (const tok of [
+      "--text",
+      "--text-secondary",
+      "--text-muted",
+      "--accent-text",
+      "--amber-text",
+      "--danger-text",
+    ]) {
       const val = getVar(tok);
-      assert.ok(ratio(val, bg) >= 4.5, `${theme} ${tok} (${val}) on ${bg} contrast below 4.5:1 (${ratio(val, bg).toFixed(2)})`);
+      assert.ok(
+        ratio(val, bg) >= 4.5,
+        `${theme} ${tok} (${val}) on ${bg} contrast below 4.5:1 (${ratio(val, bg).toFixed(2)})`
+      );
     }
   }
 });
@@ -996,11 +1278,20 @@ test("D2: adaptive Spaces grouping flattens at 1 Space, promotes to Space folder
   const singleSpaceWork = pwa.normalizeWork({
     spaces: [{ slug: "simple-agent", path: "/repo/simple-agent", label: "simple-agent" }],
     jobs: [
-      { id: "dlg_1", title: "Needs approval", state: "needs_you", space_slug: "simple-agent", rev: 1 },
-      { id: "dlg_2", title: "Running job", state: "running", space_slug: "simple-agent", rev: 1 }
-    ]
+      {
+        id: "dlg_1",
+        title: "Needs approval",
+        state: "needs_you",
+        space_slug: "simple-agent",
+        rev: 1,
+      },
+      { id: "dlg_2", title: "Running job", state: "running", space_slug: "simple-agent", rev: 1 },
+    ],
   });
-  const oneRes = pwa.groupWorkBySpaces(singleSpaceWork, { mode: "auto", spaces: singleSpaceWork.spaces });
+  const oneRes = pwa.groupWorkBySpaces(singleSpaceWork, {
+    mode: "auto",
+    spaces: singleSpaceWork.spaces,
+  });
   assert.equal(oneRes.effectiveMode, "status");
   assert.equal(oneRes.canToggleSpaces, false);
   assert.equal(oneRes.needs_you.length, 1);
@@ -1008,16 +1299,35 @@ test("D2: adaptive Spaces grouping flattens at 1 Space, promotes to Space folder
   const multiSpaceWork = pwa.normalizeWork({
     spaces: [
       { slug: "simple-agent", path: "/repo/simple-agent", label: "simple-agent" },
-      { slug: "homelab", path: "/repo/homelab", label: "homelab" }
+      { slug: "homelab", path: "/repo/homelab", label: "homelab" },
     ],
     jobs: [
       { id: "dlg_10", title: "Urgent question", state: "needs_you", space_slug: "homelab", rev: 2 },
       { id: "dlg_11", title: "Build UI", state: "running", space_slug: "simple-agent", rev: 1 },
-      { id: "dlg_12", title: "Aborted task", state: "failed", is_cancelled: true, outcome_kind: "cancelled", space_slug: "homelab", rev: 3 },
-      { id: "dlg_13", title: "Broken test", state: "failed", is_cancelled: false, outcome_kind: "failed", space_slug: "simple-agent", rev: 1 }
-    ]
+      {
+        id: "dlg_12",
+        title: "Aborted task",
+        state: "failed",
+        is_cancelled: true,
+        outcome_kind: "cancelled",
+        space_slug: "homelab",
+        rev: 3,
+      },
+      {
+        id: "dlg_13",
+        title: "Broken test",
+        state: "failed",
+        is_cancelled: false,
+        outcome_kind: "failed",
+        space_slug: "simple-agent",
+        rev: 1,
+      },
+    ],
   });
-  const multiRes = pwa.groupWorkBySpaces(multiSpaceWork, { mode: "auto", spaces: multiSpaceWork.spaces });
+  const multiRes = pwa.groupWorkBySpaces(multiSpaceWork, {
+    mode: "auto",
+    spaces: multiSpaceWork.spaces,
+  });
   assert.equal(multiRes.effectiveMode, "spaces");
   assert.equal(multiRes.canToggleSpaces, true);
   assert.equal(multiRes.needs_you.length, 1, "needs_you must remain pinned outside Space folders");
@@ -1027,7 +1337,10 @@ test("D2: adaptive Spaces grouping flattens at 1 Space, promotes to Space folder
   assert.ok(!folderIds.includes("dlg_10"));
 
   // Explicit toggle back to status works
-  const toggled = pwa.groupWorkBySpaces(multiSpaceWork, { mode: "status", spaces: multiSpaceWork.spaces });
+  const toggled = pwa.groupWorkBySpaces(multiSpaceWork, {
+    mode: "status",
+    spaces: multiSpaceWork.spaces,
+  });
   assert.equal(toggled.effectiveMode, "status");
 
   // Cancelled vs failed distinction
@@ -1048,22 +1361,57 @@ test("D3: Work Dashboard filters Now | Recent lanes with space:/area: tokens and
       { id: "dlg_2", title: "Fix parser", state: "running", space_slug: "simple-agent" },
       { id: "dlg_3", title: "Nightly check", state: "scheduled", space_slug: "homelab" },
       { id: "dlg_4", title: "Ready PR", state: "ready", space_slug: "simple-agent" },
-      { id: "dlg_5", title: "Stopped run", state: "failed", is_cancelled: true, outcome_kind: "cancelled", space_slug: "homelab" },
-      { id: "dlg_6", title: "Crash bug", state: "failed", is_cancelled: false, outcome_kind: "failed", space_slug: "simple-agent" }
-    ]
+      {
+        id: "dlg_5",
+        title: "Stopped run",
+        state: "failed",
+        is_cancelled: true,
+        outcome_kind: "cancelled",
+        space_slug: "homelab",
+      },
+      {
+        id: "dlg_6",
+        title: "Crash bug",
+        state: "failed",
+        is_cancelled: false,
+        outcome_kind: "failed",
+        space_slug: "simple-agent",
+      },
+    ],
   });
 
   const nowHomelab = pwa.filterWorkDashboardJobs(work, { tab: "now", query: "space:homelab" });
-  assert.deepEqual(nowHomelab.lanes.map((l) => l.id), ["needs_you", "waiting"]);
-  assert.deepEqual(nowHomelab.jobs.map((j) => j.id), ["dlg_1", "dlg_3"]);
+  assert.deepEqual(
+    nowHomelab.lanes.map((l) => l.id),
+    ["needs_you", "waiting"]
+  );
+  assert.deepEqual(
+    nowHomelab.jobs.map((j) => j.id),
+    ["dlg_1", "dlg_3"]
+  );
 
-  const areaQuery = pwa.filterWorkDashboardJobs(work, { tab: "now", query: "area:simple-agent parser" });
-  assert.deepEqual(areaQuery.jobs.map((j) => j.id), ["dlg_2"]);
+  const areaQuery = pwa.filterWorkDashboardJobs(work, {
+    tab: "now",
+    query: "area:simple-agent parser",
+  });
+  assert.deepEqual(
+    areaQuery.jobs.map((j) => j.id),
+    ["dlg_2"]
+  );
 
   const recentAll = pwa.filterWorkDashboardJobs(work, { tab: "recent", query: "" });
-  assert.deepEqual(recentAll.lanes.map((l) => l.id), ["ready", "failed", "cancelled"]);
-  assert.deepEqual(recentAll.lanes.find((l) => l.id === "cancelled").jobs.map((j) => j.id), ["dlg_5"]);
-  assert.deepEqual(recentAll.lanes.find((l) => l.id === "failed").jobs.map((j) => j.id), ["dlg_6"]);
+  assert.deepEqual(
+    recentAll.lanes.map((l) => l.id),
+    ["ready", "failed", "cancelled"]
+  );
+  assert.deepEqual(
+    recentAll.lanes.find((l) => l.id === "cancelled").jobs.map((j) => j.id),
+    ["dlg_5"]
+  );
+  assert.deepEqual(
+    recentAll.lanes.find((l) => l.id === "failed").jobs.map((j) => j.id),
+    ["dlg_6"]
+  );
 });
 
 test("D4: Web/Mobile auto-folds >=3 consecutive completed tool cards while keeping live and failed cards expanded", () => {
@@ -1071,7 +1419,7 @@ test("D4: Web/Mobile auto-folds >=3 consecutive completed tool cards while keepi
     id,
     role: "tool",
     text: "step " + id,
-    tool_card: { tool_name: "bash", command: "echo " + id, state, elapsed_ms }
+    tool_card: { tool_name: "bash", command: "echo " + id, state, elapsed_ms },
   });
 
   const entries = [
@@ -1083,7 +1431,7 @@ test("D4: Web/Mobile auto-folds >=3 consecutive completed tool cards while keepi
     mkTool(6, "success", 100),
     mkTool(7, "success", 100),
     mkTool(8, "running", 0),
-    { id: 9, role: "assistant", text: "Done." }
+    { id: 9, role: "assistant", text: "Done." },
   ];
 
   const segs = pwa.buildStreamSegments(entries);
@@ -1118,35 +1466,41 @@ test("Transcript pagination, surface presence, metadata_update, remote resolutio
     oldest_cursor: "51",
     entries: [
       { id: 51, role: "user", text: "Recent question" },
-      { id: 52, role: "assistant", text: "Recent answer" }
+      { id: 52, role: "assistant", text: "Recent answer" },
     ],
     spaces: [{ slug: "simple-agent", path: "/repo/simple-agent", label: "simple-agent" }],
     surfaces: [
       { client_id: "tui-1", kind: "tui", label: "Mac TUI" },
-      { client_id: "web-phone-1", kind: "web_mobile", label: "Mobile Web" }
+      { client_id: "web-phone-1", kind: "web_mobile", label: "Mobile Web" },
     ],
     surface_count: 2,
     work: { jobs: [{ id: "dlg_7", title: "Review PR", state: "needs_you", rev: 1 }] },
-    draft: { text: "", cursor: 0, rev: 1, origin_client_id: "tui-1", origin_label: "Mac TUI" }
+    draft: { text: "", cursor: 0, rev: 1, origin_client_id: "tui-1", origin_label: "Mac TUI" },
   });
   assert.ok(snapRes.changed.includes("presence"));
   assert.equal(store.transcriptHasMore, true);
   assert.equal(store.transcriptOldestCursor, "51");
   assert.equal(store.surfaceCount, 2);
-  assert.deepEqual(store.surfaces.map((surface) => surface.client_id), ["tui-1", "web-phone-1"]);
+  assert.deepEqual(
+    store.surfaces.map((surface) => surface.client_id),
+    ["tui-1", "web-phone-1"]
+  );
 
   // Prepend earlier transcript page (deduplicating overlap on id 51)
   const pageRes = pwa.prependTranscriptPage(store, {
     entries: [
       { id: 49, role: "user", text: "Earlier user" },
       { id: 50, role: "assistant", text: "Earlier assistant" },
-      { id: 51, role: "user", text: "Recent question" }
+      { id: 51, role: "user", text: "Recent question" },
     ],
     has_more: false,
-    oldest_cursor: null
+    oldest_cursor: null,
   });
   assert.equal(pageRes.added, 2);
-  assert.deepEqual(store.entries.map((e) => e.id), [49, 50, 51, 52]);
+  assert.deepEqual(
+    store.entries.map((e) => e.id),
+    [49, 50, 51, 52]
+  );
   assert.equal(store.transcriptHasMore, false);
 
   // Remote surface resolution emits resolution payload for optimistic ghost clear
@@ -1159,8 +1513,8 @@ test("Transcript pagination, surface presence, metadata_update, remote resolutio
       action: "approved",
       surface_kind: "tui",
       surface_label: "Mac TUI",
-      client_id: "tui-1"
-    }
+      client_id: "tui-1",
+    },
   });
   assert.ok(workRes.resolution);
   assert.equal(workRes.resolution.is_remote, true);
@@ -1171,7 +1525,7 @@ test("Transcript pagination, surface presence, metadata_update, remote resolutio
     type: "metadata_update",
     seq: 12,
     model: "openai/gpt-5",
-    effort: "high"
+    effort: "high",
   });
   assert.ok(metaRes.changed.includes("meta"));
   assert.equal(store.model, "openai/gpt-5");
@@ -1186,7 +1540,7 @@ test("Transcript pagination, surface presence, metadata_update, remote resolutio
     cursor: 12,
     rev: 2,
     origin_client_id: "tui-1",
-    origin_label: "Mac TUI"
+    origin_label: "Mac TUI",
   });
   assert.ok(conflictRes.draftConflict);
   assert.equal(store.draft.conflict, true);
@@ -1200,12 +1554,19 @@ test("Transcript pagination, surface presence, metadata_update, remote resolutio
   assert.equal(pwa.matchSlashCommands("/model\nline2", 6), null);
 });
 
-
 /* =========================================================================
  * 7. ASTRA QA P1 REGRESSION SUITE (10 P1 FIXES + HANDOFF COPY POLISH)
  * ========================================================================= */
 function createAppTestHarness(opts = {}) {
-  const fetchHandler = opts.fetch || (async () => ({ ok: true, status: 200, async json() { return {}; } }));
+  const fetchHandler =
+    opts.fetch ||
+    (async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {};
+      },
+    }));
   const sentOps = [];
   let wsConnected = opts.wsConnected !== false;
 
@@ -1220,19 +1581,37 @@ function createAppTestHarness(opts = {}) {
   const VOID_TAGS = new Set(["input", "br", "hr", "img", "meta", "link"]);
 
   function createClassList(el) {
-    const getSet = () => new Set(String(el.className || "").split(/\s+/).filter(Boolean));
-    const save = (set) => { el.className = Array.from(set).join(" "); };
+    const getSet = () =>
+      new Set(
+        String(el.className || "")
+          .split(/\s+/)
+          .filter(Boolean)
+      );
+    const save = (set) => {
+      el.className = Array.from(set).join(" ");
+    };
     return {
-      add(...cls) { const s = getSet(); for (const c of cls) if (c) s.add(c); save(s); },
-      remove(...cls) { const s = getSet(); for (const c of cls) s.delete(c); save(s); },
-      contains(c) { return getSet().has(c); },
+      add(...cls) {
+        const s = getSet();
+        for (const c of cls) if (c) s.add(c);
+        save(s);
+      },
+      remove(...cls) {
+        const s = getSet();
+        for (const c of cls) s.delete(c);
+        save(s);
+      },
+      contains(c) {
+        return getSet().has(c);
+      },
       toggle(c, force) {
         const s = getSet();
         const next = typeof force === "boolean" ? force : !s.has(c);
-        if (next) s.add(c); else s.delete(c);
+        if (next) s.add(c);
+        else s.delete(c);
         save(s);
         return next;
-      }
+      },
     };
   }
 
@@ -1253,7 +1632,7 @@ function createAppTestHarness(opts = {}) {
     const attrRe = /\[([a-zA-Z0-9_-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\]]*)))?\]/g;
     while ((m = attrRe.exec(s))) {
       const attrName = m[1];
-      const expected = m[2] != null ? m[2] : (m[3] != null ? m[3] : m[4]);
+      const expected = m[2] != null ? m[2] : m[3] != null ? m[3] : m[4];
       const actual = el.getAttribute(attrName);
       if (expected == null) {
         if (actual == null) return false;
@@ -1271,18 +1650,20 @@ function createAppTestHarness(opts = {}) {
   }
 
   function matchesSelector(el, selector) {
-    return String(selector || "").split(",").some((part) => {
-      const tokens = (part.trim().match(/(?:[^\s\[]|\[[^\]]*\])+/g) || []).filter(Boolean);
-      if (tokens.length === 0) return false;
-      if (!matchSingleSelector(el, tokens[tokens.length - 1])) return false;
-      let cur = el.parentNode;
-      for (let i = tokens.length - 2; i >= 0; i--) {
-        while (cur && !matchSingleSelector(cur, tokens[i])) cur = cur.parentNode;
-        if (!cur) return false;
-        cur = cur.parentNode;
-      }
-      return true;
-    });
+    return String(selector || "")
+      .split(",")
+      .some((part) => {
+        const tokens = (part.trim().match(/(?:[^\s\[]|\[[^\]]*\])+/g) || []).filter(Boolean);
+        if (tokens.length === 0) return false;
+        if (!matchSingleSelector(el, tokens[tokens.length - 1])) return false;
+        let cur = el.parentNode;
+        for (let i = tokens.length - 2; i >= 0; i--) {
+          while (cur && !matchSingleSelector(cur, tokens[i])) cur = cur.parentNode;
+          if (!cur) return false;
+          cur = cur.parentNode;
+        }
+        return true;
+      });
   }
 
   const byId = new Map();
@@ -1323,7 +1704,14 @@ function createAppTestHarness(opts = {}) {
       while ((am = attrRe.exec(attrStr))) {
         const k = am[1];
         if (k === "/") continue;
-        const v = am[2] != null ? decodeEntities(am[2]) : (am[3] != null ? decodeEntities(am[3]) : (am[4] != null ? decodeEntities(am[4]) : ""));
+        const v =
+          am[2] != null
+            ? decodeEntities(am[2])
+            : am[3] != null
+              ? decodeEntities(am[3])
+              : am[4] != null
+                ? decodeEntities(am[4])
+                : "";
         child.setAttribute(k, v);
       }
       cur.appendChild(child);
@@ -1348,30 +1736,60 @@ function createAppTestHarness(opts = {}) {
       scrollHeight: 400,
       scrollTop: 0,
       clientHeight: 400,
-      get id() { return attrs.get("id") || ""; },
+      get id() {
+        return attrs.get("id") || "";
+      },
       set id(v) {
         const old = attrs.get("id");
         if (old && byId.get(old) === el) byId.delete(old);
-        if (v) { attrs.set("id", String(v)); byId.set(String(v), el); }
-        else attrs.delete("id");
+        if (v) {
+          attrs.set("id", String(v));
+          byId.set(String(v), el);
+        } else attrs.delete("id");
       },
-      get className() { return attrs.get("class") || ""; },
-      set className(v) { attrs.set("class", String(v || "")); },
-      get value() { return this._value; },
-      set value(v) { this._value = String(v == null ? "" : v); },
-      get name() { return attrs.get("name") || ""; },
-      set name(v) { attrs.set("name", String(v || "")); },
-      get type() { return attrs.get("type") || ""; },
-      set type(v) { attrs.set("type", String(v || "")); },
-      get placeholder() { return attrs.get("placeholder") || ""; },
-      set placeholder(v) { attrs.set("placeholder", String(v || "")); },
-      get autocomplete() { return attrs.get("autocomplete") || ""; },
-      set autocomplete(v) { attrs.set("autocomplete", String(v || "")); },
-      get firstElementChild() { return this.children[0] || null; },
+      get className() {
+        return attrs.get("class") || "";
+      },
+      set className(v) {
+        attrs.set("class", String(v || ""));
+      },
+      get value() {
+        return this._value;
+      },
+      set value(v) {
+        this._value = String(v == null ? "" : v);
+      },
+      get name() {
+        return attrs.get("name") || "";
+      },
+      set name(v) {
+        attrs.set("name", String(v || ""));
+      },
+      get type() {
+        return attrs.get("type") || "";
+      },
+      set type(v) {
+        attrs.set("type", String(v || ""));
+      },
+      get placeholder() {
+        return attrs.get("placeholder") || "";
+      },
+      set placeholder(v) {
+        attrs.set("placeholder", String(v || ""));
+      },
+      get autocomplete() {
+        return attrs.get("autocomplete") || "";
+      },
+      set autocomplete(v) {
+        attrs.set("autocomplete", String(v || ""));
+      },
+      get firstElementChild() {
+        return this.children[0] || null;
+      },
       get nextElementSibling() {
         if (!this.parentNode) return null;
         const idx = this.parentNode.children.indexOf(this);
-        return idx >= 0 ? (this.parentNode.children[idx + 1] || null) : null;
+        return idx >= 0 ? this.parentNode.children[idx + 1] || null : null;
       },
       get textContent() {
         if (this._nodes && this._nodes.length > 0) {
@@ -1386,7 +1804,9 @@ function createAppTestHarness(opts = {}) {
         this._nodes = this._text ? [this._text] : [];
         this._rawInnerHtml = this._text;
       },
-      get innerHTML() { return this._rawInnerHtml; },
+      get innerHTML() {
+        return this._rawInnerHtml;
+      },
       set innerHTML(val) {
         this._rawInnerHtml = String(val == null ? "" : val);
         parseHtmlInto(this, this._rawInnerHtml);
@@ -1397,14 +1817,27 @@ function createAppTestHarness(opts = {}) {
       },
       setAttribute(k, v) {
         const str = String(v == null ? "" : v);
-        if (k === "id") { this.id = str; return; }
-        if (k === "class") { attrs.set("class", str); return; }
-        if (k === "value" && this.tagName === "INPUT") { this._value = str; }
-        if (k === "disabled") { this.disabled = true; }
+        if (k === "id") {
+          this.id = str;
+          return;
+        }
+        if (k === "class") {
+          attrs.set("class", str);
+          return;
+        }
+        if (k === "value" && this.tagName === "INPUT") {
+          this._value = str;
+        }
+        if (k === "disabled") {
+          this.disabled = true;
+        }
         attrs.set(k, str);
       },
       removeAttribute(k) {
-        if (k === "id") { this.id = ""; return; }
+        if (k === "id") {
+          this.id = "";
+          return;
+        }
         if (k === "disabled") this.disabled = false;
         attrs.delete(k);
       },
@@ -1468,7 +1901,9 @@ function createAppTestHarness(opts = {}) {
         }
         return false;
       },
-      matches(sel) { return matchesSelector(this, sel); },
+      matches(sel) {
+        return matchesSelector(this, sel);
+      },
       closest(sel) {
         let cur = this;
         while (cur) {
@@ -1488,20 +1923,29 @@ function createAppTestHarness(opts = {}) {
         walk(this);
         return out;
       },
-      querySelector(sel) { return this.querySelectorAll(sel)[0] || null; },
+      querySelector(sel) {
+        return this.querySelectorAll(sel)[0] || null;
+      },
       addEventListener(type, fn) {
         if (!listeners.has(type)) listeners.set(type, []);
         listeners.get(type).push(fn);
       },
       dispatchEvent(ev) {
-        const event = Object.assign({
-          target: this,
-          currentTarget: this,
-          defaultPrevented: false,
-          _stopped: false,
-          preventDefault() { this.defaultPrevented = true; },
-          stopPropagation() { this._stopped = true; }
-        }, ev);
+        const event = Object.assign(
+          {
+            target: this,
+            currentTarget: this,
+            defaultPrevented: false,
+            _stopped: false,
+            preventDefault() {
+              this.defaultPrevented = true;
+            },
+            stopPropagation() {
+              this._stopped = true;
+            },
+          },
+          ev
+        );
         let cur = this;
         while (cur && !event._stopped) {
           event.currentTarget = cur;
@@ -1511,7 +1955,9 @@ function createAppTestHarness(opts = {}) {
         }
         return event;
       },
-      focus() { activeElement = this; },
+      focus() {
+        activeElement = this;
+      },
       scrollTo(optsOrX, y) {
         if (optsOrX && typeof optsOrX === "object" && typeof optsOrX.top === "number") {
           this.scrollTop = optsOrX.top;
@@ -1519,7 +1965,7 @@ function createAppTestHarness(opts = {}) {
           this.scrollTop = y;
         }
       },
-      _listeners: listeners
+      _listeners: listeners,
     };
     el.classList = createClassList(el);
     if (id) el.id = id;
@@ -1528,43 +1974,47 @@ function createAppTestHarness(opts = {}) {
 
   const root = opts.fullShell ? makeEl("body") : makeEl("div", "app");
   if (opts.fullShell) root.innerHTML = SHELL_HTML.split("<body>")[1].split("</body>")[0];
-  const ids = opts.fullShell ? [] : [
-    ["div", "mainPane"],
-    ["div", "stream"],
-    ["div", "streamInner"],
-    ["div", "composerDock"],
-    ["textarea", "composerInput"],
-    ["button", "sendBtn"],
-    ["div", "failedQueueDock"],
-    ["div", "workDashboard"],
-    ["button", "wdTabNow"],
-    ["button", "wdTabRecent"],
-    ["span", "wdTabNowCount"],
-    ["span", "wdTabRecentCount"],
-    ["input", "wdSearchInput"],
-    ["div", "wdSpaceBar"],
-    ["div", "wdSplit"],
-    ["div", "wdListPane"],
-    ["div", "wdDetailPane"],
-    ["div", "reviewBackdrop"],
-    ["div", "reviewTabs"],
-    ["div", "reviewStage"],
-    ["div", "reviewFooter"],
-    ["span", "reviewAttachedCount"],
-    ["span", "reviewDraftHint"],
-    ["button", "reviewApproveBtn"],
-    ["div", "toast"],
-    ["span", "headerTitle"],
-    ["span", "headerMeta"],
-    ["button", "jumpLatestBtn"]
-  ];
+  const ids = opts.fullShell
+    ? []
+    : [
+        ["div", "mainPane"],
+        ["div", "stream"],
+        ["div", "streamInner"],
+        ["div", "composerDock"],
+        ["textarea", "composerInput"],
+        ["button", "sendBtn"],
+        ["div", "failedQueueDock"],
+        ["div", "workDashboard"],
+        ["button", "wdTabNow"],
+        ["button", "wdTabRecent"],
+        ["span", "wdTabNowCount"],
+        ["span", "wdTabRecentCount"],
+        ["input", "wdSearchInput"],
+        ["div", "wdSpaceBar"],
+        ["div", "wdSplit"],
+        ["div", "wdListPane"],
+        ["div", "wdDetailPane"],
+        ["div", "reviewBackdrop"],
+        ["div", "reviewTabs"],
+        ["div", "reviewStage"],
+        ["div", "reviewFooter"],
+        ["span", "reviewAttachedCount"],
+        ["span", "reviewDraftHint"],
+        ["button", "reviewApproveBtn"],
+        ["div", "toast"],
+        ["span", "headerTitle"],
+        ["span", "headerMeta"],
+        ["button", "jumpLatestBtn"],
+      ];
   for (const [tag, id] of ids) {
     const el = makeEl(tag, id);
     if (id === "streamInner") byId.get("stream").appendChild(el);
     else if (id === "wdListPane" || id === "wdDetailPane") byId.get("wdSplit").appendChild(el);
     else if (id === "wdSplit" || id === "wdSpaceBar") byId.get("workDashboard").appendChild(el);
-    else if (id === "reviewTabs" || id === "reviewStage" || id === "reviewFooter") byId.get("reviewBackdrop").appendChild(el);
-    else if (id === "reviewApproveBtn" || id === "reviewAttachedCount" || id === "reviewDraftHint") byId.get("reviewFooter").appendChild(el);
+    else if (id === "reviewTabs" || id === "reviewStage" || id === "reviewFooter")
+      byId.get("reviewBackdrop").appendChild(el);
+    else if (id === "reviewApproveBtn" || id === "reviewAttachedCount" || id === "reviewDraftHint")
+      byId.get("reviewFooter").appendChild(el);
     else root.appendChild(el);
   }
 
@@ -1577,13 +2027,17 @@ function createAppTestHarness(opts = {}) {
     const header = makeEl("div");
     header.innerHTML = html.match(/<button[^>]+id="railToggleBtn"[\s\S]*?<\/button>/)[0];
     byId.get("mainPane").appendChild(header.firstElementChild);
-    const clusterMatch = html.match(/<div[^>]+id="clusterSheetBackdrop"[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/);
+    const clusterMatch = html.match(
+      /<div[^>]+id="clusterSheetBackdrop"[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/
+    );
     if (clusterMatch) {
       const wrap = makeEl("div");
       wrap.innerHTML = clusterMatch[0];
       root.appendChild(wrap.firstElementChild);
     }
-    const artMatch = html.match(/<div[^>]+id="artifactDrawerBackdrop"[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/);
+    const artMatch = html.match(
+      /<div[^>]+id="artifactDrawerBackdrop"[\s\S]*?<\/div>\s*<\/div>\s*<\/div>/
+    );
     if (artMatch) {
       const wrap = makeEl("div");
       wrap.innerHTML = artMatch[0];
@@ -1593,19 +2047,35 @@ function createAppTestHarness(opts = {}) {
 
   const doc = {
     body: root,
-    documentElement: Object.assign(makeEl("html"), { style: { setProperty() {}, removeProperty() {} } }),
-    get activeElement() { return activeElement; },
-    getElementById(id) { return byId.get(id) || null; },
-    createElement(tag) { return makeEl(tag); },
-    querySelector(sel) { return root.querySelector(sel); },
-    querySelectorAll(sel) { return root.querySelectorAll(sel); },
-    addEventListener(type, fn) { root.addEventListener(type, fn); }
+    documentElement: Object.assign(makeEl("html"), {
+      style: { setProperty() {}, removeProperty() {} },
+    }),
+    get activeElement() {
+      return activeElement;
+    },
+    getElementById(id) {
+      return byId.get(id) || null;
+    },
+    createElement(tag) {
+      return makeEl(tag);
+    },
+    querySelector(sel) {
+      return root.querySelector(sel);
+    },
+    querySelectorAll(sel) {
+      return root.querySelectorAll(sel);
+    },
+    addEventListener(type, fn) {
+      root.addEventListener(type, fn);
+    },
   };
 
   const storage = new Map();
   const winListeners = new Map();
   const initParsed = new URL(opts.initialUrl || "/", "https://example.test");
-  const historyEntries = [{ url: initParsed.pathname + initParsed.search, hash: initParsed.hash || "", state: null }];
+  const historyEntries = [
+    { url: initParsed.pathname + initParsed.search, hash: initParsed.hash || "", state: null },
+  ];
   let historyIndex = 0;
   let pushCount = 0;
   let replaceCount = 0;
@@ -1622,25 +2092,45 @@ function createAppTestHarness(opts = {}) {
     location: {
       protocol: "https:",
       host: "example.test",
-      get pathname() { return currentHistoryUrl().pathname; },
-      get search() { return currentHistoryUrl().search; },
-      get hash() { return historyEntries[historyIndex].hash; },
-      set hash(v) { historyEntries[historyIndex].hash = String(v || ""); }
+      get pathname() {
+        return currentHistoryUrl().pathname;
+      },
+      get search() {
+        return currentHistoryUrl().search;
+      },
+      get hash() {
+        return historyEntries[historyIndex].hash;
+      },
+      set hash(v) {
+        historyEntries[historyIndex].hash = String(v || "");
+      },
     },
     history: {
-      get length() { return historyEntries.length; },
-      get state() { return historyEntries[historyIndex].state; },
+      get length() {
+        return historyEntries.length;
+      },
+      get state() {
+        return historyEntries[historyIndex].state;
+      },
       pushState(state, _title, url) {
         pushCount += 1;
         const u = new URL(url, "https://example.test");
         historyEntries.splice(historyIndex + 1);
-        historyEntries.push({ url: u.pathname + u.search, hash: u.hash || "", state: state ?? null });
+        historyEntries.push({
+          url: u.pathname + u.search,
+          hash: u.hash || "",
+          state: state ?? null,
+        });
         historyIndex = historyEntries.length - 1;
       },
       replaceState(state, _title, url) {
         replaceCount += 1;
         const u = new URL(url, "https://example.test");
-        historyEntries[historyIndex] = { url: u.pathname + u.search, hash: u.hash || "", state: state ?? null };
+        historyEntries[historyIndex] = {
+          url: u.pathname + u.search,
+          hash: u.hash || "",
+          state: state ?? null,
+        };
       },
       back() {
         if (historyIndex <= 0) return false;
@@ -1653,17 +2143,27 @@ function createAppTestHarness(opts = {}) {
         historyIndex += 1;
         win.dispatchEvent({ type: "popstate", state: historyEntries[historyIndex].state });
         return true;
-      }
+      },
     },
     localStorage: {
-      getItem(k) { return storage.has(k) ? storage.get(k) : null; },
-      setItem(k, v) { storage.set(k, String(v)); },
-      removeItem(k) { storage.delete(k); }
+      getItem(k) {
+        return storage.has(k) ? storage.get(k) : null;
+      },
+      setItem(k, v) {
+        storage.set(k, String(v));
+      },
+      removeItem(k) {
+        storage.delete(k);
+      },
     },
     fetch: fetchHandler,
-    setTimeout(fn) { return 1; },
+    setTimeout(fn) {
+      return 1;
+    },
     clearTimeout() {},
-    setInterval() { return 1; },
+    setInterval() {
+      return 1;
+    },
     clearInterval() {},
     addEventListener(type, fn) {
       if (!winListeners.has(type)) winListeners.set(type, []);
@@ -1671,12 +2171,15 @@ function createAppTestHarness(opts = {}) {
     },
     removeEventListener(type, fn) {
       if (!winListeners.has(type)) return;
-      winListeners.set(type, winListeners.get(type).filter((x) => x !== fn));
+      winListeners.set(
+        type,
+        winListeners.get(type).filter((x) => x !== fn)
+      );
     },
     dispatchEvent(ev) {
       const list = winListeners.get(ev.type) || [];
       for (const fn of list) fn.call(win, ev);
-    }
+    },
   };
 
   const app = pwa.createApp(win, doc);
@@ -1684,8 +2187,12 @@ function createAppTestHarness(opts = {}) {
     app.boot();
   } else {
     app._setSocketForTest({
-      get readyState() { return wsConnected ? 1 : 3; },
-      send(raw) { sentOps.push(JSON.parse(raw)); }
+      get readyState() {
+        return wsConnected ? 1 : 3;
+      },
+      send(raw) {
+        sentOps.push(JSON.parse(raw));
+      },
     });
     app.bindEvents();
   }
@@ -1696,14 +2203,28 @@ function createAppTestHarness(opts = {}) {
     win,
     sentOps,
     history: {
-      get entries() { return historyEntries.map((e) => e.url); },
-      get index() { return historyIndex; },
-      get pushCount() { return pushCount; },
-      get replaceCount() { return replaceCount; },
-      back() { return win.history.back(); },
-      forward() { return win.history.forward(); }
+      get entries() {
+        return historyEntries.map((e) => e.url);
+      },
+      get index() {
+        return historyIndex;
+      },
+      get pushCount() {
+        return pushCount;
+      },
+      get replaceCount() {
+        return replaceCount;
+      },
+      back() {
+        return win.history.back();
+      },
+      forward() {
+        return win.history.forward();
+      },
     },
-    setWsConnected(v) { wsConnected = v; }
+    setWsConnected(v) {
+      wsConnected = v;
+    },
   };
 }
 
@@ -1726,30 +2247,45 @@ test("the desktop sidebar and mobile drawer show Scheduled once in Spaces and St
         { id: "dlg_2", state: "waiting", space_slug: "beta" },
         { id: "dlg_3", state: "scheduled", space_slug: "beta", updated_at_ms: 100 },
         { id: "dlg_4", state: "needs_you", own_state: "scheduled", space_slug: "alpha" },
-        { id: "dlg_5", state: "ready", space_slug: "alpha" }
+        { id: "dlg_5", state: "ready", space_slug: "alpha" },
       ],
       wakes: [
         { id: "dlg_3", space_slug: "beta" },
         { id: "wake_1", title: "Nightly check", space_slug: "wake-only", updated_at_ms: 200 },
-        { id: "wake_1", title: "Nightly check", space_slug: "wake-only", updated_at_ms: 200 }
-      ]
+        { id: "wake_1", title: "Nightly check", space_slug: "wake-only", updated_at_ms: 200 },
+      ],
     });
 
-    const idsIn = (container) => Array.from(container.querySelectorAll("[data-delegation-id]"),
-      (row) => row.getAttribute("data-delegation-id"));
+    const idsIn = (container) =>
+      Array.from(container.querySelectorAll("[data-delegation-id]"), (row) =>
+        row.getAttribute("data-delegation-id")
+      );
     const checkScheduled = () => {
       assert.equal(el("railScheduledSection").closest("aside"), el("rail"));
-      assert.match(el("railScheduledSection").querySelector(".rail-section-label").textContent, /Scheduled/);
+      assert.match(
+        el("railScheduledSection").querySelector(".rail-section-label").textContent,
+        /Scheduled/
+      );
       assert.equal(el("railScheduledSection").classList.contains("hidden"), false);
       assert.equal(el("railScheduledCount").textContent, "2");
       assert.deepEqual(idsIn(el("railScheduledList")), ["wake_1", "dlg_3"]);
-      assert.deepEqual(idsIn(el("rail")).sort(), ["dlg_1", "dlg_2", "dlg_3", "dlg_4", "dlg_5", "wake_1"]);
+      assert.deepEqual(idsIn(el("rail")).sort(), [
+        "dlg_1",
+        "dlg_2",
+        "dlg_3",
+        "dlg_4",
+        "dlg_5",
+        "wake_1",
+      ]);
       assert.deepEqual(idsIn(el("railNeedsYouList")), ["dlg_4"]);
     };
 
     assert.equal(el("railGroupCaption").textContent, "Spaces");
     assert.deepEqual(idsIn(el("railSpacesList")), ["dlg_1", "dlg_5", "dlg_2"]);
-    assert.equal(el("railSpacesList").querySelector('[data-space-slug="beta"] .rail-count').textContent, "1");
+    assert.equal(
+      el("railSpacesList").querySelector('[data-space-slug="beta"] .rail-count').textContent,
+      "1"
+    );
     checkScheduled();
 
     el("railGroupToggleBtn").dispatchEvent({ type: "click" });
@@ -1768,9 +2304,11 @@ test("a wake remains accessible and moves out of Scheduled when a work update ma
     const el = (id) => doc.getElementById(id);
     app.store.railGroupMode = mode;
     const wake = { id: "dlg_1", title: "Check the backups", space_slug: "alpha", rev: 1 };
-    app.handleIncomingEvent(mode === "spaces"
-      ? { type: "work_update", wakes: [wake] }
-      : { type: "work_update", jobs: [{ ...wake, state: "scheduled" }] });
+    app.handleIncomingEvent(
+      mode === "spaces"
+        ? { type: "work_update", wakes: [wake] }
+        : { type: "work_update", jobs: [{ ...wake, state: "scheduled" }] }
+    );
     assert.equal(el("railGroupBar").classList.contains("hidden"), true);
     assert.equal(el("railScheduledCount").textContent, "1");
     const row = el("railScheduledList").querySelector('[data-delegation-id="dlg_1"]');
@@ -1778,13 +2316,19 @@ test("a wake remains accessible and moves out of Scheduled when a work update ma
     assert.deepEqual(app.store.activeThread, { type: "delegation", id: "dlg_1" });
     assert.equal(el("headerTitle").textContent, "Check the backups");
     const actions = el("streamInner").querySelectorAll('[data-action="wake-control"]');
-    assert.deepEqual(actions.map((btn) => btn.getAttribute("data-wake-action")), ["run_now", "snooze", "drop"]);
+    assert.deepEqual(
+      actions.map((btn) => btn.getAttribute("data-wake-action")),
+      ["run_now", "snooze", "drop"]
+    );
 
-    for (const [state, rev] of [["queued", 2], ["running", 3]]) {
+    for (const [state, rev] of [
+      ["queued", 2],
+      ["running", 3],
+    ]) {
       app.handleIncomingEvent({
         type: "work_update",
         jobs: [{ ...wake, state, rev }],
-        wakes: [{ id: "dlg_1" }] // A job's current state wins over a mirrored wake entry.
+        wakes: [{ id: "dlg_1" }], // A job's current state wins over a mirrored wake entry.
       });
       assert.equal(el("railScheduledSection").classList.contains("hidden"), true);
       assert.equal(el("railScheduledCount").textContent, "0");
@@ -1802,10 +2346,18 @@ test("Remote clients joining or leaving do not show in the shell or trigger the 
   for (const innerWidth of [1280, 390]) {
     const sockets = [];
     class FakeWebSocket {
-      constructor() { sockets.push(this); }
-      receive(msg) { this.onmessage({ data: JSON.stringify(msg) }); }
+      constructor() {
+        sockets.push(this);
+      }
+      receive(msg) {
+        this.onmessage({ data: JSON.stringify(msg) });
+      }
     }
-    const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth, WebSocket: FakeWebSocket });
+    const { app, doc } = createAppTestHarness({
+      fullShell: true,
+      innerWidth,
+      WebSocket: FakeWebSocket,
+    });
     await new Promise(setImmediate);
     assert.equal(sockets.length, 1);
     const socket = sockets[0];
@@ -1814,33 +2366,49 @@ test("Remote clients joining or leaving do not show in the shell or trigger the 
     const banner = doc.getElementById("reconnectBanner");
     const diagnostic = doc.getElementById("menuConnMeta");
     const railToggle = doc.getElementById("railToggleBtn");
-    const local = { client_id: app.store.clientId, kind: innerWidth < 768 ? "web_mobile" : "web_desktop", label: "This tab" };
+    const local = {
+      client_id: app.store.clientId,
+      kind: innerWidth < 768 ? "web_mobile" : "web_desktop",
+      label: "This tab",
+    };
     const remote = { client_id: "remote-client", kind: "tui", label: "Remote client label" };
     for (const [type, surfaces] of [
       ["snapshot", [local, remote]],
       ["presence_update", [local]],
-      ["presence_update", [local, remote]]
+      ["presence_update", [local, remote]],
     ]) {
       socket.receive({ type, surface_count: surfaces.length, surfaces });
       assert.equal(app.store.surfaceCount, surfaces.length);
       assert.deepEqual(app.store.surfaces, surfaces);
-      assert.ok(banner.classList.contains("hidden"), "remote presence must not show the reconnect banner");
+      assert.ok(
+        banner.classList.contains("hidden"),
+        "remote presence must not show the reconnect banner"
+      );
       assert.equal(diagnostic.textContent, "Connected");
       for (const expanded of [innerWidth >= 768, innerWidth < 768]) {
         assert.equal(railToggle.getAttribute("aria-expanded"), String(expanded));
-        assert.ok(!/\b\d+ surfaces?\b|Remote client label/.test(doc.body.textContent), "the shell must not render presence summaries");
+        assert.ok(
+          !/\b\d+ surfaces?\b|Remote client label/.test(doc.body.textContent),
+          "the shell must not render presence summaries"
+        );
         railToggle.dispatchEvent({ type: "click" });
       }
     }
 
     socket.onclose({ code: 1006 });
-    assert.ok(!banner.classList.contains("hidden"), "this tab's socket closing must show the banner");
+    assert.ok(
+      !banner.classList.contains("hidden"),
+      "this tab's socket closing must show the banner"
+    );
     assert.equal(doc.getElementById("reconnectBannerText").textContent, "Reconnecting…");
     banner.dispatchEvent({ type: "click" });
     await new Promise(setImmediate);
     assert.equal(sockets.length, 2, "tapping the banner should retry this tab's socket");
     sockets[1].onopen();
-    assert.ok(banner.classList.contains("hidden"), "reopening this tab's socket must hide the banner");
+    assert.ok(
+      banner.classList.contains("hidden"),
+      "reopening this tab's socket must hide the banner"
+    );
   }
 });
 
@@ -1852,9 +2420,15 @@ test("Remote drafts sync quietly; divergent drafts offer inline Keep Local and U
     composer.value = text;
     composer.dispatchEvent({ type: "input" });
   };
-  const remoteDraft = (text, rev) => app.handleIncomingEvent({
-    type: "draft_update", text, rev, cursor: text.length, origin_client_id: "tui-1", origin_label: "Mac TUI"
-  });
+  const remoteDraft = (text, rev) =>
+    app.handleIncomingEvent({
+      type: "draft_update",
+      text,
+      rev,
+      cursor: text.length,
+      origin_client_id: "tui-1",
+      origin_label: "Mac TUI",
+    });
 
   remoteDraft("synced draft", 1);
   assert.equal(composer.value, "synced draft");
@@ -1864,12 +2438,17 @@ test("Remote drafts sync quietly; divergent drafts offer inline Keep Local and U
   inputDraft("mine");
   remoteDraft("theirs", 2);
   assert.ok(!conflictBar.classList.contains("hidden"));
-  assert.equal(conflictBar.querySelector(".draft-conflict-label").textContent, "Draft edited on another device");
+  assert.equal(
+    conflictBar.querySelector(".draft-conflict-label").textContent,
+    "Draft edited on another device"
+  );
   assert.equal(composer.value, "mine");
   doc.getElementById("draftKeepLocalBtn").dispatchEvent({ type: "click" });
   assert.ok(conflictBar.classList.contains("hidden"));
   assert.equal(composer.value, "mine");
-  assert.deepEqual(sentOps, [{ op: "draft_update", text: "mine", cursor: 4, base_rev: 2, client_id: app.store.clientId }]);
+  assert.deepEqual(sentOps, [
+    { op: "draft_update", text: "mine", cursor: 4, base_rev: 2, client_id: app.store.clientId },
+  ]);
 
   app.handleIncomingEvent({ op: "draft_update", accepted: true, rev: 3, text: "mine", cursor: 4 });
   inputDraft("my next edit");
@@ -1878,7 +2457,11 @@ test("Remote drafts sync quietly; divergent drafts offer inline Keep Local and U
   doc.getElementById("draftUseRemoteBtn").dispatchEvent({ type: "click" });
   assert.ok(conflictBar.classList.contains("hidden"));
   assert.equal(composer.value, "another edit");
-  assert.equal(sentOps.length, 1, "Use Remote should accept the synced text without sending immediately");
+  assert.equal(
+    sentOps.length,
+    1,
+    "Use Remote should accept the synced text without sending immediately"
+  );
 
   inputDraft("same text");
   remoteDraft("conflicting text", 5);
@@ -1892,16 +2475,33 @@ test("live entries and replay share transcript dividers without losing labels, l
   const stream = doc.getElementById("streamInner");
   const longLabel = "VeryLongDelegationTitle".repeat(20);
   const entries = [
-    { id: 1, role: "handoff_sent", text: "↳ Handoff · dlg_7 · " + longLabel + " · [notes](https://example.org/notes)", ts_ms: 1000 },
-    { id: 2, role: "delegation_queued", delegation_id: "dlg_8", text: "⋔ Queued · " + longLabel + " <draft>", ts_ms: 2000 },
+    {
+      id: 1,
+      role: "handoff_sent",
+      text: "↳ Handoff · dlg_7 · " + longLabel + " · [notes](https://example.org/notes)",
+      ts_ms: 1000,
+    },
+    {
+      id: 2,
+      role: "delegation_queued",
+      delegation_id: "dlg_8",
+      text: "⋔ Queued · " + longLabel + " <draft>",
+      ts_ms: 2000,
+    },
     { id: 3, role: "turn_summary", text: "Worked for 3s", ts_ms: 3000 },
-    { id: 4, role: "notice", text: "Session notice", ts_ms: 4000 }
+    { id: 4, role: "notice", text: "Session notice", ts_ms: 4000 },
   ];
 
   function assertRenderedEntries() {
     const rows = stream.querySelectorAll("[data-entry-id]");
-    assert.deepEqual(rows.map((row) => row.getAttribute("data-entry-id")), ["1", "2", "3", "4"]);
-    assert.deepEqual(app.store.entries.map((entry) => entry.ts_ms), [1000, 2000, 3000, 4000]);
+    assert.deepEqual(
+      rows.map((row) => row.getAttribute("data-entry-id")),
+      ["1", "2", "3", "4"]
+    );
+    assert.deepEqual(
+      app.store.entries.map((entry) => entry.ts_ms),
+      [1000, 2000, 3000, 4000]
+    );
     const [handoff, queued, summary, notice] = rows;
     for (const row of [handoff, queued, summary]) {
       assert.ok(row.classList.contains("transcript-divider"));
@@ -1913,7 +2513,12 @@ test("live entries and replay share transcript dividers without losing labels, l
     assert.equal(handoff.textContent, "↳ Handoff · ⋔#7 · " + longLabel + " · notes");
     const handoffLink = handoff.querySelector("a");
     assert.equal(handoffLink.getAttribute("href"), "https://example.org/notes");
-    assert.equal(handoff.querySelector('button[data-action="open-delegation"]').getAttribute("data-delegation-id"), "dlg_7");
+    assert.equal(
+      handoff
+        .querySelector('button[data-action="open-delegation"]')
+        .getAttribute("data-delegation-id"),
+      "dlg_7"
+    );
 
     const queuedButton = queued.firstElementChild;
     assert.equal(queuedButton.tagName, "BUTTON");
@@ -1956,7 +2561,7 @@ test("P1 #1: #failedQueueDock Retry sends failed text+attachments with reuseSubm
     attachments: att,
     code: "disconnected",
     status: "delivery_unknown",
-    message: "Delivery unknown"
+    message: "Delivery unknown",
   });
   app.renderFailedQueueDock();
 
@@ -1968,7 +2573,11 @@ test("P1 #1: #failedQueueDock Retry sends failed text+attachments with reuseSubm
   retryBtn.dispatchEvent({ type: "click" });
 
   assert.equal(sentOps.length, 0);
-  assert.equal(app.store.failedSubmissions.length, 1, "failed record must remain when retry send fails");
+  assert.equal(
+    app.store.failedSubmissions.length,
+    1,
+    "failed record must remain when retry send fails"
+  );
   assert.equal(app.store.failedSubmissions[0].submission_id, "sub_failed_42");
   assert.equal(app.store.failedSubmissions[0].text, "Original failed message");
   assert.equal(composer.value, "Current unsent draft in composer");
@@ -1985,8 +2594,16 @@ test("P1 #1: #failedQueueDock Retry sends failed text+attachments with reuseSubm
   assert.equal(sentOps[0].text, "Original failed message");
   assert.deepEqual(sentOps[0].attachments, att);
   assert.equal(app.store.failedSubmissions.length, 0, "failed record clears once sent");
-  assert.equal(composer.value, "Current unsent draft in composer", "composer input must stay untouched");
-  assert.equal(app.store.draft.text, "Current unsent draft in composer", "store draft must stay untouched");
+  assert.equal(
+    composer.value,
+    "Current unsent draft in composer",
+    "composer input must stay untouched"
+  );
+  assert.equal(
+    app.store.draft.text,
+    "Current unsent draft in composer",
+    "store draft must stay untouched"
+  );
 });
 
 test("P1 #2: Dashboard detail 503 does not loop GETs, leaves summary visible with Retry button, and only retries on click or rev bump", async () => {
@@ -1996,7 +2613,13 @@ test("P1 #2: Dashboard detail 503 does not loop GETs, leaves summary visible wit
     fetch: async (url) => {
       fetchUrls.push(url);
       if (statusToReturn === 503) {
-        return { ok: false, status: 503, async json() { return { error: "unavailable" }; } };
+        return {
+          ok: false,
+          status: 503,
+          async json() {
+            return { error: "unavailable" };
+          },
+        };
       }
       return {
         ok: true,
@@ -2009,12 +2632,12 @@ test("P1 #2: Dashboard detail 503 does not loop GETs, leaves summary visible wit
               state: "running",
               rev: 1,
               goal: "Full goal loaded after retry",
-              events: [{ event_index: 0, kind: "progress", text: "Recovered" }]
-            }
+              events: [{ event_index: 0, kind: "progress", text: "Recovered" }],
+            },
           };
-        }
+        },
       };
-    }
+    },
   });
 
   app.handleIncomingEvent({
@@ -2023,10 +2646,16 @@ test("P1 #2: Dashboard detail 503 does not loop GETs, leaves summary visible wit
     entries: [],
     work: {
       jobs: [
-        { id: "dlg_503", title: "Warm cache", state: "running", rev: 1, progress: "Summary still visible" },
-        { id: "dlg_other", title: "Other job", state: "running", rev: 1 }
-      ]
-    }
+        {
+          id: "dlg_503",
+          title: "Warm cache",
+          state: "running",
+          rev: 1,
+          progress: "Summary still visible",
+        },
+        { id: "dlg_other", title: "Other job", state: "running", rev: 1 },
+      ],
+    },
   });
 
   app.openWorkDashboard({ selectedId: "dlg_503" });
@@ -2034,8 +2663,14 @@ test("P1 #2: Dashboard detail 503 does not loop GETs, leaves summary visible wit
 
   assert.equal(fetchUrls.length, 1, "503 must not trigger infinite GET loop");
   const detailPane = doc.getElementById("wdDetailPane");
-  assert.ok(detailPane.textContent.includes("Warm cache"), "summary title must stay visible on 503");
-  assert.ok(detailPane.textContent.includes("Summary still visible"), "summary update must stay visible on 503");
+  assert.ok(
+    detailPane.textContent.includes("Warm cache"),
+    "summary title must stay visible on 503"
+  );
+  assert.ok(
+    detailPane.textContent.includes("Summary still visible"),
+    "summary update must stay visible on 503"
+  );
   const retryBtn = detailPane.querySelector('[data-action="wd-retry-detail"]');
   assert.ok(retryBtn, "explicit Retry button must render after 503");
 
@@ -2044,9 +2679,15 @@ test("P1 #2: Dashboard detail 503 does not loop GETs, leaves summary visible wit
     type: "work_update",
     seq: 2,
     jobs: [
-      { id: "dlg_503", title: "Warm cache", state: "running", rev: 1, progress: "Summary still visible" },
-      { id: "dlg_other", title: "Other job", state: "running", rev: 2, progress: "Moved ahead" }
-    ]
+      {
+        id: "dlg_503",
+        title: "Warm cache",
+        state: "running",
+        rev: 1,
+        progress: "Summary still visible",
+      },
+      { id: "dlg_other", title: "Other job", state: "running", rev: 2, progress: "Moved ahead" },
+    ],
   });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(fetchUrls.length, 1, "unrelated work update must not re-trigger 503 fetch");
@@ -2056,7 +2697,11 @@ test("P1 #2: Dashboard detail 503 does not loop GETs, leaves summary visible wit
   retryBtn.dispatchEvent({ type: "click" });
   await new Promise((r) => setTimeout(r, 10));
   assert.equal(fetchUrls.length, 2, "explicit Retry should perform one new GET");
-  assert.equal(detailPane.querySelector('[data-action="wd-retry-detail"]'), null, "error banner clears after successful retry");
+  assert.equal(
+    detailPane.querySelector('[data-action="wd-retry-detail"]'),
+    null,
+    "error banner clears after successful retry"
+  );
   assert.ok(detailPane.textContent.includes("Full goal loaded after retry"));
 });
 
@@ -2065,7 +2710,13 @@ test("P1 #3: Unrelated work update keeps dashboard reply input node & focus inta
   const { app, doc } = createAppTestHarness({
     fetch: async (url, init) => {
       if (init && init.method === "POST") {
-        return { ok: postOk, status: postOk ? 200 : 500, async json() { return { ok: postOk }; } };
+        return {
+          ok: postOk,
+          status: postOk ? 200 : 500,
+          async json() {
+            return { ok: postOk };
+          },
+        };
       }
       const id = url.split("/").pop();
       return {
@@ -2073,9 +2724,9 @@ test("P1 #3: Unrelated work update keeps dashboard reply input node & focus inta
         status: 200,
         async json() {
           return { delegation: { id, title: "Job " + id, state: "running", rev: 1, events: [] } };
-        }
+        },
       };
-    }
+    },
   });
 
   app.handleIncomingEvent({
@@ -2085,9 +2736,9 @@ test("P1 #3: Unrelated work update keeps dashboard reply input node & focus inta
     work: {
       jobs: [
         { id: "dlg_1", title: "Job dlg_1", state: "running", rev: 1 },
-        { id: "dlg_2", title: "Job dlg_2", state: "running", rev: 1 }
-      ]
-    }
+        { id: "dlg_2", title: "Job dlg_2", state: "running", rev: 1 },
+      ],
+    },
   });
 
   app.openWorkDashboard({ selectedId: "dlg_1" });
@@ -2106,22 +2757,34 @@ test("P1 #3: Unrelated work update keeps dashboard reply input node & focus inta
     seq: 2,
     jobs: [
       { id: "dlg_1", title: "Job dlg_1", state: "running", rev: 1 },
-      { id: "dlg_2", title: "Job dlg_2", state: "running", rev: 2, progress: "Step 2" }
-    ]
+      { id: "dlg_2", title: "Job dlg_2", state: "running", rev: 2, progress: "Step 2" },
+    ],
   });
 
   const inputAfter = detailPane.querySelector(".wd-inline-input");
-  assert.strictEqual(inputAfter, inputBefore, "reply input DOM node must stay identical across unrelated work updates");
+  assert.strictEqual(
+    inputAfter,
+    inputBefore,
+    "reply input DOM node must stay identical across unrelated work updates"
+  );
   assert.strictEqual(doc.activeElement, inputBefore, "focus must remain on reply input");
   assert.equal(inputAfter.value, "Keep optimizing batch size");
 
   // Switch to dlg_2 and back to dlg_1 -> per-delegation draft restored
-  const row2 = doc.getElementById("wdListPane").querySelector('[data-action="wd-select"][data-delegation-id="dlg_2"]');
+  const row2 = doc
+    .getElementById("wdListPane")
+    .querySelector('[data-action="wd-select"][data-delegation-id="dlg_2"]');
   row2.dispatchEvent({ type: "click" });
-  const row1 = doc.getElementById("wdListPane").querySelector('[data-action="wd-select"][data-delegation-id="dlg_1"]');
+  const row1 = doc
+    .getElementById("wdListPane")
+    .querySelector('[data-action="wd-select"][data-delegation-id="dlg_1"]');
   row1.dispatchEvent({ type: "click" });
   const restoredInput = detailPane.querySelector(".wd-inline-input");
-  assert.equal(restoredInput.value, "Keep optimizing batch size", "draft must persist keyed by delegation ID");
+  assert.equal(
+    restoredInput.value,
+    "Keep optimizing batch size",
+    "draft must persist keyed by delegation ID"
+  );
 
   // Failed submit must NOT clear the draft
   const form = detailPane.querySelector('form[data-action="wd-inline-submit"]');
@@ -2144,7 +2807,13 @@ test("Work stages a choice until Send answer and sends only the visible decision
     fetch: async (url, init) => {
       if (init && init.method === "POST") {
         posts.push({ url, body: JSON.parse(init.body) });
-        return { ok: true, status: 200, async json() { return { ok: true }; } };
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true };
+          },
+        };
       }
       const id = url.split("/").pop();
       const isChoice = id === "dlg_choice";
@@ -2161,13 +2830,13 @@ test("Work stages a choice until Send answer and sends only the visible decision
               guard: { rev: 3, decision_seq: 9, state: "needs_you" },
               question: {
                 prompt: "Approve?",
-                choices: isChoice ? ["Ship now", "Hold"] : []
-              }
-            }
+                choices: isChoice ? ["Ship now", "Hold"] : [],
+              },
+            },
           };
-        }
+        },
       };
-    }
+    },
   });
 
   // Put a decoy hidden [data-approval-note] inside #streamInner
@@ -2183,9 +2852,15 @@ test("Work stages a choice until Send answer and sends only the visible decision
     work: {
       jobs: [
         { id: "dlg_approve", title: "Approve job", state: "needs_you", rev: 3 },
-        { id: "dlg_choice", title: "Choice job", state: "needs_you", rev: 3, question_choices: ["Ship now", "Hold"] }
-      ]
-    }
+        {
+          id: "dlg_choice",
+          title: "Choice job",
+          state: "needs_you",
+          rev: 3,
+          question_choices: ["Ship now", "Hold"],
+        },
+      ],
+    },
   });
 
   // 1) Dashboard Approve button
@@ -2208,7 +2883,10 @@ test("Work stages a choice until Send answer and sends only the visible decision
   assert.equal(posts[0].body.decision_seq, 9);
 
   // 2) Dashboard quick choice button
-  doc.getElementById("wdListPane").querySelector('[data-action="wd-select"][data-delegation-id="dlg_choice"]').dispatchEvent({ type: "click" });
+  doc
+    .getElementById("wdListPane")
+    .querySelector('[data-action="wd-select"][data-delegation-id="dlg_choice"]')
+    .dispatchEvent({ type: "click" });
   await new Promise((r) => setTimeout(r, 10));
   detailPane.querySelector('[data-decision="Ship now"]').dispatchEvent({ type: "click" });
   assert.equal(posts.length, 1);
@@ -2235,7 +2913,13 @@ test("P1 #5: Remotely resolved decision immediately suppresses dashboard decisio
     fetch: async (url, init) => {
       requests.push({ method: (init && init.method) || "GET", url });
       if (init && init.method === "POST") {
-        return { ok: true, status: 200, async json() { return { ok: true }; } };
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true };
+          },
+        };
       }
       getCount += 1;
       if (getCount === 1) {
@@ -2250,10 +2934,10 @@ test("P1 #5: Remotely resolved decision immediately suppresses dashboard decisio
                 state: "needs_you",
                 rev: 1,
                 guard: { rev: 1, decision_seq: 2, state: "needs_you" },
-                question: { prompt: "Proceed?", choices: ["Yes", "No"] }
-              }
+                question: { prompt: "Proceed?", choices: ["Yes", "No"] },
+              },
             };
-          }
+          },
         };
       }
       return await new Promise((resolve) => {
@@ -2269,13 +2953,13 @@ test("P1 #5: Remotely resolved decision immediately suppresses dashboard decisio
                   state: "running",
                   rev: 2,
                   guard: { rev: 2, state: "running" },
-                  progress: "Continuing remotely"
-                }
+                  progress: "Continuing remotely",
+                },
               };
-            }
+            },
           });
       });
-    }
+    },
   });
 
   app.handleIncomingEvent({
@@ -2283,8 +2967,8 @@ test("P1 #5: Remotely resolved decision immediately suppresses dashboard decisio
     seq: 1,
     entries: [],
     work: {
-      jobs: [{ id: "dlg_remote", title: "Remote approval", state: "needs_you", rev: 1 }]
-    }
+      jobs: [{ id: "dlg_remote", title: "Remote approval", state: "needs_you", rev: 1 }],
+    },
   });
   app.openWorkDashboard({ selectedId: "dlg_remote" });
   await new Promise((r) => setTimeout(r, 10));
@@ -2298,14 +2982,38 @@ test("P1 #5: Remotely resolved decision immediately suppresses dashboard decisio
   app.handleIncomingEvent({
     type: "work_update",
     seq: 2,
-    jobs: [{ id: "dlg_remote", title: "Remote approval", state: "running", rev: 2, progress: "Continuing remotely" }],
-    resolution: { delegation_id: "dlg_remote", action: "approved", surface_kind: "tui", client_id: "tui_other" }
+    jobs: [
+      {
+        id: "dlg_remote",
+        title: "Remote approval",
+        state: "running",
+        rev: 2,
+        progress: "Continuing remotely",
+      },
+    ],
+    resolution: {
+      delegation_id: "dlg_remote",
+      action: "approved",
+      surface_kind: "tui",
+      client_id: "tui_other",
+    },
   });
 
   // BEFORE the refetch even completes, obsolete buttons must be gone immediately
-  assert.equal(detailPane.querySelector('[data-action="send-answer"]'), null, "Approve button must be suppressed immediately");
-  assert.equal(detailPane.querySelector('.btn-choice'), null, "Quick choices must be suppressed immediately");
-  assert.equal(detailPane.querySelector('form[data-action="wd-inline-submit"]').getAttribute("data-mode"), "steer");
+  assert.equal(
+    detailPane.querySelector('[data-action="send-answer"]'),
+    null,
+    "Approve button must be suppressed immediately"
+  );
+  assert.equal(
+    detailPane.querySelector(".btn-choice"),
+    null,
+    "Quick choices must be suppressed immediately"
+  );
+  assert.equal(
+    detailPane.querySelector('form[data-action="wd-inline-submit"]').getAttribute("data-mode"),
+    "steer"
+  );
   assert.equal(getCount, 2, "dashboard must refetch detail when selected delegation updates");
 
   // Clicking a detached/stale decision button from rev 1 must be guarded and NOT POST /api/approve
@@ -2313,7 +3021,11 @@ test("P1 #5: Remotely resolved decision immediately suppresses dashboard decisio
   detailPane.appendChild(staleChoiceBtn);
   staleChoiceBtn.dispatchEvent({ type: "click" });
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(requests.filter((r) => r.method === "POST").length, postCountBefore, "stale rev decision must be blocked");
+  assert.equal(
+    requests.filter((r) => r.method === "POST").length,
+    postCountBefore,
+    "stale rev decision must be blocked"
+  );
 
   if (resolveSecondGet) resolveSecondGet();
   await new Promise((r) => setTimeout(r, 10));
@@ -2325,7 +3037,13 @@ test("P1 #6: Dashboard Mark Done posts to /api/done with { id, client_id, rev } 
     fetch: async (url, init) => {
       if (init && init.method === "POST") {
         posts.push({ url, body: JSON.parse(init.body) });
-        return { ok: true, status: 200, async json() { return { ok: true }; } };
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true };
+          },
+        };
       }
       return {
         ok: true,
@@ -2337,12 +3055,12 @@ test("P1 #6: Dashboard Mark Done posts to /api/done with { id, client_id, rev } 
               title: "Ready item",
               state: "ready",
               rev: 7,
-              guard: { rev: 7, state: "ready" }
-            }
+              guard: { rev: 7, state: "ready" },
+            },
           };
-        }
+        },
       };
-    }
+    },
   });
 
   app.handleIncomingEvent({
@@ -2350,8 +3068,8 @@ test("P1 #6: Dashboard Mark Done posts to /api/done with { id, client_id, rev } 
     seq: 1,
     entries: [],
     work: {
-      jobs: [{ id: "dlg_ready", title: "Ready item", state: "ready", rev: 7 }]
-    }
+      jobs: [{ id: "dlg_ready", title: "Ready item", state: "ready", rev: 7 }],
+    },
   });
   app.openWorkDashboard({ tab: "recent", selectedId: "dlg_ready" });
   await new Promise((r) => setTimeout(r, 10));
@@ -2363,7 +3081,11 @@ test("P1 #6: Dashboard Mark Done posts to /api/done with { id, client_id, rev } 
   await new Promise((r) => setTimeout(r, 10));
 
   assert.equal(posts.length, 1);
-  assert.equal(posts[0].url, "/api/done", "dashboard Mark Done must use /api/done instead of 404 /api/delegations/:id/done");
+  assert.equal(
+    posts[0].url,
+    "/api/done",
+    "dashboard Mark Done must use /api/done instead of 404 /api/delegations/:id/done"
+  );
   assert.equal(posts[0].body.id, "dlg_ready");
   assert.equal(posts[0].body.client_id, app.store.clientId);
   assert.equal(posts[0].body.rev, 7);
@@ -2388,12 +3110,12 @@ test("P1 #7: Cold one-tap Review shows explicit loading state while detail is in
                   guard: { rev: 4, decision_seq: 11, state: "needs_you" },
                   diff: "--- a/app.js\n+++ b/app.js\n@@ -1 +1 @@\n-old\n+new",
                   outcome: "Updated handler",
-                  events: [{ event_index: 0, kind: "progress", text: "Completed patch" }]
-                }
+                  events: [{ event_index: 0, kind: "progress", text: "Completed patch" }],
+                },
               };
-            }
+            },
           });
-      })
+      }),
   });
 
   app.handleIncomingEvent({
@@ -2401,8 +3123,16 @@ test("P1 #7: Cold one-tap Review shows explicit loading state while detail is in
     seq: 1,
     entries: [],
     work: {
-      jobs: [{ id: "dlg_cold", title: "Cold review", state: "needs_you", rev: 4, blocker: "Please review" }]
-    }
+      jobs: [
+        {
+          id: "dlg_cold",
+          title: "Cold review",
+          state: "needs_you",
+          rev: 4,
+          blocker: "Please review",
+        },
+      ],
+    },
   });
 
   // Trigger cold one-tap Review straight from Work Dashboard (detail not cached yet)
@@ -2411,8 +3141,15 @@ test("P1 #7: Cold one-tap Review shows explicit loading state while detail is in
 
   const stage = doc.getElementById("reviewStage");
   const approveBtn = doc.getElementById("reviewApproveBtn");
-  assert.equal(app._getReviewStateForTest().loading, true, "review sheet must open in loading state while detail is in flight");
-  assert.ok(stage.querySelector(".review-loading"), "explicit loading state must render in review stage");
+  assert.equal(
+    app._getReviewStateForTest().loading,
+    true,
+    "review sheet must open in loading state while detail is in flight"
+  );
+  assert.ok(
+    stage.querySelector(".review-loading"),
+    "explicit loading state must render in review stage"
+  );
   assert.equal(approveBtn.disabled, true, "Approve button must be guarded while detail is loading");
 
   // Detail arrives -> review sheet rebuilds tabs/stage with Code Diff & Transcript and refreshes approval guard
@@ -2424,7 +3161,11 @@ test("P1 #7: Cold one-tap Review shows explicit loading state while detail is in
   const tabTitles = reviewState.tabs.map((t) => t.title);
   assert.ok(tabTitles.includes("Code Diff"), "Code Diff tab must appear once detail arrives");
   assert.ok(tabTitles.includes("Transcript"), "Transcript tab must appear once detail arrives");
-  assert.equal(reviewState.activeTabId, "tab_diff", "active tab should advance to Code Diff rather than staying stuck on Summary");
+  assert.equal(
+    reviewState.activeTabId,
+    "tab_diff",
+    "active tab should advance to Code Diff rather than staying stuck on Summary"
+  );
   assert.ok(stage.querySelector(".diff-table"), "diff view must render in review stage");
   assert.equal(approveBtn.disabled, false);
   assert.equal(approveBtn.getAttribute("data-rev"), "4");
@@ -2438,7 +3179,7 @@ test("P1 #8: Live tool completion via entry_update folds 3rd consecutive card in
     id,
     role: "tool",
     text: output,
-    tool_card: { tool_name: "bash", command: "step " + id, state, output, elapsed_ms }
+    tool_card: { tool_name: "bash", command: "step " + id, state, output, elapsed_ms },
   });
 
   app.handleIncomingEvent({
@@ -2448,21 +3189,25 @@ test("P1 #8: Live tool completion via entry_update folds 3rd consecutive card in
       { id: 1, role: "user", text: "Run checks" },
       mkTool(2, "success", "ok 2", 300),
       mkTool(3, "success", "ok 3", 400),
-      mkTool(4, "running", "working...", 0)
+      mkTool(4, "running", "working...", 0),
     ],
-    work: { jobs: [] }
+    work: { jobs: [] },
   });
 
   const streamInner = doc.getElementById("streamInner");
   const userElBefore = streamInner.querySelector('[data-entry-id="1"]');
   const tool4Before = streamInner.querySelector('[data-entry-id="4"]');
-  assert.equal(streamInner.querySelector(".tool-step-group"), null, "must not fold while 3rd card is still running");
+  assert.equal(
+    streamInner.querySelector(".tool-step-group"),
+    null,
+    "must not fold while 3rd card is still running"
+  );
 
   // Non-membership update (running -> running) must keep exact single-card DOM node
   app.handleIncomingEvent({
     type: "entry_update",
     seq: 2,
-    entry: mkTool(4, "running", "still working...", 100)
+    entry: mkTool(4, "running", "still working...", 100),
   });
   assert.strictEqual(
     streamInner.querySelector('[data-entry-id="4"]'),
@@ -2475,13 +3220,17 @@ test("P1 #8: Live tool completion via entry_update folds 3rd consecutive card in
   app.handleIncomingEvent({
     type: "entry_update",
     seq: 3,
-    entry: mkTool(4, "success", "done 4", 500)
+    entry: mkTool(4, "success", "done 4", 500),
   });
   const group = streamInner.querySelector(".tool-step-group");
   assert.ok(group, "3rd consecutive tool completion must fold run into .tool-step-group");
   assert.equal(group.getAttribute("data-tool-group-key"), "tg:2");
   assert.equal(group.querySelectorAll("[data-entry-id]").length, 3);
-  assert.strictEqual(streamInner.querySelector('[data-entry-id="1"]'), userElBefore, "unrelated user node must stay intact");
+  assert.strictEqual(
+    streamInner.querySelector('[data-entry-id="1"]'),
+    userElBefore,
+    "unrelated user node must stay intact"
+  );
 });
 
 test("P1 #9: Late transcript page after entries_clear or session replacement is discarded without restoring cleared messages", async () => {
@@ -2497,14 +3246,14 @@ test("P1 #9: Late transcript page after entries_clear or session replacement is 
               return {
                 entries: [
                   { id: 48, role: "user", text: "Ghost old message" },
-                  { id: 49, role: "assistant", text: "Ghost old reply" }
+                  { id: 49, role: "assistant", text: "Ghost old reply" },
                 ],
                 has_more: true,
-                oldest_cursor: "48"
+                oldest_cursor: "48",
               };
-            }
+            },
           });
-      })
+      }),
   });
 
   app.handleIncomingEvent({
@@ -2513,7 +3262,7 @@ test("P1 #9: Late transcript page after entries_clear or session replacement is 
     has_more: true,
     oldest_cursor: "50",
     entries: [{ id: 50, role: "user", text: "Latest before clear" }],
-    work: { jobs: [] }
+    work: { jobs: [] },
   });
   const genBeforeClear = app.store.transcriptGeneration;
 
@@ -2527,7 +3276,10 @@ test("P1 #9: Late transcript page after entries_clear or session replacement is 
   assert.equal(app.store.transcriptHasMore, false);
   assert.equal(app.store.transcriptOldestCursor, null);
   assert.equal(app.store.transcriptLoadingEarlier, false);
-  assert.ok(app.store.transcriptGeneration > genBeforeClear, "entries_clear must bump transcriptGeneration");
+  assert.ok(
+    app.store.transcriptGeneration > genBeforeClear,
+    "entries_clear must bump transcriptGeneration"
+  );
 
   // Now the late page resolves -> must be discarded completely
   resolvePage();
@@ -2535,7 +3287,11 @@ test("P1 #9: Late transcript page after entries_clear or session replacement is 
 
   assert.equal(app.store.entries.length, 0, "stale older page must not restore cleared entries");
   assert.equal(app.store.transcriptHasMore, false, "stale older page must not restore has_more");
-  assert.equal(app.store.transcriptOldestCursor, null, "stale older page must not restore oldest_cursor");
+  assert.equal(
+    app.store.transcriptOldestCursor,
+    null,
+    "stale older page must not restore oldest_cursor"
+  );
 });
 
 test("P1 #10: Live delegation refresh merges by event_index and preserves previously loaded older pages and cursor boundary", async () => {
@@ -2557,11 +3313,11 @@ test("P1 #10: Live delegation refresh merges by event_index and preserves previo
                 oldest_cursor: 0,
                 events: [
                   { event_index: 0, kind: "progress", text: "Old event 0" },
-                  { event_index: 1, kind: "progress", text: "Old event 1" }
-                ]
-              }
+                  { event_index: 1, kind: "progress", text: "Old event 1" },
+                ],
+              },
             };
-          }
+          },
         };
       }
       if (phase === "initial") {
@@ -2579,11 +3335,11 @@ test("P1 #10: Live delegation refresh merges by event_index and preserves previo
                 oldest_cursor: 50,
                 events: [
                   { event_index: 50, kind: "progress", text: "Event 50" },
-                  { event_index: 51, kind: "progress", text: "Event 51" }
-                ]
-              }
+                  { event_index: 51, kind: "progress", text: "Event 51" },
+                ],
+              },
             };
-          }
+          },
         };
       }
       return {
@@ -2600,20 +3356,20 @@ test("P1 #10: Live delegation refresh merges by event_index and preserves previo
               oldest_cursor: 51,
               events: [
                 { event_index: 51, kind: "progress", text: "Event 51" },
-                { event_index: 52, kind: "progress", text: "Live new event 52" }
-              ]
-            }
+                { event_index: 52, kind: "progress", text: "Live new event 52" },
+              ],
+            },
           };
-        }
+        },
       };
-    }
+    },
   });
 
   app.handleIncomingEvent({
     type: "snapshot",
     seq: 1,
     entries: [],
-    work: { jobs: [{ id: "dlg_pages", title: "Paged job", state: "running", rev: 1 }] }
+    work: { jobs: [{ id: "dlg_pages", title: "Paged job", state: "running", rev: 1 }] },
   });
   app.openDelegationThread("dlg_pages");
   await new Promise((r) => setTimeout(r, 10));
@@ -2621,7 +3377,10 @@ test("P1 #10: Live delegation refresh merges by event_index and preserves previo
   // Load older page (events 0, 1; has_more: false; oldest_cursor: 0)
   await app.loadEarlierDelegationEvents("dlg_pages");
   let cached = app.store.delegationDetails.get("dlg_pages");
-  assert.deepEqual(cached.events.map((e) => e.event_index), [0, 1, 50, 51]);
+  assert.deepEqual(
+    cached.events.map((e) => e.event_index),
+    [0, 1, 50, 51]
+  );
   assert.equal(cached.has_more, false);
   assert.equal(cached.oldest_cursor, 0);
 
@@ -2630,7 +3389,15 @@ test("P1 #10: Live delegation refresh merges by event_index and preserves previo
   app.handleIncomingEvent({
     type: "work_update",
     seq: 2,
-    jobs: [{ id: "dlg_pages", title: "Paged job", state: "running", rev: 2, progress: "Live new event 52" }]
+    jobs: [
+      {
+        id: "dlg_pages",
+        title: "Paged job",
+        state: "running",
+        rev: 2,
+        progress: "Live new event 52",
+      },
+    ],
   });
   await new Promise((r) => setTimeout(r, 10));
 
@@ -2649,7 +3416,12 @@ test("Copy polish: Handoff · and legacy Handoff sent · match legacy replay whi
   // Live user messages stay role "user" for both prefixes
   assert.equal(pwa.normalizeEntryRole("user", "Handoff · my note", [], {}), "user");
   assert.equal(pwa.normalizeEntryRole("user", "Handoff sent · my note", [], {}), "user");
-  assert.equal(pwa.normalizeEntryRole("user", "⋔ Handoff · dlg_7 · user pasted", [], { submission_id: "sub_9" }), "user");
+  assert.equal(
+    pwa.normalizeEntryRole("user", "⋔ Handoff · dlg_7 · user pasted", [], {
+      submission_id: "sub_9",
+    }),
+    "user"
+  );
 
   // Legacy replay records normalize BOTH "Handoff ·" and legacy "Handoff sent ·" to handoff_sent
   assert.equal(
@@ -2661,7 +3433,9 @@ test("Copy polish: Handoff · and legacy Handoff sent · match legacy replay whi
     "handoff_sent"
   );
   assert.equal(
-    pwa.normalizeEntryRole("user", "↳ Handoff · dlg_8 · Child handoff", [], { legacy_replay: true }),
+    pwa.normalizeEntryRole("user", "↳ Handoff · dlg_8 · Child handoff", [], {
+      legacy_replay: true,
+    }),
     "handoff_sent"
   );
 });
@@ -2676,7 +3450,9 @@ test("Offline event and probeAuthAndReconnect close half-open WebSocket, surface
       this.sent = [];
       sockets.push(this);
     }
-    send(raw) { this.sent.push(JSON.parse(raw)); }
+    send(raw) {
+      this.sent.push(JSON.parse(raw));
+    }
     close() {
       this.closed = true;
       this.readyState = 3;
@@ -2696,10 +3472,22 @@ test("Offline event and probeAuthAndReconnect close half-open WebSocket, surface
     fetch: async (url) => {
       if (url === "/api/auth/check") {
         authChecks += 1;
-        return { ok: true, status: 200, async json() { return { ok: true, method: "cookie", user: "" }; } };
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true, method: "cookie", user: "" };
+          },
+        };
       }
-      return { ok: true, status: 200, async json() { return {}; } };
-    }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {};
+        },
+      };
+    },
   });
 
   await new Promise(setImmediate);
@@ -2714,7 +3502,10 @@ test("Offline event and probeAuthAndReconnect close half-open WebSocket, surface
   win.dispatchEvent({ type: "offline" });
   assert.equal(sockets[0].closed, true, "offline event must close the half-open WebSocket");
   assert.equal(app.store.connection, "disconnected");
-  assert.ok(!banner.classList.contains("hidden"), "reconnect banner must appear immediately when offline");
+  assert.ok(
+    !banner.classList.contains("hidden"),
+    "reconnect banner must appear immediately when offline"
+  );
   assert.ok(banner.classList.contains("is-disconnected"));
   assert.equal(doc.getElementById("reconnectBannerText").textContent, "Connection lost — offline");
 
@@ -2734,7 +3525,11 @@ test("Offline event and probeAuthAndReconnect close half-open WebSocket, surface
   app._setSocketForTest(halfOpen);
   const authChecksBeforeProbe = authChecks;
   await app.probeAuthAndReconnect();
-  assert.equal(halfOpen.closed, true, "probeAuthAndReconnect must close half-open socket when navigator.onLine is false");
+  assert.equal(
+    halfOpen.closed,
+    true,
+    "probeAuthAndReconnect must close half-open socket when navigator.onLine is false"
+  );
   assert.equal(authChecks, authChecksBeforeProbe, "must not probe /api/auth/check while offline");
   assert.equal(app.store.connection, "disconnected");
 
@@ -2763,18 +3558,42 @@ test("Toast clears bottom composer bounding box on desktop (1440x900) and mobile
   const css = fs.readFileSync(path.join(ASSETS_DIR, "app.css"), "utf8");
   const toastRule = css.match(/\.toast\s*\{[\s\S]*?\}/);
   assert.ok(toastRule, ".toast rule must exist in app.css");
-  assert.ok(toastRule[0].includes("var(--toast-bottom"), ".toast must use --toast-bottom custom property");
-  assert.ok(!/bottom:\s*20px\s*;/.test(toastRule[0]), ".toast must not hardcode bottom: 20px over composer");
+  assert.ok(
+    toastRule[0].includes("var(--toast-bottom"),
+    ".toast must use --toast-bottom custom property"
+  );
+  assert.ok(
+    !/bottom:\s*20px\s*;/.test(toastRule[0]),
+    ".toast must not hardcode bottom: 20px over composer"
+  );
 
   for (const vp of [
-    { name: "desktop", width: 1440, height: 900, mainLeft: 252, mainWidth: 1188, composerTop: 796, composerHeight: 104 },
-    { name: "mobile", width: 390, height: 844, mainLeft: 0, mainWidth: 390, composerTop: 736, composerHeight: 108 }
+    {
+      name: "desktop",
+      width: 1440,
+      height: 900,
+      mainLeft: 252,
+      mainWidth: 1188,
+      composerTop: 796,
+      composerHeight: 104,
+    },
+    {
+      name: "mobile",
+      width: 390,
+      height: 844,
+      mainLeft: 0,
+      mainWidth: 390,
+      composerTop: 736,
+      composerHeight: 108,
+    },
   ]) {
     const { app, doc } = createAppTestHarness({ innerWidth: vp.width, innerHeight: vp.height });
     const toast = doc.getElementById("toast");
     const toastProps = new Map();
     toast.style = {
-      setProperty(k, v) { toastProps.set(k, v); }
+      setProperty(k, v) {
+        toastProps.set(k, v);
+      },
     };
     const composerDock = doc.getElementById("composerDock");
     composerDock.getBoundingClientRect = () => ({
@@ -2783,7 +3602,7 @@ test("Toast clears bottom composer bounding box on desktop (1440x900) and mobile
       height: vp.composerHeight,
       left: vp.mainLeft,
       right: vp.mainLeft + vp.mainWidth,
-      width: vp.mainWidth
+      width: vp.mainWidth,
     });
     const mainPane = doc.getElementById("mainPane");
     mainPane.getBoundingClientRect = () => ({
@@ -2792,7 +3611,7 @@ test("Toast clears bottom composer bounding box on desktop (1440x900) and mobile
       height: vp.height,
       left: vp.mainLeft,
       right: vp.mainLeft + vp.mainWidth,
-      width: vp.mainWidth
+      width: vp.mainWidth,
     });
 
     app.showToast("Decision submitted (Approve Now)");
@@ -2805,7 +3624,10 @@ test("Toast clears bottom composer bounding box on desktop (1440x900) and mobile
       `${vp.name}: toast bottom (${toastBottomY}) must sit cleanly above composer top (${vp.composerTop})`
     );
     if (vp.name === "desktop") {
-      assert.equal(toastProps.get("--toast-left"), `${Math.round(vp.mainLeft + vp.mainWidth / 2)}px`);
+      assert.equal(
+        toastProps.get("--toast-left"),
+        `${Math.round(vp.mainLeft + vp.mainWidth / 2)}px`
+      );
     } else {
       assert.equal(toastProps.get("--toast-left"), "50%");
     }
@@ -2850,7 +3672,7 @@ test("Web PWA notices rewrite TUI-only Ctrl+T instructions to web-appropriate co
   app.handleIncomingEvent({
     type: "entry_append",
     seq: 2,
-    entry: { id: 101, role: "notice", text: choicesNotice }
+    entry: { id: 101, role: "notice", text: choicesNotice },
   });
   const streamText = doc.getElementById("streamInner").textContent;
   assert.ok(!/Ctrl\+T/i.test(streamText), "rendered notice DOM must not include Ctrl+T");
@@ -2860,8 +3682,20 @@ test("Web PWA notices rewrite TUI-only Ctrl+T instructions to web-appropriate co
 test("Incremental prose stream_delta chunks render live and clear cleanly without duplication on assistant entry_append", () => {
   const { app, doc } = createAppTestHarness();
   app.handleIncomingEvent({ type: "turn_state", seq: 1, busy: true, phase: "streaming" });
-  app.handleIncomingEvent({ type: "stream_delta", seq: 2, channel: "text", delta: "First live paragraph.", reset: true });
-  app.handleIncomingEvent({ type: "stream_delta", seq: 3, channel: "text", delta: "\n\nSecond live paragraph.", reset: false });
+  app.handleIncomingEvent({
+    type: "stream_delta",
+    seq: 2,
+    channel: "text",
+    delta: "First live paragraph.",
+    reset: true,
+  });
+  app.handleIncomingEvent({
+    type: "stream_delta",
+    seq: 3,
+    channel: "text",
+    delta: "\n\nSecond live paragraph.",
+    reset: false,
+  });
   app.renderAssistantStream(false);
 
   const liveHost = doc.getElementById("liveStreamHost");
@@ -2873,13 +3707,19 @@ test("Incremental prose stream_delta chunks render live and clear cleanly withou
   app.handleIncomingEvent({
     type: "entry_append",
     seq: 4,
-    entry: { id: 50, role: "assistant", text: fullText }
+    entry: { id: 50, role: "assistant", text: fullText },
   });
   // Streamed prose slot clears synchronously on entry_append before turn_state(busy: false) arrives
   assert.equal(app.store.turn.streaming_text, "");
   assert.equal(liveHost.querySelector(".live-prose-slot").textContent, "");
 
-  app.handleIncomingEvent({ type: "stream_delta", seq: 5, channel: "text", delta: "", reset: true });
+  app.handleIncomingEvent({
+    type: "stream_delta",
+    seq: 5,
+    channel: "text",
+    delta: "",
+    reset: true,
+  });
   app.handleIncomingEvent({ type: "turn_state", seq: 6, busy: false, phase: "idle" });
   app.renderAssistantStream(false);
 
@@ -2900,11 +3740,24 @@ test("A rejected answer keeps the selection and note for retry and only an ackno
     fullShell: true,
     fetch: async (url, init) => {
       posts.push(JSON.parse(init.body));
-      return { ok: posts.length > 1, status: posts.length > 1 ? 200 : 503, async json() { return {}; } };
-    }
+      return {
+        ok: posts.length > 1,
+        status: posts.length > 1 ? 200 : 503,
+        async json() {
+          return {};
+        },
+      };
+    },
   });
-  const job = { id: "dlg_8", title: "Migration", state: "needs_you", rev: 4, decision_seq: 2,
-    blocker: "Keep links?", question_choices: ["Keep", "Expire"] };
+  const job = {
+    id: "dlg_8",
+    title: "Migration",
+    state: "needs_you",
+    rev: 4,
+    decision_seq: 2,
+    blocker: "Keep links?",
+    question_choices: ["Keep", "Expire"],
+  };
   app.handleIncomingEvent({ type: "snapshot", seq: 1, work: { jobs: [job] } });
   const stream = doc.getElementById("streamInner");
   const send = () => stream.querySelector('[data-action="send-answer"]');
@@ -2927,35 +3780,47 @@ test("A rejected answer keeps the selection and note for retry and only an ackno
   assert.equal(send(), null);
   assert.match(stream.textContent, /Answered.*Keep/);
   assert.doesNotMatch(stream.textContent, /Running/);
-  app.handleIncomingEvent({ type: "work_update", seq: 2, jobs: [{ ...job, state: "running", rev: 5 }] });
+  app.handleIncomingEvent({
+    type: "work_update",
+    seq: 2,
+    jobs: [{ ...job, state: "running", rev: 5 }],
+  });
   assert.match(stream.textContent, /Running/);
 });
 
 test("Reconnect keeps previously loaded history only when the new window overlaps on the same daemon", () => {
   const store = pwa.createStore("reader");
-  const entries = [1, 2, 3, 4].map(id => ({ id, role: "assistant", text: "Reply " + id }));
+  const entries = [1, 2, 3, 4].map((id) => ({ id, role: "assistant", text: "Reply " + id }));
   const snapshot = { type: "snapshot", daemon: { epoch: "one" }, entries: entries.slice(0, 3) };
   pwa.applyServerEvent(store, snapshot);
   const next = { ...snapshot, entries: entries.slice(2), has_more: true, oldest_cursor: "3" };
   pwa.applyServerEvent(store, next, { isReconnect: true });
-  assert.deepEqual(store.entries.map(e => e.id), [1, 2, 3, 4]);
+  assert.deepEqual(
+    store.entries.map((e) => e.id),
+    [1, 2, 3, 4]
+  );
   assert.equal(store.transcriptHasMore, false);
   pwa.applyServerEvent(store, { ...next, daemon: { epoch: "two" } }, { isReconnect: true });
-  assert.deepEqual(store.entries.map(e => e.id), [3, 4]);
+  assert.deepEqual(
+    store.entries.map((e) => e.id),
+    [3, 4]
+  );
   assert.equal(store.transcriptOldestCursor, "3");
 });
 
 test("Returning to the tab shows 1-line Ambient Pill for away updates, opens Layer 2 Drawer, and opens selected result", async () => {
   const sockets = [];
   class FakeSocket {
-    constructor() { sockets.push(this); }
+    constructor() {
+      sockets.push(this);
+    }
   }
   const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
   await new Promise(setImmediate);
   sockets[0].onopen();
   const jobs = [
     { id: "dlg_1", title: "Release builds", state: "running" },
-    { id: "dlg_2", title: "Install guide", state: "ready" }
+    { id: "dlg_2", title: "Install guide", state: "ready" },
   ];
   app.handleIncomingEvent({ type: "snapshot", seq: 1, work: { jobs } });
   assert.equal(doc.getElementById("returnBar"), null, "#returnBar must not exist");
@@ -2966,14 +3831,20 @@ test("Returning to the tab shows 1-line Ambient Pill for away updates, opens Lay
 
   doc.visibilityState = "hidden";
   doc.body.dispatchEvent({ type: "visibilitychange" });
-  app.handleIncomingEvent({ type: "work_update", seq: 2, jobs: [{ ...jobs[0], state: "ready" }, jobs[1]] });
+  app.handleIncomingEvent({
+    type: "work_update",
+    seq: 2,
+    jobs: [{ ...jobs[0], state: "ready" }, jobs[1]],
+  });
   doc.visibilityState = "visible";
   doc.body.dispatchEvent({ type: "visibilitychange" });
 
   assert.equal(pillText.textContent, "1 update while away");
   pill.dispatchEvent({ type: "click" });
   assert.ok(doc.getElementById("app").classList.contains("drawer-open"));
-  const awaySection = doc.getElementById("activityDrawerBody").querySelector('[data-drawer-section="away"]');
+  const awaySection = doc
+    .getElementById("activityDrawerBody")
+    .querySelector('[data-drawer-section="away"]');
   assert.ok(awaySection, "Layer 2 drawer must render Since you were away section");
   assert.match(awaySection.textContent, /Release builds/);
   const awayBtn = awaySection.querySelector('[data-action="drawer-open-away"]');
@@ -2985,7 +3856,14 @@ test("Returning to the tab shows 1-line Ambient Pill for away updates, opens Lay
 
 test("A revised question clears the staged choice while retaining the note for review", () => {
   const { app, doc } = createAppTestHarness({ fullShell: true });
-  const job = { id: "dlg_7", rev: 1, title: "Release", state: "needs_you", blocker: "Deploy?", question_choices: ["Yes", "No"] };
+  const job = {
+    id: "dlg_7",
+    rev: 1,
+    title: "Release",
+    state: "needs_you",
+    blocker: "Deploy?",
+    question_choices: ["Yes", "No"],
+  };
   app.handleIncomingEvent({ type: "snapshot", seq: 1, work: { jobs: [job] } });
   const stream = doc.getElementById("streamInner");
   stream.querySelector(".btn-choice").dispatchEvent({ type: "click" });
@@ -2993,19 +3871,26 @@ test("A revised question clears the staged choice while retaining the note for r
   const input = stream.querySelector(".b3-note-input");
   input.value = "Staging only";
   input.dispatchEvent({ type: "input" });
-  app.handleIncomingEvent({ type: "work_update", seq: 2, jobs: [{ ...job, rev: 2, blocker: "Deploy to production?" }] });
+  app.handleIncomingEvent({
+    type: "work_update",
+    seq: 2,
+    jobs: [{ ...job, rev: 2, blocker: "Deploy to production?" }],
+  });
   assert.equal(stream.querySelector(".btn-choice").getAttribute("aria-pressed"), "false");
   assert.equal(stream.querySelector(".b3-note-input").value, "Staging only");
   assert.ok(!stream.querySelector(".b3-note-stale").classList.contains("hidden"));
 });
-
 
 /* =========================================================================
  * CALM UX 3-LAYER ARCHITECTURE & SCROLL MEMORY TESTS
  * ========================================================================= */
 test("Calm UX: Activity Drawer expands/dismisses via Esc, backdrop click, and Mark all read", async () => {
   const sockets = [];
-  class FakeSocket { constructor() { sockets.push(this); } }
+  class FakeSocket {
+    constructor() {
+      sockets.push(this);
+    }
+  }
   const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
   await new Promise(setImmediate);
   sockets[0].onopen();
@@ -3013,7 +3898,7 @@ test("Calm UX: Activity Drawer expands/dismisses via Esc, backdrop click, and Ma
   const jobs = [
     { id: "dlg_1", title: "Audit CSS tokens", state: "running" },
     { id: "dlg_2", title: "Verify mobile drawer", state: "running" },
-    { id: "dlg_3", title: "Ship release notes", state: "running" }
+    { id: "dlg_3", title: "Ship release notes", state: "running" },
   ];
   app.handleIncomingEvent({ type: "snapshot", seq: 1, work: { jobs } });
   doc.visibilityState = "hidden";
@@ -3021,7 +3906,7 @@ test("Calm UX: Activity Drawer expands/dismisses via Esc, backdrop click, and Ma
   app.handleIncomingEvent({
     type: "work_update",
     seq: 2,
-    jobs: jobs.map((j) => ({ ...j, state: "ready" }))
+    jobs: jobs.map((j) => ({ ...j, state: "ready" })),
   });
   doc.visibilityState = "visible";
   doc.body.dispatchEvent({ type: "visibilitychange" });
@@ -3053,24 +3938,72 @@ test("Calm UX: default Layer 0 suppresses telemetry rows and exposes them cleanl
     type: "snapshot",
     seq: 1,
     work: {
-      jobs: [{ id: "dlg_49", title: "Pure Daily-Driver Browser Study", state: "ready", space_slug: "simplex-agent", model_name: "gemini-4-neon", reasoning_effort: "high", isolation: "worktree" }]
+      jobs: [
+        {
+          id: "dlg_49",
+          title: "Pure Daily-Driver Browser Study",
+          state: "ready",
+          space_slug: "simplex-agent",
+          model_name: "gemini-4-neon",
+          reasoning_effort: "high",
+          isolation: "worktree",
+        },
+      ],
     },
     entries: [
       { id: 1, role: "user", text: "Summarize the browser study" },
       { id: 2, role: "handoff_sent", text: "↳ Handoff · dlg_49 · Pure Daily-Driver Browser Study" },
-      { id: 3, role: "delegation_queued", delegation_id: "dlg_50", text: "⋔ Queued #50 · Next task in dlg_28" },
+      {
+        id: 3,
+        role: "delegation_queued",
+        delegation_id: "dlg_50",
+        text: "⋔ Queued #50 · Next task in dlg_28",
+      },
       { id: 4, role: "reasoning", text: "Analyzing key findings from the report." },
-      { id: 5, role: "tool", text: "ok", tool_card: { tool_name: "bash", command: "cat report.md", state: "success", elapsed_ms: 120 } },
-      { id: 6, role: "tool", text: "ok", tool_card: { tool_name: "bash", command: "wc -l report.md", state: "success", elapsed_ms: 80 } },
-      { id: 7, role: "assistant", text: "⋔ #49 (Pure Daily-Driver Browser Study) finished with clear recommendations." },
-      { id: 8, role: "turn_summary", text: "Worked for 9s" }
-    ]
+      {
+        id: 5,
+        role: "tool",
+        text: "ok",
+        tool_card: {
+          tool_name: "bash",
+          command: "cat report.md",
+          state: "success",
+          elapsed_ms: 120,
+        },
+      },
+      {
+        id: 6,
+        role: "tool",
+        text: "ok",
+        tool_card: {
+          tool_name: "bash",
+          command: "wc -l report.md",
+          state: "success",
+          elapsed_ms: 80,
+        },
+      },
+      {
+        id: 7,
+        role: "assistant",
+        text: "⋔ #49 (Pure Daily-Driver Browser Study) finished with clear recommendations.",
+      },
+      { id: 8, role: "turn_summary", text: "Worked for 9s" },
+    ],
   });
 
   const stream = doc.getElementById("streamInner");
   // Zero telemetry rows in default Layer 0 stream
-  assert.equal(stream.querySelectorAll(".entry-handoff, .entry-delegation-queued, .entry-turn-summary, .entry-reasoning, .tool-step-group, .entry-tool").length, 0);
-  assert.equal(stream.querySelectorAll("[data-entry-id]").length, 2, "only user + assistant messages render in Layer 0");
+  assert.equal(
+    stream.querySelectorAll(
+      ".entry-handoff, .entry-delegation-queued, .entry-turn-summary, .entry-reasoning, .tool-step-group, .entry-tool"
+    ).length,
+    0
+  );
+  assert.equal(
+    stream.querySelectorAll("[data-entry-id]").length,
+    2,
+    "only user + assistant messages render in Layer 0"
+  );
   // Zero raw #NN or dlg_NN exposed in Layer 0 text
   assert.ok(!/\bdlg_\d+\b/.test(stream.textContent), "Layer 0 stream must not leak raw dlg_NN");
   assert.ok(!/#\d+\b/.test(stream.textContent), "Layer 0 stream must not leak raw #NN");
@@ -3093,19 +4026,28 @@ test("Calm UX: worktree dlg_* slugs never leak into Spaces, titles clamp cleanly
   const spaces = pwa.normalizeSpaces([
     { slug: "simplex-agent", path: "/home/agent/simplex-agent", label: "simplex-agent" },
     { slug: "dlg_13", path: "/home/agent/.simplex/assistant/worktrees/dlg_13", label: "dlg_13" },
-    { slug: "dlg_28", path: "/home/agent/.simplex/assistant/worktrees/dlg_28", label: "dlg_28" }
+    { slug: "dlg_28", path: "/home/agent/.simplex/assistant/worktrees/dlg_28", label: "dlg_28" },
   ]);
-  assert.deepEqual(spaces.map((s) => s.slug), ["simplex-agent"]);
+  assert.deepEqual(
+    spaces.map((s) => s.slug),
+    ["simplex-agent"]
+  );
 
-  const slug = pwa.resolveJobSpaceSlug({
-    id: "dlg_70",
-    space_slug: "dlg_28",
-    cwd: "/home/agent/.simplex/assistant/worktrees/dlg_28",
-    repo_root: "/home/agent/simplex-agent"
-  }, spaces);
+  const slug = pwa.resolveJobSpaceSlug(
+    {
+      id: "dlg_70",
+      space_slug: "dlg_28",
+      cwd: "/home/agent/.simplex/assistant/worktrees/dlg_28",
+      repo_root: "/home/agent/simplex-agent",
+    },
+    spaces
+  );
   assert.equal(slug, "simplex-agent");
 
-  const cleaned = pwa.humanizeJobTitle("Design Swarm 2 (BUILD): Calm iMessage x Linear UX redesign (kill scrolli", 44);
+  const cleaned = pwa.humanizeJobTitle(
+    "Design Swarm 2 (BUILD): Calm iMessage x Linear UX redesign (kill scrolli",
+    44
+  );
   assert.ok(!cleaned.includes("(kill scrolli"));
   assert.ok(!/\bdlg_\d+\b/.test(cleaned));
   assert.ok(cleaned.length <= 45);
@@ -3117,7 +4059,7 @@ test("Calm UX: worktree dlg_* slugs never leak into Spaces, titles clamp cleanly
     "│ Metric          Total                        │",
     "│ Messages        42                           │",
     "│ Delegations     12                           │",
-    "╰──────────────────────────────────────────────╯"
+    "╰──────────────────────────────────────────────╯",
   ].join("\n");
   const card = pwa.parseBoxDrawingCard(statsBox);
   assert.ok(card);
@@ -3135,9 +4077,9 @@ test("Per-thread scroll memory (threadScrollState) restores pinned-to-bottom or 
     seq: 1,
     entries: [
       { id: 1, role: "user", text: "First message" },
-      { id: 2, role: "assistant", text: "First answer" }
+      { id: 2, role: "assistant", text: "First answer" },
     ],
-    work: { jobs: [{ id: "dlg_10", title: "Background audit", state: "running" }] }
+    work: { jobs: [{ id: "dlg_10", title: "Background audit", state: "running" }] },
   });
 
   // Case 1: User is pinned to bottom of Assistant -> switches to Delegation -> returns to Assistant
@@ -3147,7 +4089,11 @@ test("Per-thread scroll memory (threadScrollState) restores pinned-to-bottom or 
   app.openDelegationThread("dlg_10");
   assert.equal(stream.scrollTop, 0, "fresh delegation opens at top");
   app.selectAssistantThread();
-  assert.equal(stream.scrollTop, 2000, "returning to Assistant must restore pinned-to-bottom, never 0");
+  assert.equal(
+    stream.scrollTop,
+    2000,
+    "returning to Assistant must restore pinned-to-bottom, never 0"
+  );
 
   // Case 2: User scrolls higher up in Assistant -> switches to Work -> returns to Assistant
   stream.scrollTop = 420;
@@ -3170,8 +4116,12 @@ test("Incremental prefix-cached streaming markdown matches full renderMarkdown a
       ownerDocument: doc,
       children: [],
       _html: "",
-      get firstElementChild() { return this.children[0] || null; },
-      get innerHTML() { return this._html; },
+      get firstElementChild() {
+        return this.children[0] || null;
+      },
+      get innerHTML() {
+        return this._html;
+      },
       set innerHTML(val) {
         this._html = String(val || "");
         this.children = [];
@@ -3193,12 +4143,15 @@ test("Incremental prefix-cached streaming markdown matches full renderMarkdown a
       removeChild(child) {
         removes++;
         const idx = this.children.indexOf(child);
-        if (idx >= 0) { this.children.splice(idx, 1); child.parentNode = null; }
+        if (idx >= 0) {
+          this.children.splice(idx, 1);
+          child.parentNode = null;
+        }
         return child;
       },
       remove() {
         if (this.parentNode) this.parentNode.removeChild(this);
-      }
+      },
     };
     return el;
   }
@@ -3214,7 +4167,7 @@ test("Incremental prefix-cached streaming markdown matches full renderMarkdown a
     "const x: usize = 42;",
     "```",
     "",
-    "Final streaming paragraph that grows token by token."
+    "Final streaming paragraph that grows token by token.",
   ].join("\n");
 
   let acc = "";
@@ -3225,15 +4178,22 @@ test("Incremental prefix-cached streaming markdown matches full renderMarkdown a
   const expected = pwa.renderMarkdown(fullDoc, { layoutMode: "codeshape" });
   const actual = container._streamBlocks.map((b) => b.html).join("");
   assert.equal(actual, expected);
-  assert.ok(container._streamCommittedCount >= 3, "completed heading, paragraph, and code block should be prefix-committed");
+  assert.ok(
+    container._streamCommittedCount >= 3,
+    "completed heading, paragraph, and code block should be prefix-committed"
+  );
   assert.ok(appends + removes <= 20, `expected minimal DOM node churn, got ${appends + removes}`);
 });
 
 test("Optimistic user message send reconciles in-place on server ack without destroying or duplicating the DOM node", async () => {
   const sent = [];
   class FakeSocket {
-    constructor() { this.readyState = 1; }
-    send(data) { sent.push(JSON.parse(data)); }
+    constructor() {
+      this.readyState = 1;
+    }
+    send(data) {
+      sent.push(JSON.parse(data));
+    }
   }
   const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
   await new Promise(setImmediate);
@@ -3256,11 +4216,21 @@ test("Optimistic user message send reconciles in-place on server ack without des
   app.handleIncomingEvent({
     type: "entry_append",
     seq: 2,
-    entry: { id: 99, role: "user", text: "Ship the speedup!", submission_id: subId, ts_ms: Date.now() }
+    entry: {
+      id: 99,
+      role: "user",
+      text: "Ship the speedup!",
+      submission_id: subId,
+      ts_ms: Date.now(),
+    },
   });
 
   const reconciledNode = streamInner.querySelector('[data-entry-id="99"]');
-  assert.strictEqual(reconciledNode, optimisticNode, "server ack must reconcile optimistic DOM node in-place without flash");
+  assert.strictEqual(
+    reconciledNode,
+    optimisticNode,
+    "server ack must reconcile optimistic DOM node in-place without flash"
+  );
   assert.ok(!reconciledNode.classList.contains("is-optimistic"));
   assert.ok(!reconciledNode.querySelector(".msg-user").classList.contains("pending"));
   assert.equal(streamInner.querySelectorAll(".entry-user").length, 1, "no duplicate user bubbles");
@@ -3268,7 +4238,12 @@ test("Optimistic user message send reconciles in-place on server ack without des
 
 test("Scroll-anchoring never yanks scrolled-up viewport during live streaming and surfaces Jump to live pill", () => {
   const { app, doc } = createAppTestHarness({ fullShell: true });
-  app.handleIncomingEvent({ type: "snapshot", seq: 1, entries: [{ id: 1, role: "user", text: "Hello" }], work: { jobs: [] } });
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [{ id: 1, role: "user", text: "Hello" }],
+    work: { jobs: [] },
+  });
 
   const stream = doc.getElementById("stream");
   stream.scrollHeight = 1400;
@@ -3281,29 +4256,54 @@ test("Scroll-anchoring never yanks scrolled-up viewport during live streaming an
   };
 
   app.handleIncomingEvent({ type: "turn_state", seq: 2, busy: true, phase: "streaming" });
-  app.handleIncomingEvent({ type: "stream_delta", seq: 3, channel: "text", delta: "Streaming token 1 ", reset: true });
-  app.handleIncomingEvent({ type: "stream_delta", seq: 4, channel: "text", delta: "and token 2.", reset: false });
+  app.handleIncomingEvent({
+    type: "stream_delta",
+    seq: 3,
+    channel: "text",
+    delta: "Streaming token 1 ",
+    reset: true,
+  });
+  app.handleIncomingEvent({
+    type: "stream_delta",
+    seq: 4,
+    channel: "text",
+    delta: "and token 2.",
+    reset: false,
+  });
 
   assert.equal(scrollToCalls, 0, "must never yank scroll position when user scrolled up");
   assert.equal(stream.scrollTop, 100);
   const jumpBtn = doc.getElementById("jumpLatestBtn");
   assert.ok(jumpBtn.classList.contains("visible"), "jump pill must be visible when scrolled up");
-  assert.ok(jumpBtn.classList.contains("is-live"), "jump pill must show live state during active stream");
+  assert.ok(
+    jumpBtn.classList.contains("is-live"),
+    "jump pill must show live state during active stream"
+  );
   assert.equal(jumpBtn.textContent, "↓ Jump to live");
 });
 
 test("Cmd+K Command Palette includes unified actions, executes reading mode switch, and Cmd+Enter sends composer", async () => {
   const sent = [];
   class FakeSocket {
-    constructor() { this.readyState = 1; }
-    send(data) { sent.push(JSON.parse(data)); }
+    constructor() {
+      this.readyState = 1;
+    }
+    send(data) {
+      sent.push(JSON.parse(data));
+    }
   }
   const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
   await new Promise(setImmediate);
 
   app.handleIncomingEvent({ type: "snapshot", seq: 1, entries: [], work: { jobs: [] } });
   // Open Command Palette via Cmd+K
-  doc.body.dispatchEvent({ type: "keydown", key: "k", metaKey: true, ctrlKey: false, preventDefault() {} });
+  doc.body.dispatchEvent({
+    type: "keydown",
+    key: "k",
+    metaKey: true,
+    ctrlKey: false,
+    preventDefault() {},
+  });
   const backdrop = doc.getElementById("workBackdrop");
   assert.ok(backdrop.classList.contains("open"), "Cmd+K must open command palette");
 
@@ -3321,7 +4321,15 @@ test("Cmd+K Command Palette includes unified actions, executes reading mode swit
   // Cmd+Enter in composer sends immediately
   const composer = doc.getElementById("composerInput");
   composer.value = "Sent with Cmd+Enter";
-  composer.dispatchEvent({ type: "keydown", key: "Enter", metaKey: true, ctrlKey: false, shiftKey: false, isComposing: false, preventDefault() {} });
+  composer.dispatchEvent({
+    type: "keydown",
+    key: "Enter",
+    metaKey: true,
+    ctrlKey: false,
+    shiftKey: false,
+    isComposing: false,
+    preventDefault() {},
+  });
   assert.equal(sent.length, 1);
   assert.equal(sent[0].text, "Sent with Cmd+Enter");
 });
@@ -3336,7 +4344,11 @@ const adeRunControl = require("./ade/run_control.js");
 const adeDiff = require("./ade/diff_checkpoints.js");
 
 test("ADE #1: @ context trigger detection, token budget calculation, and context injection", () => {
-  assert.deepEqual(adeContext.detectAtTrigger("check @src/main", 15), { start: 6, end: 15, query: "src/main" });
+  assert.deepEqual(adeContext.detectAtTrigger("check @src/main", 15), {
+    start: 6,
+    end: 15,
+    query: "src/main",
+  });
   assert.deepEqual(adeContext.detectAtTrigger("@", 1), { start: 0, end: 1, query: "" });
   assert.equal(adeContext.detectAtTrigger("email user@example.com", 22), null);
   assert.equal(adeContext.detectAtTrigger("hello @done next", 16), null);
@@ -3344,7 +4356,7 @@ test("ADE #1: @ context trigger detection, token budget calculation, and context
   const chips = [
     { kind: "file", path: "src/assistant/web_server.zig", est_tokens: 1200 },
     { kind: "git_diff", path: "src/assistant/web_assets/app.js", status: "M", est_tokens: 300 },
-    { kind: "delegation", id: "dlg_31", path: "dlg_31", state: "running", est_tokens: 250 }
+    { kind: "delegation", id: "dlg_31", path: "dlg_31", state: "running", est_tokens: 250 },
   ];
   const block = adeContext.formatContextInjectionBlock(chips);
   assert.match(block, /\[Context\]/);
@@ -3357,7 +4369,7 @@ test("ADE #1: @ context trigger detection, token budget calculation, and context
     chips,
     attachments: [{ mime: "image/png", size: 42000 }],
     entries: [{ text: "Previous assistant response with details." }],
-    model: "claude-sonnet-4"
+    model: "claude-sonnet-4",
   });
   assert.equal(budget.limitTokens, 200000);
   assert.ok(budget.contextTokens >= 1750 + 1200);
@@ -3381,7 +4393,7 @@ test("ADE #2: Mode switcher normalization, prompt prefixing, and Plan Card extra
     "Scope: Harden workspace API endpoints and render diff cards.",
     "1. Add path containment validation in web_workspace.zig",
     "2. Wire authenticated routes in web_server.zig",
-    "3. Add headless Chromium verification"
+    "3. Add headless Chromium verification",
   ].join("\n");
   const parsed = adeIntent.extractPlanFromMarkdown(planMd);
   assert.ok(parsed);
@@ -3390,13 +4402,22 @@ test("ADE #2: Mode switcher normalization, prompt prefixing, and Plan Card extra
   assert.equal(parsed.steps.length, 3);
   assert.equal(parsed.steps[0].text, "Add path containment validation in web_workspace.zig");
 
-  assert.equal(adeIntent.extractPlanFromMarkdown("Just a regular short answer without steps."), null);
+  assert.equal(
+    adeIntent.extractPlanFromMarkdown("Just a regular short answer without steps."),
+    null
+  );
 });
 
 test("ADE #3: Step Ledger classifies bash, read, edit, browser, and codemode steps with elapsed formatting", () => {
   const bashStep = adeLedger.classifyToolStep({
     id: "t1",
-    tool_card: { tool_name: "bash", command: "zig build test", state: "running", elapsed_ms: 1420, output: "ok\nline2" }
+    tool_card: {
+      tool_name: "bash",
+      command: "zig build test",
+      state: "running",
+      elapsed_ms: 1420,
+      output: "ok\nline2",
+    },
   });
   assert.equal(bashStep.category, "bash");
   assert.equal(bashStep.icon, "$");
@@ -3406,7 +4427,12 @@ test("ADE #3: Step Ledger classifies bash, read, edit, browser, and codemode ste
 
   const cmWrite = adeLedger.classifyToolStep({
     id: "t2",
-    tool_card: { tool_name: "codemode", command: "await writeFile('src/main.zig', code);", state: "done", elapsed_ms: 210 }
+    tool_card: {
+      tool_name: "codemode",
+      command: "await writeFile('src/main.zig', code);",
+      state: "done",
+      elapsed_ms: 210,
+    },
   });
   assert.equal(cmWrite.category, "edit");
   assert.equal(cmWrite.verb, "Write");
@@ -3424,11 +4450,27 @@ test("ADE #4: Parallel Worker Switcher ordering and Follow-up Queue / Redirect w
     turn: { busy: true },
     activeThread: { type: "assistant", id: "assistant" },
     work: {
-      needs_you: [{ id: "dlg_9", title: "Approve deploy", state: "needs_you", model: "openai/gpt-5", started_at_ms: now - 45000 }],
-      active: [{ id: "dlg_31", title: "ADE surface", state: "running", model: "google/gemini-2.5-pro", started_at_ms: now - 12000 }],
+      needs_you: [
+        {
+          id: "dlg_9",
+          title: "Approve deploy",
+          state: "needs_you",
+          model: "openai/gpt-5",
+          started_at_ms: now - 45000,
+        },
+      ],
+      active: [
+        {
+          id: "dlg_31",
+          title: "ADE surface",
+          state: "running",
+          model: "google/gemini-2.5-pro",
+          started_at_ms: now - 12000,
+        },
+      ],
       waiting: [],
-      recent: [{ id: "dlg_2", title: "Docs pass", state: "ready" }]
-    }
+      recent: [{ id: "dlg_2", title: "Docs pass", state: "ready" }],
+    },
   };
   const items = adeRunControl.buildWorkerSwitcherItems(store, now);
   assert.equal(items.length, 4);
@@ -3442,13 +4484,18 @@ test("ADE #4: Parallel Worker Switcher ordering and Follow-up Queue / Redirect w
   // Full shell DOM integration: queuing while busy preserves draft & flushes on turn idle
   const sentOps = [];
   const { app, doc } = createAppTestHarness({ fullShell: true });
-  app._setSocketForTest({ readyState: 1, send(raw) { sentOps.push(JSON.parse(raw)); } });
+  app._setSocketForTest({
+    readyState: 1,
+    send(raw) {
+      sentOps.push(JSON.parse(raw));
+    },
+  });
   app.handleIncomingEvent({
     type: "snapshot",
     seq: 1,
     turn: { busy: true, phase: "running" },
     entries: [],
-    work: { jobs: [{ id: "dlg_31", title: "ADE surface", state: "running" }] }
+    work: { jobs: [{ id: "dlg_31", title: "ADE surface", state: "running" }] },
   });
 
   const input = doc.getElementById("composerInput");
@@ -3465,10 +4512,12 @@ test("ADE #4: Parallel Worker Switcher ordering and Follow-up Queue / Redirect w
     type: "turn_state",
     seq: 2,
     busy: false,
-    phase: "idle"
+    phase: "idle",
   });
   assert.equal(ade.runControl.getQueue().length, 0);
-  assert.ok(sentOps.some((op) => op.op === "submit" && op.text.includes("Follow up after current turn")));
+  assert.ok(
+    sentOps.some((op) => op.op === "submit" && op.text.includes("Follow up after current turn"))
+  );
 });
 
 test("ADE #5 & #6: Unified & Split diff parsing, hunk patch integrity, and strict CSP zero-inline-style check", () => {
@@ -3481,7 +4530,7 @@ test("ADE #5 & #6: Unified & Split diff parsing, hunk patch integrity, and stric
     " const a = 1;",
     "-const b = 2;",
     "+const b = 42;",
-    " const c = 3;"
+    " const c = 3;",
   ].join("\n");
 
   const parsed = adeDiff.parseUnifiedDiff(sampleDiff);
@@ -3501,9 +4550,19 @@ test("ADE #5 & #6: Unified & Split diff parsing, hunk patch integrity, and stric
   assert.equal(sbs[1].rightText, "const b = 42;");
 
   // Verify zero inline style= attributes across all ADE JS modules (strict CSP style-src 'self')
-  for (const modFile of ["context.js", "intent.js", "ledger.js", "run_control.js", "diff_checkpoints.js", "bridge.js"]) {
+  for (const modFile of [
+    "context.js",
+    "intent.js",
+    "ledger.js",
+    "run_control.js",
+    "diff_checkpoints.js",
+    "bridge.js",
+  ]) {
     const src = fs.readFileSync(path.join(ASSETS_DIR, "ade", modFile), "utf8");
-    assert.ok(!src.includes("style="), modFile + " must not emit inline style= attributes under CSP style-src self");
+    assert.ok(
+      !src.includes("style="),
+      modFile + " must not emit inline style= attributes under CSP style-src self"
+    );
   }
 });
 
@@ -3514,15 +4573,24 @@ test("ADE #5 & #6: Unified & Split diff parsing, hunk patch integrity, and stric
  * ========================================================================= */
 test("Brief-Rail: humanizeDelegationTitle strips raw dlg_XX, #28, and swarm/team boilerplate prefixes", () => {
   assert.equal(
-    pwa.humanizeDelegationTitle({ id: "dlg_56", title: "Delegation #56 (dlg_56): Rebuild Left Sidebar Navigation" }),
+    pwa.humanizeDelegationTitle({
+      id: "dlg_56",
+      title: "Delegation #56 (dlg_56): Rebuild Left Sidebar Navigation",
+    }),
     "Rebuild Left Sidebar Navigation"
   );
   assert.equal(
-    pwa.humanizeDelegationTitle({ id: "dlg_13", title: "Arch Tournament Team Alpha: Evaluate CRDT state sync" }),
+    pwa.humanizeDelegationTitle({
+      id: "dlg_13",
+      title: "Arch Tournament Team Alpha: Evaluate CRDT state sync",
+    }),
     "Evaluate CRDT state sync"
   );
   assert.equal(
-    pwa.humanizeDelegationTitle({ id: "dlg_14", title: "Browser Swarm 1: Audit 1440px desktop viewport" }),
+    pwa.humanizeDelegationTitle({
+      id: "dlg_14",
+      title: "Browser Swarm 1: Audit 1440px desktop viewport",
+    }),
     "Audit 1440px desktop viewport"
   );
   assert.equal(
@@ -3530,7 +4598,12 @@ test("Brief-Rail: humanizeDelegationTitle strips raw dlg_XX, #28, and swarm/team
     "Fix reconnect backoff race"
   );
   // Bare ID with no title must NEVER render dlg_13 or #28
-  const bare = pwa.humanizeDelegationTitle({ id: "dlg_13", handle: "#13", state: "running", space_slug: "agent" });
+  const bare = pwa.humanizeDelegationTitle({
+    id: "dlg_13",
+    handle: "#13",
+    state: "running",
+    space_slug: "agent",
+  });
   assert.equal(bare, "Agent task");
   assert.doesNotMatch(bare, /\bdlg[_-]?\d+\b|#\d+/i);
 });
@@ -3538,24 +4611,117 @@ test("Brief-Rail: humanizeDelegationTitle strips raw dlg_XX, #28, and swarm/team
 test("Brief-Rail: clusters parent->child lineages (snake_case & camelCase) and multi-agent swarms into crisp initiatives", () => {
   const jobs = [
     // Parent -> child -> grandchild lineage (camelCase & snake_case)
-    { id: "dlg_100", title: "Browser Architecture Overhaul", state: "running", space_slug: "simplex-agent", updated_at_ms: 5000 },
-    { id: "dlg_101", parentId: "dlg_100", title: "Implement viewport resize observer", state: "running", space_slug: "simplex-agent", updated_at_ms: 5100 },
-    { id: "dlg_102", parent_id: "dlg_101", lineage_root_id: "dlg_100", title: "Fix Safari visualViewport jump", state: "needs_you", space_slug: "simplex-agent", updated_at_ms: 5200 },
+    {
+      id: "dlg_100",
+      title: "Browser Architecture Overhaul",
+      state: "running",
+      space_slug: "simplex-agent",
+      updated_at_ms: 5000,
+    },
+    {
+      id: "dlg_101",
+      parentId: "dlg_100",
+      title: "Implement viewport resize observer",
+      state: "running",
+      space_slug: "simplex-agent",
+      updated_at_ms: 5100,
+    },
+    {
+      id: "dlg_102",
+      parent_id: "dlg_101",
+      lineage_root_id: "dlg_100",
+      title: "Fix Safari visualViewport jump",
+      state: "needs_you",
+      space_slug: "simplex-agent",
+      updated_at_ms: 5200,
+    },
     // 6 Arch Tournament swarm tasks
-    { id: "dlg_201", title: "Arch Tournament Team Alpha: Event sourcing", state: "running", space_slug: "simplex-agent", updated_at_ms: 4001 },
-    { id: "dlg_202", title: "Arch Tournament Team Beta: CRDT merge", state: "running", space_slug: "simplex-agent", updated_at_ms: 4002 },
-    { id: "dlg_203", title: "Arch Tournament Team Gamma: WAL indexing", state: "running", space_slug: "simplex-agent", updated_at_ms: 4003 },
-    { id: "dlg_204", title: "Arch Tournament Team Delta: Snapshot GC", state: "running", space_slug: "simplex-agent", updated_at_ms: 4004 },
-    { id: "dlg_205", title: "Arch Tournament Team Epsilon: Replay perf", state: "running", space_slug: "simplex-agent", updated_at_ms: 4005 },
-    { id: "dlg_206", title: "Arch Tournament Team Foxtrot: Cold start", state: "ready", space_slug: "simplex-agent", updated_at_ms: 4006 },
+    {
+      id: "dlg_201",
+      title: "Arch Tournament Team Alpha: Event sourcing",
+      state: "running",
+      space_slug: "simplex-agent",
+      updated_at_ms: 4001,
+    },
+    {
+      id: "dlg_202",
+      title: "Arch Tournament Team Beta: CRDT merge",
+      state: "running",
+      space_slug: "simplex-agent",
+      updated_at_ms: 4002,
+    },
+    {
+      id: "dlg_203",
+      title: "Arch Tournament Team Gamma: WAL indexing",
+      state: "running",
+      space_slug: "simplex-agent",
+      updated_at_ms: 4003,
+    },
+    {
+      id: "dlg_204",
+      title: "Arch Tournament Team Delta: Snapshot GC",
+      state: "running",
+      space_slug: "simplex-agent",
+      updated_at_ms: 4004,
+    },
+    {
+      id: "dlg_205",
+      title: "Arch Tournament Team Epsilon: Replay perf",
+      state: "running",
+      space_slug: "simplex-agent",
+      updated_at_ms: 4005,
+    },
+    {
+      id: "dlg_206",
+      title: "Arch Tournament Team Foxtrot: Cold start",
+      state: "ready",
+      space_slug: "simplex-agent",
+      updated_at_ms: 4006,
+    },
     // 4 Security Audit delimited topic tasks
-    { id: "dlg_301", title: "Security Audit — CSP headers", state: "ready", space_slug: "simplex-agent", updated_at_ms: 3001 },
-    { id: "dlg_302", title: "Security Audit — Token rotation", state: "ready", space_slug: "simplex-agent", updated_at_ms: 3002 },
-    { id: "dlg_303", title: "Security Audit: Cookie SameSite", state: "ready", space_slug: "simplex-agent", updated_at_ms: 3003 },
-    { id: "dlg_304", title: "Security Audit: Rate limiting", state: "ready", space_slug: "simplex-agent", updated_at_ms: 3004 },
+    {
+      id: "dlg_301",
+      title: "Security Audit — CSP headers",
+      state: "ready",
+      space_slug: "simplex-agent",
+      updated_at_ms: 3001,
+    },
+    {
+      id: "dlg_302",
+      title: "Security Audit — Token rotation",
+      state: "ready",
+      space_slug: "simplex-agent",
+      updated_at_ms: 3002,
+    },
+    {
+      id: "dlg_303",
+      title: "Security Audit: Cookie SameSite",
+      state: "ready",
+      space_slug: "simplex-agent",
+      updated_at_ms: 3003,
+    },
+    {
+      id: "dlg_304",
+      title: "Security Audit: Rate limiting",
+      state: "ready",
+      space_slug: "simplex-agent",
+      updated_at_ms: 3004,
+    },
     // Generic single-word prefixes must NOT false-cluster
-    { id: "dlg_401", title: "Fix: markdown table alignment", state: "ready", space_slug: "simplex-agent", updated_at_ms: 2001 },
-    { id: "dlg_402", title: "Fix: mobile toast clearance", state: "ready", space_slug: "simplex-agent", updated_at_ms: 2002 }
+    {
+      id: "dlg_401",
+      title: "Fix: markdown table alignment",
+      state: "ready",
+      space_slug: "simplex-agent",
+      updated_at_ms: 2001,
+    },
+    {
+      id: "dlg_402",
+      title: "Fix: mobile toast clearance",
+      state: "ready",
+      space_slug: "simplex-agent",
+      updated_at_ms: 2002,
+    },
   ];
 
   const clusters = pwa.buildSidebarClusters(jobs, { scopeBySpace: false });
@@ -3563,7 +4729,10 @@ test("Brief-Rail: clusters parent->child lineages (snake_case & camelCase) and m
   assert.ok(lineage, "lineage cluster must exist");
   assert.equal(lineage.title, "Browser Architecture Overhaul");
   assert.equal(lineage.members.length, 3);
-  assert.deepEqual(lineage.members.map((m) => m.depth), [0, 1, 2]);
+  assert.deepEqual(
+    lineage.members.map((m) => m.depth),
+    [0, 1, 2]
+  );
   assert.equal(lineage.statusSummary, "1 needs you · 2 live");
 
   const arch = clusters.find((c) => c.kind === "cluster" && c.title === "Arch Tournament");
@@ -3593,11 +4762,21 @@ test("Brief-Rail: Artifacts section reads /api/artifacts and opens Markdown/Raw 
           async json() {
             return {
               artifacts: [
-                { path: "ENGINEERING_BLOG.md", name: "ENGINEERING_BLOG.md", size: 4320, modified_ms: 9000 },
-                { path: "docs/SIDEBAR_BLUEPRINT.md", name: "SIDEBAR_BLUEPRINT.md", size: 8192, modified_ms: 8500 }
-              ]
+                {
+                  path: "ENGINEERING_BLOG.md",
+                  name: "ENGINEERING_BLOG.md",
+                  size: 4320,
+                  modified_ms: 9000,
+                },
+                {
+                  path: "docs/SIDEBAR_BLUEPRINT.md",
+                  name: "SIDEBAR_BLUEPRINT.md",
+                  size: 8192,
+                  modified_ms: 8500,
+                },
+              ],
             };
-          }
+          },
         };
       }
       if (url === "/api/artifacts/read?path=ENGINEERING_BLOG.md") {
@@ -3605,11 +4784,19 @@ test("Brief-Rail: Artifacts section reads /api/artifacts and opens Markdown/Raw 
           ok: true,
           status: 200,
           headers: { get: () => "application/json" },
-          async json() { return { path: "ENGINEERING_BLOG.md", content: sampleMd }; }
+          async json() {
+            return { path: "ENGINEERING_BLOG.md", content: sampleMd };
+          },
         };
       }
-      return { ok: false, status: 404, async json() { return {}; } };
-    }
+      return {
+        ok: false,
+        status: 404,
+        async json() {
+          return {};
+        },
+      };
+    },
   });
 
   await app.fetchArtifacts(true);
@@ -3644,18 +4831,80 @@ test("Brief-Rail: Pinning, Archiving (localStorage), Needs You badge/aging/cap, 
 
   const jobs = [
     // 6 pending decisions (1 aged > 24h) to verify cap=5 and aging
-    { id: "dlg_1", title: "Approve deploy gate", state: "needs_you", blocker: "Ship v0.6?", space_slug: "simplex-agent", updated_at_ms: now - 1000 },
-    { id: "dlg_2", title: "Confirm schema migration", state: "needs_you", space_slug: "simplex-agent", updated_at_ms: now - 2000 },
-    { id: "dlg_3", title: "Pick caching strategy", state: "needs_you", space_slug: "homelab", updated_at_ms: now - 3000 },
-    { id: "dlg_4", title: "Review auth scopes", state: "needs_you", space_slug: "homelab", updated_at_ms: now - 4000 },
-    { id: "dlg_5", title: "Approve dependency bump", state: "needs_you", space_slug: "simplex-agent", updated_at_ms: now - 5000 },
-    { id: "dlg_6", title: "Stale decision from yesterday", state: "needs_you", space_slug: "simplex-agent", updated_at_ms: now - (30 * 3600 * 1000) },
+    {
+      id: "dlg_1",
+      title: "Approve deploy gate",
+      state: "needs_you",
+      blocker: "Ship v0.6?",
+      space_slug: "simplex-agent",
+      updated_at_ms: now - 1000,
+    },
+    {
+      id: "dlg_2",
+      title: "Confirm schema migration",
+      state: "needs_you",
+      space_slug: "simplex-agent",
+      updated_at_ms: now - 2000,
+    },
+    {
+      id: "dlg_3",
+      title: "Pick caching strategy",
+      state: "needs_you",
+      space_slug: "homelab",
+      updated_at_ms: now - 3000,
+    },
+    {
+      id: "dlg_4",
+      title: "Review auth scopes",
+      state: "needs_you",
+      space_slug: "homelab",
+      updated_at_ms: now - 4000,
+    },
+    {
+      id: "dlg_5",
+      title: "Approve dependency bump",
+      state: "needs_you",
+      space_slug: "simplex-agent",
+      updated_at_ms: now - 5000,
+    },
+    {
+      id: "dlg_6",
+      title: "Stale decision from yesterday",
+      state: "needs_you",
+      space_slug: "simplex-agent",
+      updated_at_ms: now - 30 * 3600 * 1000,
+    },
     // 3 Browser Swarm tasks -> 1 cluster
-    { id: "dlg_20", title: "Browser Swarm 1: Desktop check", state: "running", space_slug: "simplex-agent", updated_at_ms: now - 500 },
-    { id: "dlg_21", title: "Browser Swarm 2: Fold check", state: "running", space_slug: "simplex-agent", updated_at_ms: now - 600 },
-    { id: "dlg_22", title: "Browser Swarm 3: Mobile check", state: "running", space_slug: "simplex-agent", updated_at_ms: now - 700 },
+    {
+      id: "dlg_20",
+      title: "Browser Swarm 1: Desktop check",
+      state: "running",
+      space_slug: "simplex-agent",
+      updated_at_ms: now - 500,
+    },
+    {
+      id: "dlg_21",
+      title: "Browser Swarm 2: Fold check",
+      state: "running",
+      space_slug: "simplex-agent",
+      updated_at_ms: now - 600,
+    },
+    {
+      id: "dlg_22",
+      title: "Browser Swarm 3: Mobile check",
+      state: "running",
+      space_slug: "simplex-agent",
+      updated_at_ms: now - 700,
+    },
     // 1 finished item to archive
-    { id: "dlg_30", title: "Old release notes cleanup", state: "ready", outcome: "Published changelog", space_slug: "homelab", updated_at_ms: now - 9000 }
+    {
+      id: "dlg_30",
+      title: "Old release notes cleanup",
+      state: "ready",
+      outcome: "Published changelog",
+      space_slug: "homelab",
+      updated_at_ms: now - 9000,
+    },
   ];
 
   app.handleIncomingEvent({ type: "work_update", jobs });
@@ -3666,13 +4915,21 @@ test("Brief-Rail: Pinning, Archiving (localStorage), Needs You badge/aging/cap, 
   // Top Needs You badge visible with 6; Needs You queue capped at 5 visible items + "Show 1 more"
   assert.equal(el("navNeedsBadge").classList.contains("hidden"), false);
   assert.equal(el("navNeedsBadgeCount").textContent, "6");
-  assert.equal(el("railNeedsYouList").querySelectorAll('[data-action="open-delegation"]').length, 5);
+  assert.equal(
+    el("railNeedsYouList").querySelectorAll('[data-action="open-delegation"]').length,
+    5
+  );
   assert.ok(el("railNeedsYouList").querySelector('[data-action="toggle-needs-all"]'));
 
   // Expanding Needs You reveals aged decision with .is-aged class
-  el("railNeedsYouList").querySelector('[data-action="toggle-needs-all"]').dispatchEvent({ type: "click" });
+  el("railNeedsYouList")
+    .querySelector('[data-action="toggle-needs-all"]')
+    .dispatchEvent({ type: "click" });
   const agedRow = el("railNeedsYouList").querySelector('[data-delegation-id="dlg_6"]');
-  assert.ok(agedRow && agedRow.classList.contains("is-aged"), "decision >24h old must carry .is-aged");
+  assert.ok(
+    agedRow && agedRow.classList.contains("is-aged"),
+    "decision >24h old must carry .is-aged"
+  );
 
   // Pin dlg_30 -> appears in Pinned section & persists to localStorage
   app.togglePinRailKey("job:dlg_30");
@@ -3684,7 +4941,9 @@ test("Brief-Rail: Pinning, Archiving (localStorage), Needs You badge/aging/cap, 
   app.toggleArchiveRailKey("job:dlg_30");
   assert.equal(el("railAmbientArchiveBtn").classList.contains("hidden"), false);
   assert.equal(el("railAmbientArchiveBtn").textContent, "1 archived");
-  assert.ok(JSON.parse(win.localStorage.getItem("simplex_rail_archived_v1")).includes("job:dlg_30"));
+  assert.ok(
+    JSON.parse(win.localStorage.getItem("simplex_rail_archived_v1")).includes("job:dlg_30")
+  );
 
   // Switch filter pill to Archived -> dlg_30 appears and can be restored
   const archPill = el("railFilterPills").querySelector('[data-filter="archived"]');
@@ -3719,7 +4978,7 @@ test("Brief-Rail: 500 conversations + 100 concurrent agents scale stress test (<
     { slug: "simplex-agent", label: "simplex-agent" },
     { slug: "homelab", label: "homelab" },
     { slug: "browser-engine", label: "browser-engine" },
-    { slug: "research", label: "research" }
+    { slug: "research", label: "research" },
   ];
   const jobs = [];
   const baseTs = Date.now();
@@ -3727,33 +4986,72 @@ test("Brief-Rail: 500 conversations + 100 concurrent agents scale stress test (<
 
   // 100 concurrent active agents across 5 swarms (20 each) + 1 lineage root
   const swarmSpecs = [
-    { prefix: "Browser Swarm", count: 20, space: "browser-engine", fmt: (i) => `Browser Swarm ${i}: Audit viewport case ${i}` },
-    { prefix: "Arch Tournament", count: 20, space: "simplex-agent", fmt: (i) => `Arch Tournament Team ${i}: Evaluate storage shard ${i}` },
-    { prefix: "Security Audit", count: 20, space: "simplex-agent", fmt: (i) => `Security Audit — Check vector ${i}` },
-    { prefix: "Build Factory", count: 20, space: "homelab", fmt: (i) => `Build Factory Worker ${i}: Compile target ${i}` },
-    { prefix: "Research Sweep", count: 20, space: "research", fmt: (i) => `Research Sweep [${i}/20]: Benchmark paper ${i}` }
+    {
+      prefix: "Browser Swarm",
+      count: 20,
+      space: "browser-engine",
+      fmt: (i) => `Browser Swarm ${i}: Audit viewport case ${i}`,
+    },
+    {
+      prefix: "Arch Tournament",
+      count: 20,
+      space: "simplex-agent",
+      fmt: (i) => `Arch Tournament Team ${i}: Evaluate storage shard ${i}`,
+    },
+    {
+      prefix: "Security Audit",
+      count: 20,
+      space: "simplex-agent",
+      fmt: (i) => `Security Audit — Check vector ${i}`,
+    },
+    {
+      prefix: "Build Factory",
+      count: 20,
+      space: "homelab",
+      fmt: (i) => `Build Factory Worker ${i}: Compile target ${i}`,
+    },
+    {
+      prefix: "Research Sweep",
+      count: 20,
+      space: "research",
+      fmt: (i) => `Research Sweep [${i}/20]: Benchmark paper ${i}`,
+    },
   ];
   for (const sw of swarmSpecs) {
     for (let i = 1; i <= sw.count; i++) {
       jobs.push({
-        id: "dlg_" + (seq++),
+        id: "dlg_" + seq++,
         numeric_id: seq,
         handle: "#" + seq,
         title: sw.fmt(i),
         state: i === 1 ? "needs_you" : "running",
         space_slug: sw.space,
-        updated_at_ms: baseTs - i * 1000
+        updated_at_ms: baseTs - i * 1000,
       });
     }
   }
 
   // 400 recent/completed conversations across the 4 spaces (including 10 parent->child lineages)
   for (let l = 0; l < 10; l++) {
-    const rootId = "dlg_" + (seq++);
+    const rootId = "dlg_" + seq++;
     const sp = spaces[l % spaces.length].slug;
-    jobs.push({ id: rootId, title: `Release Pipeline Wave ${l + 1}`, state: "ready", space_slug: sp, updated_at_ms: baseTs - 100000 - l * 500 });
+    jobs.push({
+      id: rootId,
+      title: `Release Pipeline Wave ${l + 1}`,
+      state: "ready",
+      space_slug: sp,
+      updated_at_ms: baseTs - 100000 - l * 500,
+    });
     for (let c = 1; c <= 4; c++) {
-      jobs.push({ id: "dlg_" + (seq++), parent_id: rootId, lineage_root_id: rootId, title: `Verify stage ${c} artifacts`, state: "ready", space_slug: sp, updated_at_ms: baseTs - 100000 - l * 500 - c });
+      jobs.push({
+        id: "dlg_" + seq++,
+        parent_id: rootId,
+        lineage_root_id: rootId,
+        title: `Verify stage ${c} artifacts`,
+        state: "ready",
+        space_slug: sp,
+        updated_at_ms: baseTs - 100000 - l * 500 - c,
+      });
     }
   }
   while (jobs.length < 500) {
@@ -3767,7 +5065,7 @@ test("Brief-Rail: 500 conversations + 100 concurrent agents scale stress test (<
       state: "ready",
       outcome: `Completed pass ${idx}`,
       space_slug: sp,
-      updated_at_ms: baseTs - 200000 - idx * 100
+      updated_at_ms: baseTs - 200000 - idx * 100,
     });
   }
 
@@ -3796,8 +5094,13 @@ test("Brief-Rail: 500 conversations + 100 concurrent agents scale stress test (<
     el("railSearchInput").dispatchEvent({ type: "input" });
     searchTimings.push(performance.now() - s0);
   }
-  const medianSearchMs = searchTimings.slice().sort((a, b) => a - b)[Math.floor(searchTimings.length / 2)];
-  assert.ok(medianSearchMs < 16, `expected sub-16ms instant search across 500 items, got ${medianSearchMs.toFixed(2)}ms (initial=${initialMs.toFixed(2)}ms)`);
+  const medianSearchMs = searchTimings.slice().sort((a, b) => a - b)[
+    Math.floor(searchTimings.length / 2)
+  ];
+  assert.ok(
+    medianSearchMs < 16,
+    `expected sub-16ms instant search across 500 items, got ${medianSearchMs.toFixed(2)}ms (initial=${initialMs.toFixed(2)}ms)`
+  );
 });
 
 /* =========================================================================
@@ -3808,19 +5111,19 @@ test("parseFileLinkUrl parses file:// URLs with line ranges and rejects invalid 
     path: "/repo/src/app.zig",
     startLine: 10,
     endLine: 20,
-    rawUrl: "file:///repo/src/app.zig#L10-L20"
+    rawUrl: "file:///repo/src/app.zig#L10-L20",
   });
   assert.deepEqual(pwa.parseFileLinkUrl("file:///repo/src/app.zig#L42"), {
     path: "/repo/src/app.zig",
     startLine: 42,
     endLine: 42,
-    rawUrl: "file:///repo/src/app.zig#L42"
+    rawUrl: "file:///repo/src/app.zig#L42",
   });
   assert.deepEqual(pwa.parseFileLinkUrl("file://localhost/repo/my%20notes.md#L5-12"), {
     path: "/repo/my notes.md",
     startLine: 5,
     endLine: 12,
-    rawUrl: "file://localhost/repo/my%20notes.md#L5-12"
+    rawUrl: "file://localhost/repo/my%20notes.md#L5-12",
   });
   assert.equal(pwa.parseFileLinkUrl("https://example.org/file.zig"), null);
   assert.equal(pwa.parseFileLinkUrl("javascript:alert(1)"), null);
@@ -3841,7 +5144,15 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
 
   // Built-in lenses registered cleanly
   const initialIds = app.getRightDockLenses().map((l) => l.id);
-  assert.deepEqual(initialIds, ["files", "diffs", "terminal", "sidechat", "browser", "split", "prototypes"]);
+  assert.deepEqual(initialIds, [
+    "files",
+    "diffs",
+    "terminal",
+    "sidechat",
+    "browser",
+    "split",
+    "prototypes",
+  ]);
 
   // External lens registration (e.g. Browser or Side Chat)
   assert.equal(typeof win.registerRightDockLens, "function");
@@ -3854,15 +5165,19 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
     badge: "2",
     mount(container, ctx) {
       mountedCount++;
-      container.innerHTML = '<div class="custom-side-chat" data-lens="' + ctx.lensId + '">Ephemeral thread</div>';
+      container.innerHTML =
+        '<div class="custom-side-chat" data-lens="' + ctx.lensId + '">Ephemeral thread</div>';
     },
     unmount(container) {
       unmountedCount++;
       container.innerHTML = "";
-    }
+    },
   });
 
-  assert.deepEqual(app.getRightDockLenses().map((l) => l.id), ["files", "diffs", "terminal", "sidechat", "browser", "split", "prototypes", "side-chat"]);
+  assert.deepEqual(
+    app.getRightDockLenses().map((l) => l.id),
+    ["files", "diffs", "terminal", "sidechat", "browser", "split", "prototypes", "side-chat"]
+  );
   const switcher = doc.getElementById("dockLensSwitcher");
   assert.ok(switcher.querySelector('[data-dock-lens="side-chat"]'));
   assert.match(switcher.textContent, /Side Chat/);
@@ -3874,7 +5189,9 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
     metaKey: true,
     shiftKey: true,
     key: "E",
-    preventDefault() { prevented = true; }
+    preventDefault() {
+      prevented = true;
+    },
   });
   assert.equal(prevented, true);
   assert.equal(app.getRightDockState().open, true);
@@ -3892,12 +5209,18 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
 
   // Unregister removes lens cleanly
   assert.equal(app.unregisterRightDockLens("side-chat"), true);
-  assert.deepEqual(app.getRightDockLenses().map((l) => l.id), ["files", "diffs", "terminal", "sidechat", "browser", "split", "prototypes"]);
+  assert.deepEqual(
+    app.getRightDockLenses().map((l) => l.id),
+    ["files", "diffs", "terminal", "sidechat", "browser", "split", "prototypes"]
+  );
 });
 
 test("Clicking a file:// link in chat intercepts cleanly and opens Right-Dock Files lens highlighted at #L10-L20", async () => {
   const fetchedUrls = [];
-  const sampleLines = Array.from({ length: 25 }, (_, i) => "line_" + (i + 1) + " = " + (i + 1) + ";").join("\n");
+  const sampleLines = Array.from(
+    { length: 25 },
+    (_, i) => "line_" + (i + 1) + " = " + (i + 1) + ";"
+  ).join("\n");
   const { app, doc } = createAppTestHarness({
     fullShell: true,
     innerWidth: 1440,
@@ -3918,13 +5241,19 @@ test("Clicking a file:// link in chat intercepts cleanly and opens Right-Dock Fi
               size_bytes: sampleLines.length,
               truncated: false,
               total_lines: 25,
-              content: sampleLines
+              content: sampleLines,
             };
-          }
+          },
         };
       }
-      return { ok: true, status: 200, async json() { return { ok: true, files: [] }; } };
-    }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true, files: [] };
+        },
+      };
+    },
   });
 
   app.handleIncomingEvent({
@@ -3934,9 +5263,9 @@ test("Clicking a file:// link in chat intercepts cleanly and opens Right-Dock Fi
       {
         id: 1,
         role: "assistant",
-        text: "Inspect [demo.zig](file:///repo/src/demo.zig#L10-L20) for details."
-      }
-    ]
+        text: "Inspect [demo.zig](file:///repo/src/demo.zig#L10-L20) for details.",
+      },
+    ],
   });
 
   const stream = doc.getElementById("streamInner");
@@ -3949,8 +5278,10 @@ test("Clicking a file:// link in chat intercepts cleanly and opens Right-Dock Fi
   let prevented = false;
   link.dispatchEvent({
     type: "click",
-    preventDefault() { prevented = true; },
-    stopPropagation() {}
+    preventDefault() {
+      prevented = true;
+    },
+    stopPropagation() {},
   });
   await new Promise(setImmediate);
 
@@ -3989,9 +5320,9 @@ test("Right-Dock keyboard shortcuts open Files (Cmd+Shift+O), Diffs (Cmd+Shift+D
             return {
               ok: true,
               root: "/repo",
-              files: [{ path: "/repo/src/main.zig", rel_path: "src/main.zig", language: "zig" }]
+              files: [{ path: "/repo/src/main.zig", rel_path: "src/main.zig", language: "zig" }],
             };
-          }
+          },
         };
       }
       if (u.startsWith("/api/dock/diff")) {
@@ -4007,17 +5338,20 @@ test("Right-Dock keyboard shortcuts open Files (Cmd+Shift+O), Diffs (Cmd+Shift+D
               clean: false,
               total_additions: 2,
               total_deletions: 1,
-              files: [{
-                rel_path: "src/main.zig",
-                path: "/repo/src/main.zig",
-                status: "M",
-                additions: 2,
-                deletions: 1,
-                binary: false,
-                patch: "@@ -1,2 +1,3 @@\n const x = 1;\n-const y = 2;\n+const y = 3;\n+const z = 4;\n"
-              }]
+              files: [
+                {
+                  rel_path: "src/main.zig",
+                  path: "/repo/src/main.zig",
+                  status: "M",
+                  additions: 2,
+                  deletions: 1,
+                  binary: false,
+                  patch:
+                    "@@ -1,2 +1,3 @@\n const x = 1;\n-const y = 2;\n+const y = 3;\n+const z = 4;\n",
+                },
+              ],
             };
-          }
+          },
         };
       }
       if (u.startsWith("/api/dock/processes")) {
@@ -4029,9 +5363,18 @@ test("Right-Dock keyboard shortcuts open Files (Cmd+Shift+O), Diffs (Cmd+Shift+D
               ok: true,
               pid: 4242,
               root: "/repo",
-              processes: [{ id: "dlg_54", title: "Right Dock", state: "running", target_root: "/repo", recent: false, canceled: false }]
+              processes: [
+                {
+                  id: "dlg_54",
+                  title: "Right Dock",
+                  state: "running",
+                  target_root: "/repo",
+                  recent: false,
+                  canceled: false,
+                },
+              ],
             };
-          }
+          },
         };
       }
       if (u.startsWith("/api/dock/exec")) {
@@ -4040,23 +5383,50 @@ test("Right-Dock keyboard shortcuts open Files (Cmd+Shift+O), Diffs (Cmd+Shift+D
           ok: true,
           status: 200,
           async json() {
-            return { ok: true, command: "git status -s", cwd: "/repo", exit_code: 0, timed_out: false, duration_ms: 8, stdout: " M src/main.zig\n", stderr: "" };
-          }
+            return {
+              ok: true,
+              command: "git status -s",
+              cwd: "/repo",
+              exit_code: 0,
+              timed_out: false,
+              duration_ms: 8,
+              stdout: " M src/main.zig\n",
+              stderr: "",
+            };
+          },
         };
       }
-      return { ok: true, status: 200, async json() { return { ok: true }; } };
-    }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { ok: true };
+        },
+      };
+    },
   });
 
   // Cmd+Shift+O opens Files
-  doc.body.dispatchEvent({ type: "keydown", metaKey: true, shiftKey: true, key: "O", preventDefault() {} });
+  doc.body.dispatchEvent({
+    type: "keydown",
+    metaKey: true,
+    shiftKey: true,
+    key: "O",
+    preventDefault() {},
+  });
   await new Promise(setImmediate);
   assert.equal(app.getRightDockState().open, true);
   assert.equal(app.getRightDockState().activeLensId, "files");
   assert.match(doc.getElementById("dockBody").textContent, /src\/main\.zig/);
 
   // Cmd+Shift+D switches to Diffs and supports unified -> split toggle
-  doc.body.dispatchEvent({ type: "keydown", ctrlKey: true, shiftKey: true, key: "D", preventDefault() {} });
+  doc.body.dispatchEvent({
+    type: "keydown",
+    ctrlKey: true,
+    shiftKey: true,
+    key: "D",
+    preventDefault() {},
+  });
   await new Promise(setImmediate);
   assert.equal(app.getRightDockState().activeLensId, "diffs");
   const dockBody = doc.getElementById("dockBody");
@@ -4067,7 +5437,13 @@ test("Right-Dock keyboard shortcuts open Files (Cmd+Shift+O), Diffs (Cmd+Shift+D
   assert.ok(dockBody.querySelector(".dock-diff-split-table"));
 
   // Cmd+Shift+J switches to Terminal and executes command
-  doc.body.dispatchEvent({ type: "keydown", metaKey: true, shiftKey: true, key: "J", preventDefault() {} });
+  doc.body.dispatchEvent({
+    type: "keydown",
+    metaKey: true,
+    shiftKey: true,
+    key: "J",
+    preventDefault() {},
+  });
   await new Promise(setImmediate);
   assert.equal(app.getRightDockState().activeLensId, "terminal");
   assert.match(dockBody.textContent, /Right Dock/);
@@ -4079,16 +5455,20 @@ test("Right-Dock keyboard shortcuts open Files (Cmd+Shift+O), Diffs (Cmd+Shift+D
   assert.match(dockBody.textContent, /M src\/main\.zig/);
 
   // Cmd+Shift+J again toggles dock closed
-  doc.body.dispatchEvent({ type: "keydown", metaKey: true, shiftKey: true, key: "J", preventDefault() {} });
+  doc.body.dispatchEvent({
+    type: "keydown",
+    metaKey: true,
+    shiftKey: true,
+    key: "J",
+    preventDefault() {},
+  });
   assert.equal(app.getRightDockState().open, false);
 });
-
-
 
 test("/btw slash command parses cleanly, appears in autocomplete, and routes to side_chat_start without submitting to main", async () => {
   assert.deepEqual(pwa.parseBtwCommand("/btw what is the cache TTL?"), {
     matched: true,
-    question: "what is the cache TTL?"
+    question: "what is the cache TTL?",
   });
   assert.deepEqual(pwa.parseBtwCommand("/btw"), { matched: true, question: "" });
   assert.equal(pwa.parseBtwCommand("regular message /btw"), null);
@@ -4100,13 +5480,23 @@ test("/btw slash command parses cleanly, appears in autocomplete, and routes to 
   class FakeSocket {
     constructor() {
       this.readyState = 1;
-      setImmediate(() => { if (this.onopen) this.onopen(); });
+      setImmediate(() => {
+        if (this.onopen) this.onopen();
+      });
     }
-    send(line) { sentOps.push(JSON.parse(line)); }
+    send(line) {
+      sentOps.push(JSON.parse(line));
+    }
   }
   const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
   await new Promise(setImmediate);
-  app.handleIncomingEvent({ type: "snapshot", seq: 1, entries: [], work: { jobs: [] }, side_chats: [] });
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [] },
+    side_chats: [],
+  });
 
   const composer = doc.getElementById("composerInput");
   composer.value = "/btw quick sanity check";
@@ -4119,7 +5509,10 @@ test("/btw slash command parses cleanly, appears in autocomplete, and routes to 
   assert.ok(startOp);
   assert.equal(startOp.mode, "fork");
   assert.equal(startOp.initial_prompt, "quick sanity check");
-  assert.equal(sentOps.some((op) => op.op === "submit"), false);
+  assert.equal(
+    sentOps.some((op) => op.op === "submit"),
+    false
+  );
 });
 
 test("side-chat drawer toggles via Ctrl/Cmd+;, preserves draft on hide, streams deltas, and hydrates on reconnect", async () => {
@@ -4127,7 +5520,13 @@ test("side-chat drawer toggles via Ctrl/Cmd+;, preserves draft on hide, streams 
   const dock = doc.getElementById("sideDock");
   assert.ok(dock.classList.contains("hidden"));
 
-  doc.body.dispatchEvent({ type: "keydown", key: ";", code: "Semicolon", ctrlKey: true, preventDefault() {} });
+  doc.body.dispatchEvent({
+    type: "keydown",
+    key: ";",
+    code: "Semicolon",
+    ctrlKey: true,
+    preventDefault() {},
+  });
   assert.ok(!dock.classList.contains("hidden"));
 
   const sideInput = doc.getElementById("sideChatInput");
@@ -4146,26 +5545,44 @@ test("side-chat drawer toggles via Ctrl/Cmd+;, preserves draft on hide, streams 
     seq: 2,
     entries: [],
     work: { jobs: [] },
-    side_chats: [{
-      side_chat_id: "sc_live_1",
-      mode: "fork",
-      state: "active",
-      busy: true,
-      escalated: false,
-      model: "openai/qwen4-35b-a3b",
-      entries: [{ seq: 1, role: "user", text: "Hello?", ts_ms: 100 }],
-      streaming_text: ""
-    }]
+    side_chats: [
+      {
+        side_chat_id: "sc_live_1",
+        mode: "fork",
+        state: "active",
+        busy: true,
+        escalated: false,
+        model: "openai/qwen4-35b-a3b",
+        entries: [{ seq: 1, role: "user", text: "Hello?", ts_ms: 100 }],
+        streaming_text: "",
+      },
+    ],
   });
-  app.handleIncomingEvent({ type: "side_chat_delta", seq: 3, side_chat_id: "sc_live_1", text: "Streaming " });
-  app.handleIncomingEvent({ type: "side_chat_delta", seq: 4, side_chat_id: "sc_live_1", text: "answer." });
+  app.handleIncomingEvent({
+    type: "side_chat_delta",
+    seq: 3,
+    side_chat_id: "sc_live_1",
+    text: "Streaming ",
+  });
+  app.handleIncomingEvent({
+    type: "side_chat_delta",
+    seq: 4,
+    side_chat_id: "sc_live_1",
+    text: "answer.",
+  });
   assert.match(doc.getElementById("sideChatStream").innerHTML, /Streaming answer./);
 
   app.handleIncomingEvent({
     type: "side_chat_entry",
     seq: 5,
     side_chat_id: "sc_live_1",
-    entry: { seq: 2, role: "assistant", text: "Streaming answer.", ts_ms: 200, model: "openai/qwen4-35b-a3b" }
+    entry: {
+      seq: 2,
+      role: "assistant",
+      text: "Streaming answer.",
+      ts_ms: 200,
+      model: "openai/qwen4-35b-a3b",
+    },
   });
   app.handleIncomingEvent({
     type: "side_chat_state",
@@ -4175,7 +5592,7 @@ test("side-chat drawer toggles via Ctrl/Cmd+;, preserves draft on hide, streams 
     state: "active",
     busy: false,
     escalated: false,
-    model: "openai/qwen4-35b-a3b"
+    model: "openai/qwen4-35b-a3b",
   });
   assert.ok(!doc.getElementById("sideChatPromoteBar").classList.contains("hidden"));
 });
@@ -4185,9 +5602,13 @@ test("side_chat_promote inserts framed data into main composer and freezes side 
   class FakeSocket {
     constructor() {
       this.readyState = 1;
-      setImmediate(() => { if (this.onopen) this.onopen(); });
+      setImmediate(() => {
+        if (this.onopen) this.onopen();
+      });
     }
-    send(line) { sentOps.push(JSON.parse(line)); }
+    send(line) {
+      sentOps.push(JSON.parse(line));
+    }
   }
   const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
   await new Promise(setImmediate);
@@ -4197,17 +5618,25 @@ test("side_chat_promote inserts framed data into main composer and freezes side 
     seq: 1,
     entries: [],
     work: { jobs: [] },
-    side_chats: [{
-      side_chat_id: "sc_prom_1",
-      mode: "fork",
-      state: "active",
-      busy: false,
-      model: "openai/qwen4-35b-a3b",
-      entries: [
-        { seq: 1, role: "user", text: "Check flag", ts_ms: 1 },
-        { seq: 2, role: "assistant", text: "Flag is read-only.", ts_ms: 2, model: "openai/qwen4-35b-a3b" }
-      ]
-    }]
+    side_chats: [
+      {
+        side_chat_id: "sc_prom_1",
+        mode: "fork",
+        state: "active",
+        busy: false,
+        model: "openai/qwen4-35b-a3b",
+        entries: [
+          { seq: 1, role: "user", text: "Check flag", ts_ms: 1 },
+          {
+            seq: 2,
+            role: "assistant",
+            text: "Flag is read-only.",
+            ts_ms: 2,
+            model: "openai/qwen4-35b-a3b",
+          },
+        ],
+      },
+    ],
   });
   app.toggleSideChatDrawer();
   doc.getElementById("sideChatPromoteBtn").dispatchEvent({ type: "click" });
@@ -4222,15 +5651,16 @@ test("side_chat_promote inserts framed data into main composer and freezes side 
     side_chat_id: "sc_prom_1",
     frozen: true,
     submitted_to_main: false,
-    framed_text: "[[sidechat:sc_prom_1]]\n<side_chat_context type=\"data_only\">Flag is read-only.</side_chat_context>",
+    framed_text:
+      '[[sidechat:sc_prom_1]]\n<side_chat_context type="data_only">Flag is read-only.</side_chat_context>',
     side_chat: {
       side_chat_id: "sc_prom_1",
       mode: "fork",
       state: "frozen",
       busy: false,
       model: "openai/qwen4-35b-a3b",
-      promoted_at_ms: 999
-    }
+      promoted_at_ms: 999,
+    },
   });
 
   assert.match(doc.getElementById("composerInput").value, /[[sidechat:sc_prom_1]]/);
@@ -4244,9 +5674,13 @@ test("soft close shows 10s Undo toast that restores side chat, and End & erase w
   class FakeSocket {
     constructor() {
       this.readyState = 1;
-      setImmediate(() => { if (this.onopen) this.onopen(); });
+      setImmediate(() => {
+        if (this.onopen) this.onopen();
+      });
     }
-    send(line) { sentOps.push(JSON.parse(line)); }
+    send(line) {
+      sentOps.push(JSON.parse(line));
+    }
   }
   const { app, doc } = createAppTestHarness({ fullShell: true, WebSocket: FakeSocket });
   await new Promise(setImmediate);
@@ -4256,14 +5690,16 @@ test("soft close shows 10s Undo toast that restores side chat, and End & erase w
     seq: 1,
     entries: [],
     work: { jobs: [] },
-    side_chats: [{
-      side_chat_id: "sc_life_1",
-      mode: "blank",
-      state: "active",
-      busy: false,
-      model: "openai/qwen4-35b-a3b",
-      entries: [{ seq: 1, role: "user", text: "Ephemeral", ts_ms: 1 }]
-    }]
+    side_chats: [
+      {
+        side_chat_id: "sc_life_1",
+        mode: "blank",
+        state: "active",
+        busy: false,
+        model: "openai/qwen4-35b-a3b",
+        entries: [{ seq: 1, role: "user", text: "Ephemeral", ts_ms: 1 }],
+      },
+    ],
   });
   app.toggleSideChatDrawer();
 
@@ -4279,8 +5715,8 @@ test("soft close shows 10s Undo toast that restores side chat, and End & erase w
       mode: "blank",
       state: "grace",
       busy: false,
-      grace_expires_ms: Date.now() + 10000
-    }
+      grace_expires_ms: Date.now() + 10000,
+    },
   });
 
   const toast = doc.getElementById("toast");
@@ -4291,7 +5727,9 @@ test("soft close shows 10s Undo toast that restores side chat, and End & erase w
   assert.equal(undoBtn.textContent, "Undo");
 
   undoBtn.dispatchEvent({ type: "click" });
-  assert.ok(sentOps.some((op) => op.op === "side_chat_undo_close" && op.side_chat_id === "sc_life_1"));
+  assert.ok(
+    sentOps.some((op) => op.op === "side_chat_undo_close" && op.side_chat_id === "sc_life_1")
+  );
 
   app.handleIncomingEvent({
     ok: true,
@@ -4302,8 +5740,8 @@ test("soft close shows 10s Undo toast that restores side chat, and End & erase w
       mode: "blank",
       state: "active",
       busy: false,
-      entries: [{ seq: 1, role: "user", text: "Ephemeral", ts_ms: 1 }]
-    }
+      entries: [{ seq: 1, role: "user", text: "Ephemeral", ts_ms: 1 }],
+    },
   });
   assert.ok(!doc.getElementById("sideChatEraseBtn").classList.contains("hidden"));
 
@@ -4319,12 +5757,11 @@ test("soft close shows 10s Undo toast that restores side chat, and End & erase w
     op: "side_chat_erase",
     side_chat_id: "sc_life_1",
     erased: true,
-    side_chat: { side_chat_id: "sc_life_1", state: "purged", erased: true }
+    side_chat: { side_chat_id: "sc_life_1", state: "purged", erased: true },
   });
   assert.equal(sideInput.value, "");
   assert.ok(doc.getElementById("sideChatEraseBtn").classList.contains("hidden"));
 });
-
 
 test("Native /stats card renderer parses ANSI output cleanly with zero inline styles and XSS escaping", () => {
   const sampleStats = [
@@ -4340,7 +5777,7 @@ test("Native /stats card renderer parses ANSI output cleanly with zero inline st
     "│ Bash        ████████░░  95% (95✓ · 5✕)              │",
     "│ MCP servers Total       30d         7d              │",
     "│ simplex     50✓         40✓         15✓             │",
-    "╰────────────────────────────────────────────────────╯"
+    "╰────────────────────────────────────────────────────╯",
   ].join("\n");
 
   const parsed = pwa.parseSimplexStatsText(sampleStats);
@@ -4354,7 +5791,10 @@ test("Native /stats card renderer parses ANSI output cleanly with zero inline st
   const html = pwa.renderNativeStatsCardHtml(parsed);
   assert.match(html, /class="native-stats-card"/);
   assert.match(html, /<progress class="stats-meter is-ok" max="100" value="95"><\/progress>/);
-  assert.ok(!html.includes("style="), "Native stats card must emit zero inline styles for strict CSP");
+  assert.ok(
+    !html.includes("style="),
+    "Native stats card must emit zero inline styles for strict CSP"
+  );
   assert.ok(!html.includes("<script>"), "Scope text must be HTML-escaped");
   assert.ok(!html.includes("\u001b["), "Raw ANSI escapes must not leak into rendered stats card");
 
@@ -4370,7 +5810,9 @@ test("Inline browser cards parse safely, render in Markdown, and open Live Brows
   const valid = pwa.parseInlineBrowserCardToken("demo|https://example.com/docs|Docs Page");
   assert.deepEqual(valid, { session: "demo", url: "https://example.com/docs", label: "Docs Page" });
 
-  const mdHtml = pwa.renderMarkdown("Check the live preview:\n\n[[browser:demo|https://example.com/docs|Docs Page]]");
+  const mdHtml = pwa.renderMarkdown(
+    "Check the live preview:\n\n[[browser:demo|https://example.com/docs|Docs Page]]"
+  );
   assert.match(mdHtml, /class="inline-browser-card"/);
   assert.match(mdHtml, /data-action="open-browser-card"/);
   assert.match(mdHtml, /data-browser-session="demo"/);
@@ -4380,9 +5822,16 @@ test("Inline browser cards parse safely, render in Markdown, and open Live Brows
   app.handleIncomingEvent({
     type: "snapshot",
     seq: 1,
-    entries: [{ id: "m1", role: "assistant", text: "[[browser:demo|https://example.com/docs|Docs Page]]", ts_ms: 1000 }],
+    entries: [
+      {
+        id: "m1",
+        role: "assistant",
+        text: "[[browser:demo|https://example.com/docs|Docs Page]]",
+        ts_ms: 1000,
+      },
+    ],
     turn: { busy: false },
-    work: {}
+    work: {},
   });
   const btn = doc.getElementById("streamInner").querySelector('[data-action="open-browser-card"]');
   assert.ok(btn, "Inline browser card open button should render in stream");
@@ -4435,14 +5884,24 @@ test("Prototypes viewer lens fetches /api/prototypes, opens generous 760px/54vw 
           json: async () => ({
             ok: true,
             prototypes: [
-              { slug: "simplex-os", title: "SimplexOS — WASM Microkernel", description: "WASM kernel", sizeBytes: 15800 },
-              { slug: "zig-wasm", title: "Prototype A — Zig WASM", description: "Ring buffer", sizeBytes: 12400 }
-            ]
-          })
+              {
+                slug: "simplex-os",
+                title: "SimplexOS — WASM Microkernel",
+                description: "WASM kernel",
+                sizeBytes: 15800,
+              },
+              {
+                slug: "zig-wasm",
+                title: "Prototype A — Zig WASM",
+                description: "Ring buffer",
+                sizeBytes: 12400,
+              },
+            ],
+          }),
         };
       }
       return { ok: true, status: 200, json: async () => ({ ok: true }) };
-    }
+    },
   });
 
   const list = await app.fetchPrototypes(true);
@@ -4468,7 +5927,7 @@ test("Left sidebar resizer & Right sidepanel generous width enforce >=320px cent
   assert.equal(pwa.clampRailWidthPx(900, 1440, false), 640);
   assert.equal(pwa.clampRailWidthPx(700, 1100, false), 528); // floor(1100 * 0.48)
   assert.equal(pwa.getMaxDockWidthPx(1440, 240), 880); // 1440 - 240 - 320
-  assert.equal(pwa.getMaxDockWidthPx(1440, 0), 1120);  // rail collapsed: 1440 - 320
+  assert.equal(pwa.getMaxDockWidthPx(1440, 0), 1120); // rail collapsed: 1440 - 320
   assert.equal(pwa.getMaxDockWidthPx(2560, 240), 1400); // ultrawide cap
   assert.equal(pwa.clampDockWidthPx(200, 1440, 240), 340); // min 340px
   assert.equal(pwa.getDefaultDockWidthForLens("prototypes", 1440, 240), 760);
@@ -4494,13 +5953,24 @@ test("Left sidebar resizer & Right sidepanel generous width enforce >=320px cent
 
   // Drag right dock resizer wider and confirm body.is-resizing-pane disables iframe pointer-events during drag
   const dockResizer = doc.getElementById("dockResizer");
-  dockResizer.dispatchEvent({ type: "pointerdown", clientX: 680, pointerId: 1, preventDefault() {} });
-  assert.ok(doc.body.classList.contains("is-resizing-pane"), "body.is-resizing-pane must activate during drag");
+  dockResizer.dispatchEvent({
+    type: "pointerdown",
+    clientX: 680,
+    pointerId: 1,
+    preventDefault() {},
+  });
+  assert.ok(
+    doc.body.classList.contains("is-resizing-pane"),
+    "body.is-resizing-pane must activate during drag"
+  );
   assert.ok(doc.getElementById("app").classList.contains("dock-resizing"));
   win.dispatchEvent({ type: "pointermove", clientX: 580 }); // +100px -> 860px
   assert.equal(app.getRightDockState().width, 860);
   win.dispatchEvent({ type: "pointerup" });
-  assert.ok(!doc.body.classList.contains("is-resizing-pane"), "body.is-resizing-pane must clear on pointerup");
+  assert.ok(
+    !doc.body.classList.contains("is-resizing-pane"),
+    "body.is-resizing-pane must clear on pointerup"
+  );
   assert.equal(win.localStorage.getItem("simplex_dock_width"), "860");
 
   // Expanding left rail dynamically re-clamps right dock so center pane stays >= 320px
@@ -4522,7 +5992,9 @@ test("Left sidebar resizer & Right sidepanel generous width enforce >=320px cent
 test("Router cold-boots Space-filtered Work Dashboard with query & selected preview without click choreography", async () => {
   const fetched = [];
   class BootSocket {
-    constructor() { this.readyState = 1; }
+    constructor() {
+      this.readyState = 1;
+    }
     send() {}
     close() {}
   }
@@ -4533,7 +6005,13 @@ test("Router cold-boots Space-filtered Work Dashboard with query & selected prev
     fetch: async (url) => {
       fetched.push(url);
       if (url === "/api/auth/check") {
-        return { ok: true, status: 200, async json() { return { authenticated: true, method: "cookie" }; } };
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { authenticated: true, method: "cookie" };
+          },
+        };
       }
       if (url === "/api/delegations/dlg_12") {
         return {
@@ -4547,14 +6025,20 @@ test("Router cold-boots Space-filtered Work Dashboard with query & selected prev
                 state: "ready",
                 space_slug: "alpha",
                 rev: 2,
-                outcome: "OAuth callback fixed"
-              }
+                outcome: "OAuth callback fixed",
+              },
             };
-          }
+          },
         };
       }
-      return { ok: true, status: 200, async json() { return {}; } };
-    }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {};
+        },
+      };
+    },
   });
 
   // Immediately on boot before snapshot arrives: Work Dashboard is active (no Assistant homepage flash!)
@@ -4568,12 +6052,15 @@ test("Router cold-boots Space-filtered Work Dashboard with query & selected prev
     seq: 1,
     entries: [],
     work: {
-      spaces: [{ slug: "alpha", label: "Alpha" }, { slug: "beta", label: "Beta" }],
+      spaces: [
+        { slug: "alpha", label: "Alpha" },
+        { slug: "beta", label: "Beta" },
+      ],
       jobs: [
         { id: "dlg_12", title: "Fix OAuth login", state: "ready", space_slug: "alpha", rev: 2 },
-        { id: "dlg_13", title: "Beta unrelated", state: "ready", space_slug: "beta", rev: 1 }
-      ]
-    }
+        { id: "dlg_13", title: "Beta unrelated", state: "ready", space_slug: "beta", rev: 1 },
+      ],
+    },
   });
   await new Promise((r) => setTimeout(r, 10));
 
@@ -4589,7 +6076,9 @@ test("Router cold-boots Space-filtered Work Dashboard with query & selected prev
 test("Router cold-boots nested delegation Review Sheet deep link directly onto Transcript tab and backs out cleanly", async () => {
   let resolveDetail = null;
   class BootSocket {
-    constructor() { this.readyState = 1; }
+    constructor() {
+      this.readyState = 1;
+    }
     send() {}
     close() {}
   }
@@ -4599,31 +6088,46 @@ test("Router cold-boots nested delegation Review Sheet deep link directly onto T
     WebSocket: BootSocket,
     fetch: async (url) => {
       if (url === "/api/auth/check") {
-        return { ok: true, status: 200, async json() { return { authenticated: true, method: "cookie" }; } };
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { authenticated: true, method: "cookie" };
+          },
+        };
       }
       if (url === "/api/delegations/dlg_42") {
         return await new Promise((resolve) => {
-          resolveDetail = () => resolve({
-            ok: true,
-            status: 200,
-            async json() {
-              return {
-                delegation: {
-                  id: "dlg_42",
-                  title: "Canonical Router",
-                  state: "ready",
-                  rev: 3,
-                  diff: "--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-a\n+b",
-                  outcome: "Implemented canonical router",
-                  events: [{ event_index: 0, kind: "progress", text: "Finished router migration" }]
-                }
-              };
-            }
-          });
+          resolveDetail = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              async json() {
+                return {
+                  delegation: {
+                    id: "dlg_42",
+                    title: "Canonical Router",
+                    state: "ready",
+                    rev: 3,
+                    diff: "--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-a\n+b",
+                    outcome: "Implemented canonical router",
+                    events: [
+                      { event_index: 0, kind: "progress", text: "Finished router migration" },
+                    ],
+                  },
+                };
+              },
+            });
         });
       }
-      return { ok: true, status: 200, async json() { return {}; } };
-    }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {};
+        },
+      };
+    },
   });
 
   await new Promise((r) => setTimeout(r, 10));
@@ -4632,7 +6136,7 @@ test("Router cold-boots nested delegation Review Sheet deep link directly onto T
     type: "snapshot",
     seq: 1,
     entries: [],
-    work: { jobs: [{ id: "dlg_42", title: "Canonical Router", state: "ready", rev: 3 }] }
+    work: { jobs: [{ id: "dlg_42", title: "Canonical Router", state: "ready", rev: 3 }] },
   });
   assert.equal(app.getCurrentUrl(), "/work/canonical-router--dlg_42/review/transcript");
   assert.equal(app._getReviewStateForTest().open, true);
@@ -4663,7 +6167,9 @@ test("Router cold-boots nested delegation Review Sheet deep link directly onto T
 test("Router preserves #token= on alias deep-link URLs and across unauthenticated Auth Gate sign-in", async () => {
   const authBodies = [];
   class BootSocket {
-    constructor() { this.readyState = 1; }
+    constructor() {
+      this.readyState = 1;
+    }
     send() {}
     close() {}
   }
@@ -4674,13 +6180,29 @@ test("Router preserves #token= on alias deep-link URLs and across unauthenticate
     fetch: async (url, init) => {
       if (url === "/api/auth") {
         authBodies.push(JSON.parse(init.body));
-        return { ok: true, status: 200, async json() { return { ok: true }; } };
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true };
+          },
+        };
       }
-      return { ok: true, status: 200, async json() { return {}; } };
-    }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {};
+        },
+      };
+    },
   });
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(authBodies.length, 1, "hash token must be extracted BEFORE alias canonicalization strips hash");
+  assert.equal(
+    authBodies.length,
+    1,
+    "hash token must be extracted BEFORE alias canonicalization strips hash"
+  );
   assert.equal(authBodies[0].token, "super-secret-token");
   assert.equal(app.getCurrentUrl(), "/work");
   assert.equal(history.pushCount, 0);
@@ -4694,27 +6216,59 @@ test("Router preserves #token= on alias deep-link URLs and across unauthenticate
     WebSocket: BootSocket,
     fetch: async (url) => {
       if (url === "/api/auth/check") {
-        return { ok: authed, status: authed ? 200 : 401, async json() { return { authenticated: authed }; } };
+        return {
+          ok: authed,
+          status: authed ? 200 : 401,
+          async json() {
+            return { authenticated: authed };
+          },
+        };
       }
       if (url === "/api/auth") {
         authed = true;
-        return { ok: true, status: 200, async json() { return { ok: true }; } };
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true };
+          },
+        };
       }
       if (url === "/api/delegations/dlg_88") {
         fetchedDelegation = true;
-        return { ok: true, status: 200, async json() { return { delegation: { id: "dlg_88", title: "Fix login", state: "running" } }; } };
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { delegation: { id: "dlg_88", title: "Fix login", state: "running" } };
+          },
+        };
       }
-      return { ok: true, status: 200, async json() { return {}; } };
-    }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {};
+        },
+      };
+    },
   });
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(h2.app.getCurrentUrl(), "/work/fix-login--dlg_88", "auth gate must preserve deep-link URL");
+  assert.equal(
+    h2.app.getCurrentUrl(),
+    "/work/fix-login--dlg_88",
+    "auth gate must preserve deep-link URL"
+  );
   assert.equal(fetchedDelegation, false);
 
   h2.doc.getElementById("authTokenInput").value = "valid-token";
   h2.doc.getElementById("authForm").dispatchEvent({ type: "submit" });
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(fetchedDelegation, true, "signing in must immediately hydrate the deep-linked delegation");
+  assert.equal(
+    fetchedDelegation,
+    true,
+    "signing in must immediately hydrate the deep-linked delegation"
+  );
   assert.equal(h2.app.getCurrentUrl(), "/work/fix-login--dlg_88");
 });
 
@@ -4725,16 +6279,24 @@ test("Router canonicalizes stale/renamed slugs and live renames with replaceStat
       ok: true,
       status: 200,
       async json() {
-        return { delegation: { id: "dlg_42", title: "Renamed OAuth Flow", state: "running", rev: 2, events: [] } };
-      }
-    })
+        return {
+          delegation: {
+            id: "dlg_42",
+            title: "Renamed OAuth Flow",
+            state: "running",
+            rev: 2,
+            events: [],
+          },
+        };
+      },
+    }),
   });
 
   app.handleIncomingEvent({
     type: "snapshot",
     seq: 1,
     entries: [],
-    work: { jobs: [{ id: "dlg_42", title: "Renamed OAuth Flow", state: "running", rev: 1 }] }
+    work: { jobs: [{ id: "dlg_42", title: "Renamed OAuth Flow", state: "running", rev: 1 }] },
   });
 
   // Navigate from "/" to stale slug
@@ -4747,7 +6309,7 @@ test("Router canonicalizes stale/renamed slugs and live renames with replaceStat
   app.handleIncomingEvent({
     type: "work_update",
     seq: 2,
-    jobs: [{ id: "dlg_42", title: "Final OAuth v2", state: "running", rev: 2 }]
+    jobs: [{ id: "dlg_42", title: "Final OAuth v2", state: "running", rev: 2 }],
   });
   assert.equal(app.getCurrentUrl(), "/work/final-oauth-v2--dlg_42");
   assert.equal(history.pushCount, 1, "live title rename must NEVER pushState");
@@ -4773,9 +6335,11 @@ test("Router prevents colliding titles from stealing slugs and renders Disambigu
       status: 200,
       async json() {
         const id = url.split("/").pop();
-        return { delegation: { id, title: "Deploy staging", state: "running", rev: 1, events: [] } };
-      }
-    })
+        return {
+          delegation: { id, title: "Deploy staging", state: "running", rev: 1, events: [] },
+        };
+      },
+    }),
   });
 
   app.handleIncomingEvent({
@@ -4784,14 +6348,29 @@ test("Router prevents colliding titles from stealing slugs and renders Disambigu
     entries: [],
     work: {
       jobs: [
-        { id: "dlg_10", handle: "#10", title: "Deploy staging", state: "running", space_slug: "alpha" },
-        { id: "dlg_11", handle: "#11", title: "Deploy staging", state: "ready", space_slug: "beta" }
-      ]
-    }
+        {
+          id: "dlg_10",
+          handle: "#10",
+          title: "Deploy staging",
+          state: "running",
+          space_slug: "alpha",
+        },
+        {
+          id: "dlg_11",
+          handle: "#11",
+          title: "Deploy staging",
+          state: "ready",
+          space_slug: "beta",
+        },
+      ],
+    },
   });
 
   const card = doc.getElementById("streamInner").querySelector('[data-route-recovery="ambiguous"]');
-  assert.ok(card, "ambiguous bare slug must render Disambiguation View instead of guessing or crashing");
+  assert.ok(
+    card,
+    "ambiguous bare slug must render Disambiguation View instead of guessing or crashing"
+  );
   const rows = card.querySelectorAll('[data-action="open-delegation"]');
   assert.equal(rows.length, 2);
 
@@ -4810,7 +6389,9 @@ test("Router recovers cleanly from unknown routes, deleted delegations (404), mi
   // 1. Unknown arbitrary route
   const h1 = createAppTestHarness({ fullShell: true, initialUrl: "/totally/unknown/path" });
   h1.app.router.navigate("/totally/unknown/path", { force: true, replace: true });
-  const card1 = h1.doc.getElementById("streamInner").querySelector('[data-route-recovery="unknown_route"]');
+  const card1 = h1.doc
+    .getElementById("streamInner")
+    .querySelector('[data-route-recovery="unknown_route"]');
   assert.ok(card1, "unknown route must render recovery card");
   assert.ok(h1.doc.getElementById("composerDock").classList.contains("hidden"));
   card1.querySelector('[data-action="route-go-assistant"]').dispatchEvent({ type: "click" });
@@ -4820,13 +6401,21 @@ test("Router recovers cleanly from unknown routes, deleted delegations (404), mi
   // 2. Deleted delegation returning 404
   const h2 = createAppTestHarness({
     fullShell: true,
-    fetch: async () => ({ ok: false, status: 404, async json() { return { error: "not_found" }; } })
+    fetch: async () => ({
+      ok: false,
+      status: 404,
+      async json() {
+        return { error: "not_found" };
+      },
+    }),
   });
   h2.app.handleIncomingEvent({ type: "snapshot", seq: 1, entries: [], work: { jobs: [] } });
   h2.app.router.navigate("/work/deleted-task--dlg_9999");
   await new Promise((r) => setTimeout(r, 10));
   assert.ok(
-    h2.doc.getElementById("streamInner").querySelector('[data-route-recovery="unknown_delegation"]'),
+    h2.doc
+      .getElementById("streamInner")
+      .querySelector('[data-route-recovery="unknown_delegation"]'),
     "404 delegation must render Work item not found recovery card"
   );
   // Single Back press exits cleanly!
@@ -4840,7 +6429,7 @@ test("Router recovers cleanly from unknown routes, deleted delegations (404), mi
     type: "snapshot",
     seq: 1,
     entries: [],
-    work: { spaces: [{ slug: "alpha", label: "Alpha" }], jobs: [] }
+    work: { spaces: [{ slug: "alpha", label: "Alpha" }], jobs: [] },
   });
   h3.app.router.navigate("/spaces/ghost-space");
   assert.ok(
@@ -4863,17 +6452,17 @@ test("Router recovers cleanly from unknown routes, deleted delegations (404), mi
             title: "Ship it",
             state: "ready",
             outcome: "All good",
-            diff: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-1\n+2"
-          }
+            diff: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-1\n+2",
+          },
         };
-      }
-    })
+      },
+    }),
   });
   h4.app.handleIncomingEvent({
     type: "snapshot",
     seq: 1,
     entries: [],
-    work: { jobs: [{ id: "dlg_5", title: "Ship it", state: "ready" }] }
+    work: { jobs: [{ id: "dlg_5", title: "Ship it", state: "ready" }] },
   });
   h4.app.router.navigate("/work/ship-it--dlg_5/review/nonexistent-tab");
   await new Promise((r) => setTimeout(r, 10));
@@ -4892,7 +6481,7 @@ test("Rapid back-forward-back mid-load discards stale async responses and preser
       return await new Promise((resolve) => {
         resolvers.set(id, resolve);
       });
-    }
+    },
   });
 
   app.handleIncomingEvent({
@@ -4902,9 +6491,9 @@ test("Rapid back-forward-back mid-load discards stale async responses and preser
     work: {
       jobs: [
         { id: "dlg_a", title: "Alpha Task", state: "running", rev: 1 },
-        { id: "dlg_b", title: "Beta Task", state: "running", rev: 1 }
-      ]
-    }
+        { id: "dlg_b", title: "Beta Task", state: "running", rev: 1 },
+      ],
+    },
   });
 
   // Mash navigation: / -> dlg_a -> dlg_b -> Back(dlg_a) -> Back(/) -> Forward(dlg_a) -> open Review(transcript)
@@ -4919,10 +6508,24 @@ test("Rapid back-forward-back mid-load discards stale async responses and preser
   assert.equal(app.getCurrentUrl(), "/work/alpha-task--dlg_a/review/transcript");
 
   // Stale fetch for dlg_b now fails with 404 LATE while user is viewing dlg_a/review/transcript!
-  resolvers.get("dlg_b")({ ok: false, status: 404, async json() { return { error: "not_found" }; } });
+  resolvers.get("dlg_b")({
+    ok: false,
+    status: 404,
+    async json() {
+      return { error: "not_found" };
+    },
+  });
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(app.getCurrentUrl(), "/work/alpha-task--dlg_a/review/transcript", "late dlg_b 404 must NOT overwrite active URL");
-  assert.equal(app.store.activeThread.id, "dlg_a", "late dlg_b 404 must NOT flash Not Found over dlg_a");
+  assert.equal(
+    app.getCurrentUrl(),
+    "/work/alpha-task--dlg_a/review/transcript",
+    "late dlg_b 404 must NOT overwrite active URL"
+  );
+  assert.equal(
+    app.store.activeThread.id,
+    "dlg_a",
+    "late dlg_b 404 must NOT flash Not Found over dlg_a"
+  );
   assert.equal(app._getReviewStateForTest().open, true);
 
   // Now dlg_a fetch resolves with a RENAMED title and transcript -> MUST preserve /review/transcript while canonicalizing slug!
@@ -4937,13 +6540,17 @@ test("Rapid back-forward-back mid-load discards stale async responses and preser
           state: "ready",
           rev: 2,
           diff: "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-1\n+2",
-          events: [{ event_index: 0, kind: "progress", text: "Transcript line from dlg_a" }]
-        }
+          events: [{ event_index: 0, kind: "progress", text: "Transcript line from dlg_a" }],
+        },
       };
-    }
+    },
   });
   await new Promise((r) => setTimeout(r, 10));
-  assert.equal(app.getCurrentUrl(), "/work/alpha-renamed--dlg_a/review/transcript", "canonicalizing renamed title must preserve nested /review/transcript");
+  assert.equal(
+    app.getCurrentUrl(),
+    "/work/alpha-renamed--dlg_a/review/transcript",
+    "canonicalizing renamed title must preserve nested /review/transcript"
+  );
   assert.equal(app._getReviewStateForTest().activeTabId, "tab_transcript");
   assert.ok(doc.getElementById("reviewStage").textContent.includes("Transcript line from dlg_a"));
 });
@@ -4953,30 +6560,34 @@ test("Cold-boot bare unique slug + /review does not freeze on Summary before det
   const { app, history } = createAppTestHarness({
     fullShell: true,
     initialUrl: "/work/cold-review/review",
-    fetch: async () => await new Promise((resolve) => {
-      resolveDetail = () => resolve({
-        ok: true,
-        status: 200,
-        async json() {
-          return {
-            delegation: {
-              id: "dlg_cold",
-              title: "Cold review",
-              state: "ready",
-              diff: "--- a/x.js\n+++ b/x.js\n@@ -1 +1 @@\n-old\n+new",
-              outcome: "Summary text"
-            }
-          };
-        }
-      });
-    })
+    fetch: async () =>
+      await new Promise((resolve) => {
+        resolveDetail = () =>
+          resolve({
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                delegation: {
+                  id: "dlg_cold",
+                  title: "Cold review",
+                  state: "ready",
+                  diff: "--- a/x.js\n+++ b/x.js\n@@ -1 +1 @@\n-old\n+new",
+                  outcome: "Summary text",
+                },
+              };
+            },
+          });
+      }),
   });
 
   app.handleIncomingEvent({
     type: "snapshot",
     seq: 1,
     entries: [],
-    work: { jobs: [{ id: "dlg_cold", title: "Cold review", state: "ready", outcome: "Summary text" }] }
+    work: {
+      jobs: [{ id: "dlg_cold", title: "Cold review", state: "ready", outcome: "Summary text" }],
+    },
   });
   // Before detail resolves: canonicalized delegation slug, kept /review (NOT locked to /review/outcome!)
   assert.equal(app.getCurrentUrl(), "/work/cold-review--dlg_cold/review");
@@ -5005,10 +6616,10 @@ test("loadEarlierDelegationEvents refreshes open Review Sheet via canonical rout
                 state: "ready",
                 has_more: false,
                 oldest_cursor: 0,
-                events: [{ event_index: 5, kind: "progress", text: "Earlier event 5" }]
-              }
+                events: [{ event_index: 5, kind: "progress", text: "Earlier event 5" }],
+              },
             };
-          }
+          },
         };
       }
       return {
@@ -5022,19 +6633,19 @@ test("loadEarlierDelegationEvents refreshes open Review Sheet via canonical rout
               state: "ready",
               has_more: true,
               oldest_cursor: 10,
-              events: [{ event_index: 10, kind: "progress", text: "Latest event 10" }]
-            }
+              events: [{ event_index: 10, kind: "progress", text: "Latest event 10" }],
+            },
           };
-        }
+        },
       };
-    }
+    },
   });
 
   app.handleIncomingEvent({
     type: "snapshot",
     seq: 1,
     entries: [],
-    work: { jobs: [{ id: "dlg_hist", title: "Paged job", state: "ready" }] }
+    work: { jobs: [{ id: "dlg_hist", title: "Paged job", state: "ready" }] },
   });
   app.openDelegationThread("dlg_hist");
   await new Promise((r) => setTimeout(r, 10));
@@ -5055,15 +6666,15 @@ test("Mobile Work Dashboard selection and search filter sync cleanly with URL hi
       async json() {
         const id = url.split("/").pop();
         return { delegation: { id, title: "Mobile job", state: "running", rev: 1, events: [] } };
-      }
-    })
+      },
+    }),
   });
 
   app.handleIncomingEvent({
     type: "snapshot",
     seq: 1,
     entries: [],
-    work: { jobs: [{ id: "dlg_m1", title: "Mobile job", state: "running", rev: 1 }] }
+    work: { jobs: [{ id: "dlg_m1", title: "Mobile job", state: "running", rev: 1 }] },
   });
 
   app.openWorkDashboard();
@@ -5078,7 +6689,11 @@ test("Mobile Work Dashboard selection and search filter sync cleanly with URL hi
   searchInput.value = "mobile";
   searchInput.dispatchEvent({ type: "input" });
   assert.equal(app.getCurrentUrl(), "/work?q=mobile");
-  assert.equal(history.pushCount, pushBeforeSearch, "typing search filter must use replaceState, never pushState");
+  assert.equal(
+    history.pushCount,
+    pushBeforeSearch,
+    "typing search filter must use replaceState, never pushState"
+  );
 
   // Tap row -> pushes ?selected= and opens mobile detail pane
   const row = doc.getElementById("wdListPane").querySelector('[data-action="wd-select"]');
@@ -5113,21 +6728,31 @@ test("Skeptic: clicking alias links or re-opening current review tab never pushe
                 state: "ready",
                 diff: "diff --git a/r.js b/r.js\n+ok\n",
                 outcome: "Done",
-                events: [{ event_index: 0, kind: "progress", text: "Finished", timestamp_ms: 1000 }]
-              }
+                events: [
+                  { event_index: 0, kind: "progress", text: "Finished", timestamp_ms: 1000 },
+                ],
+              },
             };
-          }
+          },
         };
       }
-      return { ok: true, status: 200, async json() { return {}; } };
-    }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {};
+        },
+      };
+    },
   });
 
   app.handleIncomingEvent({
     type: "snapshot",
     seq: 1,
     entries: [],
-    work: { jobs: [{ id: "dlg_42", handle: "#42", numeric_id: 42, title: "Ship Router", state: "ready" }] }
+    work: {
+      jobs: [{ id: "dlg_42", handle: "#42", numeric_id: 42, title: "Ship Router", state: "ready" }],
+    },
   });
 
   app.openDelegationThread("dlg_42");
@@ -5139,7 +6764,11 @@ test("Skeptic: clicking alias links or re-opening current review tab never pushe
   app.router.navigate("/work/old-title--dlg_42");
   app.router.navigate("/work/dlg_42");
   app.router.navigate("/delegations/42");
-  assert.equal(history.pushCount, pushesAfterOpen, "alias links to current route must not push duplicates");
+  assert.equal(
+    history.pushCount,
+    pushesAfterOpen,
+    "alias links to current route must not push duplicates"
+  );
 
   // Open review (resolves to code-diff), then re-calling openDelegationReview without tab must NOT push duplicate
   app.openDelegationReview("dlg_42");
@@ -5147,7 +6776,11 @@ test("Skeptic: clicking alias links or re-opening current review tab never pushe
   const pushesAfterReview = history.pushCount;
   app.openDelegationReview("dlg_42");
   app.openReviewSheet();
-  assert.equal(history.pushCount, pushesAfterReview, "re-opening already-active review sheet must not duplicate history");
+  assert.equal(
+    history.pushCount,
+    pushesAfterReview,
+    "re-opening already-active review sheet must not duplicate history"
+  );
 
   // Single Back closes review -> delegation; second Back -> Assistant "/"
   history.back();
@@ -5167,7 +6800,13 @@ test("Skeptic: Review Sheet closes cleanly on pending bare-slug boot and shows R
       if (url.includes("/api/delegations/dlg_500")) {
         if (failOnce) {
           failOnce = false;
-          return { ok: false, status: 500, async json() { return { error: "internal_error" }; } };
+          return {
+            ok: false,
+            status: 500,
+            async json() {
+              return { error: "internal_error" };
+            },
+          };
         }
         return {
           ok: true,
@@ -5179,19 +6818,31 @@ test("Skeptic: Review Sheet closes cleanly on pending bare-slug boot and shows R
                 title: "Recovered Task",
                 state: "ready",
                 diff: "diff --git a/x b/x\n+fixed\n",
-                events: []
-              }
+                events: [],
+              },
             };
-          }
+          },
         };
       }
-      return { ok: true, status: 200, async json() { return {}; } };
-    }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {};
+        },
+      };
+    },
   });
 
   await app.loadDelegationDetail("dlg_500", false);
-  assert.equal(app._getReviewStateForTest().loading, false, "HTTP 500 must stop Review Sheet spinner");
-  const retryBtn = doc.getElementById("reviewStage").querySelector('[data-action="retry-delegation-detail"]');
+  assert.equal(
+    app._getReviewStateForTest().loading,
+    false,
+    "HTTP 500 must stop Review Sheet spinner"
+  );
+  const retryBtn = doc
+    .getElementById("reviewStage")
+    .querySelector('[data-action="retry-delegation-detail"]');
   assert.ok(retryBtn, "Review Sheet must render a Retry button on transient HTTP 500");
 
   // Clicking Retry inside reviewStage recovers cleanly and canonicalizes URL
@@ -5205,7 +6856,13 @@ test("Skeptic: Review Sheet closes cleanly on pending bare-slug boot and shows R
     fullShell: true,
     boot: true,
     initialUrl: "/work/pending-bare-task/review",
-    fetch: async () => ({ ok: true, status: 200, async json() { return { authenticated: true, method: "cookie" }; } })
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return { authenticated: true, method: "cookie" };
+      },
+    }),
   });
   assert.equal(h2.doc.getElementById("reviewBackdrop").classList.contains("open"), true);
   h2.app.closeReviewSheet();
@@ -5220,13 +6877,27 @@ test("Skeptic: sign-out discards in-flight delegation fetches and dead ?selected
     initialUrl: "/work?selected=dead-job--dlg_999",
     fetch: (url) => {
       if (url.includes("/api/logout")) {
-        return Promise.resolve({ ok: true, status: 200, async json() { return { ok: true }; } });
+        return Promise.resolve({
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true };
+          },
+        });
       }
       if (url.includes("/api/delegations/dlg_slow")) {
-        return new Promise((resolve) => { resolveSlowFetch = resolve; });
+        return new Promise((resolve) => {
+          resolveSlowFetch = resolve;
+        });
       }
-      return Promise.resolve({ ok: true, status: 200, async json() { return {}; } });
-    }
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        async json() {
+          return {};
+        },
+      });
+    },
   });
 
   // Dead ?selected=dlg_999 stays until snapshot, then strips via replaceState with zero pushes
@@ -5236,10 +6907,14 @@ test("Skeptic: sign-out discards in-flight delegation fetches and dead ?selected
     type: "snapshot",
     seq: 1,
     entries: [],
-    work: { jobs: [{ id: "dlg_slow", title: "Slow job", state: "running" }] }
+    work: { jobs: [{ id: "dlg_slow", title: "Slow job", state: "running" }] },
   });
   assert.equal(app.getCurrentUrl(), "/work");
-  assert.equal(history.pushCount, pushesBeforeSnap, "stripping dead ?selected= must use replaceState only");
+  assert.equal(
+    history.pushCount,
+    pushesBeforeSnap,
+    "stripping dead ?selected= must use replaceState only"
+  );
 
   // Start slow delegation fetch, then sign out before it resolves
   app.openDelegationThread("dlg_slow");
@@ -5254,9 +6929,13 @@ test("Skeptic: sign-out discards in-flight delegation fetches and dead ?selected
     status: 200,
     async json() {
       return { delegation: { id: "dlg_slow", title: "Slow job", state: "running", events: [] } };
-    }
+    },
   });
   await new Promise((r) => setTimeout(r, 15));
-  assert.equal(app.store.delegationDetails.has("dlg_slow"), false, "in-flight fetch must not repopulate store after signOut");
+  assert.equal(
+    app.store.delegationDetails.has("dlg_slow"),
+    false,
+    "in-flight fetch must not repopulate store after signOut"
+  );
   assert.equal(app.getCurrentUrl(), "/");
 });

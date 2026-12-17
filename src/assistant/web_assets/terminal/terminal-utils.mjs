@@ -1,12 +1,17 @@
-const ANSI_REGEX = /(?:\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[P^_X][^\x1b]*\x1b\\|\x1b[@-Z\\-_])/g;
+const ANSI_REGEX =
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ANSI escape sequence stripping
+  /(?:\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[P^_X][^\x1b]*\x1b\\|\x1b[@-Z\\-_])/g;
 
 export function stripAnsi(input) {
   if (!input) return "";
-  return String(input)
-    .replace(ANSI_REGEX, "")
-    .replace(/\r\n/g, "\n")
-    .replace(/\r/g, "")
-    .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "");
+  return (
+    String(input)
+      .replace(ANSI_REGEX, "")
+      .replace(/\r\n/g, "\n")
+      .replace(/\r/g, "")
+      // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional non-printable control character stripping
+      .replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, "")
+  );
 }
 
 export function sanitizeExternalUrl(raw) {
@@ -27,7 +32,8 @@ export function sanitizeExternalUrl(raw) {
 export function detectLocalPorts(rawText) {
   const clean = stripAnsi(rawText);
   if (!clean) return [];
-  const re = /(?:(https?):\/\/)?(?<![A-Za-z0-9._-])(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):(\d{1,5})(\/[^\s"'<>\)\]]*)?/gi;
+  const re =
+    /(?:(https?):\/\/)?(?<![A-Za-z0-9._-])(localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|\[::\]):(\d{1,5})(\/[^\s"'<>\)\]]*)?/gi;
   const byPort = new Map();
   let match;
   while ((match = re.exec(clean)) !== null) {
@@ -201,10 +207,16 @@ export function parseUrls(lineText) {
       while (raw.length > 0 && /[.,;:!?]/.test(raw[raw.length - 1])) {
         raw = raw.slice(0, -1);
       }
-      while (raw.endsWith(")") && (raw.match(/\(/g) || []).length < (raw.match(/\)/g) || []).length) {
+      while (
+        raw.endsWith(")") &&
+        (raw.match(/\(/g) || []).length < (raw.match(/\)/g) || []).length
+      ) {
         raw = raw.slice(0, -1);
       }
-      while (raw.endsWith("]") && (raw.match(/\[/g) || []).length < (raw.match(/\]/g) || []).length) {
+      while (
+        raw.endsWith("]") &&
+        (raw.match(/\[/g) || []).length < (raw.match(/\]/g) || []).length
+      ) {
         raw = raw.slice(0, -1);
       }
     } while (raw !== prevRaw);
@@ -220,12 +232,15 @@ export function parseUrls(lineText) {
   return results;
 }
 
-const FILE_EXT_PATTERN = "zig|ts|tsx|js|jsx|mjs|cjs|rs|go|py|c|h|cc|cpp|hpp|css|html|json|zon|md|sh|bash|zsh|yaml|yml|toml|sql|rb|java|kt|swift|txt";
+const FILE_EXT_PATTERN =
+  "zig|ts|tsx|js|jsx|mjs|cjs|rs|go|py|c|h|cc|cpp|hpp|css|html|json|zon|md|sh|bash|zsh|yaml|yml|toml|sql|rb|java|kt|swift|txt";
 
 export function parseFileReferences(lineText) {
   if (!lineText) return [];
   const re = new RegExp(
-    "(?<![A-Za-z0-9_:/-])((?:\\.{1,2}\\/|\\/)?[A-Za-z0-9_@.-]+(?:\\/[A-Za-z0-9_@.-]+)*\\.(?:" + FILE_EXT_PATTERN + ")):(\\d{1,7})(?::(\\d{1,5}))?(?![A-Za-z0-9_])",
+    "(?<![A-Za-z0-9_:/-])((?:\\.{1,2}\\/|\\/)?[A-Za-z0-9_@.-]+(?:\\/[A-Za-z0-9_@.-]+)*\\.(?:" +
+      FILE_EXT_PATTERN +
+      ")):(\\d{1,7})(?::(\\d{1,5}))?(?![A-Za-z0-9_])",
     "g"
   );
   const results = [];
@@ -257,7 +272,10 @@ export function extractRecentTerminalOutput(lines, maxLines = 25) {
   while (end >= 0 && cleaned[end].length === 0) end--;
   if (end < 0) return "";
   const start = Math.max(0, end - maxLines + 1);
-  return cleaned.slice(start, end + 1).join("\n").trim();
+  return cleaned
+    .slice(start, end + 1)
+    .join("\n")
+    .trim();
 }
 
 export function formatSendToChatSnippet({
@@ -301,18 +319,30 @@ export function encodeAccessoryKey(keyId, modifiers = {}) {
   const alt = Boolean(modifiers && modifiers.alt);
   const prefix = alt ? "\x1b" : "";
   switch (keyId) {
-    case "esc": return "\x1b";
-    case "tab": return "\t";
-    case "up": return "\x1b[A";
-    case "down": return "\x1b[B";
-    case "right": return "\x1b[C";
-    case "left": return "\x1b[D";
-    case "pipe": return prefix + "|";
-    case "slash": return prefix + "/";
-    case "tilde": return prefix + "~";
-    case "ctrl-c": return "\x03";
-    case "ctrl-d": return "\x04";
-    case "ctrl-l": return "\x0c";
+    case "esc":
+      return "\x1b";
+    case "tab":
+      return "\t";
+    case "up":
+      return "\x1b[A";
+    case "down":
+      return "\x1b[B";
+    case "right":
+      return "\x1b[C";
+    case "left":
+      return "\x1b[D";
+    case "pipe":
+      return prefix + "|";
+    case "slash":
+      return prefix + "/";
+    case "tilde":
+      return prefix + "~";
+    case "ctrl-c":
+      return "\x03";
+    case "ctrl-d":
+      return "\x04";
+    case "ctrl-l":
+      return "\x0c";
     default:
       if (typeof keyId === "string" && keyId.length === 1) {
         if (ctrl) {

@@ -18,7 +18,9 @@
   }
 
   function stripPrefix(raw) {
-    const t = String(raw || "").trim().replace(/^"(.*)"$/, "$1");
+    const t = String(raw || "")
+      .trim()
+      .replace(/^"(.*)"$/, "$1");
     if (t.startsWith("a/") || t.startsWith("b/")) return t.slice(2);
     return t;
   }
@@ -37,9 +39,10 @@
 
     function finishHunk() {
       if (curFile && curHunk) {
-        const hdr = curFile.headerLines.length > 0
-          ? curFile.headerLines
-          : ["--- a/" + curFile.path, "+++ b/" + curFile.path];
+        const hdr =
+          curFile.headerLines.length > 0
+            ? curFile.headerLines
+            : ["--- a/" + curFile.path, "+++ b/" + curFile.path];
         curHunk.rawPatch = hdr.concat([curHunk.header], curHunk.lines).join("\n") + "\n";
         curFile.hunks.push(curHunk);
         curHunk = null;
@@ -69,7 +72,7 @@
           additions: 0,
           deletions: 0,
           headerLines: [],
-          hunks: []
+          hunks: [],
         };
         continue;
       }
@@ -83,7 +86,7 @@
           additions: 0,
           deletions: 0,
           headerLines: [line],
-          hunks: []
+          hunks: [],
         };
         continue;
       }
@@ -117,13 +120,18 @@
           newStart: m ? Number(m[3]) : 1,
           newCount: m ? (m[4] != null ? Number(m[4]) : 1) : 0,
           lines: [],
-          rawPatch: ""
+          rawPatch: "",
         };
         continue;
       }
 
       if (curHunk) {
-        if (line.startsWith("+") || line.startsWith("-") || line.startsWith(" ") || line.startsWith("\\")) {
+        if (
+          line.startsWith("+") ||
+          line.startsWith("-") ||
+          line.startsWith(" ") ||
+          line.startsWith("\\")
+        ) {
           curHunk.lines.push(line);
           if (line.startsWith("+") && !line.startsWith("+++")) {
             curFile.additions += 1;
@@ -139,7 +147,7 @@
     return {
       files: files,
       totalAdditions: totalAdd,
-      totalDeletions: totalDel
+      totalDeletions: totalDel,
     };
   }
 
@@ -163,7 +171,7 @@
           leftText: line.slice(1),
           rightNum: newLine++,
           rightType: "ctx",
-          rightText: line.slice(1)
+          rightText: line.slice(1),
         });
         i += 1;
         continue;
@@ -189,7 +197,7 @@
             leftText: d ? d.text : "",
             rightNum: a ? a.num : "",
             rightType: a ? "add" : "empty",
-            rightText: a ? a.text : ""
+            rightText: a ? a.text : "",
           });
         }
         continue;
@@ -219,14 +227,14 @@
       dirty: false,
       files: [],
       parsed: { files: [], totalAdditions: 0, totalDeletions: 0 },
-      rawDiff: ""
+      rawDiff: "",
     };
     let checkpointState = {
       loaded: false,
       is_git_repo: false,
       dirty: false,
       dirty_files: [],
-      checkpoints: []
+      checkpoints: [],
     };
     let panelOpen = false;
     let activeTab = "diff";
@@ -237,8 +245,12 @@
     let busyAction = false;
     const turnCheckpointMap = new Map();
 
-    function getHeaderBtnEl() { return doc.getElementById("adeChangesBtn"); }
-    function getPanelEl() { return doc.getElementById("adeDiffDrawer"); }
+    function getHeaderBtnEl() {
+      return doc.getElementById("adeChangesBtn");
+    }
+    function getPanelEl() {
+      return doc.getElementById("adeDiffDrawer");
+    }
 
     async function refreshDiff() {
       if (typeof host.apiFetch !== "function") return;
@@ -255,9 +267,14 @@
           dirty: Boolean(data.dirty),
           files: Array.isArray(data.files) ? data.files : [],
           parsed: parsed,
-          rawDiff: data.diff || ""
+          rawDiff: data.diff || "",
         };
-        if (parsed.files.length > 0 && !parsed.files.some(function (f) { return f.path === selectedFilePath; })) {
+        if (
+          parsed.files.length > 0 &&
+          !parsed.files.some(function (f) {
+            return f.path === selectedFilePath;
+          })
+        ) {
           selectedFilePath = parsed.files[0].path;
         }
         renderTrigger();
@@ -276,7 +293,7 @@
           is_git_repo: Boolean(data.is_git_repo),
           dirty: Boolean(data.dirty),
           dirty_files: Array.isArray(data.dirty_files) ? data.dirty_files : [],
-          checkpoints: Array.isArray(data.checkpoints) ? data.checkpoints : []
+          checkpoints: Array.isArray(data.checkpoints) ? data.checkpoints : [],
         };
         renderTrigger();
         if (panelOpen) renderPanel();
@@ -290,7 +307,7 @@
         const resp = await host.apiFetch("/api/workspace/checkpoints", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ label: label || "Turn checkpoint" })
+          body: JSON.stringify({ label: label || "Turn checkpoint" }),
         });
         if (!resp || !resp.ok) return null;
         const data = await resp.json();
@@ -305,7 +322,9 @@
 
     async function applyHunkAction(action, filePath, hunkIdx) {
       if (busyAction || typeof host.apiFetch !== "function") return;
-      const file = diffState.parsed.files.find(function (f) { return f.path === filePath; });
+      const file = diffState.parsed.files.find(function (f) {
+        return f.path === filePath;
+      });
       const hunk = file && file.hunks[hunkIdx];
       if (!hunk || !hunk.rawPatch) return;
       busyAction = true;
@@ -317,10 +336,14 @@
           body: JSON.stringify({
             action: action,
             path: filePath,
-            patch: hunk.rawPatch
-          })
+            patch: hunk.rawPatch,
+          }),
         });
-        const data = resp ? await resp.json().catch(function () { return null; }) : null;
+        const data = resp
+          ? await resp.json().catch(function () {
+              return null;
+            })
+          : null;
         if (resp && resp.ok && data && data.ok) {
           if (host.showToast) host.showToast(action === "revert" ? "Hunk reverted" : "Hunk staged");
           await refreshDiff();
@@ -345,9 +368,13 @@
         const resp = await host.apiFetch("/api/workspace/checkpoints/restore", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ ref: ref, confirm_dirty: Boolean(confirmDirty) })
+          body: JSON.stringify({ ref: ref, confirm_dirty: Boolean(confirmDirty) }),
         });
-        const data = resp ? await resp.json().catch(function () { return null; }) : null;
+        const data = resp
+          ? await resp.json().catch(function () {
+              return null;
+            })
+          : null;
         if (resp && resp.status === 409 && data && data.error === "dirty_worktree") {
           dirtyConfirmRef = ref;
           dirtyConfirmFiles = Array.isArray(data.dirty_files) ? data.dirty_files : [];
@@ -358,7 +385,10 @@
         if (resp && resp.ok && data && data.ok) {
           dirtyConfirmRef = null;
           dirtyConfirmFiles = [];
-          if (host.showToast) host.showToast("Checkpoint restored (" + String(data.restored_sha || ref).slice(0, 8) + ")");
+          if (host.showToast)
+            host.showToast(
+              "Checkpoint restored (" + String(data.restored_sha || ref).slice(0, 8) + ")"
+            );
           await refreshDiff();
           await refreshCheckpoints();
         } else {
@@ -386,8 +416,12 @@
       if (fileCount > 0) {
         btn.innerHTML =
           '<span class="ade-chg-label">Diff</span>' +
-          '<span class="ade-chg-add">+' + adds + "</span>" +
-          '<span class="ade-chg-del">-' + dels + "</span>";
+          '<span class="ade-chg-add">+' +
+          adds +
+          "</span>" +
+          '<span class="ade-chg-del">-' +
+          dels +
+          "</span>";
       } else {
         btn.innerHTML = '<span class="ade-chg-label">Checkpoints</span>';
       }
@@ -401,18 +435,42 @@
       const rows = hunk.lines.map(function (line) {
         if (line.startsWith("+")) {
           const n = newLn++;
-          return '<div class="ade-dline add"><span class="ade-dlnum"></span><span class="ade-dlnum">' + n + '</span><span class="ade-dcode">' + escapeHtml(line) + "</span></div>";
+          return (
+            '<div class="ade-dline add"><span class="ade-dlnum"></span><span class="ade-dlnum">' +
+            n +
+            '</span><span class="ade-dcode">' +
+            escapeHtml(line) +
+            "</span></div>"
+          );
         }
         if (line.startsWith("-")) {
           const o = oldLn++;
-          return '<div class="ade-dline del"><span class="ade-dlnum">' + o + '</span><span class="ade-dlnum"></span><span class="ade-dcode">' + escapeHtml(line) + "</span></div>";
+          return (
+            '<div class="ade-dline del"><span class="ade-dlnum">' +
+            o +
+            '</span><span class="ade-dlnum"></span><span class="ade-dcode">' +
+            escapeHtml(line) +
+            "</span></div>"
+          );
         }
         if (line.startsWith("\\")) {
-          return '<div class="ade-dline meta"><span class="ade-dlnum"></span><span class="ade-dlnum"></span><span class="ade-dcode">' + escapeHtml(line) + "</span></div>";
+          return (
+            '<div class="ade-dline meta"><span class="ade-dlnum"></span><span class="ade-dlnum"></span><span class="ade-dcode">' +
+            escapeHtml(line) +
+            "</span></div>"
+          );
         }
         const o = oldLn++;
         const n = newLn++;
-        return '<div class="ade-dline ctx"><span class="ade-dlnum">' + o + '</span><span class="ade-dlnum">' + n + '</span><span class="ade-dcode">' + escapeHtml(line) + "</span></div>";
+        return (
+          '<div class="ade-dline ctx"><span class="ade-dlnum">' +
+          o +
+          '</span><span class="ade-dlnum">' +
+          n +
+          '</span><span class="ade-dcode">' +
+          escapeHtml(line) +
+          "</span></div>"
+        );
       });
       return '<div class="ade-diff-unified">' + rows.join("") + "</div>";
     }
@@ -422,8 +480,20 @@
       const rows = pairs.map(function (r) {
         return (
           '<div class="ade-sbs-row">' +
-            '<div class="ade-sbs-cell side-' + r.leftType + '"><span class="ade-dlnum">' + escapeHtml(r.leftNum) + '</span><span class="ade-dcode">' + escapeHtml(r.leftText) + "</span></div>" +
-            '<div class="ade-sbs-cell side-' + r.rightType + '"><span class="ade-dlnum">' + escapeHtml(r.rightNum) + '</span><span class="ade-dcode">' + escapeHtml(r.rightText) + "</span></div>" +
+          '<div class="ade-sbs-cell side-' +
+          r.leftType +
+          '"><span class="ade-dlnum">' +
+          escapeHtml(r.leftNum) +
+          '</span><span class="ade-dcode">' +
+          escapeHtml(r.leftText) +
+          "</span></div>" +
+          '<div class="ade-sbs-cell side-' +
+          r.rightType +
+          '"><span class="ade-dlnum">' +
+          escapeHtml(r.rightNum) +
+          '</span><span class="ade-dcode">' +
+          escapeHtml(r.rightText) +
+          "</span></div>" +
           "</div>"
         );
       });
@@ -435,91 +505,168 @@
       if (files.length === 0) {
         return (
           '<div class="ade-diff-empty">' +
-            '<span>Working tree clean' + (diffState.branch ? (" on " + escapeHtml(diffState.branch)) : "") + ".</span>" +
-            '<button type="button" class="quiet-inline-btn" data-ade-diff-action="refresh">Refresh</button>' +
+          "<span>Working tree clean" +
+          (diffState.branch ? " on " + escapeHtml(diffState.branch) : "") +
+          ".</span>" +
+          '<button type="button" class="quiet-inline-btn" data-ade-diff-action="refresh">Refresh</button>' +
           "</div>"
         );
       }
 
-      const fileTabs = files.map(function (f) {
-        const active = f.path === selectedFilePath;
-        const base = f.path.split("/").pop();
-        return (
-          '<button type="button" class="ade-diff-file-pill' + (active ? " active" : "") + '" data-ade-diff-file="' + escapeHtml(f.path) + '" title="' + escapeHtml(f.path) + '">' +
-            '<span class="ade-diff-file-name">' + escapeHtml(base) + "</span>" +
-            '<span class="ade-chg-add">+' + f.additions + "</span>" +
-            '<span class="ade-chg-del">-' + f.deletions + "</span>" +
-          "</button>"
-        );
-      }).join("");
+      const fileTabs = files
+        .map(function (f) {
+          const active = f.path === selectedFilePath;
+          const base = f.path.split("/").pop();
+          return (
+            '<button type="button" class="ade-diff-file-pill' +
+            (active ? " active" : "") +
+            '" data-ade-diff-file="' +
+            escapeHtml(f.path) +
+            '" title="' +
+            escapeHtml(f.path) +
+            '">' +
+            '<span class="ade-diff-file-name">' +
+            escapeHtml(base) +
+            "</span>" +
+            '<span class="ade-chg-add">+' +
+            f.additions +
+            "</span>" +
+            '<span class="ade-chg-del">-' +
+            f.deletions +
+            "</span>" +
+            "</button>"
+          );
+        })
+        .join("");
 
-      const activeFile = files.find(function (f) { return f.path === selectedFilePath; }) || files[0];
-      const hunksHtml = activeFile.hunks.map(function (h) {
-        const body = viewMode === "split" ? renderSplitHunkHtml(h) : renderUnifiedHunkHtml(h);
-        return (
-          '<div class="ade-hunk-block">' +
+      const activeFile =
+        files.find(function (f) {
+          return f.path === selectedFilePath;
+        }) || files[0];
+      const hunksHtml = activeFile.hunks
+        .map(function (h) {
+          const body = viewMode === "split" ? renderSplitHunkHtml(h) : renderUnifiedHunkHtml(h);
+          return (
+            '<div class="ade-hunk-block">' +
             '<div class="ade-hunk-head">' +
-              '<span class="ade-hunk-hdr">' + escapeHtml(h.header) + "</span>" +
-              '<div class="ade-hunk-actions">' +
-                '<button type="button" class="ade-hunk-btn accept" data-ade-hunk-action="stage" data-ade-hunk-path="' + escapeHtml(activeFile.path) + '" data-ade-hunk-idx="' + h.index + '"' + (busyAction ? " disabled" : "") + '>Accept</button>' +
-                '<button type="button" class="ade-hunk-btn revert" data-ade-hunk-action="revert" data-ade-hunk-path="' + escapeHtml(activeFile.path) + '" data-ade-hunk-idx="' + h.index + '"' + (busyAction ? " disabled" : "") + '>Revert</button>' +
-              "</div>" +
+            '<span class="ade-hunk-hdr">' +
+            escapeHtml(h.header) +
+            "</span>" +
+            '<div class="ade-hunk-actions">' +
+            '<button type="button" class="ade-hunk-btn accept" data-ade-hunk-action="stage" data-ade-hunk-path="' +
+            escapeHtml(activeFile.path) +
+            '" data-ade-hunk-idx="' +
+            h.index +
+            '"' +
+            (busyAction ? " disabled" : "") +
+            ">Accept</button>" +
+            '<button type="button" class="ade-hunk-btn revert" data-ade-hunk-action="revert" data-ade-hunk-path="' +
+            escapeHtml(activeFile.path) +
+            '" data-ade-hunk-idx="' +
+            h.index +
+            '"' +
+            (busyAction ? " disabled" : "") +
+            ">Revert</button>" +
+            "</div>" +
             "</div>" +
             body +
-          "</div>"
-        );
-      }).join("");
+            "</div>"
+          );
+        })
+        .join("");
 
       return (
-        '<div class="ade-diff-files-bar">' + fileTabs + "</div>" +
-        '<div class="ade-diff-path-row">' +
-          '<span class="ade-diff-fullpath">' + escapeHtml(activeFile.path) + "</span>" +
-          '<div class="ade-diff-mode-toggle" role="group" aria-label="Diff view mode">' +
-            '<button type="button" class="ade-seg-btn' + (viewMode === "unified" ? " active" : "") + '" data-ade-diff-mode="unified">Unified</button>' +
-            '<button type="button" class="ade-seg-btn' + (viewMode === "split" ? " active" : "") + '" data-ade-diff-mode="split">Split</button>' +
-          "</div>" +
+        '<div class="ade-diff-files-bar">' +
+        fileTabs +
         "</div>" +
-        '<div class="ade-diff-hunks">' + hunksHtml + "</div>"
+        '<div class="ade-diff-path-row">' +
+        '<span class="ade-diff-fullpath">' +
+        escapeHtml(activeFile.path) +
+        "</span>" +
+        '<div class="ade-diff-mode-toggle" role="group" aria-label="Diff view mode">' +
+        '<button type="button" class="ade-seg-btn' +
+        (viewMode === "unified" ? " active" : "") +
+        '" data-ade-diff-mode="unified">Unified</button>' +
+        '<button type="button" class="ade-seg-btn' +
+        (viewMode === "split" ? " active" : "") +
+        '" data-ade-diff-mode="split">Split</button>' +
+        "</div>" +
+        "</div>" +
+        '<div class="ade-diff-hunks">' +
+        hunksHtml +
+        "</div>"
       );
     }
 
     function renderCheckpointsTabHtml() {
       const confirmBanner = dirtyConfirmRef
-        ? (
-          '<div class="ade-cp-confirm" role="alert">' +
-            '<div class="ade-cp-confirm-text">Uncommitted changes in ' + dirtyConfirmFiles.length + ' file(s) would be overwritten (' + escapeHtml(dirtyConfirmFiles.slice(0, 4).join(", ")) + (dirtyConfirmFiles.length > 4 ? ", …" : "") + '). A safety backup snapshot will be created first.</div>' +
-            '<div class="ade-cp-confirm-actions">' +
-              '<button type="button" class="quiet-inline-btn" data-ade-cp-action="cancel-confirm">Cancel</button>' +
-              '<button type="button" class="ade-cp-danger-btn" data-ade-cp-action="confirm-restore" data-ade-cp-ref="' + escapeHtml(dirtyConfirmRef) + '"' + (busyAction ? " disabled" : "") + '>Confirm Restore</button>' +
-            "</div>" +
+        ? '<div class="ade-cp-confirm" role="alert">' +
+          '<div class="ade-cp-confirm-text">Uncommitted changes in ' +
+          dirtyConfirmFiles.length +
+          " file(s) would be overwritten (" +
+          escapeHtml(dirtyConfirmFiles.slice(0, 4).join(", ")) +
+          (dirtyConfirmFiles.length > 4 ? ", …" : "") +
+          "). A safety backup snapshot will be created first.</div>" +
+          '<div class="ade-cp-confirm-actions">' +
+          '<button type="button" class="quiet-inline-btn" data-ade-cp-action="cancel-confirm">Cancel</button>' +
+          '<button type="button" class="ade-cp-danger-btn" data-ade-cp-action="confirm-restore" data-ade-cp-ref="' +
+          escapeHtml(dirtyConfirmRef) +
+          '"' +
+          (busyAction ? " disabled" : "") +
+          ">Confirm Restore</button>" +
+          "</div>" +
           "</div>"
-        )
         : "";
 
       const items = checkpointState.checkpoints || [];
-      const rows = items.length > 0
-        ? items.map(function (cp) {
-            return (
-              '<div class="ade-cp-row">' +
-                '<div class="ade-cp-info">' +
-                  '<span class="ade-cp-kind kind-' + escapeHtml(cp.kind) + '">' + escapeHtml(cp.kind === "snapshot" ? "◈" : "●") + "</span>" +
-                  '<span class="ade-cp-sha">' + escapeHtml(cp.short_sha) + "</span>" +
-                  '<span class="ade-cp-label">' + escapeHtml(cp.label || cp.id) + "</span>" +
-                  '<span class="ade-cp-age">' + escapeHtml(formatRelativeTs(cp.created_at_s)) + "</span>" +
-                "</div>" +
-                '<button type="button" class="quiet-inline-btn" data-ade-cp-action="restore" data-ade-cp-ref="' + escapeHtml(cp.ref || cp.sha) + '"' + (busyAction ? " disabled" : "") + '>Restore</button>' +
-              "</div>"
-            );
-          }).join("")
-        : '<div class="ade-diff-empty">No checkpoints yet. Capture one to snapshot your working tree safely.</div>';
+      const rows =
+        items.length > 0
+          ? items
+              .map(function (cp) {
+                return (
+                  '<div class="ade-cp-row">' +
+                  '<div class="ade-cp-info">' +
+                  '<span class="ade-cp-kind kind-' +
+                  escapeHtml(cp.kind) +
+                  '">' +
+                  escapeHtml(cp.kind === "snapshot" ? "◈" : "●") +
+                  "</span>" +
+                  '<span class="ade-cp-sha">' +
+                  escapeHtml(cp.short_sha) +
+                  "</span>" +
+                  '<span class="ade-cp-label">' +
+                  escapeHtml(cp.label || cp.id) +
+                  "</span>" +
+                  '<span class="ade-cp-age">' +
+                  escapeHtml(formatRelativeTs(cp.created_at_s)) +
+                  "</span>" +
+                  "</div>" +
+                  '<button type="button" class="quiet-inline-btn" data-ade-cp-action="restore" data-ade-cp-ref="' +
+                  escapeHtml(cp.ref || cp.sha) +
+                  '"' +
+                  (busyAction ? " disabled" : "") +
+                  ">Restore</button>" +
+                  "</div>"
+                );
+              })
+              .join("")
+          : '<div class="ade-diff-empty">No checkpoints yet. Capture one to snapshot your working tree safely.</div>';
 
       return (
         confirmBanner +
         '<div class="ade-cp-toolbar">' +
-          '<span class="ade-cp-status">' + (checkpointState.dirty ? (checkpointState.dirty_files.length + " uncommitted file(s)") : "Working tree clean") + "</span>" +
-          '<button type="button" class="ade-cp-capture-btn" data-ade-cp-action="capture"' + (busyAction ? " disabled" : "") + '>+ Capture checkpoint</button>' +
+        '<span class="ade-cp-status">' +
+        (checkpointState.dirty
+          ? checkpointState.dirty_files.length + " uncommitted file(s)"
+          : "Working tree clean") +
+        "</span>" +
+        '<button type="button" class="ade-cp-capture-btn" data-ade-cp-action="capture"' +
+        (busyAction ? " disabled" : "") +
+        ">+ Capture checkpoint</button>" +
         "</div>" +
-        '<div class="ade-cp-list">' + rows + "</div>"
+        '<div class="ade-cp-list">' +
+        rows +
+        "</div>"
       );
     }
 
@@ -536,23 +683,40 @@
       const cpCount = (checkpointState.checkpoints || []).length;
       panel.innerHTML =
         '<div class="ade-diff-card">' +
-          '<div class="ade-diff-card-head">' +
-            '<div class="ade-diff-tabs" role="tablist">' +
-              '<button type="button" class="ade-diff-tab' + (activeTab === "diff" ? " active" : "") + '" data-ade-diff-tab="diff" role="tab" aria-selected="' + (activeTab === "diff" ? "true" : "false") + '">' +
-                'Changes <span class="ade-tab-num">' + fileCount + "</span>" +
-              "</button>" +
-              '<button type="button" class="ade-diff-tab' + (activeTab === "checkpoints" ? " active" : "") + '" data-ade-diff-tab="checkpoints" role="tab" aria-selected="' + (activeTab === "checkpoints" ? "true" : "false") + '">' +
-                'Checkpoints <span class="ade-tab-num">' + cpCount + "</span>" +
-              "</button>" +
-            "</div>" +
-            '<div class="ade-diff-head-right">' +
-              (diffState.branch ? '<span class="ade-branch-pill">' + escapeHtml(diffState.branch) + (diffState.head_sha ? (" · " + escapeHtml(diffState.head_sha.slice(0, 7))) : "") + "</span>" : "") +
-              '<button type="button" class="icon-btn ade-panel-close" data-ade-diff-action="close" aria-label="Close changes drawer">×</button>' +
-            "</div>" +
-          "</div>" +
-          '<div class="ade-diff-card-body">' +
-            (activeTab === "checkpoints" ? renderCheckpointsTabHtml() : renderDiffTabHtml()) +
-          "</div>" +
+        '<div class="ade-diff-card-head">' +
+        '<div class="ade-diff-tabs" role="tablist">' +
+        '<button type="button" class="ade-diff-tab' +
+        (activeTab === "diff" ? " active" : "") +
+        '" data-ade-diff-tab="diff" role="tab" aria-selected="' +
+        (activeTab === "diff" ? "true" : "false") +
+        '">' +
+        'Changes <span class="ade-tab-num">' +
+        fileCount +
+        "</span>" +
+        "</button>" +
+        '<button type="button" class="ade-diff-tab' +
+        (activeTab === "checkpoints" ? " active" : "") +
+        '" data-ade-diff-tab="checkpoints" role="tab" aria-selected="' +
+        (activeTab === "checkpoints" ? "true" : "false") +
+        '">' +
+        'Checkpoints <span class="ade-tab-num">' +
+        cpCount +
+        "</span>" +
+        "</button>" +
+        "</div>" +
+        '<div class="ade-diff-head-right">' +
+        (diffState.branch
+          ? '<span class="ade-branch-pill">' +
+            escapeHtml(diffState.branch) +
+            (diffState.head_sha ? " · " + escapeHtml(diffState.head_sha.slice(0, 7)) : "") +
+            "</span>"
+          : "") +
+        '<button type="button" class="icon-btn ade-panel-close" data-ade-diff-action="close" aria-label="Close changes drawer">×</button>' +
+        "</div>" +
+        "</div>" +
+        '<div class="ade-diff-card-body">' +
+        (activeTab === "checkpoints" ? renderCheckpointsTabHtml() : renderDiffTabHtml()) +
+        "</div>" +
         "</div>";
       panel.classList.remove("hidden");
     }
@@ -561,7 +725,9 @@
       if (!wrapperEl || !entry) return;
       const key = String(entry.id || "");
       if (!key) return;
-      const cp = turnCheckpointMap.get(key) || (checkpointState.checkpoints && checkpointState.checkpoints[0]);
+      const cp =
+        turnCheckpointMap.get(key) ||
+        (checkpointState.checkpoints && checkpointState.checkpoints[0]);
       if (!cp || !diffState.is_git_repo) return;
       if (wrapperEl.querySelector(".ade-turn-cp-marker")) return;
       const marker = doc.createElement("button");
@@ -569,7 +735,8 @@
       marker.className = "ade-turn-cp-marker";
       marker.setAttribute("data-ade-turn-cp-ref", cp.ref || cp.sha);
       marker.title = "Inspect or restore checkpoint " + cp.short_sha;
-      marker.innerHTML = '◈ cp · <span class="ade-cp-sha">' + escapeHtml(cp.short_sha) + "</span> · Restore";
+      marker.innerHTML =
+        '◈ cp · <span class="ade-cp-sha">' + escapeHtml(cp.short_sha) + "</span> · Restore";
       wrapperEl.appendChild(marker);
     }
 
@@ -664,7 +831,8 @@
       const stream = doc.getElementById("stream");
       if (stream) {
         stream.addEventListener("click", function (e) {
-          const marker = e.target && e.target.closest ? e.target.closest("[data-ade-turn-cp-ref]") : null;
+          const marker =
+            e.target && e.target.closest ? e.target.closest("[data-ade-turn-cp-ref]") : null;
           if (!marker) return;
           const ref = marker.getAttribute("data-ade-turn-cp-ref");
           if (ref) {
@@ -696,15 +864,15 @@
           activeTab: activeTab,
           viewMode: viewMode,
           diffState: diffState,
-          checkpointState: checkpointState
+          checkpointState: checkpointState,
         };
-      }
+      },
     };
   }
 
   return {
     parseUnifiedDiff: parseUnifiedDiff,
     buildSideBySideRows: buildSideBySideRows,
-    createDiffCheckpointsController: createDiffCheckpointsController
+    createDiffCheckpointsController: createDiffCheckpointsController,
   };
 });

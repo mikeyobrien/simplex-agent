@@ -4,7 +4,14 @@
   const VALID_DELEGATION_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
   const CANONICAL_JOB_ID_RE = /^(?:dlg|wake|job)_[a-zA-Z0-9_-]{1,60}$/i;
   const NUMERIC_HANDLE_RE = /^#?([0-9]{1,12})$/;
-  const RESERVED_WORK_SEGMENTS = new Set(["now", "recent", "review", "spaces", "assistant", "index.html"]);
+  const RESERVED_WORK_SEGMENTS = new Set([
+    "now",
+    "recent",
+    "review",
+    "spaces",
+    "assistant",
+    "index.html",
+  ]);
   const MAX_TITLE_SLUG_LEN = 56;
 
   function safeDecodeURIComponent(raw) {
@@ -26,7 +33,7 @@
       normalized = normalized.normalize("NFKD").replace(/[\u0300-\u036f]/g, "");
     }
 
-    let slug = normalized
+    const slug = normalized
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, "-")
       .replace(/^-+|-+$/g, "");
@@ -72,13 +79,16 @@
     const raw = String(candidate).trim();
     if (!raw) return null;
     const numericMatch = raw.match(NUMERIC_HANDLE_RE);
-    const hashHandle = numericMatch ? ("#" + numericMatch[1]) : "";
+    const hashHandle = numericMatch ? "#" + numericMatch[1] : "";
     const numericVal = numericMatch ? Number(numericMatch[1]) : null;
     for (let i = 0; i < jobs.length; i++) {
       const j = jobs[i];
       if (!j || typeof j !== "object") continue;
       if (j.id === raw || (j.handle && j.handle === raw)) return j;
-      if (hashHandle && (j.handle === hashHandle || (j.numeric_id != null && Number(j.numeric_id) === numericVal))) {
+      if (
+        hashHandle &&
+        (j.handle === hashHandle || (j.numeric_id != null && Number(j.numeric_id) === numericVal))
+      ) {
         return j;
       }
     }
@@ -88,14 +98,28 @@
   function parseDelegationSegment(rawSegment, knownJobs) {
     const dec = safeDecodeURIComponent(String(rawSegment == null ? "" : rawSegment));
     if (!dec.ok || !dec.value || !dec.value.trim()) {
-      return { raw: String(rawSegment || ""), decoded: "", id: "", titleSlug: "", bareSlug: "", invalid: true };
+      return {
+        raw: String(rawSegment || ""),
+        decoded: "",
+        id: "",
+        titleSlug: "",
+        bareSlug: "",
+        invalid: true,
+      };
     }
     const decoded = dec.value.trim();
 
     if (Array.isArray(knownJobs) && knownJobs.length > 0) {
       const exact = findJobByDirectId(knownJobs, decoded);
       if (exact) {
-        return { raw: String(rawSegment), decoded: decoded, id: exact.id, titleSlug: "", bareSlug: "", invalid: false };
+        return {
+          raw: String(rawSegment),
+          decoded: decoded,
+          id: exact.id,
+          titleSlug: "",
+          bareSlug: "",
+          invalid: false,
+        };
       }
     }
 
@@ -114,7 +138,7 @@
               id: matched.id,
               titleSlug: decoded.slice(0, idx),
               bareSlug: "",
-              invalid: false
+              invalid: false,
             };
           }
           searchFrom = idx + 2;
@@ -133,7 +157,7 @@
             id: "#" + m[1],
             titleSlug: left,
             bareSlug: "",
-            invalid: false
+            invalid: false,
           };
         }
         if (VALID_DELEGATION_ID_RE.test(right)) {
@@ -143,18 +167,32 @@
             id: right,
             titleSlug: left,
             bareSlug: "",
-            invalid: false
+            invalid: false,
           };
         }
       }
     }
 
     if (CANONICAL_JOB_ID_RE.test(decoded)) {
-      return { raw: String(rawSegment), decoded: decoded, id: decoded, titleSlug: "", bareSlug: "", invalid: false };
+      return {
+        raw: String(rawSegment),
+        decoded: decoded,
+        id: decoded,
+        titleSlug: "",
+        bareSlug: "",
+        invalid: false,
+      };
     }
     if (NUMERIC_HANDLE_RE.test(decoded)) {
       const m = decoded.match(NUMERIC_HANDLE_RE);
-      return { raw: String(rawSegment), decoded: decoded, id: "#" + m[1], titleSlug: "", bareSlug: "", invalid: false };
+      return {
+        raw: String(rawSegment),
+        decoded: decoded,
+        id: "#" + m[1],
+        titleSlug: "",
+        bareSlug: "",
+        invalid: false,
+      };
     }
 
     return {
@@ -163,7 +201,7 @@
       id: "",
       titleSlug: "",
       bareSlug: slugifyTitle(decoded) || decoded.toLowerCase(),
-      invalid: false
+      invalid: false,
     };
   }
 
@@ -172,7 +210,9 @@
     const id = String(tab.id || "").trim();
     if (id === "tab_diff") return "code-diff";
     if (id === "tab_output") {
-      const titleLower = String(tab.title || "").trim().toLowerCase();
+      const titleLower = String(tab.title || "")
+        .trim()
+        .toLowerCase();
       return titleLower === "summary" ? "summary" : "outcome";
     }
     if (id === "tab_transcript") return "transcript";
@@ -189,19 +229,19 @@
 
   const BUILTIN_REVIEW_TAB_ALIASES = {
     "code-diff": "tab_diff",
-    "diff": "tab_diff",
-    "tab_diff": "tab_diff",
-    "outcome": "tab_output",
-    "summary": "tab_output",
-    "output": "tab_output",
-    "tab_output": "tab_output",
-    "transcript": "tab_transcript",
-    "tab_transcript": "tab_transcript",
-    "details": "tab_goal",
-    "goal": "tab_goal",
-    "tab_goal": "tab_goal",
-    "latest": "tab_latest",
-    "tab_latest": "tab_latest"
+    diff: "tab_diff",
+    tab_diff: "tab_diff",
+    outcome: "tab_output",
+    summary: "tab_output",
+    output: "tab_output",
+    tab_output: "tab_output",
+    transcript: "tab_transcript",
+    tab_transcript: "tab_transcript",
+    details: "tab_goal",
+    goal: "tab_goal",
+    tab_goal: "tab_goal",
+    latest: "tab_latest",
+    tab_latest: "tab_latest",
   };
 
   function resolveReviewTab(rawTabSlug, tabs) {
@@ -216,7 +256,7 @@
         slug: buildReviewTabSlug(list[0]),
         matched: true,
         defaultTab: true,
-        fallbackUsed: false
+        fallbackUsed: false,
       };
     }
 
@@ -224,30 +264,58 @@
 
     for (let i = 0; i < list.length; i++) {
       if (String(list[i].id || "") === raw) {
-        return { tab: list[i], slug: buildReviewTabSlug(list[i]), matched: true, defaultTab: false, fallbackUsed: false };
+        return {
+          tab: list[i],
+          slug: buildReviewTabSlug(list[i]),
+          matched: true,
+          defaultTab: false,
+          fallbackUsed: false,
+        };
       }
     }
 
     const builtinId = BUILTIN_REVIEW_TAB_ALIASES[lower];
     if (builtinId) {
-      const hit = list.find(function (t) { return t.id === builtinId; });
+      const hit = list.find(function (t) {
+        return t.id === builtinId;
+      });
       if (hit) {
-        return { tab: hit, slug: buildReviewTabSlug(hit), matched: true, defaultTab: false, fallbackUsed: false };
+        return {
+          tab: hit,
+          slug: buildReviewTabSlug(hit),
+          matched: true,
+          defaultTab: false,
+          fallbackUsed: false,
+        };
       }
     }
 
     for (let i = 0; i < list.length; i++) {
       if (buildReviewTabSlug(list[i]).toLowerCase() === lower) {
-        return { tab: list[i], slug: buildReviewTabSlug(list[i]), matched: true, defaultTab: false, fallbackUsed: false };
+        return {
+          tab: list[i],
+          slug: buildReviewTabSlug(list[i]),
+          matched: true,
+          defaultTab: false,
+          fallbackUsed: false,
+        };
       }
     }
 
     const sep = raw.lastIndexOf("--");
     if (sep !== -1) {
       const embeddedId = raw.slice(sep + 2);
-      const hit = list.find(function (t) { return String(t.id || "") === embeddedId; });
+      const hit = list.find(function (t) {
+        return String(t.id || "") === embeddedId;
+      });
       if (hit) {
-        return { tab: hit, slug: buildReviewTabSlug(hit), matched: true, defaultTab: false, fallbackUsed: false };
+        return {
+          tab: hit,
+          slug: buildReviewTabSlug(hit),
+          matched: true,
+          defaultTab: false,
+          fallbackUsed: false,
+        };
       }
     }
 
@@ -255,7 +323,13 @@
       return slugifyTitle(t.title || t.name || "") === lower;
     });
     if (bareMatches.length === 1) {
-      return { tab: bareMatches[0], slug: buildReviewTabSlug(bareMatches[0]), matched: true, defaultTab: false, fallbackUsed: false };
+      return {
+        tab: bareMatches[0],
+        slug: buildReviewTabSlug(bareMatches[0]),
+        matched: true,
+        defaultTab: false,
+        fallbackUsed: false,
+      };
     }
 
     return {
@@ -263,7 +337,7 @@
       slug: buildReviewTabSlug(list[0]),
       matched: false,
       defaultTab: false,
-      fallbackUsed: true
+      fallbackUsed: true,
     };
   }
 
@@ -271,7 +345,7 @@
     if (input && typeof input === "object" && typeof input.pathname === "string") {
       return {
         pathname: input.pathname || "/",
-        search: input.search || ""
+        search: input.search || "",
       };
     }
     const raw = String(input == null ? "/" : input).trim();
@@ -289,14 +363,14 @@
     const qIdx = withoutHash.indexOf("?");
     if (qIdx === -1) {
       return {
-        pathname: withoutHash.startsWith("/") ? withoutHash : ("/" + withoutHash),
-        search: ""
+        pathname: withoutHash.startsWith("/") ? withoutHash : "/" + withoutHash,
+        search: "",
       };
     }
     const p = withoutHash.slice(0, qIdx);
     return {
-      pathname: p.startsWith("/") ? p : ("/" + p),
-      search: withoutHash.slice(qIdx)
+      pathname: p.startsWith("/") ? p : "/" + p,
+      search: withoutHash.slice(qIdx),
     };
   }
 
@@ -320,13 +394,13 @@
       if (tabFromQuery === "recent") tab = "recent";
       else if (tabFromQuery === "now") tab = "now";
     }
-    const spaceSlug = (overrides && overrides.spaceSlug) ? overrides.spaceSlug : spaceFromQuery;
+    const spaceSlug = overrides && overrides.spaceSlug ? overrides.spaceSlug : spaceFromQuery;
 
     return {
       tab: tab,
       spaceSlug: spaceSlug,
       query: query,
-      selectedRef: selectedRef
+      selectedRef: selectedRef,
     };
   }
 
@@ -339,7 +413,9 @@
       return { kind: "not_found", path: rawPath + search, reason: "invalid_url" };
     }
 
-    const rawSegments = rawPath.split("/").filter(function (s) { return s.length > 0; });
+    const rawSegments = rawPath.split("/").filter(function (s) {
+      return s.length > 0;
+    });
     const segments = [];
     for (let i = 0; i < rawSegments.length; i++) {
       const dec = safeDecodeURIComponent(rawSegments[i]);
@@ -400,14 +476,18 @@
           return { kind: "not_found", path: rawPath + search, reason: "unknown_route" };
         }
       }
-      const q = parseWorkQueryParams(search, { tab: tab, tabExplicit: tabExplicit, spaceSlug: spaceSlug });
+      const q = parseWorkQueryParams(search, {
+        tab: tab,
+        tabExplicit: tabExplicit,
+        spaceSlug: spaceSlug,
+      });
       return {
         kind: "work",
         tab: q.tab,
         spaceSlug: q.spaceSlug,
         query: q.query,
         selectedRef: q.selectedRef,
-        selectedId: q.selectedRef ? q.selectedRef.id : ""
+        selectedId: q.selectedRef ? q.selectedRef.id : "",
       };
     }
 
@@ -420,57 +500,73 @@
           spaceSlug: q.spaceSlug,
           query: q.query,
           selectedRef: q.selectedRef,
-          selectedId: q.selectedRef ? q.selectedRef.id : ""
+          selectedId: q.selectedRef ? q.selectedRef.id : "",
         };
       }
       const secondLower = segments[1].decoded.toLowerCase();
       if ((secondLower === "now" || secondLower === "recent") && segments.length === 2) {
-        const q = parseWorkQueryParams(search, { tab: secondLower, tabExplicit: true, spaceSlug: "" });
+        const q = parseWorkQueryParams(search, {
+          tab: secondLower,
+          tabExplicit: true,
+          spaceSlug: "",
+        });
         return {
           kind: "work",
           tab: q.tab,
           spaceSlug: q.spaceSlug,
           query: q.query,
           selectedRef: q.selectedRef,
-          selectedId: q.selectedRef ? q.selectedRef.id : ""
+          selectedId: q.selectedRef ? q.selectedRef.id : "",
         };
       }
-      if (segments.length === 2 || (segments.length >= 3 && segments.length <= 4 && segments[2].decoded.toLowerCase() === "review")) {
+      if (
+        segments.length === 2 ||
+        (segments.length >= 3 &&
+          segments.length <= 4 &&
+          segments[2].decoded.toLowerCase() === "review")
+      ) {
         const ref = parseDelegationSegment(segments[1].raw);
         if (ref.invalid) {
           return { kind: "not_found", path: rawPath + search, reason: "invalid_url" };
         }
-        const review = segments.length >= 3
-          ? { rawTab: segments.length === 4 ? segments[3].decoded : "", tabId: "", tabSlug: "" }
-          : null;
+        const review =
+          segments.length >= 3
+            ? { rawTab: segments.length === 4 ? segments[3].decoded : "", tabId: "", tabSlug: "" }
+            : null;
         return {
           kind: "delegation",
           ref: ref,
           delegationId: ref.id || "",
           resolution: "pending",
           ambiguousMatches: [],
-          review: review
+          review: review,
         };
       }
       return { kind: "not_found", path: rawPath + search, reason: "unknown_route" };
     }
 
     if (first === "delegations" || first === "jobs") {
-      if (segments.length === 2 || (segments.length >= 3 && segments.length <= 4 && segments[2].decoded.toLowerCase() === "review")) {
+      if (
+        segments.length === 2 ||
+        (segments.length >= 3 &&
+          segments.length <= 4 &&
+          segments[2].decoded.toLowerCase() === "review")
+      ) {
         const ref = parseDelegationSegment(segments[1].raw);
         if (ref.invalid) {
           return { kind: "not_found", path: rawPath + search, reason: "invalid_url" };
         }
-        const review = segments.length >= 3
-          ? { rawTab: segments.length === 4 ? segments[3].decoded : "", tabId: "", tabSlug: "" }
-          : null;
+        const review =
+          segments.length >= 3
+            ? { rawTab: segments.length === 4 ? segments[3].decoded : "", tabId: "", tabSlug: "" }
+            : null;
         return {
           kind: "delegation",
           ref: ref,
           delegationId: ref.id || "",
           resolution: "pending",
           ambiguousMatches: [],
-          review: review
+          review: review,
         };
       }
       return { kind: "not_found", path: rawPath + search, reason: "unknown_route" };
@@ -495,14 +591,24 @@
 
     const reparsed = ref && ref.raw ? parseDelegationSegment(ref.raw, jobs) : ref;
     if (!reparsed || reparsed.invalid) {
-      return { resolution: "not_found", delegationId: "", job: null, detail: null, ambiguousMatches: [] };
+      return {
+        resolution: "not_found",
+        delegationId: "",
+        job: null,
+        detail: null,
+        ambiguousMatches: [],
+      };
     }
 
     if (reparsed.id) {
       const matchedJob = findJobByDirectId(jobs, reparsed.id);
       const effectiveId = matchedJob ? matchedJob.id : reparsed.id;
-      const detail = detailsMap ? (detailsMap.get(effectiveId) || detailsMap.get(reparsed.id) || null) : null;
-      const err = errorsMap ? (errorsMap.get(effectiveId) || errorsMap.get(reparsed.id) || null) : null;
+      const detail = detailsMap
+        ? detailsMap.get(effectiveId) || detailsMap.get(reparsed.id) || null
+        : null;
+      const err = errorsMap
+        ? errorsMap.get(effectiveId) || errorsMap.get(reparsed.id) || null
+        : null;
 
       if (matchedJob || detail) {
         const canonicalId = (detail && detail.id) || (matchedJob && matchedJob.id) || effectiveId;
@@ -511,21 +617,39 @@
           delegationId: canonicalId,
           job: matchedJob || null,
           detail: detail || null,
-          ambiguousMatches: []
+          ambiguousMatches: [],
         };
       }
 
       if (err && err.status === 404) {
-        return { resolution: "not_found", delegationId: effectiveId, job: null, detail: null, ambiguousMatches: [] };
+        return {
+          resolution: "not_found",
+          delegationId: effectiveId,
+          job: null,
+          detail: null,
+          ambiguousMatches: [],
+        };
       }
 
-      return { resolution: "pending", delegationId: effectiveId, job: null, detail: null, ambiguousMatches: [] };
+      return {
+        resolution: "pending",
+        delegationId: effectiveId,
+        job: null,
+        detail: null,
+        ambiguousMatches: [],
+      };
     }
 
     const directJob = findJobByDirectId(jobs, reparsed.decoded);
     if (directJob) {
-      const detail = detailsMap ? (detailsMap.get(directJob.id) || null) : null;
-      return { resolution: "resolved", delegationId: directJob.id, job: directJob, detail: detail, ambiguousMatches: [] };
+      const detail = detailsMap ? detailsMap.get(directJob.id) || null : null;
+      return {
+        resolution: "resolved",
+        delegationId: directJob.id,
+        job: directJob,
+        detail: detail,
+        ambiguousMatches: [],
+      };
     }
 
     const bareSlug = reparsed.bareSlug || slugifyTitle(reparsed.decoded);
@@ -535,35 +659,65 @@
       });
       if (matches.length === 1) {
         const hit = matches[0];
-        const detail = detailsMap ? (detailsMap.get(hit.id) || null) : null;
-        return { resolution: "resolved", delegationId: hit.id, job: hit, detail: detail, ambiguousMatches: [] };
+        const detail = detailsMap ? detailsMap.get(hit.id) || null : null;
+        return {
+          resolution: "resolved",
+          delegationId: hit.id,
+          job: hit,
+          detail: detail,
+          ambiguousMatches: [],
+        };
       }
       if (matches.length > 1) {
-        return { resolution: "ambiguous", delegationId: "", job: null, detail: null, ambiguousMatches: matches.slice() };
+        return {
+          resolution: "ambiguous",
+          delegationId: "",
+          job: null,
+          detail: null,
+          ambiguousMatches: matches.slice(),
+        };
       }
     }
 
-    const detailByRaw = detailsMap ? (detailsMap.get(reparsed.decoded) || null) : null;
+    const detailByRaw = detailsMap ? detailsMap.get(reparsed.decoded) || null : null;
     if (detailByRaw) {
       return {
         resolution: "resolved",
         delegationId: detailByRaw.id || reparsed.decoded,
         job: null,
         detail: detailByRaw,
-        ambiguousMatches: []
+        ambiguousMatches: [],
       };
     }
 
-    const errByRaw = errorsMap ? (errorsMap.get(reparsed.decoded) || null) : null;
+    const errByRaw = errorsMap ? errorsMap.get(reparsed.decoded) || null : null;
     if (errByRaw && errByRaw.status === 404) {
-      return { resolution: "not_found", delegationId: "", job: null, detail: null, ambiguousMatches: [] };
+      return {
+        resolution: "not_found",
+        delegationId: "",
+        job: null,
+        detail: null,
+        ambiguousMatches: [],
+      };
     }
 
     if (receivedSnapshot) {
-      return { resolution: "not_found", delegationId: "", job: null, detail: null, ambiguousMatches: [] };
+      return {
+        resolution: "not_found",
+        delegationId: "",
+        job: null,
+        detail: null,
+        ambiguousMatches: [],
+      };
     }
 
-    return { resolution: "pending", delegationId: "", job: null, detail: null, ambiguousMatches: [] };
+    return {
+      resolution: "pending",
+      delegationId: "",
+      job: null,
+      detail: null,
+      ambiguousMatches: [],
+    };
   }
 
   function resolveKnownSpaces(ctx) {
@@ -573,7 +727,10 @@
     for (let i = 0; i < spaces.length; i++) {
       const sp = spaces[i];
       if (!sp || !sp.slug) continue;
-      map.set(String(sp.slug).toLowerCase(), { slug: String(sp.slug), label: String(sp.label || sp.slug) });
+      map.set(String(sp.slug).toLowerCase(), {
+        slug: String(sp.slug),
+        label: String(sp.label || sp.slug),
+      });
     }
     for (let i = 0; i < jobs.length; i++) {
       const slug = resolveJobSpaceSlugHelper(jobs[i]);
@@ -591,7 +748,7 @@
     if (route.kind === "assistant") {
       if (route.review) {
         const slug = route.review.tabSlug || route.review.rawTab || "";
-        return slug ? ("/review/" + encodeURIComponent(slug)) : "/review";
+        return slug ? "/review/" + encodeURIComponent(slug) : "/review";
       }
       return "/";
     }
@@ -626,7 +783,7 @@
         params.set("selected", route.selectedRef.decoded || route.selectedRef.raw);
       }
       const qs = params.toString();
-      return qs ? (base + "?" + qs) : base;
+      return qs ? base + "?" + qs : base;
     }
 
     if (route.kind === "delegation") {
@@ -636,7 +793,7 @@
         let url = "/work/" + seg;
         if (route.review) {
           const tabSlug = route.review.tabSlug || route.review.rawTab || "";
-          url += tabSlug ? ("/review/" + encodeURIComponent(tabSlug)) : "/review";
+          url += tabSlug ? "/review/" + encodeURIComponent(tabSlug) : "/review";
         }
         return url;
       }
@@ -656,7 +813,7 @@
         path: route.path || "/",
         reason: route.reason || "unknown_route",
         canonicalUrl: null,
-        documentTitle: "Not Found · Simplex"
+        documentTitle: "Not Found · Simplex",
       };
     }
 
@@ -669,14 +826,14 @@
           rawTab: route.review.rawTab || "",
           tabId: tabRes.tab ? tabRes.tab.id : "tab_latest",
           tabSlug: tabRes.slug || "latest",
-          fallbackUsed: Boolean(tabRes.fallbackUsed)
+          fallbackUsed: Boolean(tabRes.fallbackUsed),
         };
       }
       const resolved = {
         kind: "assistant",
         review: review,
         canonicalUrl: null,
-        documentTitle: review ? "Review · Assistant · Simplex" : "Simplex"
+        documentTitle: review ? "Review · Assistant · Simplex" : "Simplex",
       };
       resolved.canonicalUrl = formatRouteUrl(resolved, context);
       return resolved;
@@ -702,11 +859,11 @@
       if (spaceNotFound) {
         return {
           kind: "not_found",
-          path: formatRouteUrl(route, context) || ("/spaces/" + encodeURIComponent(spaceSlug)),
+          path: formatRouteUrl(route, context) || "/spaces/" + encodeURIComponent(spaceSlug),
           reason: "unknown_space",
           missingSpace: spaceSlug,
           canonicalUrl: null,
-          documentTitle: "Space Not Found · Simplex"
+          documentTitle: "Space Not Found · Simplex",
         };
       }
 
@@ -733,35 +890,46 @@
         selectedId: selectedId,
         dropMissingSelected: dropMissingSelected,
         canonicalUrl: null,
-        documentTitle: ""
+        documentTitle: "",
       };
       resolved.canonicalUrl = formatRouteUrl(resolved, context);
       if (spaceLabel) {
-        resolved.documentTitle = (resolved.tab === "recent" ? "Recent · " : "") + spaceLabel + " · Work · Simplex";
+        resolved.documentTitle =
+          (resolved.tab === "recent" ? "Recent · " : "") + spaceLabel + " · Work · Simplex";
       } else {
-        resolved.documentTitle = resolved.tab === "recent" ? "Recent Work · Simplex" : "Work · Simplex";
+        resolved.documentTitle =
+          resolved.tab === "recent" ? "Recent Work · Simplex" : "Work · Simplex";
       }
       return resolved;
     }
 
     if (route.kind === "delegation") {
       const res = resolveDelegationRef(route.ref, context);
-      const mergedItem = (res.job && res.detail)
-        ? Object.assign({}, res.job, res.detail)
-        : (res.detail || res.job || null);
+      const mergedItem =
+        res.job && res.detail
+          ? Object.assign({}, res.job, res.detail)
+          : res.detail || res.job || null;
 
       let review = null;
       if (route.review) {
         const loadingSet = context.loadingSet instanceof Set ? context.loadingSet : null;
         const errorsMap = context.errorsMap instanceof Map ? context.errorsMap : null;
-        const isLoading = Boolean(res.delegationId && !res.detail && loadingSet && loadingSet.has(res.delegationId));
-        const hasDetailError = Boolean(res.delegationId && errorsMap && errorsMap.has(res.delegationId));
+        const isLoading = Boolean(
+          res.delegationId && !res.detail && loadingSet && loadingSet.has(res.delegationId)
+        );
+        const hasDetailError = Boolean(
+          res.delegationId && errorsMap && errorsMap.has(res.delegationId)
+        );
         const detailReady = Boolean(res.detail || hasDetailError);
         let tabId = "";
         let tabSlug = route.review.rawTab || "";
         let fallbackUsed = false;
 
-        if (!isLoading && res.resolution === "resolved" && typeof context.buildReviewTabs === "function") {
+        if (
+          !isLoading &&
+          res.resolution === "resolved" &&
+          typeof context.buildReviewTabs === "function"
+        ) {
           const tabs = context.buildReviewTabs(mergedItem || res.detail, res.job);
           const tabRes = resolveReviewTab(route.review.rawTab, tabs);
           if (tabRes.tab) {
@@ -785,7 +953,7 @@
           tabId: tabId,
           tabSlug: tabSlug,
           loading: isLoading,
-          fallbackUsed: fallbackUsed
+          fallbackUsed: fallbackUsed,
         };
       }
 
@@ -799,15 +967,14 @@
         ambiguousMatches: res.ambiguousMatches,
         review: review,
         canonicalUrl: null,
-        documentTitle: ""
+        documentTitle: "",
       };
 
       if (res.resolution === "resolved") {
         resolved.canonicalUrl = formatRouteUrl(resolved, context);
         const title = (mergedItem && mergedItem.title) || res.delegationId || "Delegation";
-        resolved.documentTitle = review && review.tabSlug
-          ? ("Review · " + title + " · Simplex")
-          : (title + " · Simplex");
+        resolved.documentTitle =
+          review && review.tabSlug ? "Review · " + title + " · Simplex" : title + " · Simplex";
       } else if (res.resolution === "ambiguous") {
         resolved.documentTitle = "Choose Work Item · Simplex";
       } else if (res.resolution === "not_found") {
@@ -823,7 +990,7 @@
       path: "/",
       reason: "unknown_route",
       canonicalUrl: null,
-      documentTitle: "Not Found · Simplex"
+      documentTitle: "Not Found · Simplex",
     };
   }
 
@@ -838,7 +1005,17 @@
     if (u.protocol !== "http:" && u.protocol !== "https:") return false;
     if (origin && u.origin !== origin) return false;
     const p = u.pathname || "/";
-    if (p === "/api" || p.startsWith("/api/") || p === "/ws" || p.startsWith("/ws/") || p === "/prototypes" || p.startsWith("/prototypes/") || p === "/__arena" || p.startsWith("/__arena/")) return false;
+    if (
+      p === "/api" ||
+      p.startsWith("/api/") ||
+      p === "/ws" ||
+      p.startsWith("/ws/") ||
+      p === "/prototypes" ||
+      p.startsWith("/prototypes/") ||
+      p === "/__arena" ||
+      p.startsWith("/__arena/")
+    )
+      return false;
     const lastSeg = p.split("/").filter(Boolean).pop() || "";
     if (lastSeg && lastSeg.indexOf(".") !== -1 && lastSeg.toLowerCase() !== "index.html") {
       return false;
@@ -887,7 +1064,9 @@
     function navigate(targetUrl, navOpts) {
       const nOpts = navOpts && typeof navOpts === "object" ? navOpts : {};
       const parts = normalizePathnameAndSearch(targetUrl);
-      const safePath = parts.pathname.startsWith("//") ? ("/" + parts.pathname.replace(/^\/+/, "")) : parts.pathname;
+      const safePath = parts.pathname.startsWith("//")
+        ? "/" + parts.pathname.replace(/^\/+/, "")
+        : parts.pathname;
       let nextUrl = safePath + parts.search;
       let nextParsed = parseUrl(nextUrl);
       if (typeof options.resolveCanonicalUrl === "function" && !nOpts.skipCanonicalize) {
@@ -913,7 +1092,7 @@
         seq: routeSeq,
         url: currentUrl,
         route: parsedRoute,
-        meta: nOpts.meta || null
+        meta: nOpts.meta || null,
       };
       notify(ev);
       return { changed: true, seq: routeSeq, url: currentUrl, route: parsedRoute };
@@ -943,7 +1122,7 @@
         seq: routeSeq,
         url: currentUrl,
         route: parsedRoute,
-        meta: null
+        meta: null,
       });
     }
 
@@ -967,7 +1146,9 @@
 
     function subscribe(fn) {
       if (typeof fn === "function") listeners.add(fn);
-      return function () { listeners.delete(fn); };
+      return function () {
+        listeners.delete(fn);
+      };
     }
 
     return {
@@ -976,9 +1157,15 @@
       subscribe: subscribe,
       navigate: navigate,
       canonicalize: canonicalize,
-      getUrl: function () { return currentUrl; },
-      getParsedRoute: function () { return parsedRoute; },
-      getSeq: function () { return routeSeq; }
+      getUrl: function () {
+        return currentUrl;
+      },
+      getParsedRoute: function () {
+        return parsedRoute;
+      },
+      getSeq: function () {
+        return routeSeq;
+      },
     };
   }
 
@@ -995,7 +1182,7 @@
     resolveRoute: resolveRoute,
     formatRouteUrl: formatRouteUrl,
     isSpaNavigableUrl: isSpaNavigableUrl,
-    createRouter: createRouter
+    createRouter: createRouter,
   };
 
   if (typeof module !== "undefined" && module.exports) {

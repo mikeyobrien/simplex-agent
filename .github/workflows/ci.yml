@@ -6,6 +6,26 @@ on:
   pull_request:
 
 jobs:
+  frontend-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+
+      - name: Install frontend tooling
+        run: npm ci
+
+      - name: Frontend format check
+        run: npm run format:check
+
+      - name: Frontend lint check
+        run: npm run lint
+
   build-and-test:
     strategy:
       fail-fast: false

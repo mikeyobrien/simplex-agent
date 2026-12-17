@@ -74,19 +74,21 @@
         const codeEl = targetId ? document.getElementById(targetId) : null;
         if (!codeEl) return;
         const text = codeEl.textContent || "";
-        copyText(text.trim()).then(() => {
-          const original = button.getAttribute("data-label") || "Copy";
-          button.textContent = "Copied";
-          button.classList.add("copied");
-          if (live) live.textContent = "Snippet copied to clipboard.";
-          if (timerId) clearTimeout(timerId);
-          timerId = setTimeout(() => {
-            button.textContent = original;
-            button.classList.remove("copied");
-          }, 1600);
-        }).catch(() => {
-          button.textContent = "Select & Copy";
-        });
+        copyText(text.trim())
+          .then(() => {
+            const original = button.getAttribute("data-label") || "Copy";
+            button.textContent = "Copied";
+            button.classList.add("copied");
+            if (live) live.textContent = "Snippet copied to clipboard.";
+            if (timerId) clearTimeout(timerId);
+            timerId = setTimeout(() => {
+              button.textContent = original;
+              button.classList.remove("copied");
+            }, 1600);
+          })
+          .catch(() => {
+            button.textContent = "Select & Copy";
+          });
       });
     });
   }
@@ -104,14 +106,18 @@
       (entries) => {
         entries.forEach((entry) => {
           if (!entry.isIntersecting) return;
-          navLinks.forEach((link) => link.classList.remove("active"));
+          navLinks.forEach((link) => {
+            link.classList.remove("active");
+          });
           const active = byId.get(entry.target.id);
           if (active) active.classList.add("active");
         });
       },
       { rootMargin: "-20% 0px -65% 0px", threshold: 0.01 }
     );
-    sections.forEach((section) => observer.observe(section));
+    sections.forEach((section) => {
+      observer.observe(section);
+    });
   }
 
   // 4. Mobile menu toggle

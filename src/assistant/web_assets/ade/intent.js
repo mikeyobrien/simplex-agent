@@ -22,30 +22,35 @@
       id: "ask",
       label: "Ask",
       desc: "Read-only advisory (no file edits)",
-      prefix: "[Mode: Ask — read-only advisory. Answer concisely without modifying files or running mutating commands.]"
+      prefix:
+        "[Mode: Ask — read-only advisory. Answer concisely without modifying files or running mutating commands.]",
     },
     {
       id: "plan",
       label: "Plan",
       desc: "Propose an editable plan before acting",
-      prefix: "[Mode: Plan — propose a concise numbered plan under a ## Plan heading with scope and checklist steps before making changes.]"
+      prefix:
+        "[Mode: Plan — propose a concise numbered plan under a ## Plan heading with scope and checklist steps before making changes.]",
     },
     {
       id: "agent",
       label: "Agent",
       desc: "Standard Simplex execution",
-      prefix: ""
+      prefix: "",
     },
     {
       id: "yolo",
       label: "YOLO",
       desc: "Autonomous proceed",
-      prefix: "[Mode: YOLO — proceed autonomously end-to-end without pausing for routine confirmations.]"
-    }
+      prefix:
+        "[Mode: YOLO — proceed autonomously end-to-end without pausing for routine confirmations.]",
+    },
   ];
 
   function normalizeMode(raw) {
-    const val = String(raw || "").trim().toLowerCase();
+    const val = String(raw || "")
+      .trim()
+      .toLowerCase();
     for (let i = 0; i < MODES.length; i++) {
       if (MODES[i].id === val) return val;
     }
@@ -85,7 +90,9 @@
         continue;
       }
       if (inFence) continue;
-      const hm = trimmed.match(/^(?:#{1,4}\s+|\*\*)(.*?(?:plan|checklist|steps|roadmap).*?)(?:\*\*:?|:)?$/i);
+      const hm = trimmed.match(
+        /^(?:#{1,4}\s+|\*\*)(.*?(?:plan|checklist|steps|roadmap).*?)(?:\*\*:?|:)?$/i
+      );
       if (hm) {
         headingIdx = i;
         title = hm[1].replace(/\*\*/g, "").replace(/:+$/, "").trim() || "Execution Plan";
@@ -118,21 +125,21 @@
         steps.push({
           id: "step_" + (steps.length + 1),
           text: checkMatch[2].trim(),
-          checked: checkMatch[1].toLowerCase() === "x"
+          checked: checkMatch[1].toLowerCase() === "x",
         });
       } else if (numMatch) {
         seenStep = true;
         steps.push({
           id: "step_" + (steps.length + 1),
           text: numMatch[2].trim(),
-          checked: false
+          checked: false,
         });
       } else if (bulletMatch && steps.length < 16) {
         seenStep = true;
         steps.push({
           id: "step_" + (steps.length + 1),
           text: bulletMatch[1].trim(),
-          checked: false
+          checked: false,
         });
       } else if (!seenStep && trimmed.length > 0 && scopeLines.length < 2) {
         if (!/^#{1,6}\s+/.test(trimmed)) {
@@ -143,13 +150,13 @@
 
     const hasExplicitHeading = headingIdx >= 0;
     const hasCheckboxes = /^-\s+\[[ xX]\]\s+/m.test(text);
-    const minSteps = (hasExplicitHeading || hasCheckboxes || o.inPlanMode) ? 2 : 99;
+    const minSteps = hasExplicitHeading || hasCheckboxes || o.inPlanMode ? 2 : 99;
     if (steps.length < minSteps) return null;
 
     return {
       title: title,
       scope: scopeLines.join(" ").slice(0, 220),
-      steps: steps.slice(0, 16)
+      steps: steps.slice(0, 16),
     };
   }
 
@@ -162,9 +169,10 @@
 
     function storageKey() {
       const store = host.getStore();
-      const daemonKey = (store && store.daemon && store.daemon.assistant_dir)
-        ? String(store.daemon.assistant_dir)
-        : "default";
+      const daemonKey =
+        store && store.daemon && store.daemon.assistant_dir
+          ? String(store.daemon.assistant_dir)
+          : "default";
       return "simplex_ade_mode:" + daemonKey;
     }
 
@@ -219,11 +227,20 @@
       const html = MODES.map(function (m) {
         const active = m.id === currentMode;
         return (
-          '<button type="button" class="ade-mode-btn mode-' + m.id + (active ? " active" : "") + '"' +
-            ' data-ade-mode="' + m.id + '"' +
-            ' role="radio" aria-checked="' + (active ? "true" : "false") + '"' +
-            ' title="' + escapeHtml(m.desc) + '">' +
-            escapeHtml(m.label) +
+          '<button type="button" class="ade-mode-btn mode-' +
+          m.id +
+          (active ? " active" : "") +
+          '"' +
+          ' data-ade-mode="' +
+          m.id +
+          '"' +
+          ' role="radio" aria-checked="' +
+          (active ? "true" : "false") +
+          '"' +
+          ' title="' +
+          escapeHtml(m.desc) +
+          '">' +
+          escapeHtml(m.label) +
           "</button>"
         );
       }).join("");
@@ -238,9 +255,9 @@
           title: extracted.title,
           scope: extracted.scope,
           steps: extracted.steps.map(function (s, idx) {
-            return { id: s.id || ("step_" + (idx + 1)), text: s.text, checked: Boolean(s.checked) };
+            return { id: s.id || "step_" + (idx + 1), text: s.text, checked: Boolean(s.checked) };
           }),
-          approved: false
+          approved: false,
         };
         planStates.set(entryId, st);
       }
@@ -248,36 +265,80 @@
     }
 
     function renderPlanCardInner(entryId, st) {
-      const doneCount = st.steps.filter(function (s) { return s.checked; }).length;
-      const stepsHtml = st.steps.map(function (step, idx) {
-        return (
-          '<div class="ade-plan-step' + (step.checked ? " is-checked" : "") + '" data-plan-step-idx="' + idx + '">' +
-            '<input type="checkbox" class="ade-plan-check" data-ade-plan-action="toggle-step" data-plan-entry="' + escapeHtml(entryId) + '" data-plan-step-idx="' + idx + '"' + (step.checked ? " checked" : "") + ' aria-label="Toggle step ' + (idx + 1) + '" />' +
-            '<span class="ade-plan-num">' + (idx + 1) + ".</span>" +
-            '<input type="text" class="ade-plan-step-input" data-ade-plan-action="edit-step" data-plan-entry="' + escapeHtml(entryId) + '" data-plan-step-idx="' + idx + '" value="' + escapeHtml(step.text) + '" aria-label="Plan step ' + (idx + 1) + '" />' +
-            '<button type="button" class="ade-plan-rm" data-ade-plan-action="remove-step" data-plan-entry="' + escapeHtml(entryId) + '" data-plan-step-idx="' + idx + '" aria-label="Remove step">×</button>' +
-          "</div>"
-        );
-      }).join("");
+      const doneCount = st.steps.filter(function (s) {
+        return s.checked;
+      }).length;
+      const stepsHtml = st.steps
+        .map(function (step, idx) {
+          return (
+            '<div class="ade-plan-step' +
+            (step.checked ? " is-checked" : "") +
+            '" data-plan-step-idx="' +
+            idx +
+            '">' +
+            '<input type="checkbox" class="ade-plan-check" data-ade-plan-action="toggle-step" data-plan-entry="' +
+            escapeHtml(entryId) +
+            '" data-plan-step-idx="' +
+            idx +
+            '"' +
+            (step.checked ? " checked" : "") +
+            ' aria-label="Toggle step ' +
+            (idx + 1) +
+            '" />' +
+            '<span class="ade-plan-num">' +
+            (idx + 1) +
+            ".</span>" +
+            '<input type="text" class="ade-plan-step-input" data-ade-plan-action="edit-step" data-plan-entry="' +
+            escapeHtml(entryId) +
+            '" data-plan-step-idx="' +
+            idx +
+            '" value="' +
+            escapeHtml(step.text) +
+            '" aria-label="Plan step ' +
+            (idx + 1) +
+            '" />' +
+            '<button type="button" class="ade-plan-rm" data-ade-plan-action="remove-step" data-plan-entry="' +
+            escapeHtml(entryId) +
+            '" data-plan-step-idx="' +
+            idx +
+            '" aria-label="Remove step">×</button>' +
+            "</div>"
+          );
+        })
+        .join("");
 
       return (
         '<div class="ade-plan-head">' +
-          '<div class="ade-plan-title-wrap">' +
-            '<span class="ade-plan-badge">PLAN</span>' +
-            '<span class="ade-plan-title">' + escapeHtml(st.title) + "</span>" +
-          "</div>" +
-          '<span class="ade-plan-count">' + doneCount + "/" + st.steps.length + "</span>" +
+        '<div class="ade-plan-title-wrap">' +
+        '<span class="ade-plan-badge">PLAN</span>' +
+        '<span class="ade-plan-title">' +
+        escapeHtml(st.title) +
+        "</span>" +
+        "</div>" +
+        '<span class="ade-plan-count">' +
+        doneCount +
+        "/" +
+        st.steps.length +
+        "</span>" +
         "</div>" +
         (st.scope ? '<div class="ade-plan-scope">' + escapeHtml(st.scope) + "</div>" : "") +
-        '<div class="ade-plan-steps">' + stepsHtml + "</div>" +
+        '<div class="ade-plan-steps">' +
+        stepsHtml +
+        "</div>" +
         '<div class="ade-plan-foot">' +
-          '<button type="button" class="ade-plan-add-btn" data-ade-plan-action="add-step" data-plan-entry="' + escapeHtml(entryId) + '">+ Add step</button>' +
-          '<div class="ade-plan-actions">' +
-            '<button type="button" class="quiet-inline-btn" data-ade-plan-action="revise-plan" data-plan-entry="' + escapeHtml(entryId) + '">Revise Plan</button>' +
-            '<button type="button" class="ade-plan-approve-btn" data-ade-plan-action="approve-plan" data-plan-entry="' + escapeHtml(entryId) + '">' +
-              (st.approved ? "Re-run Plan" : "Approve & Execute") +
-            "</button>" +
-          "</div>" +
+        '<button type="button" class="ade-plan-add-btn" data-ade-plan-action="add-step" data-plan-entry="' +
+        escapeHtml(entryId) +
+        '">+ Add step</button>' +
+        '<div class="ade-plan-actions">' +
+        '<button type="button" class="quiet-inline-btn" data-ade-plan-action="revise-plan" data-plan-entry="' +
+        escapeHtml(entryId) +
+        '">Revise Plan</button>' +
+        '<button type="button" class="ade-plan-approve-btn" data-ade-plan-action="approve-plan" data-plan-entry="' +
+        escapeHtml(entryId) +
+        '">' +
+        (st.approved ? "Re-run Plan" : "Approve & Execute") +
+        "</button>" +
+        "</div>" +
         "</div>"
       );
     }
@@ -286,7 +347,9 @@
       if (!wrapperEl || !entry || entry.role !== "assistant") return;
       const entryId = String(entry.id || "");
       if (!entryId) return;
-      const extracted = extractPlanFromMarkdown(entry.text || "", { inPlanMode: currentMode === "plan" });
+      const extracted = extractPlanFromMarkdown(entry.text || "", {
+        inPlanMode: currentMode === "plan",
+      });
       const existing = wrapperEl.querySelector(".ade-plan-card");
       if (!extracted) {
         if (existing) existing.remove();
@@ -305,7 +368,9 @@
     }
 
     function rerenderPlanCard(entryId) {
-      const card = doc.querySelector('.ade-plan-card[data-plan-entry-id="' + entryId.replace(/"/g, "") + '"]');
+      const card = doc.querySelector(
+        '.ade-plan-card[data-plan-entry-id="' + entryId.replace(/"/g, "") + '"]'
+      );
       const st = planStates.get(entryId);
       if (card && st) {
         card.innerHTML = renderPlanCardInner(entryId, st);
@@ -324,7 +389,8 @@
       const stream = doc.getElementById("stream");
       if (stream) {
         stream.addEventListener("click", function (e) {
-          const btn = e.target && e.target.closest ? e.target.closest("[data-ade-plan-action]") : null;
+          const btn =
+            e.target && e.target.closest ? e.target.closest("[data-ade-plan-action]") : null;
           if (!btn) return;
           const action = btn.getAttribute("data-ade-plan-action");
           const entryId = btn.getAttribute("data-plan-entry") || "";
@@ -344,36 +410,58 @@
               rerenderPlanCard(entryId);
             }
           } else if (action === "add-step") {
-            st.steps.push({ id: "step_" + (st.steps.length + 1), text: "New step", checked: false });
+            st.steps.push({
+              id: "step_" + (st.steps.length + 1),
+              text: "New step",
+              checked: false,
+            });
             rerenderPlanCard(entryId);
-            const card = doc.querySelector('.ade-plan-card[data-plan-entry-id="' + entryId.replace(/"/g, "") + '"]');
+            const card = doc.querySelector(
+              '.ade-plan-card[data-plan-entry-id="' + entryId.replace(/"/g, "") + '"]'
+            );
             const inputs = card ? card.querySelectorAll(".ade-plan-step-input") : [];
             const last = inputs[inputs.length - 1];
             if (last) {
-              try { last.focus(); last.select(); } catch (_) {}
+              try {
+                last.focus();
+                last.select();
+              } catch (_) {}
             }
           } else if (action === "approve-plan") {
             st.approved = true;
             rerenderPlanCard(entryId);
             setMode("agent", { silent: true });
             const activeSteps = st.steps
-              .filter(function (s) { return !s.checked && s.text.trim().length > 0; })
-              .map(function (s, i) { return (i + 1) + ". " + s.text.trim(); });
-            const allSteps = activeSteps.length > 0
-              ? activeSteps
-              : st.steps.map(function (s, i) { return (i + 1) + ". " + s.text.trim(); });
+              .filter(function (s) {
+                return !s.checked && s.text.trim().length > 0;
+              })
+              .map(function (s, i) {
+                return i + 1 + ". " + s.text.trim();
+              });
+            const allSteps =
+              activeSteps.length > 0
+                ? activeSteps
+                : st.steps.map(function (s, i) {
+                    return i + 1 + ". " + s.text.trim();
+                  });
             const prompt = "Approved plan — proceed to execute:\n" + allSteps.join("\n");
             if (host.submitDirect) host.submitDirect(prompt, { mode: "agent" });
           } else if (action === "revise-plan") {
-            const stepLines = st.steps.map(function (s, i) { return (i + 1) + ". " + s.text.trim(); }).join("\n");
-            const draft = "Please revise the plan with these adjustments:\n" + stepLines + "\n\nNotes: ";
+            const stepLines = st.steps
+              .map(function (s, i) {
+                return i + 1 + ". " + s.text.trim();
+              })
+              .join("\n");
+            const draft =
+              "Please revise the plan with these adjustments:\n" + stepLines + "\n\nNotes: ";
             if (host.fillComposer) host.fillComposer(draft);
           }
         });
 
         stream.addEventListener("input", function (e) {
           const inp = e.target;
-          if (!inp || !inp.getAttribute || inp.getAttribute("data-ade-plan-action") !== "edit-step") return;
+          if (!inp || !inp.getAttribute || inp.getAttribute("data-ade-plan-action") !== "edit-step")
+            return;
           const entryId = inp.getAttribute("data-plan-entry") || "";
           const idx = Number(inp.getAttribute("data-plan-step-idx"));
           const st = planStates.get(entryId);
@@ -389,10 +477,14 @@
     return {
       getMode: getMode,
       setMode: setMode,
-      decoratePrompt: function (text) { return applyModePrefix(getMode(), text); },
+      decoratePrompt: function (text) {
+        return applyModePrefix(getMode(), text);
+      },
       render: renderModeBar,
       enhanceAssistantEntry: enhanceAssistantEntry,
-      getPlanState: function (entryId) { return planStates.get(entryId) || null; }
+      getPlanState: function (entryId) {
+        return planStates.get(entryId) || null;
+      },
     };
   }
 
@@ -402,6 +494,6 @@
     getModeSpec: getModeSpec,
     applyModePrefix: applyModePrefix,
     extractPlanFromMarkdown: extractPlanFromMarkdown,
-    createIntentController: createIntentController
+    createIntentController: createIntentController,
   };
 });

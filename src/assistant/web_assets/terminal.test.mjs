@@ -31,8 +31,17 @@ test("Ghostty VT WASM executes TrueColor, wide Unicode/box drawing, OSC-8, alt-s
     vt.update();
 
     const row0 = vt.getLine(0);
-    assert.equal(row0.slice(0, 9).map((c) => String.fromCodePoint(c.codepoint)).join(""), "TRUECOLOR");
-    assert.deepEqual({ r: row0[0].fg_r, g: row0[0].fg_g, b: row0[0].fg_b }, { r: 0, g: 255, b: 136 });
+    assert.equal(
+      row0
+        .slice(0, 9)
+        .map((c) => String.fromCodePoint(c.codepoint))
+        .join(""),
+      "TRUECOLOR"
+    );
+    assert.deepEqual(
+      { r: row0[0].fg_r, g: row0[0].fg_g, b: row0[0].fg_b },
+      { r: 0, g: 255, b: 136 }
+    );
 
     const row1 = vt.getLine(1);
     assert.equal(String.fromCodePoint(row1[0].codepoint), "┌");
@@ -61,8 +70,14 @@ test("Ghostty VT WASM executes TrueColor, wide Unicode/box drawing, OSC-8, alt-s
     vt.write(burst);
     vt.update();
     const elapsedMs = performance.now() - t0;
-    assert.ok(elapsedMs < 1500, "10k-line burst should finish well under 1.5s, got " + elapsedMs.toFixed(1) + "ms");
-    assert.ok(vt.getScrollbackLength() > 500, "scrollback buffer should retain lines after 10k burst");
+    assert.ok(
+      elapsedMs < 1500,
+      "10k-line burst should finish well under 1.5s, got " + elapsedMs.toFixed(1) + "ms"
+    );
+    assert.ok(
+      vt.getScrollbackLength() > 500,
+      "scrollback buffer should retain lines after 10k burst"
+    );
   } finally {
     vt.free();
   }
@@ -105,7 +120,8 @@ test("Osc8Tracker handles split chunks, ST and BEL terminators, and rejects unsa
 });
 
 test("parseFileReferences and parseUrls parse Zig/JS stack traces and clean URLs accurately", () => {
-  const line = "error at src/assistant/web_server.zig:412:15 and ./ui/app.js:88 (see https://simplex.dev/docs(v1).)";
+  const line =
+    "error at src/assistant/web_server.zig:412:15 and ./ui/app.js:88 (see https://simplex.dev/docs(v1).)";
   const refs = parseFileReferences(line);
   assert.equal(refs.length, 2);
   assert.deepEqual(
@@ -123,13 +139,18 @@ test("parseFileReferences and parseUrls parse Zig/JS stack traces and clean URLs
 });
 
 test("formatSendToChatSnippet strips ANSI, includes title+cwd, switches fence on backticks, and truncates safely", () => {
-  const raw = "\n\x1b[38;2;0;255;136mGHOSTTY_LIVE_OK\x1b[0m\r\nListening on http://127.0.0.1:5173\n\n";
+  const raw =
+    "\n\x1b[38;2;0;255;136mGHOSTTY_LIVE_OK\x1b[0m\r\nListening on http://127.0.0.1:5173\n\n";
   const formatted = formatSendToChatSnippet({
     text: raw,
     cwd: "/home/agent/simplex-agent",
     sessionTitle: "bash",
   });
-  assert.ok(formatted.includes("Terminal (" + BT + "bash" + BT + " · " + BT + "/home/agent/simplex-agent" + BT + "):"));
+  assert.ok(
+    formatted.includes(
+      "Terminal (" + BT + "bash" + BT + " · " + BT + "/home/agent/simplex-agent" + BT + "):"
+    )
+  );
   assert.ok(formatted.includes("GHOSTTY_LIVE_OK"));
   assert.ok(!formatted.includes("\x1b["), "ANSI sequences must be stripped");
 
@@ -137,7 +158,10 @@ test("formatSendToChatSnippet strips ANSI, includes title+cwd, switches fence on
     text: "example:\n" + BT + BT + BT + "zig\nconst x = 1;\n" + BT + BT + BT,
     sessionTitle: "zsh",
   });
-  assert.ok(withFence.includes("~~~~"), "must upgrade outer fence when content contains triple backticks");
+  assert.ok(
+    withFence.includes("~~~~"),
+    "must upgrade outer fence when content contains triple backticks"
+  );
 
   const recent = extractRecentTerminalOutput(["", "first", "second", "third", ""], 2);
   assert.equal(recent, "second\nthird");
@@ -168,10 +192,21 @@ test("Right-Dock HTML, CSS, and vendored Ghostty assets uphold CSP and touch tar
   assert.ok(html.includes('id="dockTerminalPane"'));
   assert.ok(html.includes('id="termCanvasHost"'));
   assert.ok(html.includes('id="termTouchBar"'));
-  assert.ok(appJs.includes('id: "terminal"') && appJs.includes('id: "split"') && appJs.includes('id: "browser"') && appJs.includes('id: "files"'));
+  assert.ok(
+    appJs.includes('id: "terminal"') &&
+      appJs.includes('id: "split"') &&
+      appJs.includes('id: "browser"') &&
+      appJs.includes('id: "files"')
+  );
   assert.ok(html.includes('src="/terminal/terminal-panel.js"'));
   assert.ok(!/<script(?![^>]*\bsrc=)/i.test(html), "zero inline <script> tags allowed");
   assert.ok(!/\sstyle="/i.test(html), "zero inline style attributes allowed");
-  assert.ok(css.includes("min-height: 44px;"), "mobile touch accessory keys must meet >=44px target");
-  assert.ok(license.includes("MIT License"), "MIT license attribution for ghostty-web must be vendored");
+  assert.ok(
+    css.includes("min-height: 44px;"),
+    "mobile touch accessory keys must meet >=44px target"
+  );
+  assert.ok(
+    license.includes("MIT License"),
+    "MIT license attribution for ghostty-web must be vendored"
+  );
 });

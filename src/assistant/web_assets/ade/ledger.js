@@ -27,7 +27,9 @@
   }
 
   function normalizeStepState(raw) {
-    const s = String(raw || "").trim().toLowerCase();
+    const s = String(raw || "")
+      .trim()
+      .toLowerCase();
     if (s === "running" || s === "in_progress" || s === "pending") return "running";
     if (s === "failed" || s === "error") return "failed";
     if (s === "denied" || s === "rejected") return "denied";
@@ -36,7 +38,9 @@
 
   function classifyToolStep(entry) {
     const card = (entry && entry.tool_card) || {};
-    const name = String(card.tool_name || "").trim().toLowerCase();
+    const name = String(card.tool_name || "")
+      .trim()
+      .toLowerCase();
     const rawCmd = String(card.command || "").trim();
     const singleCmd = rawCmd.replace(/\s+/g, " ").trim();
     const rawOut = String(card.output || "").trimEnd();
@@ -60,7 +64,11 @@
       category = "edit";
       icon = "✎";
       verb = "Edit";
-    } else if (name.includes("browser") || name.includes("playwright") || singleCmd.includes("agent-browser")) {
+    } else if (
+      name.includes("browser") ||
+      name.includes("playwright") ||
+      singleCmd.includes("agent-browser")
+    ) {
       category = "browser";
       icon = "◎";
       verb = "Browse";
@@ -111,11 +119,16 @@
     }
 
     const outputLines = rawOut ? rawOut.split(/\r?\n/).length : 0;
-    const statusLabel = state === "running"
-      ? "running"
-      : (state === "failed"
-          ? (card.exit_code != null ? ("exit " + card.exit_code) : "failed")
-          : (state === "denied" ? "denied" : "ok"));
+    const statusLabel =
+      state === "running"
+        ? "running"
+        : state === "failed"
+          ? card.exit_code != null
+            ? "exit " + card.exit_code
+            : "failed"
+          : state === "denied"
+            ? "denied"
+            : "ok";
 
     const startedAtMs = Number(card.started_at_ms || (entry && entry.ts_ms) || 0);
     const elapsedMs = card.elapsed_ms != null ? Number(card.elapsed_ms) : 0;
@@ -133,7 +146,7 @@
       elapsedMs: elapsedMs,
       outputLineCount: outputLines,
       rawCommand: rawCmd,
-      rawOutput: rawOut
+      rawOutput: rawOut,
     };
   }
 
@@ -153,8 +166,14 @@
         const hasReasoning = Boolean(main.querySelector(".tool-reason-lines, .tool-reason-lead"));
         if (!hasReasoning) {
           main.innerHTML =
-            '<span class="ade-ledger-verb">' + escapeHtml(step.verb) + "</span>" +
-            '<span class="ade-ledger-target" title="' + escapeHtml(step.rawCommand || step.target) + '">' + escapeHtml(step.target) + "</span>";
+            '<span class="ade-ledger-verb">' +
+            escapeHtml(step.verb) +
+            "</span>" +
+            '<span class="ade-ledger-target" title="' +
+            escapeHtml(step.rawCommand || step.target) +
+            '">' +
+            escapeHtml(step.target) +
+            "</span>";
         }
       }
 
@@ -173,12 +192,14 @@
           tail.insertBefore(timerEl, chevron || null);
         }
         const now = Date.now();
-        const liveMs = step.state === "running" && step.startedAtMs > 0
-          ? Math.max(step.elapsedMs, now - step.startedAtMs)
-          : step.elapsedMs;
+        const liveMs =
+          step.state === "running" && step.startedAtMs > 0
+            ? Math.max(step.elapsedMs, now - step.startedAtMs)
+            : step.elapsedMs;
         timerEl.setAttribute("data-running", step.state === "running" ? "true" : "false");
         if (step.startedAtMs > 0) timerEl.setAttribute("data-started-ms", String(step.startedAtMs));
-        timerEl.textContent = (step.state === "running" || liveMs > 0) ? formatLedgerElapsed(liveMs) : "";
+        timerEl.textContent =
+          step.state === "running" || liveMs > 0 ? formatLedgerElapsed(liveMs) : "";
 
         let badgeEl = tail.querySelector(".ade-ledger-badge");
         if (!badgeEl) {
@@ -255,7 +276,7 @@
     return {
       ensureRunning: ensureRunning,
       tick: tick,
-      stop: stop
+      stop: stop,
     };
   }
 
@@ -263,6 +284,6 @@
     formatLedgerElapsed: formatLedgerElapsed,
     classifyToolStep: classifyToolStep,
     enhanceToolCardElement: enhanceToolCardElement,
-    createLedgerTicker: createLedgerTicker
+    createLedgerTicker: createLedgerTicker,
   };
 });

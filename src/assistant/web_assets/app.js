@@ -1,9 +1,12 @@
 (function () {
   "use strict";
 
-  const Router = (typeof globalThis !== "undefined" && globalThis.SimplexRouter)
-    ? globalThis.SimplexRouter
-    : (typeof require === "function" ? require("./router.js") : null);
+  const Router =
+    typeof globalThis !== "undefined" && globalThis.SimplexRouter
+      ? globalThis.SimplexRouter
+      : typeof require === "function"
+        ? require("./router.js")
+        : null;
 
   /* =====================================================================
    * CONSTANTS & UTILITIES
@@ -14,13 +17,13 @@
   const RECONNECT_MAX_MS = 15000;
   const MOBILE_BREAKPOINT = 1024;
   const RECENT_RAIL_LIMIT = 5;
-  const ACTIVE_RAIL_LIMIT = 5;
-  const SPACE_RAIL_LIMIT = 4;
   const VALID_DELEGATION_ID_RE = /^[a-zA-Z0-9_-]{1,64}$/;
   const BACKTICK = String.fromCharCode(96);
   const FENCE_OPEN_RE = new RegExp("^(" + BACKTICK + "{3,}|~{3,})([^" + BACKTICK + "]*)$");
   const FENCE_LINE_RE = new RegExp("^(" + BACKTICK + "{3,}|~{3,})");
-  const DIFF_FENCE_RE = new RegExp(BACKTICK + "{3}(?:diff|patch)\\n([\\s\\S]*?)\\n" + BACKTICK + "{3}");
+  const DIFF_FENCE_RE = new RegExp(
+    BACKTICK + "{3}(?:diff|patch)\\n([\\s\\S]*?)\\n" + BACKTICK + "{3}"
+  );
 
   /* =====================================================================
    * RESPONSIVE PANE SIZING HELPERS (LEFT RAIL + GENEROUS RIGHT DOCK)
@@ -38,18 +41,30 @@
   const MIN_CENTER_PANE_WIDTH = 320;
 
   function clampRailWidthPx(rawWidth, viewportWidth, dockIsOpen) {
-    const vw = Number.isFinite(Number(viewportWidth)) && Number(viewportWidth) > 0 ? Number(viewportWidth) : 1440;
+    const vw =
+      Number.isFinite(Number(viewportWidth)) && Number(viewportWidth) > 0
+        ? Number(viewportWidth)
+        : 1440;
     const dockReserve = dockIsOpen ? DOCK_MIN_WIDTH : 0;
     const maxByCenter = Math.floor(vw - dockReserve - MIN_CENTER_PANE_WIDTH);
-    const maxW = Math.max(RAIL_MIN_WIDTH, Math.min(RAIL_MAX_WIDTH, Math.floor(vw * 0.48), maxByCenter));
+    const maxW = Math.max(
+      RAIL_MIN_WIDTH,
+      Math.min(RAIL_MAX_WIDTH, Math.floor(vw * 0.48), maxByCenter)
+    );
     const parsed = Number(rawWidth);
     const val = Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : RAIL_DEFAULT_WIDTH;
     return Math.max(RAIL_MIN_WIDTH, Math.min(maxW, val));
   }
 
   function getMaxDockWidthPx(viewportWidth, activeRailWidth) {
-    const vw = Number.isFinite(Number(viewportWidth)) && Number(viewportWidth) > 0 ? Number(viewportWidth) : 1440;
-    const railW = Number.isFinite(Number(activeRailWidth)) && Number(activeRailWidth) > 0 ? Math.round(Number(activeRailWidth)) : 0;
+    const vw =
+      Number.isFinite(Number(viewportWidth)) && Number(viewportWidth) > 0
+        ? Number(viewportWidth)
+        : 1440;
+    const railW =
+      Number.isFinite(Number(activeRailWidth)) && Number(activeRailWidth) > 0
+        ? Math.round(Number(activeRailWidth))
+        : 0;
     const byCenter = Math.floor(vw - railW - MIN_CENTER_PANE_WIDTH);
     return Math.max(DOCK_MIN_WIDTH, Math.min(DOCK_MAX_WIDTH, byCenter));
   }
@@ -66,7 +81,10 @@
   }
 
   function getDefaultDockWidthForLens(lensId, viewportWidth, activeRailWidth) {
-    const vw = Number.isFinite(Number(viewportWidth)) && Number(viewportWidth) > 0 ? Number(viewportWidth) : 1440;
+    const vw =
+      Number.isFinite(Number(viewportWidth)) && Number(viewportWidth) > 0
+        ? Number(viewportWidth)
+        : 1440;
     if (isWideDockLens(lensId)) {
       const target = Math.min(DOCK_WIDE_DEFAULT_WIDTH, Math.floor(vw * 0.54));
       return clampDockWidthPx(target, vw, activeRailWidth);
@@ -75,10 +93,16 @@
   }
 
   function getExpandedDockWidthPx(viewportWidth, activeRailWidth) {
-    const vw = Number.isFinite(Number(viewportWidth)) && Number(viewportWidth) > 0 ? Number(viewportWidth) : 1440;
+    const vw =
+      Number.isFinite(Number(viewportWidth)) && Number(viewportWidth) > 0
+        ? Number(viewportWidth)
+        : 1440;
     const maxW = getMaxDockWidthPx(vw, activeRailWidth);
     const preferredWide = Math.round(vw * 0.75);
-    return Math.max(DOCK_MIN_WIDTH, Math.min(maxW, Math.max(preferredWide, Math.min(maxW, DOCK_WIDE_DEFAULT_WIDTH))));
+    return Math.max(
+      DOCK_MIN_WIDTH,
+      Math.min(maxW, Math.max(preferredWide, Math.min(maxW, DOCK_WIDE_DEFAULT_WIDTH)))
+    );
   }
 
   function isValidRealBrowserStreamUrl(rawUrl) {
@@ -89,7 +113,10 @@
   /* =====================================================================
    * NATIVE LINEAR-GRADE /STATS CARD & CSP-SAFE ANSI RENDERER
    * ===================================================================== */
-  const ANSI_SGR_TEST_RE = /(?:\x1b|\u001b)?\[(?:38;2;\d+;\d+;\d+|48;2;\d+;\d+;\d+|(?:0|1|2|3|4|22|3[0-7]|39|49|9[0-7]))(?:;[0-9]+)*m/;
+  const ANSI_SGR_TEST_RE =
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ANSI SGR sequence detection
+    /(?:\x1b|\u001b)?\[(?:38;2;\d+;\d+;\d+|48;2;\d+;\d+;\d+|(?:0|1|2|3|4|22|3[0-7]|39|49|9[0-7]))(?:;[0-9]+)*m/;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ANSI SGR token parsing
   const ANSI_SGR_TOKEN_RE = /(?:\x1b|\u001b)?\[([0-9;]*)m/g;
 
   function classifyAnsiRgb(r, g, b) {
@@ -111,15 +138,19 @@
   }
 
   function stripAnsiSgr(rawText) {
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ANSI SGR stripping
     return String(rawText || "").replace(/(?:\x1b|\u001b)?\[[0-9;]*m/g, "");
   }
 
   function parseSimplexStatsText(rawText) {
     const plain = stripAnsiSgr(rawText);
     if (!/◆\s*Stats\b/.test(plain) || !/Metric\s+Total/.test(plain)) return null;
-    const lines = plain.split(/\r?\n/).map(function (l) {
-      return l.replace(/[╭╮╰╯├┤│─]+/g, " ").trim();
-    }).filter(Boolean);
+    const lines = plain
+      .split(/\r?\n/)
+      .map(function (l) {
+        return l.replace(/[╭╮╰╯├┤│─]+/g, " ").trim();
+      })
+      .filter(Boolean);
     const model = { scope: "", range: "", size: "", metrics: [], bars: [], mcp: [] };
     let section = "head";
     for (let i = 0; i < lines.length; i++) {
@@ -130,14 +161,25 @@
         continue;
       }
       if (section === "head" && /\d{4}-\d{2}-\d{2}/.test(line)) {
-        const parts = line.split("·").map(function (s) { return s.trim(); });
+        const parts = line.split("·").map(function (s) {
+          return s.trim();
+        });
         model.range = parts[0] || "";
         model.size = parts[1] || "";
         continue;
       }
-      if (/^Metric\s+Total\s+30d\s+7d/.test(line)) { section = "metrics"; continue; }
-      if (/^MCP servers\s+Total\s+30d\s+7d/.test(line)) { section = "mcp"; continue; }
-      if (/^✓\s*Success/.test(line)) { section = "footer"; continue; }
+      if (/^Metric\s+Total\s+30d\s+7d/.test(line)) {
+        section = "metrics";
+        continue;
+      }
+      if (/^MCP servers\s+Total\s+30d\s+7d/.test(line)) {
+        section = "mcp";
+        continue;
+      }
+      if (/^✓\s*Success/.test(line)) {
+        section = "footer";
+        continue;
+      }
       if (/[█░]{4,}/.test(line)) {
         section = "bars";
         const bm = line.match(/^([A-Za-z][A-Za-z0-9 _-]{0,18}?)\s+[█░]+\s+(.+)$/);
@@ -149,18 +191,35 @@
           model.bars.push({
             label: label,
             pct: pctMatch ? Math.max(0, Math.min(100, parseInt(pctMatch[1], 10))) : null,
-            detail: detailMatch ? detailMatch[1].trim() : (pctMatch ? rest.replace(/^\d+%\s*/, "").trim() : rest)
+            detail: detailMatch
+              ? detailMatch[1].trim()
+              : pctMatch
+                ? rest.replace(/^\d+%\s*/, "").trim()
+                : rest,
           });
         }
         continue;
       }
       if (section === "metrics") {
-        const mm = line.match(/^(Sessions|Turns|Bash|Codemode|Recall|Tokens In|Tokens Out)\s+(.+)$/);
+        const mm = line.match(
+          /^(Sessions|Turns|Bash|Codemode|Recall|Tokens In|Tokens Out)\s+(.+)$/
+        );
         if (mm) {
           const rawVals = mm[2].trim();
           const vals = rawVals.split(/\s{2,}/);
-          const cols = vals.length >= 3 ? vals.slice(0, 3) : (rawVals.match(/(?:\d+[✓✕?]+(?:\s*·\s*\d+[✓✕?]+)*|[0-9.]+[kKmMbB]?|-)/g) || rawVals.split(/\s+/)).slice(0, 3);
-          model.metrics.push({ label: mm[1], total: cols[0] || "-", d30: cols[1] || cols[0] || "-", d7: cols[2] || cols[0] || "-" });
+          const cols =
+            vals.length >= 3
+              ? vals.slice(0, 3)
+              : (
+                  rawVals.match(/(?:\d+[✓✕?]+(?:\s*·\s*\d+[✓✕?]+)*|[0-9.]+[kKmMbB]?|-)/g) ||
+                  rawVals.split(/\s+/)
+                ).slice(0, 3);
+          model.metrics.push({
+            label: mm[1],
+            total: cols[0] || "-",
+            d30: cols[1] || cols[0] || "-",
+            d7: cols[2] || cols[0] || "-",
+          });
         }
         continue;
       }
@@ -169,8 +228,16 @@
         if (pm) {
           const rawVals = pm[2].trim();
           const multi = rawVals.split(/\s{2,}/);
-          const cols = multi.length >= 3 ? multi : rawVals.match(/(?:\d+[✓✕?]+(?:\s*·\s*\d+[✓✕?]+)*|-)/g) || [rawVals];
-          model.mcp.push({ label: pm[1].trim(), total: cols[0] || "-", d30: cols[1] || cols[0] || "-", d7: cols[2] || cols[0] || "-" });
+          const cols =
+            multi.length >= 3
+              ? multi
+              : rawVals.match(/(?:\d+[✓✕?]+(?:\s*·\s*\d+[✓✕?]+)*|-)/g) || [rawVals];
+          model.mcp.push({
+            label: pm[1].trim(),
+            total: cols[0] || "-",
+            d30: cols[1] || cols[0] || "-",
+            d7: cols[2] || cols[0] || "-",
+          });
         }
       }
     }
@@ -186,46 +253,119 @@
 
   function renderNativeStatsCardHtml(stats) {
     const findVal = function (name) {
-      const row = stats.metrics.find(function (r) { return r.label === name; });
+      const row = stats.metrics.find(function (r) {
+        return r.label === name;
+      });
       return row ? row.total : "-";
     };
     const kpis = [
       { label: "Sessions", val: findVal("Sessions"), tone: "" },
       { label: "Turns", val: findVal("Turns"), tone: "" },
       { label: "Tokens In", val: findVal("Tokens In"), tone: "is-blue" },
-      { label: "Tokens Out", val: findVal("Tokens Out"), tone: "is-purple" }
+      { label: "Tokens Out", val: findVal("Tokens Out"), tone: "is-purple" },
     ];
-    const kpiHtml = kpis.map(function (k) {
-      return '<div class="stats-kpi"><span class="stats-kpi-label">' + escapeHtml(k.label) + '</span><span class="stats-kpi-val ' + k.tone + '">' + escapeHtml(k.val) + "</span></div>";
-    }).join("");
-    const metricRowsHtml = stats.metrics.map(function (r) {
-      return "<tr><td>" + escapeHtml(r.label) + "</td><td>" + formatOutcomeTokensHtml(r.total) + "</td><td>" + formatOutcomeTokensHtml(r.d30) + "</td><td>" + formatOutcomeTokensHtml(r.d7) + "</td></tr>";
-    }).join("");
-    const barsHtml = stats.bars.map(function (b) {
-      const pctText = b.pct === null ? "—" : String(b.pct) + "%";
-      const tone = b.pct === null ? "is-muted" : (b.pct >= 90 ? "is-ok" : (b.pct >= 70 ? "is-warn" : "is-err"));
-      const meter = b.pct === null ? '<progress class="stats-meter is-muted" max="100" value="0"></progress>' : '<progress class="stats-meter ' + tone + '" max="100" value="' + String(b.pct) + '"></progress>';
-      return '<div class="stats-bar-row"><div class="stats-bar-top"><span class="stats-bar-label">' + escapeHtml(b.label) + '</span><span class="stats-bar-val"><strong class="' + tone + '">' + escapeHtml(pctText) + "</strong>" + (b.detail ? ' <span class="stats-bar-detail">' + formatOutcomeTokensHtml(b.detail) + "</span>" : "") + "</span></div>" + meter + "</div>";
-    }).join("");
-    const mcpHtml = stats.mcp.length > 0 ? (
-      '<div class="stats-section-head">MCP Servers</div>' +
-      '<table class="stats-table"><thead><tr><th>Server</th><th>Total</th><th>30d</th><th>7d</th></tr></thead><tbody>' +
-      stats.mcp.map(function (m) {
-        return "<tr><td>" + escapeHtml(m.label) + "</td><td>" + formatOutcomeTokensHtml(m.total) + "</td><td>" + formatOutcomeTokensHtml(m.d30) + "</td><td>" + formatOutcomeTokensHtml(m.d7) + "</td></tr>";
-      }).join("") +
-      "</tbody></table>"
-    ) : "";
+    const kpiHtml = kpis
+      .map(function (k) {
+        return (
+          '<div class="stats-kpi"><span class="stats-kpi-label">' +
+          escapeHtml(k.label) +
+          '</span><span class="stats-kpi-val ' +
+          k.tone +
+          '">' +
+          escapeHtml(k.val) +
+          "</span></div>"
+        );
+      })
+      .join("");
+    const metricRowsHtml = stats.metrics
+      .map(function (r) {
+        return (
+          "<tr><td>" +
+          escapeHtml(r.label) +
+          "</td><td>" +
+          formatOutcomeTokensHtml(r.total) +
+          "</td><td>" +
+          formatOutcomeTokensHtml(r.d30) +
+          "</td><td>" +
+          formatOutcomeTokensHtml(r.d7) +
+          "</td></tr>"
+        );
+      })
+      .join("");
+    const barsHtml = stats.bars
+      .map(function (b) {
+        const pctText = b.pct === null ? "—" : String(b.pct) + "%";
+        const tone =
+          b.pct === null ? "is-muted" : b.pct >= 90 ? "is-ok" : b.pct >= 70 ? "is-warn" : "is-err";
+        const meter =
+          b.pct === null
+            ? '<progress class="stats-meter is-muted" max="100" value="0"></progress>'
+            : '<progress class="stats-meter ' +
+              tone +
+              '" max="100" value="' +
+              String(b.pct) +
+              '"></progress>';
+        return (
+          '<div class="stats-bar-row"><div class="stats-bar-top"><span class="stats-bar-label">' +
+          escapeHtml(b.label) +
+          '</span><span class="stats-bar-val"><strong class="' +
+          tone +
+          '">' +
+          escapeHtml(pctText) +
+          "</strong>" +
+          (b.detail
+            ? ' <span class="stats-bar-detail">' + formatOutcomeTokensHtml(b.detail) + "</span>"
+            : "") +
+          "</span></div>" +
+          meter +
+          "</div>"
+        );
+      })
+      .join("");
+    const mcpHtml =
+      stats.mcp.length > 0
+        ? '<div class="stats-section-head">MCP Servers</div>' +
+          '<table class="stats-table"><thead><tr><th>Server</th><th>Total</th><th>30d</th><th>7d</th></tr></thead><tbody>' +
+          stats.mcp
+            .map(function (m) {
+              return (
+                "<tr><td>" +
+                escapeHtml(m.label) +
+                "</td><td>" +
+                formatOutcomeTokensHtml(m.total) +
+                "</td><td>" +
+                formatOutcomeTokensHtml(m.d30) +
+                "</td><td>" +
+                formatOutcomeTokensHtml(m.d7) +
+                "</td></tr>"
+              );
+            })
+            .join("") +
+          "</tbody></table>"
+        : "";
     return (
       '<section class="native-stats-card" aria-label="Workspace statistics">' +
-        '<header class="stats-card-head">' +
-          '<div class="stats-card-title-wrap"><span class="stats-card-glyph" aria-hidden="true">◆</span><span class="stats-card-title">Stats</span>' + (stats.scope ? '<span class="stats-card-chip">' + escapeHtml(stats.scope) + "</span>" : "") + "</div>" +
-          '<div class="stats-card-meta">' + escapeHtml([stats.range, stats.size].filter(Boolean).join(" · ")) + "</div>" +
-        "</header>" +
-        '<div class="stats-kpi-grid">' + kpiHtml + "</div>" +
-        (barsHtml ? '<div class="stats-section-head">Reliability</div><div class="stats-bars">' + barsHtml + "</div>" : "") +
-        '<div class="stats-section-head">Activity</div>' +
-        '<table class="stats-table"><thead><tr><th>Metric</th><th>Total</th><th>30d</th><th>7d</th></tr></thead><tbody>' + metricRowsHtml + "</tbody></table>" +
-        mcpHtml +
+      '<header class="stats-card-head">' +
+      '<div class="stats-card-title-wrap"><span class="stats-card-glyph" aria-hidden="true">◆</span><span class="stats-card-title">Stats</span>' +
+      (stats.scope ? '<span class="stats-card-chip">' + escapeHtml(stats.scope) + "</span>" : "") +
+      "</div>" +
+      '<div class="stats-card-meta">' +
+      escapeHtml([stats.range, stats.size].filter(Boolean).join(" · ")) +
+      "</div>" +
+      "</header>" +
+      '<div class="stats-kpi-grid">' +
+      kpiHtml +
+      "</div>" +
+      (barsHtml
+        ? '<div class="stats-section-head">Reliability</div><div class="stats-bars">' +
+          barsHtml +
+          "</div>"
+        : "") +
+      '<div class="stats-section-head">Activity</div>' +
+      '<table class="stats-table"><thead><tr><th>Metric</th><th>Total</th><th>30d</th><th>7d</th></tr></thead><tbody>' +
+      metricRowsHtml +
+      "</tbody></table>" +
+      mcpHtml +
       "</section>"
     );
   }
@@ -239,7 +379,10 @@
     let colorCls = "";
     let openSpan = false;
     const closeSpan = function () {
-      if (openSpan) { out += "</span>"; openSpan = false; }
+      if (openSpan) {
+        out += "</span>";
+        openSpan = false;
+      }
     };
     const syncSpan = function () {
       closeSpan();
@@ -259,24 +402,42 @@
         out += escapeHtml(src.slice(lastIdx, m.index));
       }
       lastIdx = m.index + m[0].length;
-      const parts = (m[1] || "0").split(";").map(function (n) { return parseInt(n, 10) || 0; });
+      const parts = (m[1] || "0").split(";").map(function (n) {
+        return parseInt(n, 10) || 0;
+      });
       for (let i = 0; i < parts.length; i++) {
         const p = parts[i];
-        if (p === 0) { bold = false; dim = false; colorCls = ""; }
-        else if (p === 1) { bold = true; }
-        else if (p === 2) { dim = true; }
-        else if (p === 22) { bold = false; dim = false; }
-        else if (p === 39) { colorCls = ""; }
-        else if (p === 38 && parts[i + 1] === 2 && i + 4 < parts.length) {
+        if (p === 0) {
+          bold = false;
+          dim = false;
+          colorCls = "";
+        } else if (p === 1) {
+          bold = true;
+        } else if (p === 2) {
+          dim = true;
+        } else if (p === 22) {
+          bold = false;
+          dim = false;
+        } else if (p === 39) {
+          colorCls = "";
+        } else if (p === 38 && parts[i + 1] === 2 && i + 4 < parts.length) {
           colorCls = classifyAnsiRgb(parts[i + 2], parts[i + 3], parts[i + 4]);
           i += 4;
-        } else if (p === 31 || p === 91) { colorCls = "ansi-red"; }
-        else if (p === 32 || p === 92) { colorCls = "ansi-green"; }
-        else if (p === 33 || p === 93) { colorCls = "ansi-amber"; }
-        else if (p === 34 || p === 94) { colorCls = "ansi-blue"; }
-        else if (p === 35 || p === 95) { colorCls = "ansi-purple"; }
-        else if (p === 36 || p === 96) { colorCls = "ansi-cyan"; }
-        else if (p === 90) { colorCls = "ansi-muted"; }
+        } else if (p === 31 || p === 91) {
+          colorCls = "ansi-red";
+        } else if (p === 32 || p === 92) {
+          colorCls = "ansi-green";
+        } else if (p === 33 || p === 93) {
+          colorCls = "ansi-amber";
+        } else if (p === 34 || p === 94) {
+          colorCls = "ansi-blue";
+        } else if (p === 35 || p === 95) {
+          colorCls = "ansi-purple";
+        } else if (p === 36 || p === 96) {
+          colorCls = "ansi-cyan";
+        } else if (p === 90) {
+          colorCls = "ansi-muted";
+        }
       }
       syncSpan();
     }
@@ -313,7 +474,7 @@
     Control: { keyCode: 17 },
     Alt: { keyCode: 18 },
     Meta: { keyCode: 91 },
-    CapsLock: { keyCode: 20 }
+    CapsLock: { keyCode: 20 },
   };
 
   const BROWSER_CODE_KEYCODES = {
@@ -337,7 +498,7 @@
     AltRight: 18,
     MetaLeft: 91,
     MetaRight: 92,
-    Insert: 45
+    Insert: 45,
   };
 
   function formatOmniboxDisplayParts(rawUrl) {
@@ -346,11 +507,12 @@
     if (text === "about:blank") return { secure: false, host: "about:blank", path: "" };
     try {
       const u = new URL(text);
-      const path = (u.pathname && u.pathname !== "/" ? u.pathname : "") + (u.search || "") + (u.hash || "");
+      const path =
+        (u.pathname && u.pathname !== "/" ? u.pathname : "") + (u.search || "") + (u.hash || "");
       return {
         secure: u.protocol === "https:",
         host: u.host || text,
-        path: path
+        path: path,
       };
     } catch (_) {
       return { secure: false, host: text, path: "" };
@@ -358,7 +520,11 @@
   }
 
   function parseInlineBrowserCardToken(innerRaw) {
-    const parts = String(innerRaw || "").split("|").map(function (s) { return s.trim(); });
+    const parts = String(innerRaw || "")
+      .split("|")
+      .map(function (s) {
+        return s.trim();
+      });
     if (parts.length < 2) return null;
     const session = parts[0];
     const url = parts[1];
@@ -368,7 +534,7 @@
     return {
       session: session,
       url: url,
-      label: label || formatOmniboxDisplayParts(url).host || url
+      label: label || formatOmniboxDisplayParts(url).host || url,
     };
   }
 
@@ -376,26 +542,44 @@
     const parts = formatOmniboxDisplayParts(card.url);
     const urlHtml = parts.host
       ? (parts.secure ? '<span class="omni-lock" aria-hidden="true">🔒</span> ' : "") +
-        "<strong>" + escapeHtml(parts.host) + "</strong>" +
+        "<strong>" +
+        escapeHtml(parts.host) +
+        "</strong>" +
         (parts.path ? "<span>" + escapeHtml(parts.path) + "</span>" : "")
       : escapeHtml(card.url);
     return (
-      '<div class="inline-browser-card" data-browser-card-session="' + escapeHtml(card.session) + '" data-browser-card-url="' + escapeHtml(card.url) + '">' +
-        '<div class="inline-browser-card-head">' +
-          '<div class="inline-browser-card-title-wrap">' +
-            '<span class="inline-browser-card-session"><span class="inline-browser-card-dot" aria-hidden="true"></span>' + escapeHtml(card.session) + "</span>" +
-            '<span class="inline-browser-card-label">' + escapeHtml(card.label || parts.host || card.url) + "</span>" +
-          "</div>" +
-          '<button type="button" class="inline-browser-card-open" data-action="open-browser-card" data-browser-session="' + escapeHtml(card.session) + '" data-browser-url="' + escapeHtml(card.url) + '">Open live</button>' +
-        "</div>" +
-        '<div class="inline-browser-card-url">' + urlHtml + "</div>" +
+      '<div class="inline-browser-card" data-browser-card-session="' +
+      escapeHtml(card.session) +
+      '" data-browser-card-url="' +
+      escapeHtml(card.url) +
+      '">' +
+      '<div class="inline-browser-card-head">' +
+      '<div class="inline-browser-card-title-wrap">' +
+      '<span class="inline-browser-card-session"><span class="inline-browser-card-dot" aria-hidden="true"></span>' +
+      escapeHtml(card.session) +
+      "</span>" +
+      '<span class="inline-browser-card-label">' +
+      escapeHtml(card.label || parts.host || card.url) +
+      "</span>" +
+      "</div>" +
+      '<button type="button" class="inline-browser-card-open" data-action="open-browser-card" data-browser-session="' +
+      escapeHtml(card.session) +
+      '" data-browser-url="' +
+      escapeHtml(card.url) +
+      '">Open live</button>' +
+      "</div>" +
+      '<div class="inline-browser-card-url">' +
+      urlHtml +
+      "</div>" +
       "</div>"
     );
   }
 
   function browserModifiersFromEvent(ev) {
     if (!ev) return 0;
-    return (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0);
+    return (
+      (ev.altKey ? 1 : 0) | (ev.ctrlKey ? 2 : 0) | (ev.metaKey ? 4 : 0) | (ev.shiftKey ? 8 : 0)
+    );
   }
 
   function browserMouseButtonName(buttonIdx) {
@@ -410,7 +594,7 @@
       eventType: eventType,
       x: Math.round(pt.x),
       y: Math.round(pt.y),
-      modifiers: browserModifiersFromEvent(ev)
+      modifiers: browserModifiersFromEvent(ev),
     };
     if (eventType === "mousePressed" || eventType === "mouseReleased") {
       msg.button = browserMouseButtonName(ev && typeof ev.button === "number" ? ev.button : 0);
@@ -418,8 +602,13 @@
     } else if (eventType === "mouseWheel") {
       msg.deltaX = extra && Number.isFinite(extra.deltaX) ? Math.round(extra.deltaX) : 0;
       msg.deltaY = extra && Number.isFinite(extra.deltaY) ? Math.round(extra.deltaY) : 0;
-    } else if (eventType === "mouseMoved" && ev && typeof ev.buttons === "number" && ev.buttons > 0) {
-      msg.button = (ev.buttons & 2) ? "right" : ((ev.buttons & 4) ? "middle" : "left");
+    } else if (
+      eventType === "mouseMoved" &&
+      ev &&
+      typeof ev.buttons === "number" &&
+      ev.buttons > 0
+    ) {
+      msg.button = ev.buttons & 2 ? "right" : ev.buttons & 4 ? "middle" : "left";
     }
     return msg;
   }
@@ -427,10 +616,10 @@
   function browserVirtualKeyCode(ev) {
     const key = ev && ev.key ? String(ev.key) : "";
     const code = ev && ev.code ? String(ev.code) : "";
-    if (Object.prototype.hasOwnProperty.call(BROWSER_SPECIAL_KEYS, key)) {
+    if (Object.hasOwn(BROWSER_SPECIAL_KEYS, key)) {
       return BROWSER_SPECIAL_KEYS[key].keyCode;
     }
-    if (Object.prototype.hasOwnProperty.call(BROWSER_CODE_KEYCODES, code)) {
+    if (Object.hasOwn(BROWSER_CODE_KEYCODES, code)) {
       return BROWSER_CODE_KEYCODES[code];
     }
     if (/^Key([A-Z])$/.test(code)) return code.charCodeAt(3);
@@ -464,7 +653,7 @@
       eventType: isDown ? "keyDown" : "keyUp",
       key: key,
       code: code,
-      modifiers: modifiers
+      modifiers: modifiers,
     };
     if (keyCode > 0) {
       msg.windowsVirtualKeyCode = keyCode;
@@ -474,7 +663,7 @@
       const cmds = browserMetaEditCommands(ev);
       if (cmds) {
         msg.commands = cmds;
-      } else if (Object.prototype.hasOwnProperty.call(BROWSER_SPECIAL_KEYS, key) && BROWSER_SPECIAL_KEYS[key].text) {
+      } else if (Object.hasOwn(BROWSER_SPECIAL_KEYS, key) && BROWSER_SPECIAL_KEYS[key].text) {
         msg.text = BROWSER_SPECIAL_KEYS[key].text;
       } else if (key.length === 1 && !(ev && (ev.ctrlKey || ev.metaKey || ev.altKey))) {
         msg.text = key;
@@ -486,7 +675,11 @@
   function browserWsUrlForSession(winObj, sessionName, opts) {
     const loc = (winObj && winObj.location) || { protocol: "http:", host: "127.0.0.1" };
     const proto = loc.protocol === "https:" ? "wss:" : "ws:";
-    const params = ["session=" + encodeURIComponent(sessionName || "default"), "pacing=ack", "maxFps=15"];
+    const params = [
+      "session=" + encodeURIComponent(sessionName || "default"),
+      "pacing=ack",
+      "maxFps=15",
+    ];
     if (opts && Number.isFinite(opts.quality)) params.push("quality=" + Math.round(opts.quality));
     return proto + "//" + loc.host + "/ws/browser?" + params.join("&");
   }
@@ -563,49 +756,87 @@
   function stateLabel(state, job) {
     const eff = job && isJobCancelled(job) ? "cancelled" : state;
     switch (eff) {
-      case "needs_you": return "needs you";
-      case "contact_lost": return "contact lost";
-      case "running": return "running";
-      case "queued": return "queued";
-      case "waiting": return "waiting";
-      case "scheduled": return "scheduled";
-      case "paused": return "paused";
-      case "ready": return "ready";
-      case "cancelled": return "cancelled";
-      case "failed": return "failed";
-      case "delivery_blocked": return "delivery blocked";
-      case "handled": return "handled";
-      default: return eff || "";
+      case "needs_you":
+        return "needs you";
+      case "contact_lost":
+        return "contact lost";
+      case "running":
+        return "running";
+      case "queued":
+        return "queued";
+      case "waiting":
+        return "waiting";
+      case "scheduled":
+        return "scheduled";
+      case "paused":
+        return "paused";
+      case "ready":
+        return "ready";
+      case "cancelled":
+        return "cancelled";
+      case "failed":
+        return "failed";
+      case "delivery_blocked":
+        return "delivery blocked";
+      case "handled":
+        return "handled";
+      default:
+        return eff || "";
     }
   }
 
   function eventKindLabel(kind) {
     switch (kind) {
-      case "request": return "Request";
-      case "progress": return "Progress";
-      case "evidence": return "Evidence";
-      case "steer_sent": return "Steer sent";
-      case "steer_ack": return "Steer acknowledged";
-      case "child_delivered": return "Child delivered";
-      case "question": return "Needs you";
-      case "answer": return "Answer";
-      case "outcome": return "Outcome";
-      case "status": return "Status";
-      case "failed": return "Failed";
-      case "accepted": return "Accepted";
-      case "reported": return "Reported";
-      case "handled_by_user": return "Handled";
-      case "handle_undone": return "Restored";
-      case "wake_scheduled": return "Wake scheduled";
-      case "wake_fired": return "Wake fired";
-      case "wake_probe": return "Wake probe";
-      case "wake_disposition": return "Wake disposition";
-      case "wake_snoozed": return "Wake snoozed";
-      case "wake_overdue": return "Wake overdue";
-      case "gate_passed": return "Gate passed";
-      case "gate_failed": return "Gate failed";
-      case "gate_retry": return "Gate retry";
-      default: return kind || "Event";
+      case "request":
+        return "Request";
+      case "progress":
+        return "Progress";
+      case "evidence":
+        return "Evidence";
+      case "steer_sent":
+        return "Steer sent";
+      case "steer_ack":
+        return "Steer acknowledged";
+      case "child_delivered":
+        return "Child delivered";
+      case "question":
+        return "Needs you";
+      case "answer":
+        return "Answer";
+      case "outcome":
+        return "Outcome";
+      case "status":
+        return "Status";
+      case "failed":
+        return "Failed";
+      case "accepted":
+        return "Accepted";
+      case "reported":
+        return "Reported";
+      case "handled_by_user":
+        return "Handled";
+      case "handle_undone":
+        return "Restored";
+      case "wake_scheduled":
+        return "Wake scheduled";
+      case "wake_fired":
+        return "Wake fired";
+      case "wake_probe":
+        return "Wake probe";
+      case "wake_disposition":
+        return "Wake disposition";
+      case "wake_snoozed":
+        return "Wake snoozed";
+      case "wake_overdue":
+        return "Wake overdue";
+      case "gate_passed":
+        return "Gate passed";
+      case "gate_failed":
+        return "Gate failed";
+      case "gate_retry":
+        return "Gate retry";
+      default:
+        return kind || "Event";
     }
   }
 
@@ -638,6 +869,7 @@
   function sanitizeUrl(rawUrl) {
     const trimmed = String(rawUrl || "").trim();
     if (!trimmed) return null;
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ASCII control-character rejection in URL sanitizer
     if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
 
     if (trimmed.startsWith("/")) {
@@ -654,7 +886,11 @@
 
     try {
       const parsed = new URL(trimmed);
-      if (parsed.protocol === "https:" || parsed.protocol === "http:" || parsed.protocol === "mailto:") {
+      if (
+        parsed.protocol === "https:" ||
+        parsed.protocol === "http:" ||
+        parsed.protocol === "mailto:"
+      ) {
         return trimmed;
       }
     } catch (_) {
@@ -666,6 +902,7 @@
   function parseFileLinkUrl(rawUrl) {
     const trimmed = String(rawUrl || "").trim();
     if (!trimmed) return null;
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional ASCII control-character rejection in URL sanitizer
     if (/[\u0000-\u001f\u007f]/.test(trimmed)) return null;
     if (!/^file:\/\//i.test(trimmed)) return null;
 
@@ -713,7 +950,7 @@
       path: decodedPath,
       startLine: startLine,
       endLine: endLine,
-      rawUrl: trimmed
+      rawUrl: trimmed,
     };
   }
 
@@ -721,7 +958,7 @@
     const attrs = [
       'href="#dock-file"',
       'class="dock-file-link"',
-      'data-dock-file-path="' + escapeHtml(node.path) + '"'
+      'data-dock-file-path="' + escapeHtml(node.path) + '"',
     ];
     if (node.startLine != null) {
       attrs.push('data-dock-file-start="' + String(node.startLine) + '"');
@@ -732,11 +969,12 @@
     if (node.rawUrl) {
       attrs.push('data-dock-file-href="' + escapeHtml(node.rawUrl) + '"');
     }
-    const lineLabel = node.startLine != null
-      ? (node.endLine != null && node.endLine !== node.startLine
-        ? "#L" + node.startLine + "-L" + node.endLine
-        : "#L" + node.startLine)
-      : "";
+    const lineLabel =
+      node.startLine != null
+        ? node.endLine != null && node.endLine !== node.startLine
+          ? "#L" + node.startLine + "-L" + node.endLine
+          : "#L" + node.startLine
+        : "";
     attrs.push('title="Open in right dock: ' + escapeHtml(node.path + lineLabel) + '"');
     return "<a " + attrs.join(" ") + ">" + innerHtml + "</a>";
   }
@@ -744,25 +982,37 @@
   function parseDockShortcut(shortcut) {
     if (!shortcut) return null;
     if (typeof shortcut === "object") {
-      const k = String(shortcut.key || "").trim().toLowerCase();
+      const k = String(shortcut.key || "")
+        .trim()
+        .toLowerCase();
       if (!k) return null;
       return {
         key: k,
         shift: !!shortcut.shift,
-        alt: !!shortcut.alt
+        alt: !!shortcut.alt,
       };
     }
     const parts = String(shortcut)
       .split("+")
-      .map(function (p) { return p.trim().toLowerCase(); })
+      .map(function (p) {
+        return p.trim().toLowerCase();
+      })
       .filter(Boolean);
     if (parts.length === 0) return null;
     const key = parts[parts.length - 1];
-    if (!key || key === "cmd" || key === "ctrl" || key === "shift" || key === "alt" || key === "meta") return null;
+    if (
+      !key ||
+      key === "cmd" ||
+      key === "ctrl" ||
+      key === "shift" ||
+      key === "alt" ||
+      key === "meta"
+    )
+      return null;
     return {
       key: key,
       shift: parts.indexOf("shift") >= 0,
-      alt: parts.indexOf("alt") >= 0
+      alt: parts.indexOf("alt") >= 0,
     };
   }
 
@@ -787,9 +1037,21 @@
       }
       if (!inHunk) continue;
       if (line.startsWith("+")) {
-        rows.push({ type: "add", oldLine: null, newLine: newLine++, sign: "+", text: line.slice(1) });
+        rows.push({
+          type: "add",
+          oldLine: null,
+          newLine: newLine++,
+          sign: "+",
+          text: line.slice(1),
+        });
       } else if (line.startsWith("-")) {
-        rows.push({ type: "del", oldLine: oldLine++, newLine: null, sign: "-", text: line.slice(1) });
+        rows.push({
+          type: "del",
+          oldLine: oldLine++,
+          newLine: null,
+          sign: "-",
+          text: line.slice(1),
+        });
       } else if (line.startsWith("\\")) {
         rows.push({ type: "hunk", oldLine: null, newLine: null, sign: "", text: line });
       } else {
@@ -840,63 +1102,164 @@
   const CS_MIN_PARENTHETICAL_INNER_COLS = 14;
 
   const CS_ABBREVIATIONS = new Set([
-    "a.m", "approx", "apr", "aug", "co", "dec", "dr",
-    "e.g", "etc", "feb", "fig", "i.e", "inc", "jan",
-    "jr", "jul", "jun", "ltd", "mar", "mr", "mrs",
-    "ms", "no", "nov", "oct", "p.m", "sep", "sept",
-    "sr", "st", "u.s", "vol", "vs"
+    "a.m",
+    "approx",
+    "apr",
+    "aug",
+    "co",
+    "dec",
+    "dr",
+    "e.g",
+    "etc",
+    "feb",
+    "fig",
+    "i.e",
+    "inc",
+    "jan",
+    "jr",
+    "jul",
+    "jun",
+    "ltd",
+    "mar",
+    "mr",
+    "mrs",
+    "ms",
+    "no",
+    "nov",
+    "oct",
+    "p.m",
+    "sep",
+    "sept",
+    "sr",
+    "st",
+    "u.s",
+    "vol",
+    "vs",
   ]);
 
   const CS_SUBORDINATING_WORDS = new Set([
-    "after", "although", "because", "before", "if",
-    "once", "since", "though", "unless", "until",
-    "when", "whenever", "where", "whereas", "which",
-    "while", "who", "whom", "whose"
+    "after",
+    "although",
+    "because",
+    "before",
+    "if",
+    "once",
+    "since",
+    "though",
+    "unless",
+    "until",
+    "when",
+    "whenever",
+    "where",
+    "whereas",
+    "which",
+    "while",
+    "who",
+    "whom",
+    "whose",
   ]);
 
-  const CS_COORDINATING_WORDS = new Set([
-    "and", "but", "nor", "or", "so", "yet"
-  ]);
+  const CS_COORDINATING_WORDS = new Set(["and", "but", "nor", "or", "so", "yet"]);
 
   const CS_ADVERBIAL_WORDS = new Set([
-    "also", "anyway", "besides", "furthermore", "however",
-    "instead", "meanwhile", "moreover", "otherwise", "still",
-    "then", "therefore", "thus"
+    "also",
+    "anyway",
+    "besides",
+    "furthermore",
+    "however",
+    "instead",
+    "meanwhile",
+    "moreover",
+    "otherwise",
+    "still",
+    "then",
+    "therefore",
+    "thus",
   ]);
 
   const CS_NEGATION_WORDS = new Set([
-    "aren't", "can't", "cannot", "couldn't", "didn't", "doesn't",
-    "don't", "hadn't", "hasn't", "haven't", "isn't", "never",
-    "no", "nobody", "none", "nor", "not", "nothing",
-    "nowhere", "shouldn't", "wasn't", "weren't", "without", "won't",
-    "wouldn't"
+    "aren't",
+    "can't",
+    "cannot",
+    "couldn't",
+    "didn't",
+    "doesn't",
+    "don't",
+    "hadn't",
+    "hasn't",
+    "haven't",
+    "isn't",
+    "never",
+    "no",
+    "nobody",
+    "none",
+    "nor",
+    "not",
+    "nothing",
+    "nowhere",
+    "shouldn't",
+    "wasn't",
+    "weren't",
+    "without",
+    "won't",
+    "wouldn't",
   ]);
 
   const TOOL_LEAD_ADVERBS = [
-    "now, ", "now ", "first, ", "first ", "next, ", "next ", "then, ", "then "
+    "now, ",
+    "now ",
+    "first, ",
+    "first ",
+    "next, ",
+    "next ",
+    "then, ",
+    "then ",
   ];
 
   const TOOL_LEAD_OPENERS = [
-    "i'm going to ", "i\u2019m going to ", "i am going to ",
-    "i'll just ", "i\u2019ll just ", "i'll ", "i\u2019ll ",
-    "i will just ", "i will ", "i'm ", "i\u2019m ", "i am ",
-    "let me just ", "let me ", "we'll ", "we\u2019ll ", "we will ",
-    "let's ", "let\u2019s "
+    "i'm going to ",
+    "i\u2019m going to ",
+    "i am going to ",
+    "i'll just ",
+    "i\u2019ll just ",
+    "i'll ",
+    "i\u2019ll ",
+    "i will just ",
+    "i will ",
+    "i'm ",
+    "i\u2019m ",
+    "i am ",
+    "let me just ",
+    "let me ",
+    "we'll ",
+    "we\u2019ll ",
+    "we will ",
+    "let's ",
+    "let\u2019s ",
   ];
 
   function normalizeLayoutMode(raw) {
-    const val = String(raw || "").trim().toLowerCase();
+    const val = String(raw || "")
+      .trim()
+      .toLowerCase();
     if (val === "plain" || val === "ordinary") return "plain";
     if (val === "clauses" || val === "clause_breaks" || val === "clause-breaks") return "clauses";
     if (val === "codeshape") return "codeshape";
-    if (val === "calm" || val === "calm_codeprose" || val === "calm-codeprose" || val === "codeprose") {
+    if (
+      val === "calm" ||
+      val === "calm_codeprose" ||
+      val === "calm-codeprose" ||
+      val === "codeprose"
+    ) {
       return "calm";
     }
     return "codeshape";
   }
 
   function normalizeToolReasoningMode(raw) {
-    const val = String(raw || "").trim().toLowerCase();
+    const val = String(raw || "")
+      .trim()
+      .toLowerCase();
     if (val === "codeshape" || val === "multiline") return "codeshape";
     if (val === "compact" || val === "single_line" || val === "single") return "compact";
     return "compact";
@@ -939,13 +1302,20 @@
 
   function toolGlyph(name) {
     switch (String(name || "")) {
-      case "bash": return "$";
-      case "park": return "◈";
-      case "recall": return "?";
-      case "mcp": return "◇";
-      case "codemode": return "λ";
-      case "delegate": return "⋔";
-      default: return "·";
+      case "bash":
+        return "$";
+      case "park":
+        return "◈";
+      case "recall":
+        return "?";
+      case "mcp":
+        return "◇";
+      case "codemode":
+        return "λ";
+      case "delegate":
+        return "⋔";
+      default:
+        return "·";
     }
   }
 
@@ -988,7 +1358,12 @@
   }
 
   function stripCodeSpanPadding(rawInner) {
-    if (rawInner.length >= 2 && rawInner[0] === " " && rawInner[rawInner.length - 1] === " " && /[^ ]/.test(rawInner)) {
+    if (
+      rawInner.length >= 2 &&
+      rawInner[0] === " " &&
+      rawInner[rawInner.length - 1] === " " &&
+      /[^ ]/.test(rawInner)
+    ) {
       return rawInner.slice(1, -1);
     }
     return rawInner;
@@ -1019,7 +1394,7 @@
     if (text[closeBracket + 1] !== "(") return null;
 
     const label = text.slice(start + 1, closeBracket);
-    let destStart = closeBracket + 2;
+    const destStart = closeBracket + 2;
     let url = "";
     let end = -1;
 
@@ -1058,9 +1433,10 @@
   }
 
   /* ---- Unicode Width & Whitespace Helpers ---- */
-  const GRAPHEME_SEGMENTER = (typeof Intl !== "undefined" && typeof Intl.Segmenter === "function")
-    ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
-    : null;
+  const GRAPHEME_SEGMENTER =
+    typeof Intl !== "undefined" && typeof Intl.Segmenter === "function"
+      ? new Intl.Segmenter(undefined, { granularity: "grapheme" })
+      : null;
 
   function isBlankLine(line) {
     return /^[ \t\r\n]*$/.test(String(line == null ? "" : line));
@@ -1069,7 +1445,8 @@
   function isEastAsianWideCodePoint(cp) {
     return (
       (cp >= 0x1100 && cp <= 0x115f) ||
-      cp === 0x2329 || cp === 0x232a ||
+      cp === 0x2329 ||
+      cp === 0x232a ||
       (cp >= 0x2e80 && cp <= 0x303e) ||
       (cp >= 0x3040 && cp <= 0x33ff) ||
       (cp >= 0x3400 && cp <= 0x4dbf) ||
@@ -1088,14 +1465,15 @@
 
   function graphemeClusterWidth(cluster) {
     if (!cluster) return 0;
+    // biome-ignore lint/suspicious/noControlCharactersInRegex: intentional zero-width control-character detection
     if (/^[\p{Mn}\p{Me}\p{Cf}\u0000-\u001f\u007f-\u009f]+$/u.test(cluster)) {
       return 0;
     }
-    const isEmojiWide = (
-      /\p{Emoji_Presentation}/u.test(cluster) ||
-      (/\p{Extended_Pictographic}/u.test(cluster) && cluster.indexOf("\ufe0f") >= 0) ||
-      cluster.indexOf("\u20e3") >= 0
-    ) && cluster.indexOf("\ufe0e") < 0;
+    const isEmojiWide =
+      (/\p{Emoji_Presentation}/u.test(cluster) ||
+        (/\p{Extended_Pictographic}/u.test(cluster) && cluster.indexOf("\ufe0f") >= 0) ||
+        cluster.indexOf("\u20e3") >= 0) &&
+      cluster.indexOf("\ufe0e") < 0;
     if (isEmojiWide) return 2;
 
     const cp = cluster.codePointAt(0);
@@ -1146,7 +1524,11 @@
   function pushTextNode(nodes, chunk, allowBareDelegationIds) {
     if (!chunk) return;
     if (!allowBareDelegationIds) {
-      if (nodes.length > 0 && nodes[nodes.length - 1].type === "text" && !nodes[nodes.length - 1].noBarePills) {
+      if (
+        nodes.length > 0 &&
+        nodes[nodes.length - 1].type === "text" &&
+        !nodes[nodes.length - 1].noBarePills
+      ) {
         nodes[nodes.length - 1].text += chunk;
       } else {
         nodes.push({ type: "text", text: chunk });
@@ -1181,7 +1563,11 @@
       if (tok.type === "delim") {
         if (tok.count > 0) {
           const lit = tok.ch.repeat(tok.count);
-          if (merged.length > 0 && merged[merged.length - 1].type === "text" && !merged[merged.length - 1].noBarePills) {
+          if (
+            merged.length > 0 &&
+            merged[merged.length - 1].type === "text" &&
+            !merged[merged.length - 1].noBarePills
+          ) {
             merged[merged.length - 1].text += lit;
           } else {
             merged.push({ type: "text", text: lit });
@@ -1190,7 +1576,11 @@
       } else if (tok.type === "text") {
         if (tok.noBarePills) {
           merged.push({ type: "text", text: tok.text, noBarePills: true });
-        } else if (merged.length > 0 && merged[merged.length - 1].type === "text" && !merged[merged.length - 1].noBarePills) {
+        } else if (
+          merged.length > 0 &&
+          merged[merged.length - 1].type === "text" &&
+          !merged[merged.length - 1].noBarePills
+        ) {
           merged[merged.length - 1].text += tok.text;
         } else {
           merged.push({ type: "text", text: tok.text });
@@ -1229,7 +1619,13 @@
         let openerIdx = -1;
         for (let j = closerIdx - 1; j >= 0; j--) {
           const cand = tokens[j];
-          if (!cand || cand.type !== "delim" || cand.ch !== closer.ch || !cand.canOpen || cand.count <= 0) {
+          if (
+            !cand ||
+            cand.type !== "delim" ||
+            cand.ch !== closer.ch ||
+            !cand.canOpen ||
+            cand.count <= 0
+          ) {
             continue;
           }
           if (closer.ch === "~") {
@@ -1256,12 +1652,12 @@
         }
 
         const opener = tokens[openerIdx];
-        const useCount = (closer.ch === "~" || (opener.count >= 2 && closer.count >= 2)) ? 2 : 1;
-        const nodeType = closer.ch === "~" ? "del" : (useCount === 2 ? "strong" : "em");
+        const useCount = closer.ch === "~" || (opener.count >= 2 && closer.count >= 2) ? 2 : 1;
+        const nodeType = closer.ch === "~" ? "del" : useCount === 2 ? "strong" : "em";
         const innerTokens = tokens.slice(openerIdx + 1, closerIdx);
         const wrapped = {
           type: nodeType,
-          children: finalizeInlineTokens(innerTokens, allowBare)
+          children: finalizeInlineTokens(innerTokens, allowBare),
         };
 
         opener.count -= useCount;
@@ -1379,7 +1775,10 @@
           flushBuf();
           const safe = sanitizeUrl(linkMatch.url);
           const fileLink = safe ? null : parseFileLinkUrl(linkMatch.url);
-          const childOpts = Object.assign({}, options, { inLink: true, allowBareDelegationIds: false });
+          const childOpts = Object.assign({}, options, {
+            inLink: true,
+            allowBareDelegationIds: false,
+          });
           const children = parseInlineNodes(linkMatch.label, childOpts);
           if (safe) {
             tokens.push({ type: "link", url: safe, children: children });
@@ -1390,7 +1789,7 @@
               startLine: fileLink.startLine,
               endLine: fileLink.endLine,
               rawUrl: fileLink.rawUrl,
-              children: children
+              children: children,
             });
           } else {
             // Fallback: emit parsed label nodes (single-escaped at serialization, no double-escaping)
@@ -1437,7 +1836,7 @@
             count: run,
             origCount: run,
             canOpen: canOpen,
-            canClose: canClose
+            canClose: canClose,
           });
         } else {
           buf += text.slice(i, i + run);
@@ -1511,7 +1910,7 @@
       "((?:@[A-Za-z0-9_.-]+|#[A-Za-z0-9_-]+|\\bdlg_[A-Za-z0-9_-]+\\b))",
       "(\\b0x[0-9a-fA-F]+\\b|\\b(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*\\d)[0-9a-fA-F]{7,64}\\b)",
       "((?<![A-Za-z0-9_./+-])(?:[+-]?\\d+(?:[.,_]\\d+)*(?:[\u2013-]\\d+(?:[.,_]\\d+)*)?)(?:%|ns|us|µs|μs|ms|min|hr|km|cm|mm|s|m|h|d|px|em|rem|vh|vw|pt|KiB|MiB|GiB|TiB|KB|MB|GB|TB|kb|mb|gb|tb|B|kHz|MHz|GHz|Hz|fps|x)?(?![A-Za-z0-9_]|-\\d))",
-      "((?<![A-Za-z0-9_])[A-Za-z][A-Za-z'\u2019]*(?![A-Za-z0-9_]))"
+      "((?<![A-Za-z0-9_])[A-Za-z][A-Za-z'\u2019]*(?![A-Za-z0-9_]))",
     ].join("|"),
     "g"
   );
@@ -1567,7 +1966,9 @@
     const resolvedLabel = resolvePillLabel(id, opts);
     return (
       '<button type="button" class="delegation-pill" data-action="open-delegation" data-delegation-id="' +
-      escapeHtml(id) + '" title="' + escapeHtml(id) +
+      escapeHtml(id) +
+      '" title="' +
+      escapeHtml(id) +
       '"><span class="delegation-pill-glyph" aria-hidden="true">⋔</span>' +
       escapeHtml(resolvedLabel) +
       "</button>"
@@ -1593,7 +1994,9 @@
       } else if (n.type === "link") {
         const innerOpts = Object.assign({}, options, { semanticTokens: false });
         out +=
-          '<a href="' + escapeHtml(n.url) + '" target="_blank" rel="noopener noreferrer">' +
+          '<a href="' +
+          escapeHtml(n.url) +
+          '" target="_blank" rel="noopener noreferrer">' +
           serializeInlineNodes(n.children, innerOpts) +
           "</a>";
       } else if (n.type === "file_link") {
@@ -1621,7 +2024,7 @@
     return {
       strong: Boolean(a.strong && b.strong),
       del: Boolean(a.del && b.del),
-      em: Boolean(a.em && b.em)
+      em: Boolean(a.em && b.em),
     };
   }
 
@@ -1662,14 +2065,14 @@
             kind: "code",
             text: n.text,
             visibleText: n.text,
-            marks: marks
+            marks: marks,
           });
         } else if (n.type === "pill") {
           currentPieces.push({
             kind: "pill",
             id: n.id,
             visibleText: resolvePillLabel(n.id, opts),
-            marks: marks
+            marks: marks,
           });
         } else if (n.type === "link") {
           currentPieces.push({
@@ -1677,7 +2080,7 @@
             url: n.url,
             children: n.children,
             visibleText: extractVisibleText(n.children, opts),
-            marks: marks
+            marks: marks,
           });
         } else if (n.type === "file_link") {
           currentPieces.push({
@@ -1688,7 +2091,7 @@
             rawUrl: n.rawUrl,
             children: n.children,
             visibleText: extractVisibleText(n.children, opts),
-            marks: marks
+            marks: marks,
           });
         } else if (n.type === "text") {
           // Split ONLY on breakable ASCII whitespace so nonbreaking whitespace (\u00a0) is preserved
@@ -1703,7 +2106,7 @@
                 kind: "text",
                 text: part,
                 visibleText: part,
-                marks: marks
+                marks: marks,
               });
             }
           }
@@ -1734,7 +2137,7 @@
       leadingText: first && first.kind === "text" ? first.text : "",
       trailingText: last && last.kind === "text" ? last.text : "",
       firstMarks: first ? first.marks : { strong: false, del: false, em: false },
-      lastMarks: last ? last.marks : { strong: false, del: false, em: false }
+      lastMarks: last ? last.marks : { strong: false, del: false, em: false },
     };
   }
 
@@ -1749,7 +2152,11 @@
   }
 
   function tokensVisibleText(tokens) {
-    return tokens.map(function (t) { return t.visibleText; }).join(" ");
+    return tokens
+      .map(function (t) {
+        return t.visibleText;
+      })
+      .join(" ");
   }
 
   function serializeProseTokens(tokens, opts) {
@@ -1767,8 +2174,14 @@
     const syncMarks = function (targetMarks) {
       // Find deepest index where current openStack stops matching targetMarks
       let keep = 0;
-      const desiredOrder = ["strong", "del", "em"].filter(function (k) { return Boolean(targetMarks[k]); });
-      while (keep < openStack.length && keep < desiredOrder.length && openStack[keep] === desiredOrder[keep]) {
+      const desiredOrder = ["strong", "del", "em"].filter(function (k) {
+        return Boolean(targetMarks[k]);
+      });
+      while (
+        keep < openStack.length &&
+        keep < desiredOrder.length &&
+        openStack[keep] === desiredOrder[keep]
+      ) {
         keep++;
       }
       while (openStack.length > keep) {
@@ -1802,7 +2215,9 @@
         } else if (pc.kind === "link") {
           const innerOpts = Object.assign({}, options, { semanticTokens: false });
           out +=
-            '<a href="' + escapeHtml(pc.url) + '" target="_blank" rel="noopener noreferrer">' +
+            '<a href="' +
+            escapeHtml(pc.url) +
+            '" target="_blank" rel="noopener noreferrer">' +
             serializeInlineNodes(pc.children, innerOpts) +
             "</a>";
         } else if (pc.kind === "file_link") {
@@ -1829,7 +2244,14 @@
     let slice = String(word || "");
     while (slice.length > 0) {
       const ch = slice[slice.length - 1];
-      if (ch === '"' || ch === "'" || ch === ")" || ch === "]" || ch === "\u201d" || ch === "\u2019") {
+      if (
+        ch === '"' ||
+        ch === "'" ||
+        ch === ")" ||
+        ch === "]" ||
+        ch === "\u201d" ||
+        ch === "\u2019"
+      ) {
         slice = slice.slice(0, -1);
       } else {
         break;
@@ -1851,7 +2273,14 @@
     let slice = String(word || "");
     while (slice.length > 0) {
       const ch = slice[0];
-      if (ch === '"' || ch === "'" || ch === "(" || ch === "[" || ch === "\u201c" || ch === "\u2018") {
+      if (
+        ch === '"' ||
+        ch === "'" ||
+        ch === "(" ||
+        ch === "[" ||
+        ch === "\u201c" ||
+        ch === "\u2018"
+      ) {
         slice = slice.slice(1);
       } else {
         break;
@@ -1896,13 +2325,18 @@
       if (tok.leadingText && tok.leadingText.startsWith("(")) {
         // Count unmatched opening parens at start of token
         let openCount = 0;
-        while (openCount < tok.leadingText.length && tok.leadingText[openCount] === "(") openCount++;
+        while (openCount < tok.leadingText.length && tok.leadingText[openCount] === "(")
+          openCount++;
         for (let k = 0; k < openCount; k++) stack.push(i);
       }
       if (tok.trailingText && tok.trailingText.includes(")")) {
         const trimmedTrailing = tok.trailingText.replace(/[.,;:!?]+$/, "");
         let closeCount = 0;
-        for (let idx = trimmedTrailing.length - 1; idx >= 0 && trimmedTrailing[idx] === ")"; idx--) {
+        for (
+          let idx = trimmedTrailing.length - 1;
+          idx >= 0 && trimmedTrailing[idx] === ")";
+          idx--
+        ) {
           closeCount++;
         }
         for (let k = 0; k < closeCount && stack.length > 0; k++) {
@@ -1915,7 +2349,9 @@
       return [{ tokens: sentenceTokens, isParenthetical: false }];
     }
 
-    pairs.sort(function (a, b) { return a.start - b.start; });
+    pairs.sort(function (a, b) {
+      return a.start - b.start;
+    });
     const outer = [];
     for (let p = 0; p < pairs.length; p++) {
       if (outer.length === 0 || pairs[p].start > outer[outer.length - 1].end) {
@@ -1987,7 +2423,12 @@
       const token = tokens[i];
       const remainingCols = Math.max(0, totalCols - consumedCols);
       if (current.length > 0 && token.isPureText) {
-        const nextDepth = csClauseDepthAfterConnector(token.visibleText, depth, currentCols, remainingCols);
+        const nextDepth = csClauseDepthAfterConnector(
+          token.visibleText,
+          depth,
+          currentCols,
+          remainingCols
+        );
         if (nextDepth !== null) {
           segments.push({ tokens: current, depth: depth });
           current = [];
@@ -2002,9 +2443,13 @@
       consumedCols += token.visibleLen + (i > 0 ? 1 : 0);
 
       const afterCols = Math.max(0, totalCols - consumedCols);
-      const isStandaloneDash = token.isPureText && (token.visibleText === "—" || token.visibleText === "–");
-      const hasClausePunct = Boolean(token.trailingText && csEndsWithClausePunctuation(token.trailingText));
-      const canBreakAfterPunct = (isStandaloneDash || hasClausePunct) &&
+      const isStandaloneDash =
+        token.isPureText && (token.visibleText === "—" || token.visibleText === "–");
+      const hasClausePunct = Boolean(
+        token.trailingText && csEndsWithClausePunctuation(token.trailingText)
+      );
+      const canBreakAfterPunct =
+        (isStandaloneDash || hasClausePunct) &&
         currentCols >= CS_MIN_PUNCT_PREFIX_COLS &&
         afterCols >= CS_MIN_PUNCT_REMAINING_COLS;
 
@@ -2047,7 +2492,7 @@
           visibleLen: sentenceVisibleLen,
           depth: 0,
           parenthetical: false,
-          sentenceStart: true
+          sentenceStart: true,
         });
         continue;
       }
@@ -2067,7 +2512,7 @@
             visibleLen: measureTokensVisibleLen(chunk.tokens),
             depth: depth,
             parenthetical: true,
-            sentenceStart: firstSegment
+            sentenceStart: firstSegment,
           });
           firstSegment = false;
           continue;
@@ -2082,7 +2527,7 @@
             visibleLen: measureTokensVisibleLen(seg.tokens),
             depth: depth,
             parenthetical: false,
-            sentenceStart: firstSegment
+            sentenceStart: firstSegment,
           });
           lastDepth = depth;
           firstSegment = false;
@@ -2136,16 +2581,24 @@
     }
 
     const shapedInlineOpts = Object.assign({}, inlineOpts || {}, {
-      semanticTokens: mode === "codeshape"
+      semanticTokens: mode === "codeshape",
     });
     const shaped = shapeInlineNodesToLines(nodes, mode, shapedInlineOpts);
     const lineHtmlParts = [];
     for (let k = 0; k < shaped.length; k++) {
       const seg = shaped[k];
-      const cls = "cs-line cs-d" + seg.depth +
+      const cls =
+        "cs-line cs-d" +
+        seg.depth +
         (seg.parenthetical ? " cs-parenthetical" : "") +
         (seg.sentenceStart ? " cs-sent-start" : "");
-      lineHtmlParts.push('<span class="' + cls + '">' + serializeProseTokens(seg.tokens, shapedInlineOpts) + "</span>");
+      lineHtmlParts.push(
+        '<span class="' +
+          cls +
+          '">' +
+          serializeProseTokens(seg.tokens, shapedInlineOpts) +
+          "</span>"
+      );
     }
     return lineHtmlParts.join("\n");
   }
@@ -2160,35 +2613,43 @@
   }
 
   function renderCodeBlockHtml(lang, codeText) {
-    const cleanLang = String(lang || "").trim().toLowerCase();
+    const cleanLang = String(lang || "")
+      .trim()
+      .toLowerCase();
     const isDiff = cleanLang === "diff" || cleanLang === "patch";
     let bodyHtml;
     if (isDiff) {
       const lines = codeText.split("\n");
       // Join with "" so block-level .code-diff-line spans inside <pre> do not double-space
-      bodyHtml = lines.map(function (line) {
-        const esc = escapeHtml(line);
-        if (line.startsWith("+") && !line.startsWith("+++")) {
-          return '<span class="code-diff-line diff-add">' + esc + "</span>";
-        }
-        if (line.startsWith("-") && !line.startsWith("---")) {
-          return '<span class="code-diff-line diff-del">' + esc + "</span>";
-        }
-        if (line.startsWith("@@")) {
-          return '<span class="code-diff-line diff-hunk">' + esc + "</span>";
-        }
-        return '<span class="code-diff-line">' + esc + "</span>";
-      }).join("");
+      bodyHtml = lines
+        .map(function (line) {
+          const esc = escapeHtml(line);
+          if (line.startsWith("+") && !line.startsWith("+++")) {
+            return '<span class="code-diff-line diff-add">' + esc + "</span>";
+          }
+          if (line.startsWith("-") && !line.startsWith("---")) {
+            return '<span class="code-diff-line diff-del">' + esc + "</span>";
+          }
+          if (line.startsWith("@@")) {
+            return '<span class="code-diff-line diff-hunk">' + esc + "</span>";
+          }
+          return '<span class="code-diff-line">' + esc + "</span>";
+        })
+        .join("");
     } else {
       bodyHtml = escapeHtml(codeText);
     }
     return (
       '<div class="code-block">' +
-        '<div class="code-block-header">' +
-          "<span>" + escapeHtml(cleanLang || "text") + "</span>" +
-          '<button type="button" class="code-copy-btn" data-action="copy-code">Copy</button>' +
-        "</div>" +
-        "<pre><code>" + bodyHtml + "</code></pre>" +
+      '<div class="code-block-header">' +
+      "<span>" +
+      escapeHtml(cleanLang || "text") +
+      "</span>" +
+      '<button type="button" class="code-copy-btn" data-action="copy-code">Copy</button>' +
+      "</div>" +
+      "<pre><code>" +
+      bodyHtml +
+      "</code></pre>" +
       "</div>"
     );
   }
@@ -2264,9 +2725,15 @@
     while (i < line.length) {
       if (line[i] === BACKTICK) {
         const closeEnd = findClosingBacktickRun(line, i);
-        if (closeEnd > i) { i = closeEnd; continue; }
+        if (closeEnd > i) {
+          i = closeEnd;
+          continue;
+        }
       }
-      if (line[i] === "\\" && i + 1 < line.length) { i += 2; continue; }
+      if (line[i] === "\\" && i + 1 < line.length) {
+        i += 2;
+        continue;
+      }
       if (line[i] === "|") return true;
       i++;
     }
@@ -2293,7 +2760,7 @@
       } else if (line[i] === "\t") {
         const step = 4 - (cols % 4);
         if (cols + step > maxCols) {
-          return " ".repeat((cols + step) - maxCols) + line.slice(i + 1);
+          return " ".repeat(cols + step - maxCols) + line.slice(i + 1);
         }
         cols += step;
         i++;
@@ -2317,7 +2784,7 @@
           startNum: 1,
           indent: indent,
           contentIndent: indent + ulMatch[2].length + 1,
-          content: afterOne + ulMatch[4]
+          content: afterOne + ulMatch[4],
         };
       }
       return {
@@ -2325,7 +2792,7 @@
         startNum: 1,
         indent: indent,
         contentIndent: indent + ulMatch[2].length + gapCols,
-        content: ulMatch[4]
+        content: ulMatch[4],
       };
     }
     const olMatch = /^([ \t]*)(\d+)\.([ \t]+)(.*)$/.exec(line);
@@ -2339,7 +2806,7 @@
           startNum: Number(olMatch[2]),
           indent: indent,
           contentIndent: indent + olMatch[2].length + 1 + 1,
-          content: afterOne + olMatch[4]
+          content: afterOne + olMatch[4],
         };
       }
       return {
@@ -2347,7 +2814,7 @@
         startNum: Number(olMatch[2]),
         indent: indent,
         contentIndent: indent + olMatch[2].length + 1 + gapCols,
-        content: olMatch[4]
+        content: olMatch[4],
       };
     }
     return null;
@@ -2369,7 +2836,11 @@
     if (/^>/.test(trimmed)) return true;
     if (isHorizontalRuleLine(line)) return true;
     if (matchListItemStart(line)) return true;
-    if (hasUnescapedPipe(line) && idx + 1 < lines.length && isGfmTableSeparatorRow(lines[idx + 1])) {
+    if (
+      hasUnescapedPipe(line) &&
+      idx + 1 < lines.length &&
+      isGfmTableSeparatorRow(lines[idx + 1])
+    ) {
       return true;
     }
     return false;
@@ -2461,7 +2932,11 @@
           codeLines.push(lines[i]);
           i++;
         }
-        pushBlock({ type: "code", closedFence: closedFence, html: renderCodeBlockHtml(lang, codeLines.join("\n")) });
+        pushBlock({
+          type: "code",
+          closedFence: closedFence,
+          html: renderCodeBlockHtml(lang, codeLines.join("\n")),
+        });
         continue;
       }
 
@@ -2478,7 +2953,14 @@
         const level = headingMatch[1].length;
         pushBlock({
           type: "heading",
-          html: "<h" + level + ">" + renderInlineMarkdown(headingMatch[2].replace(/[ \t]+$/, ""), inlineOpts) + "</h" + level + ">"
+          html:
+            "<h" +
+            level +
+            ">" +
+            renderInlineMarkdown(headingMatch[2].replace(/[ \t]+$/, ""), inlineOpts) +
+            "</h" +
+            level +
+            ">",
         });
         i++;
         continue;
@@ -2494,15 +2976,23 @@
         const innerBlocks = parseMarkdownBlocks(qLines, layoutMode, inlineOpts);
         pushBlock({
           type: "blockquote",
-          html: "<blockquote>" + innerBlocks.map(function (b) { return b.html; }).join("") + "</blockquote>"
+          html:
+            "<blockquote>" +
+            innerBlocks
+              .map(function (b) {
+                return b.html;
+              })
+              .join("") +
+            "</blockquote>",
         });
         continue;
       }
 
       // Escape & code-span-aware GFM pipe table with column alignment
-      const tableAlignments = (hasUnescapedPipe(line) && i + 1 < lines.length)
-        ? parseGfmTableAlignments(lines[i + 1])
-        : null;
+      const tableAlignments =
+        hasUnescapedPipe(line) && i + 1 < lines.length
+          ? parseGfmTableAlignments(lines[i + 1])
+          : null;
       if (tableAlignments) {
         const headers = splitTableRowCells(line);
         i += 2;
@@ -2524,19 +3014,31 @@
         };
         const theadCells = [];
         for (let c = 0; c < colCount; c++) {
-          theadCells.push("<th" + alignAttr(c) + ">" + renderInlineMarkdown(headers[c] || "", inlineOpts) + "</th>");
+          theadCells.push(
+            "<th" +
+              alignAttr(c) +
+              ">" +
+              renderInlineMarkdown(headers[c] || "", inlineOpts) +
+              "</th>"
+          );
         }
         const tbodyRows = rows.map(function (r) {
           const cells = [];
           for (let c = 0; c < colCount; c++) {
-            cells.push("<td" + alignAttr(c) + ">" + renderInlineMarkdown(r[c] || "", inlineOpts) + "</td>");
+            cells.push(
+              "<td" + alignAttr(c) + ">" + renderInlineMarkdown(r[c] || "", inlineOpts) + "</td>"
+            );
           }
           return "<tr>" + cells.join("") + "</tr>";
         });
         pushBlock({
           type: "table",
-          html: '<div class="md-table-wrap"><table class="md-table"><thead><tr>' +
-            theadCells.join("") + "</tr></thead><tbody>" + tbodyRows.join("") + "</tbody></table></div>"
+          html:
+            '<div class="md-table-wrap"><table class="md-table"><thead><tr>' +
+            theadCells.join("") +
+            "</tr></thead><tbody>" +
+            tbodyRows.join("") +
+            "</tbody></table></div>",
         });
         continue;
       }
@@ -2625,19 +3127,27 @@
               isTaskItem = true;
               hasTaskItems = true;
               const checked = taskMatch[1].toLowerCase() === "x";
-              taskCheckboxHtml = '<input type="checkbox" class="md-task-checkbox" disabled' + (checked ? " checked" : "") + " />";
+              taskCheckboxHtml =
+                '<input type="checkbox" class="md-task-checkbox" disabled' +
+                (checked ? " checked" : "") +
+                " />";
               const updatedLines = childBlocks[0].pLines.slice();
               updatedLines[0] = firstLine.slice(taskMatch[0].length);
               childBlocks[0] = {
                 type: "paragraph",
                 pLines: updatedLines,
-                html: renderShapedParagraphHtml(updatedLines, mode, inlineOpts)
+                html: renderShapedParagraphHtml(updatedLines, mode, inlineOpts),
               };
             }
           }
 
           const liClasses = [];
-          if (!isLoose && mode !== "plain" && childBlocks.length > 0 && childBlocks[0].type === "paragraph") {
+          if (
+            !isLoose &&
+            mode !== "plain" &&
+            childBlocks.length > 0 &&
+            childBlocks[0].type === "paragraph"
+          ) {
             liClasses.push("cs-li", "cs-mode-" + escapeHtml(mode));
           }
           if (isLoose) {
@@ -2658,7 +3168,16 @@
             return liOpen + taskCheckboxHtml + innerParts.join("") + "</li>";
           }
 
-          return liOpen + taskCheckboxHtml + childBlocks.map(function (b) { return b.html; }).join("") + "</li>";
+          return (
+            liOpen +
+            taskCheckboxHtml +
+            childBlocks
+              .map(function (b) {
+                return b.html;
+              })
+              .join("") +
+            "</li>"
+          );
         });
 
         let openTag;
@@ -2670,7 +3189,7 @@
         pushBlock({
           type: "list",
           loose: isLoose,
-          html: openTag + itemsHtml.join("") + "</" + listType + ">"
+          html: openTag + itemsHtml.join("") + "</" + listType + ">",
         });
         continue;
       }
@@ -2698,20 +3217,27 @@
         const headingNodes = parseParagraphInlineNodes(pLines, inlineOpts);
         pushBlock({
           type: "heading",
-          html: "<h" + setextLevel + ">" + serializeInlineNodes(headingNodes, inlineOpts) + "</h" + setextLevel + ">"
+          html:
+            "<h" +
+            setextLevel +
+            ">" +
+            serializeInlineNodes(headingNodes, inlineOpts) +
+            "</h" +
+            setextLevel +
+            ">",
         });
       } else if (pLines.length > 0) {
         pushBlock({
           type: "paragraph",
           pLines: pLines,
-          html: renderShapedParagraphHtml(pLines, layoutMode, inlineOpts)
+          html: renderShapedParagraphHtml(pLines, layoutMode, inlineOpts),
         });
       } else {
         // Safety advance on unexpected non-consumed line
         pushBlock({
           type: "paragraph",
           pLines: [lines[i]],
-          html: renderShapedParagraphHtml([lines[i]], layoutMode, inlineOpts)
+          html: renderShapedParagraphHtml([lines[i]], layoutMode, inlineOpts),
         });
         i++;
       }
@@ -2728,7 +3254,7 @@
     const layoutMode = options.layoutMode ? normalizeLayoutMode(options.layoutMode) : "plain";
     const inlineOpts = {
       resolveDelegationLabel: options.resolveDelegationLabel,
-      allowBareDelegationIds: options.allowBareDelegationIds
+      allowBareDelegationIds: options.allowBareDelegationIds,
     };
     return parseMarkdownBlocks(text.split("\n"), layoutMode, inlineOpts);
   }
@@ -2736,7 +3262,11 @@
   function renderMarkdown(source, opts) {
     const blocks = renderMarkdownBlocks(source, opts);
     if (blocks.length === 0) return "";
-    return blocks.map(function (b) { return b.html; }).join("");
+    return blocks
+      .map(function (b) {
+        return b.html;
+      })
+      .join("");
   }
 
   function createBlockElementFromHtml(html, docObj) {
@@ -2814,15 +3344,14 @@
     let committedPrefix = container._streamCommittedPrefix || "";
     let committedCount = container._streamCommittedCount || 0;
 
-    let canUseCommitted = (
+    let canUseCommitted =
       committedPrefix.length > 0 &&
       committedCount > 0 &&
       committedCount <= prevBlocks.length &&
       container._streamLayoutMode === mode &&
       normalized.startsWith(committedPrefix) &&
       !committedPrefix.includes("dlg_") &&
-      container.children.length >= committedCount
-    );
+      container.children.length >= committedCount;
     if (canUseCommitted) {
       for (let ci = 0; ci < committedCount; ci++) {
         if (!prevBlocks[ci] || prevBlocks[ci].el !== container.children[ci]) {
@@ -2836,7 +3365,8 @@
       committedCount = 0;
     }
 
-    const tailSource = committedPrefix.length > 0 ? normalized.slice(committedPrefix.length) : normalized;
+    const tailSource =
+      committedPrefix.length > 0 ? normalized.slice(committedPrefix.length) : normalized;
     const nextTailBlocks = renderMarkdownBlocks(tailSource, options);
 
     let prefixLen = committedCount;
@@ -2918,28 +3448,33 @@
 
   function formatToolReasoningBodyHtml(card, fallbackCmd, opts) {
     const options = opts || {};
-    const rawReasoning = String((card && card.reasoning) || "").replace(/\r\n/g, "\n").trim();
+    const rawReasoning = String((card && card.reasoning) || "")
+      .replace(/\r\n/g, "\n")
+      .trim();
     const depth = Number(card && card.depth) || 0;
     const toolReasoningMode = normalizeToolReasoningMode(options.toolReasoningMode);
     const toolReasoningLines = Number(options.toolReasoningLines) || 0;
     const inlineOpts = {
       resolveDelegationLabel: options.resolveDelegationLabel,
-      semanticTokens: false
+      semanticTokens: false,
     };
 
     if (!rawReasoning) {
       return {
         hasReasoning: false,
-        html: '<span class="tool-command-fallback">' + escapeHtml(fallbackCmd) + "</span>"
+        html: '<span class="tool-command-fallback">' + escapeHtml(fallbackCmd) + "</span>",
       };
     }
 
     const normalized = normalizeReasoningLead(rawReasoning);
     const isCodemode = String((card && card.tool_name) || "") === "codemode";
-    const lineCap = (!isCodemode && toolReasoningLines > 0) ? toolReasoningLines : null;
-    const explicitLines = normalized.split(/\n+/).map(function (ln) {
-      return ln.replace(/^[ \t]+|[ \t]+$/g, "");
-    }).filter(Boolean);
+    const lineCap = !isCodemode && toolReasoningLines > 0 ? toolReasoningLines : null;
+    const explicitLines = normalized
+      .split(/\n+/)
+      .map(function (ln) {
+        return ln.replace(/^[ \t]+|[ \t]+$/g, "");
+      })
+      .filter(Boolean);
 
     if (depth === 0 && toolReasoningMode === "codeshape") {
       // Preserve explicit line/block boundaries before shaping, then apply line cap to displayed rows
@@ -2955,42 +3490,56 @@
         const parts = displayedRows.map(function (seg, idx) {
           const overflow = truncated && idx >= lineCap;
           const isLastVisible = truncated && idx === lineCap - 1;
-          const cls = "cs-line cs-d" + seg.depth +
+          const cls =
+            "cs-line cs-d" +
+            seg.depth +
             (seg.parenthetical ? " cs-parenthetical" : "") +
             (overflow ? " tool-line-overflow" : "");
           return (
-            '<span class="' + cls + '">' +
-              serializeProseTokens(seg.tokens, inlineOpts) +
-              (isLastVisible ? '<span class="tool-line-ellipsis" aria-hidden="true">…</span>' : "") +
+            '<span class="' +
+            cls +
+            '">' +
+            serializeProseTokens(seg.tokens, inlineOpts) +
+            (isLastVisible ? '<span class="tool-line-ellipsis" aria-hidden="true">…</span>' : "") +
             "</span>"
           );
         });
         return {
           hasReasoning: true,
-          html: '<span class="tool-reasoning-inline tool-reasoning-codeshape">' + parts.join("\n") + "</span>"
+          html:
+            '<span class="tool-reasoning-inline tool-reasoning-codeshape">' +
+            parts.join("\n") +
+            "</span>",
         };
       }
     }
 
     // Compact mode (or nested tool card): preserve explicit lines and apply line cap against displayed rows
     const truncated = lineCap != null && explicitLines.length > lineCap;
-    const inlineHtml = explicitLines.length > 1
-      ? explicitLines.map(function (ln, idx) {
-          const overflow = truncated && idx >= lineCap;
-          const isLastVisible = truncated && idx === lineCap - 1;
-          const cls = "tool-reasoning-line" + (overflow ? " tool-line-overflow" : "");
-          return (
-            '<span class="' + cls + '">' +
-              renderInlineMarkdown(ln, inlineOpts) +
-              (isLastVisible ? '<span class="tool-line-ellipsis" aria-hidden="true">…</span>' : "") +
-            "</span>"
-          );
-        }).join("\n")
-      : renderInlineMarkdown(explicitLines[0] || normalized, inlineOpts);
+    const inlineHtml =
+      explicitLines.length > 1
+        ? explicitLines
+            .map(function (ln, idx) {
+              const overflow = truncated && idx >= lineCap;
+              const isLastVisible = truncated && idx === lineCap - 1;
+              const cls = "tool-reasoning-line" + (overflow ? " tool-line-overflow" : "");
+              return (
+                '<span class="' +
+                cls +
+                '">' +
+                renderInlineMarkdown(ln, inlineOpts) +
+                (isLastVisible
+                  ? '<span class="tool-line-ellipsis" aria-hidden="true">…</span>'
+                  : "") +
+                "</span>"
+              );
+            })
+            .join("\n")
+        : renderInlineMarkdown(explicitLines[0] || normalized, inlineOpts);
 
     return {
       hasReasoning: true,
-      html: '<span class="tool-reasoning-inline">' + inlineHtml + "</span>"
+      html: '<span class="tool-reasoning-inline">' + inlineHtml + "</span>",
     };
   }
 
@@ -3015,7 +3564,13 @@
 
   function extractJobRecencyMs(job) {
     if (!job || typeof job !== "object") return 0;
-    const fields = ["updated_at_ms", "completed_at_ms", "finished_at_ms", "created_at_ms", "timestamp_ms"];
+    const fields = [
+      "updated_at_ms",
+      "completed_at_ms",
+      "finished_at_ms",
+      "created_at_ms",
+      "timestamp_ms",
+    ];
     for (let i = 0; i < fields.length; i += 1) {
       const value = job[fields[i]];
       if (typeof value === "number" && Number.isFinite(value) && value > 0) {
@@ -3052,11 +3607,16 @@
   function activeStateSortRank(job) {
     const st = (job && (job.state || job.own_state)) || "";
     switch (st) {
-      case "running": return 0;
-      case "queued": return 1;
-      case "contact_lost": return 2;
-      case "paused": return 3;
-      default: return 4;
+      case "running":
+        return 0;
+      case "queued":
+        return 1;
+      case "contact_lost":
+        return 2;
+      case "paused":
+        return 3;
+      default:
+        return 4;
     }
   }
 
@@ -3071,7 +3631,9 @@
   }
 
   function inferSpaceFromPath(rawPath, catalog) {
-    const p = String(rawPath || "").trim().replace(/\/+$/, "");
+    const p = String(rawPath || "")
+      .trim()
+      .replace(/\/+$/, "");
     if (!p) return "";
     const cleaned = p
       .replace(/\/\.simplex\/assistant\/worktrees\/dlg_\d+$/i, "")
@@ -3086,12 +3648,26 @@
       }
     }
     const base = cleaned.split("/").filter(Boolean).pop() || "";
-    if (base && !isWorktreeSlug(base) && base !== "agent" && base !== "home" && base !== "worktrees" && base !== "assistant" && base !== ".simplex") {
+    if (
+      base &&
+      !isWorktreeSlug(base) &&
+      base !== "agent" &&
+      base !== "home" &&
+      base !== "worktrees" &&
+      base !== "assistant" &&
+      base !== ".simplex"
+    ) {
       return base;
     }
     if (Array.isArray(catalog)) {
       const repoSpace = catalog.find(function (sp) {
-        return sp && sp.slug && !isWorktreeSlug(sp.slug) && sp.slug !== "assistant" && sp.slug !== "agent";
+        return (
+          sp &&
+          sp.slug &&
+          !isWorktreeSlug(sp.slug) &&
+          sp.slug !== "assistant" &&
+          sp.slug !== "agent"
+        );
       });
       if (repoSpace) return repoSpace.slug;
     }
@@ -3110,7 +3686,10 @@
       out.push({
         slug: slug,
         path: typeof sp.path === "string" ? sp.path : "",
-        label: (typeof sp.label === "string" && sp.label.trim() && !isWorktreeSlug(sp.label)) ? sp.label.trim() : slug
+        label:
+          typeof sp.label === "string" && sp.label.trim() && !isWorktreeSlug(sp.label)
+            ? sp.label.trim()
+            : slug,
       });
     }
     return out;
@@ -3131,7 +3710,9 @@
   }
 
   function humanizeJobTitle(rawTitle, maxChars) {
-    let s = String(rawTitle || "").replace(/\s+/g, " ").trim();
+    let s = String(rawTitle || "")
+      .replace(/\s+/g, " ")
+      .trim();
     if (!s) return "Background task";
     const wasLongTruncated = s.length >= 70 && !/[.!?)\]]$/.test(s);
     // Strip raw internal worktree / delegation ID tokens
@@ -3154,14 +3735,21 @@
     if (depth > 0 && lastUnclosedIdx > 8) {
       s = s.slice(0, lastUnclosedIdx);
     }
-    s = s.replace(/\s+/g, " ").replace(/[\s:\-—·,(]+$/, "").trim();
+    s = s
+      .replace(/\s+/g, " ")
+      .replace(/[\s:\-—·,(]+$/, "")
+      .trim();
     if (!s) return "Background task";
     if (wasLongTruncated && (!maxChars || s.length <= maxChars)) {
       const lastSpace = s.lastIndexOf(" ");
       if (lastSpace > Math.floor(s.length * 0.6)) {
         const tail = s.slice(lastSpace + 1);
         if (tail.length <= 5 && /^[a-z]+$/.test(tail)) {
-          s = s.slice(0, lastSpace).replace(/[\s:\-—·,(]+$/, "").trim() + "…";
+          s =
+            s
+              .slice(0, lastSpace)
+              .replace(/[\s:\-—·,(]+$/, "")
+              .trim() + "…";
         }
       }
     }
@@ -3175,10 +3763,15 @@
   }
 
   function humanizeProgressText(rawText) {
-    let s = String(rawText || "").replace(/\s+/g, " ").trim();
+    let s = String(rawText || "")
+      .replace(/\s+/g, " ")
+      .trim();
     if (!s) return "";
     if (/^\$\s*/.test(s)) {
-      const cmd = s.replace(/^\$\s*/, "").replace(/\s*\(exit\s+\d+[^)]*\)\s*$/i, "").trim();
+      const cmd = s
+        .replace(/^\$\s*/, "")
+        .replace(/\s*\(exit\s+\d+[^)]*\)\s*$/i, "")
+        .trim();
       if (/\bzig\s+build\s+test\b/i.test(cmd)) return "Running Zig test suite";
       if (/\bzig\s+build\s+lint/i.test(cmd)) return "Checking Zig lint";
       if (/\bzig\s+build\b/i.test(cmd)) return "Building Zig binary";
@@ -3187,7 +3780,11 @@
       if (/\b(ls|wc|grep|rg|find|cat|head|tail)\b/i.test(cmd)) return "Inspecting workspace files";
       return "Running command";
     }
-    s = s.replace(/\bdlg_\d+\b/gi, "").replace(/(?:^|\s)#\d+\b/g, " ").replace(/\s+/g, " ").trim();
+    s = s
+      .replace(/\bdlg_\d+\b/gi, "")
+      .replace(/(?:^|\s)#\d+\b/g, " ")
+      .replace(/\s+/g, " ")
+      .trim();
     if (s.length > 68) {
       const sp = s.slice(0, 68).lastIndexOf(" ");
       s = (sp > 32 ? s.slice(0, sp) : s.slice(0, 67)).trim() + "…";
@@ -3198,13 +3795,22 @@
   function parseBoxDrawingCard(rawText) {
     const s = String(rawText || "");
     if (!s.includes("╭") || (!s.includes("╰") && !s.includes("│"))) return null;
-    const lines = s.split(/\r?\n/).map(function (l) { return l.trim(); }).filter(Boolean);
+    const lines = s
+      .split(/\r?\n/)
+      .map(function (l) {
+        return l.trim();
+      })
+      .filter(Boolean);
     if (lines.length < 3) return null;
     let title = "Summary";
     const first = lines[0];
     const titleMatch = first.match(/^╭[─\s]*(.+?)[─\s]*╮$/);
     if (titleMatch && titleMatch[1]) {
-      title = titleMatch[1].replace(/^[◈•·\s]+/, "").replace(/[─\s]+$/, "").trim() || "Summary";
+      title =
+        titleMatch[1]
+          .replace(/^[◈•·\s]+/, "")
+          .replace(/[─\s]+$/, "")
+          .trim() || "Summary";
     }
     let subtitle = "";
     const metrics = [];
@@ -3219,7 +3825,12 @@
         continue;
       }
       if (/^Metric\b/i.test(inner) || /^[-─]+$/.test(inner)) continue;
-      const cols = inner.split(/\s{2,}/).map(function (c) { return c.trim(); }).filter(Boolean);
+      const cols = inner
+        .split(/\s{2,}/)
+        .map(function (c) {
+          return c.trim();
+        })
+        .filter(Boolean);
       if (cols.length >= 2) {
         metrics.push({ key: cols[0], value: cols.slice(1).join(" · ") });
       } else if (inner.includes(":")) {
@@ -3253,7 +3864,7 @@
         showInline: true,
         items: list,
         telemetryByEntryId: new Map(),
-        liveTools: []
+        liveTools: [],
       };
     }
 
@@ -3265,7 +3876,7 @@
       handoffs: [],
       queued: [],
       delegationIds: new Set(),
-      durationText: ""
+      durationText: "",
     };
     let lastAssistantId = null;
 
@@ -3276,7 +3887,7 @@
         handoffs: [],
         queued: [],
         delegationIds: new Set(),
-        durationText: ""
+        durationText: "",
       };
     };
 
@@ -3316,7 +3927,9 @@
         continue;
       }
       if (role === "turn_summary") {
-        const dur = String(entry.text || "").replace(/^Worked\s+for\s+/i, "").trim();
+        const dur = String(entry.text || "")
+          .replace(/^Worked\s+for\s+/i, "")
+          .trim();
         if (lastAssistantId != null && dur) {
           const existing = telemetryByEntryId.get(lastAssistantId) || {
             tools: [],
@@ -3324,7 +3937,7 @@
             handoffs: [],
             queued: [],
             delegationIds: [],
-            durationText: ""
+            durationText: "",
           };
           existing.durationText = dur;
           telemetryByEntryId.set(lastAssistantId, existing);
@@ -3332,8 +3945,12 @@
         continue;
       }
       if (role === "assistant") {
-        const eid = entry.id != null ? String(entry.id) : ("idx_" + i);
-        const hasPending = pending.tools.length > 0 || pending.reasoning.length > 0 || pending.handoffs.length > 0 || pending.queued.length > 0;
+        const eid = entry.id != null ? String(entry.id) : "idx_" + i;
+        const hasPending =
+          pending.tools.length > 0 ||
+          pending.reasoning.length > 0 ||
+          pending.handoffs.length > 0 ||
+          pending.queued.length > 0;
         if (hasPending) {
           telemetryByEntryId.set(eid, {
             tools: pending.tools.slice(),
@@ -3341,7 +3958,7 @@
             handoffs: pending.handoffs.slice(),
             queued: pending.queued.slice(),
             delegationIds: Array.from(pending.delegationIds),
-            durationText: ""
+            durationText: "",
           });
           resetPending();
         }
@@ -3367,7 +3984,7 @@
       showInline: false,
       items: visibleItems,
       telemetryByEntryId: telemetryByEntryId,
-      liveTools: liveTools
+      liveTools: liveTools,
     };
   }
 
@@ -3382,7 +3999,7 @@
     // The sidebar pins Scheduled separately; the Work Dashboard still combines it with Waiting.
     const scheduled = [];
     const waiting = [];
-    for (const job of (w.waiting || [])) {
+    for (const job of w.waiting || []) {
       if ((job.state || job.own_state) === "scheduled") scheduled.push(job);
       else waiting.push(job);
     }
@@ -3403,22 +4020,26 @@
     for (const sp of catalog) distinctSlugs.add(sp.slug);
     for (const slug of bySlug.keys()) distinctSlugs.add(slug);
     for (const job of scheduled) distinctSlugs.add(resolveJobSpaceSlug(job, catalog));
-    for (const job of (w.needs_you || [])) distinctSlugs.add(resolveJobSpaceSlug(job, catalog));
+    for (const job of w.needs_you || []) distinctSlugs.add(resolveJobSpaceSlug(job, catalog));
 
     const spaceCount = distinctSlugs.size;
-    const effectiveMode = modePref === "auto"
-      ? (spaceCount >= 2 ? "spaces" : "status")
-      : modePref;
+    const effectiveMode = modePref === "auto" ? (spaceCount >= 2 ? "spaces" : "status") : modePref;
 
     const folders = [];
     for (const [slug, jobs] of bySlug.entries()) {
       const activeCount = jobs.filter(function (j) {
         const st = j.state || j.own_state || "";
-        return st === "running" || st === "queued" || st === "paused" || st === "contact_lost" || st === "waiting";
+        return (
+          st === "running" ||
+          st === "queued" ||
+          st === "paused" ||
+          st === "contact_lost" ||
+          st === "waiting"
+        );
       }).length;
       const sorted = jobs.slice().sort(function (a, b) {
-        const aAct = (a.state === "running" || a.state === "queued" || a.state === "waiting") ? 0 : 1;
-        const bAct = (b.state === "running" || b.state === "queued" || b.state === "waiting") ? 0 : 1;
+        const aAct = a.state === "running" || a.state === "queued" || a.state === "waiting" ? 0 : 1;
+        const bAct = b.state === "running" || b.state === "queued" || b.state === "waiting" ? 0 : 1;
         if (aAct !== bAct) return aAct - bAct;
         return compareJobsNewestFirst(a, b);
       });
@@ -3427,7 +4048,7 @@
         label: labelBySlug.get(slug) || (slug === "assistant" ? "Assistant" : slug),
         activeCount: activeCount,
         totalCount: sorted.length,
-        jobs: sorted
+        jobs: sorted,
       });
     }
 
@@ -3445,7 +4066,7 @@
       folders: folders,
       spaceCount: spaceCount,
       canToggleSpaces: spaceCount >= 2,
-      effectiveMode: effectiveMode
+      effectiveMode: effectiveMode,
     };
   }
 
@@ -3457,11 +4078,42 @@
   const RAIL_NEEDS_CAP = 5;
   const RAIL_AGING_MS = 24 * 60 * 60 * 1000;
   const RAIL_GENERIC_TOPIC_PREFIXES = new Set([
-    "fix", "add", "run", "check", "test", "update", "build", "create",
-    "remove", "delete", "clean", "cleanup", "refactor", "investigate",
-    "review", "verify", "debug", "task", "job", "work", "agent", "worker",
-    "subagent", "delegation", "team", "swarm", "note", "todo", "wip",
-    "draft", "patch", "hotfix", "chore", "feat", "docs", "ci"
+    "fix",
+    "add",
+    "run",
+    "check",
+    "test",
+    "update",
+    "build",
+    "create",
+    "remove",
+    "delete",
+    "clean",
+    "cleanup",
+    "refactor",
+    "investigate",
+    "review",
+    "verify",
+    "debug",
+    "task",
+    "job",
+    "work",
+    "agent",
+    "worker",
+    "subagent",
+    "delegation",
+    "team",
+    "swarm",
+    "note",
+    "todo",
+    "wip",
+    "draft",
+    "patch",
+    "hotfix",
+    "chore",
+    "feat",
+    "docs",
+    "ci",
   ]);
 
   function normalizeRailKey(raw) {
@@ -3493,13 +4145,15 @@
       .split(" ")
       .filter(Boolean);
     if (!words.length) return base;
-    return words.map(function (w) {
-      if (w.length <= 3 && /^[A-Z0-9]+$/.test(w)) return w;
-      if (/^(api|cli|css|dom|html|http|ia|js|json|mcp|pwa|sql|tui|ui|ux|ws)$/i.test(w)) {
-        return w.toUpperCase();
-      }
-      return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
-    }).join(" ");
+    return words
+      .map(function (w) {
+        if (w.length <= 3 && /^[A-Z0-9]+$/.test(w)) return w;
+        if (/^(api|cli|css|dom|html|http|ia|js|json|mcp|pwa|sql|tui|ui|ux|ws)$/i.test(w)) {
+          return w.toUpperCase();
+        }
+        return w.charAt(0).toUpperCase() + w.slice(1).toLowerCase();
+      })
+      .join(" ");
   }
 
   function normalizeArtifactsList(raw) {
@@ -3518,8 +4172,10 @@
       if (!item) continue;
       const obj = typeof item === "string" ? { path: item, name: item } : item;
       if (typeof obj !== "object") continue;
-      const rawPath = String(obj.path || obj.file || obj.rel_path || obj.name || obj.id || "").trim();
-      const rawName = String(obj.name || (rawPath.split("/").pop()) || obj.title || "").trim();
+      const rawPath = String(
+        obj.path || obj.file || obj.rel_path || obj.name || obj.id || ""
+      ).trim();
+      const rawName = String(obj.name || rawPath.split("/").pop() || obj.title || "").trim();
       if (!rawPath && !rawName) continue;
       const key = rawPath || rawName;
       if (seen.has(key)) continue;
@@ -3527,12 +4183,16 @@
       const base = rawName || rawPath.split("/").pop() || key;
       const dotIdx = base.lastIndexOf(".");
       const ext = dotIdx > 0 ? base.slice(dotIdx + 1).toLowerCase() : "";
-      const rawTitle = typeof obj.title === "string" && obj.title.trim()
-        ? obj.title.trim()
-        : humanizeArtifactTitle(base);
+      const rawTitle =
+        typeof obj.title === "string" && obj.title.trim()
+          ? obj.title.trim()
+          : humanizeArtifactTitle(base);
       const size = Number(obj.size || obj.bytes || obj.size_bytes || 0) || 0;
-      const updatedAtMs = Number(obj.updated_at_ms || obj.modified_ms || obj.mtime_ms || obj.mtime || 0) || 0;
-      const kind = String(obj.kind || obj.category || (ext === "md" ? "markdown" : (ext || "file"))).trim();
+      const updatedAtMs =
+        Number(obj.updated_at_ms || obj.modified_ms || obj.mtime_ms || obj.mtime || 0) || 0;
+      const kind = String(
+        obj.kind || obj.category || (ext === "md" ? "markdown" : ext || "file")
+      ).trim();
       out.push({
         id: String(obj.id || key),
         path: rawPath || rawName,
@@ -3543,8 +4203,18 @@
         size: size,
         updatedAtMs: updatedAtMs,
         url: typeof obj.url === "string" ? obj.url : "",
-        content: typeof obj.content === "string" ? obj.content : (typeof obj.markdown === "string" ? obj.markdown : null),
-        preview: typeof obj.preview === "string" ? obj.preview : (typeof obj.description === "string" ? obj.description : "")
+        content:
+          typeof obj.content === "string"
+            ? obj.content
+            : typeof obj.markdown === "string"
+              ? obj.markdown
+              : null,
+        preview:
+          typeof obj.preview === "string"
+            ? obj.preview
+            : typeof obj.description === "string"
+              ? obj.description
+              : "",
       });
     }
     out.sort(function (a, b) {
@@ -3574,15 +4244,22 @@
     s = s.replace(/^\s*[#*•▸▸\-]+\s+/, "");
     // Collapse whitespace and trim stray edge punctuation
     s = s.replace(/\s+/g, " ").trim();
-    s = s.replace(/^[:\-—–|\/\s]+/, "").replace(/[:\-—–|\/\s]+$/, "").trim();
+    s = s
+      .replace(/^[:\-—–|\/\s]+/, "")
+      .replace(/[:\-—–|\/\s]+$/, "")
+      .trim();
     return s;
   }
 
   function titleCaseCluster(raw) {
-    const clean = String(raw || "").replace(/\s+/g, " ").trim();
+    const clean = String(raw || "")
+      .replace(/\s+/g, " ")
+      .trim();
     if (!clean) return "";
     if (clean === clean.toLowerCase()) {
-      return clean.replace(/\b([a-z])/g, function (_, ch) { return ch.toUpperCase(); });
+      return clean.replace(/\b([a-z])/g, function (_, ch) {
+        return ch.toUpperCase();
+      });
     }
     return clean;
   }
@@ -3601,9 +4278,12 @@
   }
 
   function _extractSwarmClusterInfoUncached(job) {
-    const rawSource = (job && typeof job.title === "string" && job.title.trim())
-      ? job.title
-      : (job && typeof job.goal === "string" ? job.goal : "");
+    const rawSource =
+      job && typeof job.title === "string" && job.title.trim()
+        ? job.title
+        : job && typeof job.goal === "string"
+          ? job.goal
+          : "";
     const cleaned = stripRawIdsAndNoise(rawSource);
     if (!cleaned) {
       return {
@@ -3613,12 +4293,14 @@
         topicKey: "",
         topicTitle: "",
         memberTitle: "",
-        memberTag: ""
+        memberTag: "",
       };
     }
 
     // Strip progress bracket counters like [1/6] or (2 of 8)
-    const countMatch = cleaned.match(/^(.*?)(?:\s*[\(\[]\s*(\d+\s*(?:\/|of)\s*\d+)\s*[\)\]])\s*[:\-—–|]?\s*(.*)$/i);
+    const countMatch = cleaned.match(
+      /^(.*?)(?:\s*[\(\[]\s*(\d+\s*(?:\/|of)\s*\d+)\s*[\)\]])\s*[:\-—–|]?\s*(.*)$/i
+    );
     if (countMatch) {
       const before = countMatch[1].trim();
       const counter = countMatch[2].trim();
@@ -3632,7 +4314,7 @@
           topicKey: "",
           topicTitle: "",
           memberTitle: stripRawIdsAndNoise(after),
-          memberTag: counter
+          memberTag: counter,
         };
       }
       if (!before && after.length >= 3) {
@@ -3642,7 +4324,8 @@
 
     // Pattern 1a: "<Initiative> <Role> <Index/NATO> : <Subtask>"
     // e.g. "Arch Tournament Team Alpha: Evaluate CRDTs", "Browser Architecture Worker 3 — Layout"
-    const roleRe = /^(.+?)\s+(team|agent|worker|subagent|slot|wave|track|batch|probe|shard|node|runner|instance|replica|unit|pod|group|squad)\s*(?:#?(\d+|[A-Za-z]{1,12}))\s*(?:[:\-—–|]\s*(.+)|$)/i;
+    const roleRe =
+      /^(.+?)\s+(team|agent|worker|subagent|slot|wave|track|batch|probe|shard|node|runner|instance|replica|unit|pod|group|squad)\s*(?:#?(\d+|[A-Za-z]{1,12}))\s*(?:[:\-—–|]\s*(.+)|$)/i;
     const roleMatch = cleaned.match(roleRe);
     if (roleMatch && roleMatch[1].trim().length >= 3) {
       const base = stripRawIdsAndNoise(roleMatch[1]);
@@ -3657,14 +4340,15 @@
           topicKey: "",
           topicTitle: "",
           memberTitle: rest || tag,
-          memberTag: tag
+          memberTag: tag,
         };
       }
     }
 
     // Pattern 1b: "<Initiative Swarm|Audit|Suite|...> <Index/Letter> : <Subtask>"
     // e.g. "Browser Swarm 1: Audit viewport", "Security Swarm B — CSP check"
-    const swarmRe = /^(.+?\b(?:swarm|tournament|audit|sweep|sprint|pipeline|suite|campaign|wave|cluster|fleet|bench|benchmark|scan))\s*(?:#?(\d+|[A-Z]))\s*(?:[:\-—–|]\s*(.+)|$)/i;
+    const swarmRe =
+      /^(.+?\b(?:swarm|tournament|audit|sweep|sprint|pipeline|suite|campaign|wave|cluster|fleet|bench|benchmark|scan))\s*(?:#?(\d+|[A-Z]))\s*(?:[:\-—–|]\s*(.+)|$)/i;
     const swarmMatch = cleaned.match(swarmRe);
     if (swarmMatch && swarmMatch[1].trim().length >= 4) {
       const base = stripRawIdsAndNoise(swarmMatch[1]);
@@ -3677,12 +4361,13 @@
         topicKey: "",
         topicTitle: "",
         memberTitle: rest || cTitle,
-        memberTag: swarmMatch[2]
+        memberTag: swarmMatch[2],
       };
     }
 
     // Pattern 1c: Leading generic role prefix "Worker 3: Fix parser", "Agent Alpha — Audit auth"
-    const bareRoleRe = /^(?:team|swarm|agent|worker|subagent|slot|wave|track|batch|probe|shard|runner)\s*(?:#?(?:\d+|[A-Za-z]{1,10}))\s*[:\-—–|]\s*(.+)$/i;
+    const bareRoleRe =
+      /^(?:team|swarm|agent|worker|subagent|slot|wave|track|batch|probe|shard|runner)\s*(?:#?(?:\d+|[A-Za-z]{1,10}))\s*[:\-—–|]\s*(.+)$/i;
     const bareRoleMatch = cleaned.match(bareRoleRe);
     if (bareRoleMatch && bareRoleMatch[1].trim().length >= 3) {
       const rest = stripRawIdsAndNoise(bareRoleMatch[1]);
@@ -3693,7 +4378,7 @@
         topicKey: "",
         topicTitle: "",
         memberTitle: rest,
-        memberTag: ""
+        memberTag: "",
       };
     }
 
@@ -3714,7 +4399,7 @@
           topicKey: "topic:" + normPrefix,
           topicTitle: tTitle,
           memberTitle: rest,
-          memberTag: ""
+          memberTag: "",
         };
       }
     }
@@ -3726,7 +4411,7 @@
       topicKey: "",
       topicTitle: "",
       memberTitle: cleaned,
-      memberTag: ""
+      memberTag: "",
     };
   }
 
@@ -3752,7 +4437,11 @@
     let candidate = "";
     if (preferMember && info.memberTitle) {
       candidate = info.memberTitle;
-    } else if (info.clusterKey && info.memberTitle && info.memberTitle.toLowerCase() !== info.clusterTitle.toLowerCase()) {
+    } else if (
+      info.clusterKey &&
+      info.memberTitle &&
+      info.memberTitle.toLowerCase() !== info.clusterTitle.toLowerCase()
+    ) {
       candidate = info.memberTitle;
     } else if (info.cleaned) {
       candidate = info.cleaned;
@@ -3774,9 +4463,11 @@
       const slug = resolveJobSpaceSlug(job);
       const st = job.state || job.own_state || "";
       if (st === "scheduled" || job.is_wake) {
-        candidate = slug && slug !== "assistant" ? (titleCaseCluster(slug) + " check") : "Scheduled check";
+        candidate =
+          slug && slug !== "assistant" ? titleCaseCluster(slug) + " check" : "Scheduled check";
       } else if (st === "needs_you") {
-        candidate = slug && slug !== "assistant" ? (titleCaseCluster(slug) + " decision") : "Decision needed";
+        candidate =
+          slug && slug !== "assistant" ? titleCaseCluster(slug) + " decision" : "Decision needed";
       } else if (slug && slug !== "assistant") {
         candidate = titleCaseCluster(slug) + " task";
       } else if (st === "running" || st === "queued") {
@@ -3795,7 +4486,13 @@
 
   function jobTimestampMs(job) {
     if (!job || typeof job !== "object") return 0;
-    const vals = [job.updated_at_ms, job.updatedAtMs, job.last_event_ms, job.created_at_ms, job.createdAtMs];
+    const vals = [
+      job.updated_at_ms,
+      job.updatedAtMs,
+      job.last_event_ms,
+      job.created_at_ms,
+      job.createdAtMs,
+    ];
     for (let i = 0; i < vals.length; i++) {
       const n = Number(vals[i]);
       if (Number.isFinite(n) && n > 0) return n;
@@ -3817,17 +4514,27 @@
 
   function clusterStatePriority(st) {
     switch (st) {
-      case "needs_you": return 0;
-      case "running": return 1;
-      case "queued": return 2;
-      case "paused": return 3;
-      case "contact_lost": return 4;
-      case "waiting": return 5;
-      case "scheduled": return 6;
+      case "needs_you":
+        return 0;
+      case "running":
+        return 1;
+      case "queued":
+        return 2;
+      case "paused":
+        return 3;
+      case "contact_lost":
+        return 4;
+      case "waiting":
+        return 5;
+      case "scheduled":
+        return 6;
       case "failed":
-      case "delivery_blocked": return 7;
-      case "ready": return 8;
-      default: return 9;
+      case "delivery_blocked":
+        return 7;
+      case "ready":
+        return 8;
+      default:
+        return 9;
     }
   }
 
@@ -3839,7 +4546,7 @@
     if (counts.needs_you > 0) return counts.needs_you + " needs you";
     if (live > 0) return live + " running";
     if (counts.paused > 0 || counts.contact_lost > 0) {
-      return (counts.paused + counts.contact_lost) + " paused";
+      return counts.paused + counts.contact_lost + " paused";
     }
     if (counts.waiting > 0) return counts.waiting + " waiting";
     if (counts.scheduled > 0) return counts.scheduled + " scheduled";
@@ -3862,7 +4569,7 @@
       scheduled: 0,
       ready: 0,
       failed: 0,
-      cancelled: 0
+      cancelled: 0,
     };
     let bestState = "ready";
     let bestPrio = 99;
@@ -3875,7 +4582,7 @@
       const m = members[i];
       const job = m.job || m;
       const cancelled = isJobCancelled(job);
-      const st = cancelled ? "cancelled" : (job.state || job.own_state || "ready");
+      const st = cancelled ? "cancelled" : job.state || job.own_state || "ready";
       if (st === "needs_you") counts.needs_you++;
       else if (st === "running") counts.running++;
       else if (st === "queued") counts.queued++;
@@ -3927,13 +4634,15 @@
       hasLineage: Boolean(options.hasLineage),
       rootId: options.rootId || "",
       members: members,
-      jobs: members.map(function (m) { return m.job; }),
+      jobs: members.map(function (m) {
+        return m.job;
+      }),
       counts: counts,
       state: bestState,
       statusSummary: formatClusterStatusSummary(counts, members.length),
       updatedAtMs: maxTs,
       maxRev: maxRev,
-      searchText: searchParts.join(" ").toLowerCase()
+      searchText: searchParts.join(" ").toLowerCase(),
     };
   }
 
@@ -4012,20 +4721,29 @@
           if (pa !== pb) return pa - pb;
           return compareJobsNewestFirst(a.job, b.job);
         });
-        const rootEntry = sorted.find(function (x) { return x.job.id === rootId; }) || sorted[0];
+        const rootEntry =
+          sorted.find(function (x) {
+            return x.job.id === rootId;
+          }) || sorted[0];
         const rootInfo = extractSwarmClusterInfo(rootEntry.job);
-        const clusterTitle = rootInfo.clusterTitle || humanizeDelegationTitle(rootEntry.job, { maxLen: 54 });
+        const clusterTitle =
+          rootInfo.clusterTitle || humanizeDelegationTitle(rootEntry.job, { maxLen: 54 });
         const members = sorted.map(function (x) {
           return {
             job: x.job,
             depth: Math.min(x.depth, 2),
-            memberTitle: humanizeDelegationTitle(x.job, { preferMember: x.job.id !== rootId, maxLen: 64 })
+            memberTitle: humanizeDelegationTitle(x.job, {
+              preferMember: x.job.id !== rootId,
+              maxLen: 64,
+            }),
           };
         });
-        entries.push(summarizeClusterMembers("lineage:" + rootId, clusterTitle, members, {
-          hasLineage: true,
-          rootId: rootId
-        }));
+        entries.push(
+          summarizeClusterMembers("lineage:" + rootId, clusterTitle, members, {
+            hasLineage: true,
+            rootId: rootId,
+          })
+        );
       } else {
         singletons.push(items[0].job);
       }
@@ -4040,14 +4758,24 @@
       const j = singletons[i];
       const info = extractSwarmClusterInfo(j);
       const sp = resolveJobSpaceSlug(j);
-      const scope = scopeBySpace ? (sp + "::") : "";
+      const scope = scopeBySpace ? sp + "::" : "";
       if (info.clusterKey) {
         const key = scope + info.clusterKey;
-        if (!swarmBuckets.has(key)) swarmBuckets.set(key, { title: info.clusterTitle, spaceSlug: scopeBySpace ? sp : "", items: [] });
+        if (!swarmBuckets.has(key))
+          swarmBuckets.set(key, {
+            title: info.clusterTitle,
+            spaceSlug: scopeBySpace ? sp : "",
+            items: [],
+          });
         swarmBuckets.get(key).items.push({ job: j, info: info });
       } else if (info.topicKey) {
         const key = scope + info.topicKey;
-        if (!topicBuckets.has(key)) topicBuckets.set(key, { title: info.topicTitle, spaceSlug: scopeBySpace ? sp : "", items: [] });
+        if (!topicBuckets.has(key))
+          topicBuckets.set(key, {
+            title: info.topicTitle,
+            spaceSlug: scopeBySpace ? sp : "",
+            items: [],
+          });
         topicBuckets.get(key).items.push({ job: j, info: info });
       } else {
         unclustered.push({ job: j, info: info });
@@ -4068,15 +4796,18 @@
               job: x.job,
               depth: 0,
               memberTitle: truncateHumanTitle(
-                stripRawIdsAndNoise(x.info.memberTitle) || humanizeDelegationTitle(x.job, { preferMember: true }),
+                stripRawIdsAndNoise(x.info.memberTitle) ||
+                  humanizeDelegationTitle(x.job, { preferMember: true }),
                 64
-              )
+              ),
             };
           });
-          entries.push(summarizeClusterMembers(key, bucket.title, members, {
-            hasLineage: false,
-            spaceSlug: bucket.spaceSlug
-          }));
+          entries.push(
+            summarizeClusterMembers(key, bucket.title, members, {
+              hasLineage: false,
+              spaceSlug: bucket.spaceSlug,
+            })
+          );
         } else {
           unclustered.push(bucket.items[0]);
         }
@@ -4091,7 +4822,7 @@
       const j = u.job;
       const title = humanizeDelegationTitle(j, { maxLen: 60 });
       const sp = resolveJobSpaceSlug(j);
-      const st = isJobCancelled(j) ? "cancelled" : (j.state || j.own_state || "ready");
+      const st = isJobCancelled(j) ? "cancelled" : j.state || j.own_state || "ready";
       entries.push({
         kind: "job",
         id: j.id,
@@ -4103,13 +4834,39 @@
         spaceSlug: sp,
         updatedAtMs: jobTimestampMs(j),
         maxRev: Number(j.rev || j.numeric_id || 0) || 0,
-        searchText: [title, j.title || "", sp, j.outcome || "", j.blocker || "", j.progress || "", j.goal || ""].join(" ").toLowerCase()
+        searchText: [
+          title,
+          j.title || "",
+          sp,
+          j.outcome || "",
+          j.blocker || "",
+          j.progress || "",
+          j.goal || "",
+        ]
+          .join(" ")
+          .toLowerCase(),
       });
     }
 
     entries.sort(function (a, b) {
-      const aAct = (a.state === "needs_you" || a.state === "running" || a.state === "queued" || a.state === "waiting" || a.state === "paused" || a.state === "contact_lost") ? 0 : 1;
-      const bAct = (b.state === "needs_you" || b.state === "running" || b.state === "queued" || b.state === "waiting" || b.state === "paused" || b.state === "contact_lost") ? 0 : 1;
+      const aAct =
+        a.state === "needs_you" ||
+        a.state === "running" ||
+        a.state === "queued" ||
+        a.state === "waiting" ||
+        a.state === "paused" ||
+        a.state === "contact_lost"
+          ? 0
+          : 1;
+      const bAct =
+        b.state === "needs_you" ||
+        b.state === "running" ||
+        b.state === "queued" ||
+        b.state === "waiting" ||
+        b.state === "paused" ||
+        b.state === "contact_lost"
+          ? 0
+          : 1;
       if (aAct !== bAct) return aAct - bAct;
       const pa = clusterStatePriority(a.state);
       const pb = clusterStatePriority(b.state);
@@ -4137,7 +4894,9 @@
     if (!archivedSet || archivedSet.size === 0 || !entry) return false;
     if (archivedSet.has(entry.key) || archivedSet.has(entry.id)) return true;
     if (entry.kind === "cluster" && Array.isArray(entry.jobs) && entry.jobs.length > 0) {
-      return entry.jobs.every(function (j) { return isJobArchived(j, archivedSet); });
+      return entry.jobs.every(function (j) {
+        return isJobArchived(j, archivedSet);
+      });
     }
     return entry.job ? isJobArchived(entry.job, archivedSet) : false;
   }
@@ -4161,12 +4920,16 @@
     const options = opts || {};
     const w = work || normalizeWork(null);
     const filter = options.filter || "all";
-    const spaceFilter = String(options.spaceFilter || "").trim().toLowerCase();
+    const spaceFilter = String(options.spaceFilter || "")
+      .trim()
+      .toLowerCase();
     const rawQuery = String(options.query || "").trim();
     const parsedQuery = parseWorkDashboardQuery(rawQuery);
     const hasQuery = parsedQuery.spaceTokens.length > 0 || parsedQuery.textTerms.length > 0;
-    const pinnedSet = options.pinnedSet instanceof Set ? options.pinnedSet : new Set(options.pinnedIds || []);
-    const archivedSet = options.archivedSet instanceof Set ? options.archivedSet : new Set(options.archivedIds || []);
+    const pinnedSet =
+      options.pinnedSet instanceof Set ? options.pinnedSet : new Set(options.pinnedIds || []);
+    const archivedSet =
+      options.archivedSet instanceof Set ? options.archivedSet : new Set(options.archivedIds || []);
     const nowMs = typeof options.nowMs === "number" ? options.nowMs : Date.now();
     const catalog = normalizeSpaces(options.spaces || w.spaces || []);
     const labelBySlug = new Map();
@@ -4177,7 +4940,9 @@
     const archivedJobs = [];
 
     // Pre-cluster all jobs briefly if any cluster keys are archived so archiving a cluster hides all its jobs
-    const hasClusterArchives = Array.from(archivedSet).some(function (k) { return String(k).startsWith("cluster:"); });
+    const hasClusterArchives = Array.from(archivedSet).some(function (k) {
+      return String(k).startsWith("cluster:");
+    });
     const clusterArchivedJobIds = new Set();
     if (hasClusterArchives && allJobs.length > 0) {
       const probeClusters = buildSidebarClusters(allJobs, { scopeBySpace: false });
@@ -4207,32 +4972,47 @@
       const j = activeJobsUnarchived[i];
       const st = j.state || j.own_state || "";
       if (st === "needs_you") ambientNeeds++;
-      else if (st === "running" || st === "queued" || st === "paused" || st === "contact_lost") ambientWorking++;
-      else if ((st === "failed" || st === "delivery_blocked") && !isJobCancelled(j)) ambientFailed++;
+      else if (st === "running" || st === "queued" || st === "paused" || st === "contact_lost")
+        ambientWorking++;
+      else if ((st === "failed" || st === "delivery_blocked") && !isJobCancelled(j))
+        ambientFailed++;
     }
 
     let ambientLabel = "All quiet";
     const ambientParts = [];
     if (ambientWorking > 0) ambientParts.push(ambientWorking + " working");
-    if (ambientNeeds > 0) ambientParts.push(ambientNeeds + (ambientNeeds === 1 ? " needs you" : " need you"));
-    if (ambientWorking === 0 && ambientNeeds === 0 && ambientFailed > 0) ambientParts.push(ambientFailed + " failed");
+    if (ambientNeeds > 0)
+      ambientParts.push(ambientNeeds + (ambientNeeds === 1 ? " needs you" : " need you"));
+    if (ambientWorking === 0 && ambientNeeds === 0 && ambientFailed > 0)
+      ambientParts.push(ambientFailed + " failed");
     if (ambientParts.length > 0) ambientLabel = ambientParts.join(" · ");
 
     // Build workspace space catalog across all unarchived jobs
     const distinctSpaces = new Map();
     for (let i = 0; i < catalog.length; i++) {
-      distinctSpaces.set(catalog[i].slug, { slug: catalog[i].slug, label: catalog[i].label, activeCount: 0, totalCount: 0 });
+      distinctSpaces.set(catalog[i].slug, {
+        slug: catalog[i].slug,
+        label: catalog[i].label,
+        activeCount: 0,
+        totalCount: 0,
+      });
     }
     for (let i = 0; i < activeJobsUnarchived.length; i++) {
       const j = activeJobsUnarchived[i];
       const sl = resolveJobSpaceSlug(j);
       if (!distinctSpaces.has(sl)) {
-        distinctSpaces.set(sl, { slug: sl, label: labelBySlug.get(sl) || (sl === "assistant" ? "Assistant" : sl), activeCount: 0, totalCount: 0 });
+        distinctSpaces.set(sl, {
+          slug: sl,
+          label: labelBySlug.get(sl) || (sl === "assistant" ? "Assistant" : sl),
+          activeCount: 0,
+          totalCount: 0,
+        });
       }
       const spInfo = distinctSpaces.get(sl);
       spInfo.totalCount++;
       const st = j.state || j.own_state || "";
-      if (st === "running" || st === "queued" || st === "needs_you" || st === "waiting") spInfo.activeCount++;
+      if (st === "running" || st === "queued" || st === "needs_you" || st === "waiting")
+        spInfo.activeCount++;
     }
     const spaceList = Array.from(distinctSpaces.values()).sort(function (a, b) {
       if (a.activeCount > 0 !== b.activeCount > 0) return a.activeCount > 0 ? -1 : 1;
@@ -4251,9 +5031,19 @@
     const rawArtifacts = Array.isArray(options.artifacts) ? options.artifacts : [];
     const artifacts = hasQuery
       ? rawArtifacts.filter(function (art) {
-        const hay = (art.title + " " + art.name + " " + art.path + " " + (art.preview || "") + " " + art.kind).toLowerCase();
-        return matchesSidebarQuery(hay, "", parsedQuery);
-      })
+          const hay = (
+            art.title +
+            " " +
+            art.name +
+            " " +
+            art.path +
+            " " +
+            (art.preview || "") +
+            " " +
+            art.kind
+          ).toLowerCase();
+          return matchesSidebarQuery(hay, "", parsedQuery);
+        })
       : rawArtifacts;
 
     // Archived view short-circuit
@@ -4286,8 +5076,8 @@
           needsYouCount: ambientNeeds,
           failedCount: ambientFailed,
           archivedCount: archivedJobs.length,
-          label: ambientLabel
-        }
+          label: ambientLabel,
+        },
       };
     }
 
@@ -4319,7 +5109,7 @@
     const needsYouEntries = needsYouJobs
       .map(function (j) {
         const ts = jobTimestampMs(j);
-        const aged = ts > 0 && nowMs > ts && (nowMs - ts) > RAIL_AGING_MS;
+        const aged = ts > 0 && nowMs > ts && nowMs - ts > RAIL_AGING_MS;
         const title = humanizeDelegationTitle(j, { maxLen: 60 });
         const sp = resolveJobSpaceSlug(j);
         const blocker = stripRawIdsAndNoise(j.blocker || j.blocker_text || "");
@@ -4328,7 +5118,10 @@
           id: j.id,
           key: "job:" + j.id,
           title: title,
-          subtitle: blocker && blocker.toLowerCase() !== title.toLowerCase() ? truncateHumanTitle(blocker, 68) : "",
+          subtitle:
+            blocker && blocker.toLowerCase() !== title.toLowerCase()
+              ? truncateHumanTitle(blocker, 68)
+              : "",
           job: j,
           jobs: [j],
           state: "needs_you",
@@ -4336,7 +5129,9 @@
           aged: aged,
           updatedAtMs: ts,
           maxRev: Number(j.rev || j.numeric_id || 0) || 0,
-          searchText: [title, j.title || "", sp, blocker, j.outcome || "", j.progress || ""].join(" ").toLowerCase()
+          searchText: [title, j.title || "", sp, blocker, j.outcome || "", j.progress || ""]
+            .join(" ")
+            .toLowerCase(),
         };
       })
       .filter(function (e) {
@@ -4365,7 +5160,9 @@
           spaceSlug: sp,
           updatedAtMs: jobTimestampMs(j),
           maxRev: Number(j.rev || j.numeric_id || 0) || 0,
-          searchText: [title, j.title || "", sp, j.progress || "", j.outcome || ""].join(" ").toLowerCase()
+          searchText: [title, j.title || "", sp, j.progress || "", j.outcome || ""]
+            .join(" ")
+            .toLowerCase(),
         };
       })
       .filter(function (e) {
@@ -4373,12 +5170,20 @@
       });
 
     // Determine Space vs Status mode (matching existing adaptive grouping law)
-    const modePref = options.railGroupMode === "spaces" || options.railGroupMode === "status" ? options.railGroupMode : "auto";
+    const modePref =
+      options.railGroupMode === "spaces" || options.railGroupMode === "status"
+        ? options.railGroupMode
+        : "auto";
     const spaceCount = distinctSpaces.size;
     const canToggleSpaces = spaceCount >= 2 && !spaceFilter && filter === "all";
-    const effectiveMode = (filter === "active" || filter === "needs_you" || filter === "pinned" || spaceFilter)
-      ? "status"
-      : (modePref === "auto" ? (spaceCount >= 2 ? "spaces" : "status") : modePref);
+    const effectiveMode =
+      filter === "active" || filter === "needs_you" || filter === "pinned" || spaceFilter
+        ? "status"
+        : modePref === "auto"
+          ? spaceCount >= 2
+            ? "spaces"
+            : "status"
+          : modePref;
 
     // Build clustered entries
     const nonNeedsNonSched = activeBucketJobs.concat(waitingBucketJobs).concat(recentBucketJobs);
@@ -4389,7 +5194,7 @@
       });
     };
 
-    let folders = [];
+    const folders = [];
     let activeEntries = [];
     let waitingEntries = [];
     let recentEntries = [];
@@ -4407,7 +5212,13 @@
         if (clustered.length === 0) continue;
         const activeCount = sJobs.filter(function (j) {
           const st = j.state || j.own_state || "";
-          return st === "running" || st === "queued" || st === "paused" || st === "contact_lost" || st === "waiting";
+          return (
+            st === "running" ||
+            st === "queued" ||
+            st === "paused" ||
+            st === "contact_lost" ||
+            st === "waiting"
+          );
         }).length;
         folders.push({
           slug: slug,
@@ -4415,7 +5226,7 @@
           activeCount: activeCount,
           totalCount: clustered.length,
           rawJobCount: sJobs.length,
-          entries: clustered
+          entries: clustered,
         });
       }
       folders.sort(function (a, b) {
@@ -4425,9 +5236,15 @@
         return a.label.localeCompare(b.label);
       });
     } else {
-      activeEntries = filterEntriesByQuery(buildSidebarClusters(activeBucketJobs, { scopeBySpace: false }));
-      waitingEntries = filterEntriesByQuery(buildSidebarClusters(waitingBucketJobs, { scopeBySpace: false }));
-      recentEntries = filterEntriesByQuery(buildSidebarClusters(recentBucketJobs, { scopeBySpace: false }));
+      activeEntries = filterEntriesByQuery(
+        buildSidebarClusters(activeBucketJobs, { scopeBySpace: false })
+      );
+      waitingEntries = filterEntriesByQuery(
+        buildSidebarClusters(waitingBucketJobs, { scopeBySpace: false })
+      );
+      recentEntries = filterEntriesByQuery(
+        buildSidebarClusters(recentBucketJobs, { scopeBySpace: false })
+      );
     }
 
     // Collect Pinned favorites (can be jobs OR clusters!)
@@ -4475,8 +5292,8 @@
           needsYouCount: ambientNeeds,
           failedCount: ambientFailed,
           archivedCount: archivedJobs.length,
-          label: ambientLabel
-        }
+          label: ambientLabel,
+        },
       };
     }
 
@@ -4502,8 +5319,8 @@
           needsYouCount: ambientNeeds,
           failedCount: ambientFailed,
           archivedCount: archivedJobs.length,
-          label: ambientLabel
-        }
+          label: ambientLabel,
+        },
       };
     }
 
@@ -4529,8 +5346,8 @@
           needsYouCount: ambientNeeds,
           failedCount: ambientFailed,
           archivedCount: archivedJobs.length,
-          label: ambientLabel
-        }
+          label: ambientLabel,
+        },
       };
     }
 
@@ -4555,13 +5372,16 @@
         needsYouCount: ambientNeeds,
         failedCount: ambientFailed,
         archivedCount: archivedJobs.length,
-        label: ambientLabel
-      }
+        label: ambientLabel,
+      },
     };
   }
 
   function parseWorkDashboardQuery(rawQuery) {
-    const tokens = String(rawQuery || "").trim().split(/\s+/).filter(Boolean);
+    const tokens = String(rawQuery || "")
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean);
     const spaceTokens = [];
     const textTerms = [];
     for (const tok of tokens) {
@@ -4574,14 +5394,15 @@
     }
     return {
       spaceTokens: spaceTokens,
-      textTerms: textTerms
+      textTerms: textTerms,
     };
   }
 
   function filterWorkDashboardJobs(work, opts) {
     const options = opts || {};
     const tab = options.tab === "recent" ? "recent" : "now";
-    const selectedSpace = typeof options.spaceSlug === "string" ? options.spaceSlug.trim().toLowerCase() : "";
+    const selectedSpace =
+      typeof options.spaceSlug === "string" ? options.spaceSlug.trim().toLowerCase() : "";
     const parsed = parseWorkDashboardQuery(options.query || "");
     const w = work || normalizeWork(null);
 
@@ -4604,8 +5425,10 @@
           job.blocker || "",
           job.blocker_text || "",
           job.outcome || "",
-          stateLabel(job.state, job)
-        ].join(" ").toLowerCase();
+          stateLabel(job.state, job),
+        ]
+          .join(" ")
+          .toLowerCase();
         for (const term of parsed.textTerms) {
           if (!hay.includes(term)) return false;
         }
@@ -4618,9 +5441,17 @@
       const needs = (w.needs_you || []).filter(matches);
       const running = (w.active || []).filter(matches);
       const scheduled = (w.waiting || []).filter(matches);
-      if (needs.length) lanes.push({ id: "needs_you", label: "Needs you", isNeeds: true, jobs: needs });
-      if (running.length) lanes.push({ id: "active", label: "Running & Active", isNeeds: false, jobs: running });
-      if (scheduled.length) lanes.push({ id: "waiting", label: "Scheduled & Waiting", isNeeds: false, jobs: scheduled });
+      if (needs.length)
+        lanes.push({ id: "needs_you", label: "Needs you", isNeeds: true, jobs: needs });
+      if (running.length)
+        lanes.push({ id: "active", label: "Running & Active", isNeeds: false, jobs: running });
+      if (scheduled.length)
+        lanes.push({
+          id: "waiting",
+          label: "Scheduled & Waiting",
+          isNeeds: false,
+          jobs: scheduled,
+        });
     } else {
       const recent = (w.recent || []).filter(matches);
       const ready = [];
@@ -4634,9 +5465,12 @@
         else handled.push(j);
       }
       if (ready.length) lanes.push({ id: "ready", label: "Ready", isNeeds: false, jobs: ready });
-      if (failed.length) lanes.push({ id: "failed", label: "Failed", isNeeds: false, jobs: failed });
-      if (cancelled.length) lanes.push({ id: "cancelled", label: "Cancelled", isNeeds: false, jobs: cancelled });
-      if (handled.length) lanes.push({ id: "handled", label: "Handled", isNeeds: false, jobs: handled });
+      if (failed.length)
+        lanes.push({ id: "failed", label: "Failed", isNeeds: false, jobs: failed });
+      if (cancelled.length)
+        lanes.push({ id: "cancelled", label: "Cancelled", isNeeds: false, jobs: cancelled });
+      if (handled.length)
+        lanes.push({ id: "handled", label: "Handled", isNeeds: false, jobs: handled });
     }
 
     const flatJobs = [];
@@ -4658,9 +5492,10 @@
 
   function buildStreamSegments(entries, opts) {
     const list = Array.isArray(entries) ? entries : [];
-    const threshold = (opts && typeof opts.threshold === "number" && opts.threshold >= 2)
-      ? opts.threshold
-      : TOOL_STEP_FOLD_THRESHOLD;
+    const threshold =
+      opts && typeof opts.threshold === "number" && opts.threshold >= 2
+        ? opts.threshold
+        : TOOL_STEP_FOLD_THRESHOLD;
     const segments = [];
     let i = 0;
     while (i < list.length) {
@@ -4679,14 +5514,14 @@
               totalMs += c.elapsed_ms;
             }
           }
-          const firstId = runEntries[0].id != null ? String(runEntries[0].id) : ("idx_" + i);
+          const firstId = runEntries[0].id != null ? String(runEntries[0].id) : "idx_" + i;
           segments.push({
             kind: "tool_group",
             groupKey: "tg:" + firstId,
             entries: runEntries,
             count: runLen,
             totalDurationMs: totalMs,
-            errorCount: 0
+            errorCount: 0,
           });
           i = j;
           continue;
@@ -4695,7 +5530,7 @@
       segments.push({
         kind: "entry",
         entry: list[i],
-        index: i
+        index: i,
       });
       i++;
     }
@@ -4739,15 +5574,23 @@
     { name: "/answer", args: "<#N|id> <reply>", description: "Answer a pending decision" },
     { name: "/done", args: "<#N|id>", description: "Mark a finished delegation handled" },
     { name: "/cancel", args: "<#N|id>", description: "Cancel a delegation or wake" },
-    { name: "/btw", args: "<question>", description: "Ask a quick ephemeral side question (RAM only)" },
+    {
+      name: "/btw",
+      args: "<question>",
+      description: "Ask a quick ephemeral side question (RAM only)",
+    },
     { name: "/deepen", args: "<draft>", description: "Deepen a draft prompt in a read-only turn" },
     { name: "/recall", args: "[query]", description: "Search past session events" },
-    { name: "/stats", args: "[session|project|global]", description: "Show historical usage stats" },
+    {
+      name: "/stats",
+      args: "[session|project|global]",
+      description: "Show historical usage stats",
+    },
     { name: "/mcp", args: "[status|tools|refresh]", description: "Inspect lazy MCP servers" },
     { name: "/skills", args: "[query]", description: "List discovered SKILL.md skills" },
     { name: "/skill", args: "<name> [prompt]", description: "Invoke a SKILL.md skill" },
     { name: "/learn", args: "[prompt]", description: "Create or update a SKILL.md skill" },
-    { name: "/status", args: "", description: "Show provider, model, and session counts" }
+    { name: "/status", args: "", description: "Show provider, model, and session counts" },
   ];
 
   function matchSlashCommands(text, cursor) {
@@ -4783,7 +5626,9 @@
       start: start,
       end: end,
       query: query,
-      items: scored.slice(0, 8).map(function (s) { return s.cmd; })
+      items: scored.slice(0, 8).map(function (s) {
+        return s.cmd;
+      }),
     };
   }
 
@@ -4799,7 +5644,7 @@
           added: 0,
           discarded: true,
           hasMore: store.transcriptHasMore,
-          oldestCursor: store.transcriptOldestCursor
+          oldestCursor: store.transcriptOldestCursor,
         };
       }
       if (
@@ -4810,7 +5655,7 @@
           added: 0,
           discarded: true,
           hasMore: store.transcriptHasMore,
-          oldestCursor: store.transcriptOldestCursor
+          oldestCursor: store.transcriptOldestCursor,
         };
       }
     }
@@ -4820,7 +5665,7 @@
       if (!raw || typeof raw !== "object") continue;
       if (raw.id != null && store.entryById.has(raw.id)) continue;
       const entry = Object.assign({}, raw, {
-        role: normalizeEntryRole(raw.role, raw.text, raw.attachments, raw)
+        role: normalizeEntryRole(raw.role, raw.text, raw.attachments, raw),
       });
       toPrepend.push(entry);
       if (entry.id != null) store.entryById.set(entry.id, entry);
@@ -4841,7 +5686,7 @@
       added: toPrepend.length,
       discarded: false,
       hasMore: store.transcriptHasMore,
-      oldestCursor: store.transcriptOldestCursor
+      oldestCursor: store.transcriptOldestCursor,
     };
   }
 
@@ -4857,7 +5702,7 @@
         queued: 0,
         paused: 0,
         contact_lost: 0,
-        failed: 0
+        failed: 0,
       },
       spaces: [],
       jobs: [],
@@ -4865,7 +5710,7 @@
       active: [],
       waiting: [],
       recent: [],
-      wakes: []
+      wakes: [],
     };
     if (!raw || typeof raw !== "object") return empty;
 
@@ -4888,7 +5733,11 @@
     // A job summary is authoritative if the same wake also appears separately.
     for (const wake of wakes) {
       if (wake && wake.id && !allJobsMap.has(wake.id)) {
-        addJob(Object.assign({ is_wake: true }, wake, { state: wake.state || wake.own_state || "scheduled" }));
+        addJob(
+          Object.assign({ is_wake: true }, wake, {
+            state: wake.state || wake.own_state || "scheduled",
+          })
+        );
       }
     }
     const jobs = Array.from(allJobsMap.values());
@@ -4919,16 +5768,30 @@
     const counts = Object.assign({}, empty.counts, src.counts || {});
     if (!src.counts) {
       counts.needs_you = needs_you.length;
-      counts.running = active.filter(function (j) { return j.state === "running"; }).length;
-      counts.queued = active.filter(function (j) { return j.state === "queued"; }).length;
-      counts.waiting = waiting.filter(function (j) { return j.state === "waiting"; }).length;
-      counts.scheduled = waiting.filter(function (j) { return j.state === "scheduled"; }).length;
-      counts.ready = recent.filter(function (j) { return j.state === "ready"; }).length;
-      counts.failed = recent.filter(function (j) { return j.state === "failed"; }).length;
-      counts.outstanding = needs_you.length + active.length + waiting.length + counts.ready + counts.failed;
+      counts.running = active.filter(function (j) {
+        return j.state === "running";
+      }).length;
+      counts.queued = active.filter(function (j) {
+        return j.state === "queued";
+      }).length;
+      counts.waiting = waiting.filter(function (j) {
+        return j.state === "waiting";
+      }).length;
+      counts.scheduled = waiting.filter(function (j) {
+        return j.state === "scheduled";
+      }).length;
+      counts.ready = recent.filter(function (j) {
+        return j.state === "ready";
+      }).length;
+      counts.failed = recent.filter(function (j) {
+        return j.state === "failed";
+      }).length;
+      counts.outstanding =
+        needs_you.length + active.length + waiting.length + counts.ready + counts.failed;
     }
 
-    const rawSpaces = (raw && (raw.spaces || raw.places)) || (src && (src.spaces || src.places)) || [];
+    const rawSpaces =
+      (raw && (raw.spaces || raw.places)) || (src && (src.spaces || src.places)) || [];
     return {
       counts: counts,
       spaces: normalizeSpaces(rawSpaces),
@@ -4937,7 +5800,7 @@
       active: active,
       waiting: waiting,
       recent: recent,
-      wakes: wakes
+      wakes: wakes,
     };
   }
 
@@ -4987,7 +5850,9 @@
     const detailState = detail.state || detail.own_state || "";
     const summaryIsNewer = Boolean(
       (summaryRev != null && detailRev != null && summaryRev > detailRev) ||
-      ((summaryRev == null || detailRev == null || summaryRev >= detailRev) && summaryState && summaryState !== detailState)
+        ((summaryRev == null || detailRev == null || summaryRev >= detailRev) &&
+          summaryState &&
+          summaryState !== detailState)
     );
 
     if (!summaryIsNewer) {
@@ -5002,7 +5867,10 @@
     const nextRev = summaryRev != null ? summaryRev : detailRev;
     if (nextRev != null) merged.rev = nextRev;
 
-    const nextGuard = Object.assign({}, detail.guard && typeof detail.guard === "object" ? detail.guard : {});
+    const nextGuard = Object.assign(
+      {},
+      detail.guard && typeof detail.guard === "object" ? detail.guard : {}
+    );
     if (nextRev != null) nextGuard.rev = nextRev;
     if (merged.state) nextGuard.state = merged.state;
     if (summary.decision_seq != null) {
@@ -5056,7 +5924,9 @@
     if (next.length === 0) return prev.slice();
 
     const hasNumericIndex = function (arr) {
-      return arr.some(function (ev) { return ev && typeof ev.event_index === "number" && Number.isFinite(ev.event_index); });
+      return arr.some(function (ev) {
+        return ev && typeof ev.event_index === "number" && Number.isFinite(ev.event_index);
+      });
     };
 
     if (hasNumericIndex(prev) || hasNumericIndex(next)) {
@@ -5080,8 +5950,12 @@
         addList(next);
       }
       const sorted = Array.from(byIndex.entries())
-        .sort(function (a, b) { return a[0] - b[0]; })
-        .map(function (entry) { return entry[1]; });
+        .sort(function (a, b) {
+          return a[0] - b[0];
+        })
+        .map(function (entry) {
+          return entry[1];
+        });
       return unindexed.length > 0 ? sorted.concat(unindexed) : sorted;
     }
 
@@ -5095,7 +5969,11 @@
     if (!existing || typeof existing !== "object") {
       const firstEvents = Array.isArray(normalizedIncoming.events) ? normalizedIncoming.events : [];
       const out = Object.assign({}, normalizedIncoming);
-      if (out.oldest_cursor == null && firstEvents.length > 0 && typeof firstEvents[0].event_index === "number") {
+      if (
+        out.oldest_cursor == null &&
+        firstEvents.length > 0 &&
+        typeof firstEvents[0].event_index === "number"
+      ) {
         out.oldest_cursor = firstEvents[0].event_index;
       }
       return out;
@@ -5103,53 +5981,79 @@
 
     const existingRev = extractDelegationRev(existing);
     const incomingRev = extractDelegationRev(normalizedIncoming);
-    const keepExistingMeta = isOlderPage && existingRev != null && incomingRev != null && existingRev > incomingRev;
+    const keepExistingMeta =
+      isOlderPage && existingRev != null && incomingRev != null && existingRev > incomingRev;
     const base = keepExistingMeta
       ? Object.assign({}, normalizedIncoming, existing)
       : Object.assign({}, existing, normalizedIncoming);
 
     const existingEvents = Array.isArray(existing.events) ? existing.events : [];
-    const incomingEvents = Array.isArray(normalizedIncoming.events) ? normalizedIncoming.events : [];
+    const incomingEvents = Array.isArray(normalizedIncoming.events)
+      ? normalizedIncoming.events
+      : [];
     const mergedEvents = mergeDelegationEvents(existingEvents, incomingEvents, isOlderPage);
     base.events = mergedEvents;
 
     const existingCursorNum = toNumericCursor(existing.oldest_cursor);
     const incomingCursorNum = toNumericCursor(normalizedIncoming.oldest_cursor);
-    const existingFirstIdx = existingEvents.length > 0 && typeof existingEvents[0].event_index === "number"
-      ? existingEvents[0].event_index
-      : null;
-    const incomingFirstIdx = incomingEvents.length > 0 && typeof incomingEvents[0].event_index === "number"
-      ? incomingEvents[0].event_index
-      : null;
-    const existingFloor = existingCursorNum != null && existingFirstIdx != null
-      ? Math.min(existingCursorNum, existingFirstIdx)
-      : (existingCursorNum != null ? existingCursorNum : existingFirstIdx);
-    const incomingFloor = incomingCursorNum != null && incomingFirstIdx != null
-      ? Math.min(incomingCursorNum, incomingFirstIdx)
-      : (incomingCursorNum != null ? incomingCursorNum : incomingFirstIdx);
+    const existingFirstIdx =
+      existingEvents.length > 0 && typeof existingEvents[0].event_index === "number"
+        ? existingEvents[0].event_index
+        : null;
+    const incomingFirstIdx =
+      incomingEvents.length > 0 && typeof incomingEvents[0].event_index === "number"
+        ? incomingEvents[0].event_index
+        : null;
+    const existingFloor =
+      existingCursorNum != null && existingFirstIdx != null
+        ? Math.min(existingCursorNum, existingFirstIdx)
+        : existingCursorNum != null
+          ? existingCursorNum
+          : existingFirstIdx;
+    const incomingFloor =
+      incomingCursorNum != null && incomingFirstIdx != null
+        ? Math.min(incomingCursorNum, incomingFirstIdx)
+        : incomingCursorNum != null
+          ? incomingCursorNum
+          : incomingFirstIdx;
 
     if (isOlderPage) {
-      if (incomingCursorNum != null && (existingFloor == null || incomingCursorNum <= existingFloor)) {
+      if (
+        incomingCursorNum != null &&
+        (existingFloor == null || incomingCursorNum <= existingFloor)
+      ) {
         base.oldest_cursor = normalizedIncoming.oldest_cursor;
         base.has_more = Boolean(normalizedIncoming.has_more);
       } else if (incomingCursorNum == null && !normalizedIncoming.has_more) {
         base.has_more = false;
-        base.oldest_cursor = mergedEvents.length > 0 && typeof mergedEvents[0].event_index === "number"
-          ? mergedEvents[0].event_index
-          : (existing.oldest_cursor != null ? existing.oldest_cursor : null);
+        base.oldest_cursor =
+          mergedEvents.length > 0 && typeof mergedEvents[0].event_index === "number"
+            ? mergedEvents[0].event_index
+            : existing.oldest_cursor != null
+              ? existing.oldest_cursor
+              : null;
       } else {
         base.oldest_cursor = existing.oldest_cursor != null ? existing.oldest_cursor : null;
         base.has_more = Boolean(existing.has_more);
       }
     } else {
       if (existingFloor != null && (incomingFloor == null || existingFloor < incomingFloor)) {
-        base.oldest_cursor = existing.oldest_cursor != null ? existing.oldest_cursor : existingFloor;
+        base.oldest_cursor =
+          existing.oldest_cursor != null ? existing.oldest_cursor : existingFloor;
         base.has_more = Boolean(existing.has_more);
-      } else if (existingFloor != null && incomingFloor != null && existingFloor === incomingFloor) {
-        base.oldest_cursor = existing.oldest_cursor != null ? existing.oldest_cursor : existingFloor;
+      } else if (
+        existingFloor != null &&
+        incomingFloor != null &&
+        existingFloor === incomingFloor
+      ) {
+        base.oldest_cursor =
+          existing.oldest_cursor != null ? existing.oldest_cursor : existingFloor;
         base.has_more = Boolean(existing.has_more && normalizedIncoming.has_more);
       } else {
-        base.oldest_cursor = normalizedIncoming.oldest_cursor != null ? normalizedIncoming.oldest_cursor : incomingFloor;
+        base.oldest_cursor =
+          normalizedIncoming.oldest_cursor != null
+            ? normalizedIncoming.oldest_cursor
+            : incomingFloor;
         base.has_more = Boolean(normalizedIncoming.has_more);
       }
       if (existing._loadingEarlier) {
@@ -5175,18 +6079,25 @@
 
   function normalizeSideChat(raw) {
     if (!raw || typeof raw !== "object") return null;
-    const id = typeof raw.side_chat_id === "string" ? raw.side_chat_id : (typeof raw.id === "string" ? raw.id : "");
+    const id =
+      typeof raw.side_chat_id === "string"
+        ? raw.side_chat_id
+        : typeof raw.id === "string"
+          ? raw.id
+          : "";
     if (!id) return null;
     const rawEntries = Array.isArray(raw.entries) ? raw.entries : [];
     const entries = rawEntries
-      .filter(function (e) { return e && typeof e === "object"; })
+      .filter(function (e) {
+        return e && typeof e === "object";
+      })
       .map(function (e, idx) {
         return {
           seq: typeof e.seq === "number" ? e.seq : idx + 1,
           role: typeof e.role === "string" ? e.role : "assistant",
           text: typeof e.text === "string" ? e.text : "",
           ts_ms: typeof e.ts_ms === "number" ? e.ts_ms : 0,
-          model: typeof e.model === "string" ? e.model : null
+          model: typeof e.model === "string" ? e.model : null,
         };
       });
     return {
@@ -5206,7 +6117,7 @@
       idle_expires_ms: typeof raw.idle_expires_ms === "number" ? raw.idle_expires_ms : 0,
       grace_expires_ms: typeof raw.grace_expires_ms === "number" ? raw.grace_expires_ms : null,
       promoted_at_ms: typeof raw.promoted_at_ms === "number" ? raw.promoted_at_ms : null,
-      entries: entries
+      entries: entries,
     };
   }
 
@@ -5216,7 +6127,9 @@
     if (normalized.state === "purged" || raw.erased === true) {
       store.sideChats.delete(normalized.id);
       if (store.activeSideChatId === normalized.id) {
-        const nextLive = Array.from(store.sideChats.values()).find(function (c) { return c.state !== "grace"; });
+        const nextLive = Array.from(store.sideChats.values()).find(function (c) {
+          return c.state !== "grace";
+        });
         store.activeSideChatId = nextLive ? nextLive.id : null;
       }
       if (store.sideChatUndoPending && store.sideChatUndoPending.id === normalized.id) {
@@ -5227,16 +6140,21 @@
     const existing = store.sideChats.get(normalized.id);
     if (existing) {
       const mergedEntries = Array.isArray(raw.entries) ? normalized.entries : existing.entries;
-      const mergedStream = ("streaming_text" in raw) ? normalized.streaming_text : (normalized.busy ? existing.streaming_text : "");
+      const mergedStream =
+        "streaming_text" in raw
+          ? normalized.streaming_text
+          : normalized.busy
+            ? existing.streaming_text
+            : "";
       const updated = Object.assign({}, existing, normalized, {
         entries: mergedEntries,
-        streaming_text: mergedStream
+        streaming_text: mergedStream,
       });
       store.sideChats.set(normalized.id, updated);
       if (updated.state === "grace") {
         store.sideChatUndoPending = {
           id: updated.id,
-          expiresAtMs: updated.grace_expires_ms || (Date.now() + 10000)
+          expiresAtMs: updated.grace_expires_ms || Date.now() + 10000,
         };
       } else if (store.sideChatUndoPending && store.sideChatUndoPending.id === updated.id) {
         store.sideChatUndoPending = null;
@@ -5247,7 +6165,7 @@
     if (normalized.state === "grace") {
       store.sideChatUndoPending = {
         id: normalized.id,
-        expiresAtMs: normalized.grace_expires_ms || (Date.now() + 10000)
+        expiresAtMs: normalized.grace_expires_ms || Date.now() + 10000,
       };
     }
     return normalized;
@@ -5287,7 +6205,7 @@
         busy: false,
         phase: "idle",
         streaming_text: "",
-        streaming_reasoning: ""
+        streaming_reasoning: "",
       },
       entries: [],
       entryById: new Map(),
@@ -5340,7 +6258,7 @@
         dirty: false,
         inflight: null,
         conflict: false,
-        conflict_info: null
+        conflict_info: null,
       },
       deepen: {
         available: false,
@@ -5349,7 +6267,7 @@
         tool_count: 0,
         can_undo: false,
         draft_rev: 0,
-        origin_client_id: ""
+        origin_client_id: "",
       },
       activeThread: { type: "assistant", id: "assistant" },
       delegationDetails: new Map(),
@@ -5359,7 +6277,7 @@
       approvalNotes: new Map(),
       reviewNotes: [],
       pendingAttachments: [],
-      openDisclosures: new Set()
+      openDisclosures: new Set(),
     };
   }
 
@@ -5386,32 +6304,35 @@
   function setLocalDraft(store, text, cursor) {
     if (!store || !store.draft) return;
     const nextText = String(text == null ? "" : text);
-    const nextCursor = typeof cursor === "number" && cursor >= 0
-      ? Math.min(cursor, nextText.length)
-      : nextText.length;
+    const nextCursor =
+      typeof cursor === "number" && cursor >= 0
+        ? Math.min(cursor, nextText.length)
+        : nextText.length;
     store.draft.text = nextText;
     store.draft.cursor = nextCursor;
-    store.draft.dirty = (nextText !== store.draft.server_text) || Boolean(store.draft.conflict);
+    store.draft.dirty = nextText !== store.draft.server_text || Boolean(store.draft.conflict);
   }
 
   function markDraftSent(store, text, cursor) {
     if (!store || !store.draft) return null;
     const sentText = String(text == null ? store.draft.text : text);
-    const sentCursor = typeof cursor === "number" && cursor >= 0
-      ? Math.min(cursor, sentText.length)
-      : Math.min(store.draft.cursor, sentText.length);
+    const sentCursor =
+      typeof cursor === "number" && cursor >= 0
+        ? Math.min(cursor, sentText.length)
+        : Math.min(store.draft.cursor, sentText.length);
     store.draft.inflight = {
       text: sentText,
       cursor: sentCursor,
-      base_rev: store.draft.rev
+      base_rev: store.draft.rev,
     };
     return store.draft.inflight;
   }
 
   function approvalRevisionKey(job) {
     if (!job || typeof job !== "object") return ":";
-    const effRev = (job.guard && job.guard.rev != null) ? job.guard.rev : job.rev;
-    const effSeq = (job.guard && job.guard.decision_seq != null) ? job.guard.decision_seq : job.decision_seq;
+    const effRev = job.guard && job.guard.rev != null ? job.guard.rev : job.rev;
+    const effSeq =
+      job.guard && job.guard.decision_seq != null ? job.guard.decision_seq : job.decision_seq;
     return String(effRev != null ? effRev : "") + ":" + String(effSeq != null ? effSeq : "");
   }
 
@@ -5425,10 +6346,10 @@
     }
     const existing = store.approvalNotes.get(delegationId);
     // Preserve original revision key while editing so a mid-typing revision bump keeps warning visible
-    const trackedRevKey = (existing && existing.text && existing.revKey) ? existing.revKey : key;
+    const trackedRevKey = existing && existing.text && existing.revKey ? existing.revKey : key;
     store.approvalNotes.set(delegationId, {
       text: val,
-      revKey: trackedRevKey
+      revKey: trackedRevKey,
     });
   }
 
@@ -5445,7 +6366,7 @@
     return {
       text: rec.text,
       revChanged: revChanged,
-      storedRevKey: rec.revKey
+      storedRevKey: rec.revKey,
     };
   }
 
@@ -5462,7 +6383,11 @@
     if (/^Untrusted scheduled wake data\b/i.test(trimmed)) return true;
     if (/^<scheduler-data>/i.test(trimmed)) return true;
     if (/^A background worker (?:is ready|failed)\.\s+Consider its /i.test(trimmed)) return true;
-    if (/^\{\s*"(?:kind|type)"\s*:\s*"(?:delegation_ready|delegation_failed|scheduled_wake|handoff)"/i.test(trimmed)) {
+    if (
+      /^\{\s*"(?:kind|type)"\s*:\s*"(?:delegation_ready|delegation_failed|scheduled_wake|handoff)"/i.test(
+        trimmed
+      )
+    ) {
       return true;
     }
     return false;
@@ -5478,7 +6403,9 @@
       /^Untrusted scheduled wake data\b/i.test(trimmed) ||
       /^<scheduler-data>/i.test(trimmed) ||
       /^A background worker (?:is ready|failed)\.\s+Consider its /i.test(trimmed) ||
-      /^\{\s*"(?:kind|type)"\s*:\s*"(?:delegation_ready|delegation_failed|scheduled_wake|handoff)"/i.test(trimmed)
+      /^\{\s*"(?:kind|type)"\s*:\s*"(?:delegation_ready|delegation_failed|scheduled_wake|handoff)"/i.test(
+        trimmed
+      )
     ) {
       let parsed = null;
       const jsonStart = trimmed.indexOf("{");
@@ -5494,9 +6421,12 @@
       }
       if (parsed && typeof parsed === "object") {
         const kind = String(parsed.kind || parsed.type || "");
-        const id = typeof parsed.id === "string"
-          ? parsed.id
-          : (typeof parsed.delegation_id === "string" ? parsed.delegation_id : "");
+        const id =
+          typeof parsed.id === "string"
+            ? parsed.id
+            : typeof parsed.delegation_id === "string"
+              ? parsed.delegation_id
+              : "";
         const title = typeof parsed.title === "string" ? parsed.title.trim() : "";
         let label = "Worker handoff";
         if (kind === "delegation_failed") label = "Worker failed";
@@ -5527,7 +6457,11 @@
     const origin = meta ? String(meta.origin || meta.source || "").toLowerCase() : "";
 
     if (eventKind === "delegation_queued") return "delegation_queued";
-    if (eventKind === "handoff_sent" || eventKind === "scheduled_wake" || eventKind === "worker_handoff") {
+    if (
+      eventKind === "handoff_sent" ||
+      eventKind === "scheduled_wake" ||
+      eventKind === "worker_handoff"
+    ) {
       return "handoff_sent";
     }
     if (origin === "system" || origin === "scheduler" || origin === "daemon") {
@@ -5541,9 +6475,17 @@
       case "user":
       case "user_prose": {
         const hasAttachments = Array.isArray(attachments) && attachments.length > 0;
-        const isLegacyReplay = Boolean(meta && (meta.legacy === true || meta.legacy_replay === true));
+        const isLegacyReplay = Boolean(
+          meta && (meta.legacy === true || meta.legacy_replay === true)
+        );
         const hasSubmissionId = Boolean(meta && meta.submission_id);
-        if (isLegacyReplay && !hasSubmissionId && origin !== "user" && !hasAttachments && isSystemHandoffPayloadText(text)) {
+        if (
+          isLegacyReplay &&
+          !hasSubmissionId &&
+          origin !== "user" &&
+          !hasAttachments &&
+          isSystemHandoffPayloadText(text)
+        ) {
           return "handoff_sent";
         }
         return "user";
@@ -5585,7 +6527,7 @@
         return {
           changed: changed,
           errorCode: msg.error || "side_chat_error",
-          errorMessage: msg.message || msg.error || "Side chat operation failed."
+          errorMessage: msg.message || msg.error || "Side chat operation failed.",
         };
       }
       if (msg.op === "side_chat_list" && Array.isArray(msg.side_chats)) {
@@ -5622,7 +6564,7 @@
         sideChatOp: msg.op,
         sideChatId: msg.side_chat_id || null,
         promotedFrame: typeof msg.framed_text === "string" ? msg.framed_text : null,
-        submittedToMain: Boolean(msg.submitted_to_main)
+        submittedToMain: Boolean(msg.submitted_to_main),
       };
     }
 
@@ -5635,7 +6577,7 @@
       return {
         changed: changed,
         sideChatId: msg.side_chat_id || null,
-        sideChatState: msg.state || null
+        sideChatState: msg.state || null,
       };
     }
 
@@ -5648,15 +6590,17 @@
           chat = upsertSideChatInStore(store, { side_chat_id: scId, state: "active", entries: [] });
         }
         if (chat && !chat.purged) {
-          const seq = typeof entry.seq === "number" ? entry.seq : (chat.entries.length + 1);
-          const exists = chat.entries.some(function (e) { return e.seq === seq; });
+          const seq = typeof entry.seq === "number" ? entry.seq : chat.entries.length + 1;
+          const exists = chat.entries.some(function (e) {
+            return e.seq === seq;
+          });
           if (!exists) {
             chat.entries.push({
               seq: seq,
               role: typeof entry.role === "string" ? entry.role : "assistant",
               text: typeof entry.text === "string" ? entry.text : "",
               ts_ms: typeof entry.ts_ms === "number" ? entry.ts_ms : Date.now(),
-              model: typeof entry.model === "string" ? entry.model : null
+              model: typeof entry.model === "string" ? entry.model : null,
             });
           }
           if (entry.role === "assistant") {
@@ -5693,7 +6637,7 @@
             role: "notice",
             text: noteText,
             ts_ms: Date.now(),
-            model: null
+            model: null,
           });
         }
       }
@@ -5710,7 +6654,7 @@
         changed: changed,
         draftApplied: res.applied,
         draftAccepted: Boolean(msg.accepted),
-        draftConflict: res.conflict || null
+        draftConflict: res.conflict || null,
       };
     }
 
@@ -5728,10 +6672,10 @@
       const nextDaemon = msg.daemon || null;
       const daemonChanged = Boolean(
         options.isReconnect &&
-        prevDaemon &&
-        nextDaemon &&
-        ((prevDaemon.epoch && nextDaemon.epoch && prevDaemon.epoch !== nextDaemon.epoch) ||
-          (prevDaemon.pid && nextDaemon.pid && prevDaemon.pid !== nextDaemon.pid))
+          prevDaemon &&
+          nextDaemon &&
+          ((prevDaemon.epoch && nextDaemon.epoch && prevDaemon.epoch !== nextDaemon.epoch) ||
+            (prevDaemon.pid && nextDaemon.pid && prevDaemon.pid !== nextDaemon.pid))
       );
       store.daemon = nextDaemon;
       store.daemonRestarting = false;
@@ -5755,24 +6699,41 @@
       }
       if ("tool_reasoning_lines" in msg) {
         const parsedLines = Number(msg.tool_reasoning_lines);
-        store.toolReasoningLines = (msg.tool_reasoning_lines != null && Number.isFinite(parsedLines) && parsedLines > 0)
-          ? Math.floor(parsedLines)
-          : null;
+        store.toolReasoningLines =
+          msg.tool_reasoning_lines != null && Number.isFinite(parsedLines) && parsedLines > 0
+            ? Math.floor(parsedLines)
+            : null;
       } else if (typeof msg.tool_reasoning_mode === "string") {
         store.toolReasoningLines = null;
       }
 
       const t = msg.turn || {};
       store.turn.busy = Boolean(t.busy);
-      store.turn.phase = typeof t.phase === "string" ? t.phase : (store.turn.busy ? "working" : "idle");
+      store.turn.phase =
+        typeof t.phase === "string" ? t.phase : store.turn.busy ? "working" : "idle";
       store.turn.streaming_text = typeof t.streaming_text === "string" ? t.streaming_text : "";
-      store.turn.streaming_reasoning = typeof t.streaming_reasoning === "string" ? t.streaming_reasoning : "";
+      store.turn.streaming_reasoning =
+        typeof t.streaming_reasoning === "string" ? t.streaming_reasoning : "";
 
       const serverEntries = Array.isArray(msg.entries) ? msg.entries : [];
       // Only retain pages that overlap the same daemon's authoritative window.
-      const overlap = options.isReconnect && prevDaemon && nextDaemon && !daemonChanged && (msg.has_more ?? msg.has_earlier) && serverEntries[0]?.id != null
-        ? store.entries.findIndex(function (entry) { return entry.id === serverEntries[0].id; }) : -1;
-      const older = overlap > 0 ? store.entries.slice(0, overlap).filter(function (entry) { return !entry.pending; }) : [];
+      const overlap =
+        options.isReconnect &&
+        prevDaemon &&
+        nextDaemon &&
+        !daemonChanged &&
+        (msg.has_more ?? msg.has_earlier) &&
+        serverEntries[0]?.id != null
+          ? store.entries.findIndex(function (entry) {
+              return entry.id === serverEntries[0].id;
+            })
+          : -1;
+      const older =
+        overlap > 0
+          ? store.entries.slice(0, overlap).filter(function (entry) {
+              return !entry.pending;
+            })
+          : [];
       const seenSubmissionIds = new Set();
       store.entries = older.slice();
       store.entryById.clear();
@@ -5783,7 +6744,7 @@
       for (const raw of serverEntries) {
         if (!raw || typeof raw !== "object") continue;
         const entry = Object.assign({}, raw, {
-          role: normalizeEntryRole(raw.role, raw.text, raw.attachments, raw)
+          role: normalizeEntryRole(raw.role, raw.text, raw.attachments, raw),
         });
         if (entry.submission_id) seenSubmissionIds.add(entry.submission_id);
         store.entries.push(entry);
@@ -5815,7 +6776,7 @@
               attachments: Array.isArray(pending.attachments) ? pending.attachments.slice() : [],
               code: "delivery_unknown",
               status: "delivery_unknown",
-              message: "Delivery unknown after reconnect — retry safely"
+              message: "Delivery unknown after reconnect — retry safely",
             };
             store.failedSubmissions.push(unknownRec);
             lostAckSubmissions.push(unknownRec);
@@ -5825,15 +6786,18 @@
             id: pending.local_id,
             role: "user",
             text: pending.text,
-            attachments: pending.attachments && pending.attachments.length ? pending.attachments : undefined,
+            attachments:
+              pending.attachments && pending.attachments.length ? pending.attachments : undefined,
             ts_ms: pending.ts_ms,
             submission_id: sid,
-            pending: true
+            pending: true,
           });
         }
       }
 
-      const snapSpaces = normalizeSpaces(msg.spaces || msg.places || (msg.work && (msg.work.spaces || msg.work.places)));
+      const snapSpaces = normalizeSpaces(
+        msg.spaces || msg.places || (msg.work && (msg.work.spaces || msg.work.places))
+      );
       if (snapSpaces.length > 0 || Array.isArray(msg.spaces) || Array.isArray(msg.places)) {
         store.spaces = snapSpaces;
       }
@@ -5841,19 +6805,27 @@
 
       if (!older.length) {
         store.transcriptHasMore = Boolean(msg.has_more != null ? msg.has_more : msg.has_earlier);
-        store.transcriptOldestCursor = msg.oldest_cursor || (msg.oldest_entry_id != null ? String(msg.oldest_entry_id) : null);
+        store.transcriptOldestCursor =
+          msg.oldest_cursor || (msg.oldest_entry_id != null ? String(msg.oldest_entry_id) : null);
       }
 
       if (Array.isArray(msg.surfaces)) {
         store.surfaces = msg.surfaces.slice();
-        store.surfaceCount = typeof msg.surface_count === "number" ? msg.surface_count : store.surfaces.length;
+        store.surfaceCount =
+          typeof msg.surface_count === "number" ? msg.surface_count : store.surfaces.length;
         changed.push("presence");
       }
 
       let draftNeedsFlush = false;
       let draftConflict = null;
       if (msg.draft && typeof msg.draft === "object") {
-        const res = applyDraftEvent(store, msg.draft, true, Boolean(options.isReconnect), daemonChanged);
+        const res = applyDraftEvent(
+          store,
+          msg.draft,
+          true,
+          Boolean(options.isReconnect),
+          daemonChanged
+        );
         if (res.applied) changed.push("draft");
         if (res.needsFlush) draftNeedsFlush = true;
         if (res.conflict) {
@@ -5889,7 +6861,7 @@
         daemonChanged: daemonChanged,
         draftNeedsFlush: draftNeedsFlush,
         draftConflict: draftConflict,
-        lostAckSubmissions: lostAckSubmissions
+        lostAckSubmissions: lostAckSubmissions,
       };
     }
 
@@ -5953,7 +6925,7 @@
       const wasFoldable = isFoldableCompletedToolEntry(existing);
       const merged = Object.assign({}, existing || {}, raw);
       const updated = Object.assign({}, merged, {
-        role: normalizeEntryRole(merged.role, merged.text, merged.attachments, merged)
+        role: normalizeEntryRole(merged.role, merged.text, merged.attachments, merged),
       });
       const nowFoldable = isFoldableCompletedToolEntry(updated);
       if (existing) {
@@ -5982,15 +6954,20 @@
 
     if (type === "stream_delta") {
       const channel = msg.channel || (typeof msg.reasoning === "string" ? "reasoning" : "text");
-      const delta = typeof msg.delta === "string"
-        ? msg.delta
-        : (typeof msg.text === "string" ? msg.text : (typeof msg.reasoning === "string" ? msg.reasoning : ""));
+      const delta =
+        typeof msg.delta === "string"
+          ? msg.delta
+          : typeof msg.text === "string"
+            ? msg.text
+            : typeof msg.reasoning === "string"
+              ? msg.reasoning
+              : "";
       const reset = Boolean(msg.reset);
 
       if (channel === "reasoning") {
-        store.turn.streaming_reasoning = reset ? delta : (store.turn.streaming_reasoning + delta);
+        store.turn.streaming_reasoning = reset ? delta : store.turn.streaming_reasoning + delta;
       } else {
-        store.turn.streaming_text = reset ? delta : (store.turn.streaming_text + delta);
+        store.turn.streaming_text = reset ? delta : store.turn.streaming_text + delta;
       }
       changed.push("stream");
       return { changed: changed, channel: channel };
@@ -6027,9 +7004,10 @@
         }
         const rawLines = msg.tool_reasoning_lines;
         const parsedLines = Number(rawLines);
-        const nextLines = (rawLines != null && Number.isFinite(parsedLines) && parsedLines > 0)
-          ? Math.floor(parsedLines)
-          : null;
+        const nextLines =
+          rawLines != null && Number.isFinite(parsedLines) && parsedLines > 0
+            ? Math.floor(parsedLines)
+            : null;
         if (nextLines !== store.toolReasoningLines) {
           store.toolReasoningLines = nextLines;
           displayChanged = true;
@@ -6037,9 +7015,10 @@
       } else if ("tool_reasoning_lines" in msg) {
         const rawLines = msg.tool_reasoning_lines;
         const parsedLines = Number(rawLines);
-        const nextLines = (rawLines != null && Number.isFinite(parsedLines) && parsedLines > 0)
-          ? Math.floor(parsedLines)
-          : null;
+        const nextLines =
+          rawLines != null && Number.isFinite(parsedLines) && parsedLines > 0
+            ? Math.floor(parsedLines)
+            : null;
         if (nextLines !== store.toolReasoningLines) {
           store.toolReasoningLines = nextLines;
           displayChanged = true;
@@ -6047,7 +7026,8 @@
       }
       if (displayChanged) changed.push("display");
       store.turn.busy = Boolean(msg.busy);
-      store.turn.phase = typeof msg.phase === "string" ? msg.phase : (store.turn.busy ? "working" : "idle");
+      store.turn.phase =
+        typeof msg.phase === "string" ? msg.phase : store.turn.busy ? "working" : "idle";
       if (!store.turn.busy) {
         store.turn.streaming_text = "";
         store.turn.streaming_reasoning = "";
@@ -6084,7 +7064,7 @@
         if (idx >= 0 && store.entries[idx].pending) {
           store.entries[idx] = Object.assign({}, store.entries[idx], {
             id: msg.entry_id != null ? msg.entry_id : store.entries[idx].id,
-            pending: false
+            pending: false,
           });
           if (msg.entry_id != null) store.entryById.set(msg.entry_id, store.entries[idx]);
           changed.push("entries");
@@ -6116,7 +7096,7 @@
         attachments: failedAttachments,
         code: msg.code || "rejected",
         status: "rejected",
-        message: msg.message || "Message could not be sent."
+        message: msg.message || "Message could not be sent.",
       };
       store.failedSubmissions.push(record);
       // Preserve active composer draft: only restore into composer if empty and clean!
@@ -6129,7 +7109,11 @@
     }
 
     if (type === "work_update") {
-      const prevJobs = new Map(store.work.jobs.map(function (j) { return [j.id, j]; }));
+      const prevJobs = new Map(
+        store.work.jobs.map(function (j) {
+          return [j.id, j];
+        })
+      );
       if (Array.isArray(msg.spaces) || Array.isArray(msg.places)) {
         store.spaces = normalizeSpaces(msg.spaces || msg.places);
       }
@@ -6137,7 +7121,12 @@
       const updatedDelegationIds = [];
       for (const job of store.work.jobs) {
         const old = prevJobs.get(job.id);
-        if (!old || old.rev !== job.rev || old.state !== job.state || old.progress !== job.progress) {
+        if (
+          !old ||
+          old.rev !== job.rev ||
+          old.state !== job.state ||
+          old.progress !== job.progress
+        ) {
           updatedDelegationIds.push(job.id);
         }
       }
@@ -6145,7 +7134,10 @@
       if (msg.resolution && typeof msg.resolution === "object" && msg.resolution.delegation_id) {
         const resObj = msg.resolution;
         const prev = prevJobs.get(resObj.delegation_id);
-        const resLabel = surfaceDisplayName({ kind: resObj.surface_kind, label: resObj.surface_label });
+        const resLabel = surfaceDisplayName({
+          kind: resObj.surface_kind,
+          label: resObj.surface_label,
+        });
         crossSurfaceResolution = {
           delegation_id: resObj.delegation_id,
           action: resObj.action || "resolved",
@@ -6154,20 +7146,21 @@
           client_id: resObj.client_id || "",
           is_remote: !resObj.client_id || resObj.client_id !== store.clientId,
           title: (prev && prev.title) || resObj.delegation_id,
-          handle: (prev && prev.handle) || ""
+          handle: (prev && prev.handle) || "",
         };
       }
       changed.push("work");
       return {
         changed: changed,
         updatedDelegationIds: updatedDelegationIds,
-        resolution: crossSurfaceResolution
+        resolution: crossSurfaceResolution,
       };
     }
 
     if (type === "presence_update") {
       store.surfaces = Array.isArray(msg.surfaces) ? msg.surfaces.slice() : [];
-      store.surfaceCount = typeof msg.surface_count === "number" ? msg.surface_count : store.surfaces.length;
+      store.surfaceCount =
+        typeof msg.surface_count === "number" ? msg.surface_count : store.surfaces.length;
       changed.push("presence");
       return { changed: changed };
     }
@@ -6201,7 +7194,7 @@
       return {
         changed: changed,
         errorCode: code,
-        errorMessage: msg.message || msg.error || "Operation failed."
+        errorMessage: msg.message || msg.error || "Operation failed.",
       };
     }
 
@@ -6219,9 +7212,10 @@
     if (rev > store.draft.server_rev) store.draft.server_rev = rev;
     store.draft.server_text = text;
 
-    const originLabel = (typeof obj.origin_label === "string" && obj.origin_label.trim())
-      ? obj.origin_label.trim()
-      : (store.draft.origin_label || origin || "another surface");
+    const originLabel =
+      typeof obj.origin_label === "string" && obj.origin_label.trim()
+        ? obj.origin_label.trim()
+        : store.draft.origin_label || origin || "another surface";
 
     if (obj.accepted) {
       store.draft.rev = rev;
@@ -6253,12 +7247,12 @@
       server_rev: rev,
       server_text: text,
       local_text: store.draft.text,
-      origin_label: originLabel
+      origin_label: originLabel,
     };
     store.draft.conflict_info = ackConflict;
     return {
       applied: false,
-      conflict: ackConflict
+      conflict: ackConflict,
     };
   }
 
@@ -6268,9 +7262,10 @@
     const cursor = Math.min(rawCursor, text.length);
     const rev = typeof obj.rev === "number" && obj.rev >= 0 ? obj.rev : 0;
     const origin = typeof obj.origin_client_id === "string" ? obj.origin_client_id : "";
-    const originLabel = typeof obj.origin_label === "string" && obj.origin_label.trim()
-      ? obj.origin_label.trim()
-      : (origin || "another surface");
+    const originLabel =
+      typeof obj.origin_label === "string" && obj.origin_label.trim()
+        ? obj.origin_label.trim()
+        : origin || "another surface";
 
     if (rev > store.draft.server_rev || isSnapshot) {
       store.draft.server_rev = rev;
@@ -6319,13 +7314,13 @@
           server_rev: rev,
           server_text: text,
           local_text: store.draft.text,
-          origin_label: originLabel
+          origin_label: originLabel,
         };
         store.draft.conflict_info = snapConflict;
         return {
           applied: false,
           needsFlush: false,
-          conflict: snapConflict
+          conflict: snapConflict,
         };
       }
 
@@ -6333,18 +7328,20 @@
       // keep original base_rev so server concurrency guard detects conflict cleanly.
       const isConflict = rev > store.draft.rev;
       store.draft.conflict = isConflict;
-      const liveConflict = isConflict ? {
-        base_rev: store.draft.rev,
-        server_rev: rev,
-        server_text: text,
-        local_text: store.draft.text,
-        origin_label: originLabel
-      } : null;
+      const liveConflict = isConflict
+        ? {
+            base_rev: store.draft.rev,
+            server_rev: rev,
+            server_text: text,
+            local_text: store.draft.text,
+            origin_label: originLabel,
+          }
+        : null;
       if (liveConflict) store.draft.conflict_info = liveConflict;
       return {
         applied: false,
         needsFlush: false,
-        conflict: liveConflict
+        conflict: liveConflict,
       };
     }
 
@@ -6370,7 +7367,8 @@
     else if (obj.activity === null) store.deepen.activity = "";
     if (typeof obj.tool_count === "number") store.deepen.tool_count = obj.tool_count;
     if (typeof obj.can_undo === "boolean") store.deepen.can_undo = obj.can_undo;
-    if (typeof obj.origin_client_id === "string") store.deepen.origin_client_id = obj.origin_client_id;
+    if (typeof obj.origin_client_id === "string")
+      store.deepen.origin_client_id = obj.origin_client_id;
     if (typeof obj.draft_rev === "number" && obj.draft_rev > store.draft.server_rev) {
       store.draft.server_rev = obj.draft_rev;
       if (!store.draft.dirty) store.draft.rev = obj.draft_rev;
@@ -6386,7 +7384,10 @@
     if (!s) return "";
     const fence = s.match(DIFF_FENCE_RE);
     if (fence && fence[1]) return fence[1];
-    if (/^diff --git /m.test(s) || (/^---\s/m.test(s) && /^\+\+\+\s/m.test(s) && /^@@\s/m.test(s))) {
+    if (
+      /^diff --git /m.test(s) ||
+      (/^---\s/m.test(s) && /^\+\+\+\s/m.test(s) && /^@@\s/m.test(s))
+    ) {
       return s;
     }
     return "";
@@ -6403,21 +7404,24 @@
         if (typeof art === "string") {
           tabs.push({
             id: "art_" + idx,
-            title: art.split("/").pop() || ("Artifact " + (idx + 1)),
+            title: art.split("/").pop() || "Artifact " + (idx + 1),
             kind: "doc",
             path: art,
-            content: "Artifact path: " + art
+            content: "Artifact path: " + art,
           });
           return;
         }
         const artContent = String(art.content || art.text || art.diff || art.body || "");
         const isDiff = art.kind === "diff" || Boolean(extractDiffFromText(artContent));
         tabs.push({
-          id: art.id || ("art_" + idx),
-          title: art.title || art.name || (art.path ? art.path.split("/").pop() : ("Artifact " + (idx + 1))),
+          id: art.id || "art_" + idx,
+          title:
+            art.title ||
+            art.name ||
+            (art.path ? art.path.split("/").pop() : "Artifact " + (idx + 1)),
           kind: isDiff ? "diff" : "doc",
           path: art.path || art.file || "",
-          content: isDiff ? (extractDiffFromText(artContent) || artContent) : artContent
+          content: isDiff ? extractDiffFromText(artContent) || artContent : artContent,
         });
       });
     }
@@ -6438,42 +7442,61 @@
         }
       }
     }
-    if (diffText && !tabs.some(function (t) { return t.kind === "diff"; })) {
+    if (
+      diffText &&
+      !tabs.some(function (t) {
+        return t.kind === "diff";
+      })
+    ) {
       tabs.unshift({
         id: "tab_diff",
         title: "Code Diff",
         kind: "diff",
         path: data.branch || data.branch_name || data.worktree_path || title,
-        content: diffText
+        content: diffText,
       });
     }
 
-    const outcomeText = data.outcome || data.error || data.progress || data.last_progress || (data.question && data.question.prompt) || data.blocker_text || data.blocker || "";
+    const outcomeText =
+      data.outcome ||
+      data.error ||
+      data.progress ||
+      data.last_progress ||
+      (data.question && data.question.prompt) ||
+      data.blocker_text ||
+      data.blocker ||
+      "";
     if (outcomeText) {
       tabs.push({
         id: "tab_output",
         title: data.outcome ? "Outcome" : "Summary",
         kind: "doc",
-        path: data.handle ? (data.handle + " · " + title) : title,
-        content: outcomeText
+        path: data.handle ? data.handle + " · " + title : title,
+        content: outcomeText,
       });
     }
 
     if (Array.isArray(data.events) && data.events.length > 0) {
-      const sections = data.events.map(function (ev, idx) {
-        return {
-          id: "ev_" + idx,
-          label: eventKindLabel(ev.kind) + (ev.timestamp_ms ? " · " + formatTimestamp(ev.timestamp_ms) : ""),
-          text: String(ev.text || "")
-        };
-      }).filter(function (s) { return s.text.trim().length > 0; });
+      const sections = data.events
+        .map(function (ev, idx) {
+          return {
+            id: "ev_" + idx,
+            label:
+              eventKindLabel(ev.kind) +
+              (ev.timestamp_ms ? " · " + formatTimestamp(ev.timestamp_ms) : ""),
+            text: String(ev.text || ""),
+          };
+        })
+        .filter(function (s) {
+          return s.text.trim().length > 0;
+        });
 
       if (sections.length > 0) {
         tabs.push({
           id: "tab_transcript",
           title: "Transcript",
           kind: "sections",
-          sections: sections
+          sections: sections,
         });
       }
     }
@@ -6484,7 +7507,7 @@
         title: "Details",
         kind: "doc",
         path: title,
-        content: data.goal || data.title || "No inspectable output recorded yet."
+        content: data.goal || data.title || "No inspectable output recorded yet.",
       });
     }
 
@@ -6506,7 +7529,7 @@
     const lines = ["Review notes:"];
     notes.forEach(function (n, idx) {
       const loc = n.tabTitle + (n.anchorLabel ? " (" + n.anchorLabel + ")" : "");
-      lines.push((idx + 1) + ". [" + loc + "] " + n.body);
+      lines.push(idx + 1 + ". [" + loc + "] " + n.body);
     });
     return lines.join("\n");
   }
@@ -6525,7 +7548,7 @@
       resolveCanonicalUrl: function (parsed) {
         const resolved = Router.resolveRoute(parsed, buildRouterContext());
         return resolved && resolved.canonicalUrl ? resolved.canonicalUrl : null;
-      }
+      },
     });
     let currentRoute = null;
     let routerSubscribed = false;
@@ -6577,7 +7600,9 @@
     let railTriggerEl = null;
     const delegationFetchGen = new Map();
 
-    const $ = function (id) { return doc.getElementById(id); };
+    const $ = function (id) {
+      return doc.getElementById(id);
+    };
 
     const els = {
       authGate: $("authGate"),
@@ -6801,8 +7826,6 @@
       dockTerminalPane: $("dockTerminalPane"),
       dockSplitAxisBtn: $("dockSplitAxisBtn"),
       sideChatMenuItem: $("sideChatMenuItem"),
-      sideDock: $("sideDock"),
-      selectionSideAskBtn: $("selectionSideAskBtn"),
       dockBackdrop: $("dockBackdrop"),
       moreMenuBtn: $("moreMenuBtn"),
       moreMenu: $("moreMenu"),
@@ -6881,22 +7904,26 @@
       sideChatStopBtn: $("sideChatStopBtn"),
       sideChatSendBtn: $("sideChatSendBtn"),
       selectionSideAskBtn: $("selectionSideAskBtn"),
-      toast: $("toast")
+      toast: $("toast"),
     };
 
     function syncToastPosition() {
-      if (!els.toast || !els.toast.style || typeof els.toast.style.setProperty !== "function") return;
+      if (!els.toast || !els.toast.style || typeof els.toast.style.setProperty !== "function")
+        return;
       const viewportH = (win.visualViewport && win.visualViewport.height) || win.innerHeight || 0;
       const viewportW = (win.visualViewport && win.visualViewport.width) || win.innerWidth || 0;
       let bottomPx = 20;
       let leftVal = "50%";
 
-      const reviewOpen = Boolean(els.reviewBackdrop && els.reviewBackdrop.classList.contains("open"));
+      const reviewOpen = Boolean(
+        els.reviewBackdrop && els.reviewBackdrop.classList.contains("open")
+      );
       if (reviewOpen) {
         if (els.reviewFooter && typeof els.reviewFooter.getBoundingClientRect === "function") {
           const rect = els.reviewFooter.getBoundingClientRect();
           if (rect && rect.height > 0) {
-            const fromBottom = viewportH > 0 ? Math.max(rect.height, viewportH - rect.top) : rect.height;
+            const fromBottom =
+              viewportH > 0 ? Math.max(rect.height, viewportH - rect.top) : rect.height;
             bottomPx = Math.ceil(fromBottom) + 12;
           }
         }
@@ -6910,7 +7937,8 @@
           const rect = els.composerDock.getBoundingClientRect();
           if (rect && rect.height > 0) {
             obstacleTop = rect.top;
-            const fromBottom = viewportH > 0 ? Math.max(rect.height, viewportH - rect.top) : rect.height;
+            const fromBottom =
+              viewportH > 0 ? Math.max(rect.height, viewportH - rect.top) : rect.height;
             bottomPx = Math.ceil(fromBottom) + 12;
           }
         }
@@ -6920,14 +7948,23 @@
           typeof els.jumpLatestBtn.getBoundingClientRect === "function"
         ) {
           const jumpRect = els.jumpLatestBtn.getBoundingClientRect();
-          if (jumpRect && jumpRect.height > 0 && (obstacleTop == null || jumpRect.top < obstacleTop)) {
-            const fromBottom = viewportH > 0 ? (viewportH - jumpRect.top) : (bottomPx + jumpRect.height);
+          if (
+            jumpRect &&
+            jumpRect.height > 0 &&
+            (obstacleTop == null || jumpRect.top < obstacleTop)
+          ) {
+            const fromBottom =
+              viewportH > 0 ? viewportH - jumpRect.top : bottomPx + jumpRect.height;
             bottomPx = Math.max(bottomPx, Math.ceil(fromBottom) + 10);
           }
         }
         if (els.mainPane && typeof els.mainPane.getBoundingClientRect === "function") {
           const mainRect = els.mainPane.getBoundingClientRect();
-          if (mainRect && mainRect.width > 0 && (viewportW === 0 || mainRect.width < viewportW - 4)) {
+          if (
+            mainRect &&
+            mainRect.width > 0 &&
+            (viewportW === 0 || mainRect.width < viewportW - 4)
+          ) {
             leftVal = Math.round(mainRect.left + mainRect.width / 2) + "px";
           }
         }
@@ -6945,7 +7982,7 @@
         errorsMap: store.delegationErrors,
         loadingSet: store.delegationLoading,
         receivedSnapshot: receivedSnapshot,
-        buildReviewTabs: buildReviewTabsForDelegation
+        buildReviewTabs: buildReviewTabsForDelegation,
       };
     }
 
@@ -6954,11 +7991,11 @@
     }
 
     function getWorkSpaceSlug() {
-      return currentRoute && currentRoute.kind === "work" ? (currentRoute.spaceSlug || "") : "";
+      return currentRoute && currentRoute.kind === "work" ? currentRoute.spaceSlug || "" : "";
     }
 
     function getWorkQuery() {
-      return currentRoute && currentRoute.kind === "work" ? (currentRoute.query || "") : "";
+      return currentRoute && currentRoute.kind === "work" ? currentRoute.query || "" : "";
     }
 
     function getEffectiveWorkSelection() {
@@ -6969,10 +8006,15 @@
       const filtered = filterWorkDashboardJobs(store.work, {
         tab: currentRoute.tab,
         spaceSlug: currentRoute.spaceSlug,
-        query: query
+        query: query,
       });
       let selectedId = "";
-      if (currentRoute.selectedId && filtered.jobs.some(function (j) { return j.id === currentRoute.selectedId; })) {
+      if (
+        currentRoute.selectedId &&
+        filtered.jobs.some(function (j) {
+          return j.id === currentRoute.selectedId;
+        })
+      ) {
         selectedId = currentRoute.selectedId;
       } else if (filtered.jobs.length > 0) {
         selectedId = filtered.jobs[0].id;
@@ -7021,7 +8063,9 @@
       if (reviewTabSlug === null || reviewTabSlug === undefined) {
         return "/work/" + seg;
       }
-      return reviewTabSlug ? ("/work/" + seg + "/review/" + encodeURIComponent(reviewTabSlug)) : ("/work/" + seg + "/review");
+      return reviewTabSlug
+        ? "/work/" + seg + "/review/" + encodeURIComponent(reviewTabSlug)
+        : "/work/" + seg + "/review";
     }
 
     function buildWorkUrl(opts) {
@@ -7030,14 +8074,17 @@
       const spaceSlug = typeof o.spaceSlug === "string" ? o.spaceSlug.trim() : "";
       const query = typeof o.query === "string" ? o.query.trim() : "";
       const selectedId = typeof o.selectedId === "string" ? o.selectedId.trim() : "";
-      return Router.formatRouteUrl({
-        kind: "work",
-        tab: tab,
-        spaceSlug: spaceSlug,
-        query: query,
-        selectedId: selectedId,
-        selectedRef: null
-      }, buildRouterContext());
+      return Router.formatRouteUrl(
+        {
+          kind: "work",
+          tab: tab,
+          spaceSlug: spaceSlug,
+          query: query,
+          selectedId: selectedId,
+          selectedRef: null,
+        },
+        buildRouterContext()
+      );
     }
 
     function projectActiveThread(route) {
@@ -7053,7 +8100,7 @@
         }
         return {
           type: "delegation",
-          id: route.delegationId || (route.ref && (route.ref.id || route.ref.decoded)) || ""
+          id: route.delegationId || (route.ref && (route.ref.id || route.ref.decoded)) || "",
         };
       }
       return { type: "not_found", id: "not_found" };
@@ -7087,9 +8134,14 @@
         const toastKey = router.getSeq() + ":" + resolved.review.rawTab;
         if (lastMissingTabToastKey !== toastKey) {
           lastMissingTabToastKey = toastKey;
-          const activeTab = reviewTabs.find(function (t) { return t.id === resolved.review.tabId; }) || reviewTabs[0];
+          const activeTab =
+            reviewTabs.find(function (t) {
+              return t.id === resolved.review.tabId;
+            }) || reviewTabs[0];
           const shownLabel = activeTab ? activeTab.title : "default tab";
-          showToast('Review tab "' + resolved.review.rawTab + '" not found — showing ' + shownLabel);
+          showToast(
+            'Review tab "' + resolved.review.rawTab + '" not found — showing ' + shownLabel
+          );
         }
       }
 
@@ -7125,14 +8177,21 @@
           }
         }
       } else {
-        const latestAssistant = store.entries.slice().reverse().find(function (e) { return e.role === "assistant"; });
-        reviewTabs = [{
-          id: "tab_latest",
-          title: "Latest Output",
-          kind: "doc",
-          path: "Assistant",
-          content: latestAssistant ? latestAssistant.text : "No output to review."
-        }];
+        const latestAssistant = store.entries
+          .slice()
+          .reverse()
+          .find(function (e) {
+            return e.role === "assistant";
+          });
+        reviewTabs = [
+          {
+            id: "tab_latest",
+            title: "Latest Output",
+            kind: "doc",
+            path: "Assistant",
+            content: latestAssistant ? latestAssistant.text : "No output to review.",
+          },
+        ];
       }
 
       if (els.reviewBackdrop) {
@@ -7159,9 +8218,12 @@
 
     function onRouteChange(ev) {
       const fromSearchInput = Boolean(ev && ev.meta && ev.meta.fromSearchInput);
-      const prevThread = store.activeThread ? { type: store.activeThread.type, id: store.activeThread.id } : null;
+      const prevThread = store.activeThread
+        ? { type: store.activeThread.type, id: store.activeThread.id }
+        : null;
       const prevRouteKind = currentRoute ? currentRoute.kind : "";
-      const prevDelegationId = currentRoute && currentRoute.kind === "delegation" ? currentRoute.delegationId : "";
+      const prevDelegationId =
+        currentRoute && currentRoute.kind === "delegation" ? currentRoute.delegationId : "";
 
       if (!fromSearchInput) {
         closeMenus();
@@ -7171,7 +8233,11 @@
       }
 
       const prevThreadChanged = function () {
-        return !prevThread || prevThread.type !== store.activeThread.type || prevThread.id !== store.activeThread.id;
+        return (
+          !prevThread ||
+          prevThread.type !== store.activeThread.type ||
+          prevThread.id !== store.activeThread.id
+        );
       };
       if (!fromSearchInput) saveCurrentThreadScrollState();
       const resolved = reconcileRoute({ fromSearchInput: fromSearchInput });
@@ -7185,8 +8251,14 @@
       }
 
       if (!signedOut && !fromSearchInput) {
-        if (resolved.kind === "delegation" && resolved.delegationId && resolved.resolution !== "not_found" && resolved.resolution !== "ambiguous") {
-          const sameDelegation = prevRouteKind === "delegation" && prevDelegationId === resolved.delegationId;
+        if (
+          resolved.kind === "delegation" &&
+          resolved.delegationId &&
+          resolved.resolution !== "not_found" &&
+          resolved.resolution !== "ambiguous"
+        ) {
+          const sameDelegation =
+            prevRouteKind === "delegation" && prevDelegationId === resolved.delegationId;
           const alreadyLoading = store.delegationLoading.has(resolved.delegationId);
           const alreadyLoaded = store.delegationDetails.has(resolved.delegationId);
           if (!alreadyLoading && (!sameDelegation || !alreadyLoaded)) {
@@ -7206,11 +8278,13 @@
     currentRoute = Router.resolveRoute(router.getParsedRoute(), buildRouterContext());
     store.activeThread = projectActiveThread(currentRoute);
 
-
     function showToast(message, opts) {
       if (!els.toast || !message) return;
       const options = opts && typeof opts === "object" ? opts : {};
-      const durationMs = typeof options.durationMs === "number" && options.durationMs > 0 ? options.durationMs : 2800;
+      const durationMs =
+        typeof options.durationMs === "number" && options.durationMs > 0
+          ? options.durationMs
+          : 2800;
       els.toast.textContent = "";
       if (options.actionLabel && typeof options.onAction === "function") {
         const msgSpan = doc.createElement("span");
@@ -7260,10 +8334,14 @@
 
     function layoutDisplayName(mode) {
       switch (normalizeLayoutMode(mode)) {
-        case "plain": return "Plain";
-        case "calm": return "Calm";
-        case "clauses": return "Clauses";
-        default: return "CodeShape";
+        case "plain":
+          return "Plain";
+        case "calm":
+          return "Calm";
+        case "clauses":
+          return "Clauses";
+        default:
+          return "CodeShape";
       }
     }
 
@@ -7277,7 +8355,7 @@
         [els.layoutFollowItem, "follow"],
         [els.layoutPlainItem, "plain"],
         [els.layoutCalmItem, "calm"],
-        [els.layoutCodeshapeItem, "codeshape"]
+        [els.layoutCodeshapeItem, "codeshape"],
       ];
       for (let i = 0; i < items.length; i++) {
         const el = items[i][0];
@@ -7325,7 +8403,10 @@
 
     function updateReconnectBannerText() {
       if (!els.reconnectBanner || !els.reconnectBannerText) return;
-      if (store.connection === "connected" || (els.authGate && !els.authGate.classList.contains("hidden"))) {
+      if (
+        store.connection === "connected" ||
+        (els.authGate && !els.authGate.classList.contains("hidden"))
+      ) {
         els.reconnectBanner.classList.add("hidden");
         return;
       }
@@ -7353,9 +8434,12 @@
       if (status !== "connected" && receivedSnapshot && !awayWork) awayWork = store.work;
       store.connection = status;
       if (status === "connected") clearReconnectCountdown();
-      const label = status === "connected"
-        ? "Connected"
-        : (status === "reconnecting" ? "Reconnecting…" : "Disconnected");
+      const label =
+        status === "connected"
+          ? "Connected"
+          : status === "reconnecting"
+            ? "Reconnecting…"
+            : "Disconnected";
 
       if (els.railConnStatus) {
         els.railConnStatus.classList.toggle("is-connected", status === "connected");
@@ -7379,7 +8463,9 @@
       if (els.authForm) els.authForm.classList.toggle("hidden", isTailscaleRecovery);
       if (els.authRecovery) els.authRecovery.classList.toggle("hidden", !isTailscaleRecovery);
       if (els.authRetryBtn) {
-        els.authRetryBtn.textContent = isTailscaleRecovery ? "Retry Tailscale sign-in" : "Retry connection";
+        els.authRetryBtn.textContent = isTailscaleRecovery
+          ? "Retry Tailscale sign-in"
+          : "Retry connection";
       }
       if (els.authError) {
         if (errorMsg) {
@@ -7391,7 +8477,9 @@
         }
       }
       if (!isTailscaleRecovery && els.authTokenInput) {
-        win.setTimeout(function () { els.authTokenInput.focus(); }, 30);
+        win.setTimeout(function () {
+          els.authTokenInput.focus();
+        }, 30);
       }
     }
 
@@ -7409,9 +8497,7 @@
       authMethod = typeof method === "string" ? method : "";
       authUser = typeof user === "string" ? user : "";
       const isTailscale = authMethod === "tailscale";
-      const label = isTailscale
-        ? (authUser ? ("Tailscale · " + authUser) : "Tailscale")
-        : "";
+      const label = isTailscale ? (authUser ? "Tailscale · " + authUser : "Tailscale") : "";
       if (els.railSignOutBtn) {
         els.railSignOutBtn.classList.toggle("hidden", isTailscale);
       }
@@ -7446,7 +8532,7 @@
       const exp = fast
         ? 250
         : Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(1.8, authProbeAttempt));
-      const jitter = fast ? 1 : (0.75 + Math.random() * 0.5);
+      const jitter = fast ? 1 : 0.75 + Math.random() * 0.5;
       const delay = Math.round(exp * jitter);
       authProbeAttempt = Math.min(authProbeAttempt + 1, 12);
       authProbeTimer = win.setTimeout(function () {
@@ -7477,11 +8563,13 @@
       try {
         const resp = await win.fetch("/api/auth/check", {
           method: "GET",
-          credentials: "same-origin"
+          credentials: "same-origin",
         });
         if (resp.ok) {
           let authInfo = null;
-          try { authInfo = await resp.json(); } catch (_) {}
+          try {
+            authInfo = await resp.json();
+          } catch (_) {}
           authProbeAttempt = 0;
           signedOut = false;
           applyAuthIdentity(authInfo && authInfo.method, authInfo && authInfo.user);
@@ -7513,7 +8601,7 @@
         if (!hasConnectedOnce) {
           setConnectionStatus("reconnecting");
           showAuthGate("Unable to reach assistant daemon. Retrying automatically…", {
-            tailscaleRecovery: authMethod === "tailscale"
+            tailscaleRecovery: authMethod === "tailscale",
           });
         }
         scheduleAuthProbe(false);
@@ -7553,7 +8641,7 @@
           method: "POST",
           credentials: "same-origin",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ token: clean })
+          body: JSON.stringify({ token: clean }),
         });
         if (resp.ok) {
           signedOut = false;
@@ -7589,9 +8677,10 @@
     }
 
     async function checkAuthAndBoot(preExtractedHashToken) {
-      const hashToken = preExtractedHashToken && preExtractedHashToken.found
-        ? preExtractedHashToken
-        : extractAndClearHashToken(win);
+      const hashToken =
+        preExtractedHashToken && preExtractedHashToken.found
+          ? preExtractedHashToken
+          : extractAndClearHashToken(win);
       if (hashToken.found) {
         await submitTokenAuth(hashToken.token);
         return;
@@ -7600,11 +8689,13 @@
       try {
         const resp = await win.fetch("/api/auth/check", {
           method: "GET",
-          credentials: "same-origin"
+          credentials: "same-origin",
         });
         if (resp.ok) {
           let authInfo = null;
-          try { authInfo = await resp.json(); } catch (_) {}
+          try {
+            authInfo = await resp.json();
+          } catch (_) {}
           signedOut = false;
           authProbeAttempt = 0;
           applyAuthIdentity(authInfo && authInfo.method, authInfo && authInfo.user);
@@ -7646,7 +8737,7 @@
       try {
         resp = await win.fetch("/api/logout", {
           method: "POST",
-          credentials: "same-origin"
+          credentials: "same-origin",
         });
       } catch (_) {
         showToast("Sign out failed — daemon unreachable.");
@@ -7687,7 +8778,9 @@
       store.awayChanges = [];
       closeActivityDrawer();
       renderAmbientPill();
-      ghostTimers.forEach(function (timer) { win.clearTimeout(timer); });
+      ghostTimers.forEach(function (timer) {
+        win.clearTimeout(timer);
+      });
       ghostTimers.clear();
       store.ghostResolutions.clear();
       store.reviewNotes = [];
@@ -7701,7 +8794,7 @@
         origin_client_id: "",
         dirty: false,
         inflight: null,
-        conflict: false
+        conflict: false,
       };
       store.work = normalizeWork(null);
       if (els.composerInput) {
@@ -7719,10 +8812,20 @@
 
     function wsUrl() {
       const proto = win.location.protocol === "https:" ? "wss:" : "ws:";
-      const isMobile = win.innerWidth < MOBILE_BREAKPOINT || /iPhone|iPad|iPod|Android|Mobile/i.test((win.navigator && win.navigator.userAgent) || "");
+      const isMobile =
+        win.innerWidth < MOBILE_BREAKPOINT ||
+        /iPhone|iPad|iPod|Android|Mobile/i.test((win.navigator && win.navigator.userAgent) || "");
       const kind = isMobile ? "web_mobile" : "web_desktop";
       const label = isMobile ? "Phone" : "Desktop Web";
-      return proto + "//" + win.location.host + "/ws?surface_kind=" + encodeURIComponent(kind) + "&surface_label=" + encodeURIComponent(label);
+      return (
+        proto +
+        "//" +
+        win.location.host +
+        "/ws?surface_kind=" +
+        encodeURIComponent(kind) +
+        "&surface_label=" +
+        encodeURIComponent(label)
+      );
     }
 
     function sendOp(payload) {
@@ -7755,7 +8858,9 @@
           old.onclose = null;
           old.onerror = null;
         }
-        try { old.close(); } catch (_) {}
+        try {
+          old.close();
+        } catch (_) {}
       }
     }
 
@@ -7765,7 +8870,7 @@
       const exp = fast
         ? 150
         : Math.min(RECONNECT_MAX_MS, RECONNECT_BASE_MS * Math.pow(1.8, store.reconnectAttempt));
-      const jitter = fast ? 1 : (0.75 + Math.random() * 0.5);
+      const jitter = fast ? 1 : 0.75 + Math.random() * 0.5;
       const delay = Math.round(exp * jitter);
       store.reconnectAttempt = Math.min(store.reconnectAttempt + 1, 12);
       clearReconnectCountdown();
@@ -7811,7 +8916,6 @@
         pingTimer = win.setInterval(function () {
           sendOp({ op: "ping" });
         }, PING_INTERVAL_MS);
-
       };
 
       socket.onmessage = function (ev) {
@@ -7859,11 +8963,21 @@
 
     function showReturnSummary() {
       if (!awayWork || doc.visibilityState === "hidden") return;
-      const before = new Map(awayWork.jobs.map(function (job) { return [job.id, job.state]; }));
+      const before = new Map(
+        awayWork.jobs.map(function (job) {
+          return [job.id, job.state];
+        })
+      );
       awayWork = null;
-      const changes = store.work.jobs.filter(function (job) { return before.get(job.id) !== job.state; });
+      const changes = store.work.jobs.filter(function (job) {
+        return before.get(job.id) !== job.state;
+      });
       if (!changes.length) return;
-      const existingById = new Map(store.awayChanges.map(function (c) { return [c.id, c]; }));
+      const existingById = new Map(
+        store.awayChanges.map(function (c) {
+          return [c.id, c];
+        })
+      );
       for (const job of changes) {
         existingById.set(job.id, {
           id: job.id,
@@ -7872,7 +8986,7 @@
           displayState: jobDisplayState(job),
           fromState: before.get(job.id) || "",
           tsMs: job.updated_at_ms || Date.now(),
-          job: job
+          job: job,
         });
       }
       store.awayChanges = Array.from(existingById.values());
@@ -7882,7 +8996,9 @@
 
     function clearAwayChanges(singleJobId) {
       if (singleJobId) {
-        store.awayChanges = store.awayChanges.filter(function (c) { return c.id !== singleJobId; });
+        store.awayChanges = store.awayChanges.filter(function (c) {
+          return c.id !== singleJobId;
+        });
       } else {
         store.awayChanges = [];
       }
@@ -7893,32 +9009,43 @@
     function computeAmbientPillModel() {
       const w = store.work || normalizeWork(null);
       const needsCount = (w.needs_you || []).length;
-      const workingCount = (w.active || []).length + (w.waiting || []).filter(function (j) {
-        return (j.state || j.own_state) !== "scheduled";
+      const workingCount =
+        (w.active || []).length +
+        (w.waiting || []).filter(function (j) {
+          return (j.state || j.own_state) !== "scheduled";
+        }).length;
+      const readyCount = (w.recent || []).filter(function (j) {
+        return j.state === "ready";
       }).length;
-      const readyCount = (w.recent || []).filter(function (j) { return j.state === "ready"; }).length;
       const failedCount = (w.recent || []).filter(function (j) {
         return !isJobCancelled(j) && (j.state === "failed" || j.state === "delivery_blocked");
       }).length;
       const awayCount = (store.awayChanges || []).length;
 
       if (needsCount > 0) {
-        const text = workingCount > 0
-          ? (needsCount + " needs you · " + workingCount + " working")
-          : (needsCount + " needs you");
+        const text =
+          workingCount > 0
+            ? needsCount + " needs you · " + workingCount + " working"
+            : needsCount + " needs you";
         return { visible: true, tone: "needs", text: text };
       }
       if (awayCount > 0) {
-        const text = awayCount === 1
-          ? "1 update while away"
-          : (awayCount + " updates while away");
+        const text = awayCount === 1 ? "1 update while away" : awayCount + " updates while away";
         return { visible: true, tone: "away", text: text };
       }
       if (failedCount > 0 && workingCount > 0) {
-        return { visible: true, tone: "failed", text: failedCount + " failed · " + workingCount + " working" };
+        return {
+          visible: true,
+          tone: "failed",
+          text: failedCount + " failed · " + workingCount + " working",
+        };
       }
       if (workingCount > 0 && readyCount > 0) {
-        return { visible: true, tone: "working", text: workingCount + " working · " + readyCount + " ready" };
+        return {
+          visible: true,
+          tone: "working",
+          text: workingCount + " working · " + readyCount + " ready",
+        };
       }
       if (workingCount > 0) {
         return { visible: true, tone: "working", text: workingCount + " working" };
@@ -7950,7 +9077,9 @@
 
     function initInlineWorkStepsPreference() {
       try {
-        const saved = win.localStorage ? win.localStorage.getItem("simplex_inline_work_steps") : null;
+        const saved = win.localStorage
+          ? win.localStorage.getItem("simplex_inline_work_steps")
+          : null;
         if (saved === "1" || saved === "true") {
           store.showInlineWorkSteps = true;
         }
@@ -7960,14 +9089,20 @@
 
     function renderInlineWorkStepsMenu() {
       if (!els.inlineWorkStepsItem) return;
-      els.inlineWorkStepsItem.setAttribute("aria-checked", store.showInlineWorkSteps ? "true" : "false");
+      els.inlineWorkStepsItem.setAttribute(
+        "aria-checked",
+        store.showInlineWorkSteps ? "true" : "false"
+      );
     }
 
     function toggleInlineWorkSteps() {
       store.showInlineWorkSteps = !store.showInlineWorkSteps;
       try {
         if (win.localStorage) {
-          win.localStorage.setItem("simplex_inline_work_steps", store.showInlineWorkSteps ? "1" : "0");
+          win.localStorage.setItem(
+            "simplex_inline_work_steps",
+            store.showInlineWorkSteps ? "1" : "0"
+          );
         }
       } catch (_) {}
       renderInlineWorkStepsMenu();
@@ -7985,9 +9120,11 @@
       if (els.activityDrawer) {
         els.activityDrawer.setAttribute("aria-hidden", "false");
         els.activityDrawer.inert = false;
-        if (typeof els.activityDrawer.removeAttribute === "function") els.activityDrawer.removeAttribute("inert");
+        if (typeof els.activityDrawer.removeAttribute === "function")
+          els.activityDrawer.removeAttribute("inert");
       }
-      if (els.activityDrawerBackdrop) els.activityDrawerBackdrop.setAttribute("aria-hidden", "false");
+      if (els.activityDrawerBackdrop)
+        els.activityDrawerBackdrop.setAttribute("aria-hidden", "false");
       renderAmbientPill();
       renderActivityDrawer();
     }
@@ -8001,7 +9138,8 @@
         els.activityDrawer.inert = true;
         els.activityDrawer.setAttribute("inert", "");
       }
-      if (els.activityDrawerBackdrop) els.activityDrawerBackdrop.setAttribute("aria-hidden", "true");
+      if (els.activityDrawerBackdrop)
+        els.activityDrawerBackdrop.setAttribute("aria-hidden", "true");
       renderAmbientPill();
     }
 
@@ -8018,7 +9156,8 @@
 
         if (!telemetry) {
           if (els.activityDrawerSubtitle) els.activityDrawerSubtitle.classList.add("hidden");
-          els.activityDrawerBody.innerHTML = '<div class="drawer-empty">No engineering telemetry recorded for this reply.</div>';
+          els.activityDrawerBody.innerHTML =
+            '<div class="drawer-empty">No engineering telemetry recorded for this reply.</div>';
           return;
         }
 
@@ -8030,7 +9169,8 @@
         if (telemetry.durationText) stripParts.push(telemetry.durationText);
         if (stepCount > 0) stripParts.push(stepCount + (stepCount === 1 ? " step" : " steps"));
         if (stepCount > 0) stripParts.push(errCount + (errCount === 1 ? " error" : " errors"));
-        if (telemetry.reasoning.length > 0 && stripParts.length === 0) stripParts.push("Reasoning trace");
+        if (telemetry.reasoning.length > 0 && stripParts.length === 0)
+          stripParts.push("Reasoning trace");
 
         if (els.activityDrawerSubtitle) {
           els.activityDrawerSubtitle.textContent = stripParts.join(" · ");
@@ -8039,78 +9179,109 @@
 
         const sections = [];
         if (stripParts.length > 0) {
-          sections.push('<div class="drawer-telemetry-strip">' + escapeHtml(stripParts.join(" · ")) + "</div>");
+          sections.push(
+            '<div class="drawer-telemetry-strip">' + escapeHtml(stripParts.join(" · ")) + "</div>"
+          );
         }
 
         if (telemetry.delegationIds && telemetry.delegationIds.length > 0) {
-          const provRows = telemetry.delegationIds.map(function (did) {
-            const job = findWorkJob(did);
-            const numMatch = /^dlg_(\d+)$/.exec(did);
-            const rawTag = numMatch ? ("Task #" + numMatch[1] + " (" + did + ")") : did;
-            const title = job ? humanizeJobTitle(job.title || did, 72) : did;
-            const metaBits = [rawTag];
-            if (job) {
-              const slug = resolveJobSpaceSlug(job, store.spaces);
-              if (slug) metaBits.push(slug);
-              if (job.model_name) metaBits.push(job.model_name + (job.reasoning_effort ? " (" + job.reasoning_effort + ")" : ""));
-              if (job.isolation) metaBits.push(job.isolation);
-            }
-            return (
-              '<button type="button" class="drawer-item" data-action="drawer-open-delegation" data-delegation-id="' + escapeHtml(did) + '">' +
+          const provRows = telemetry.delegationIds
+            .map(function (did) {
+              const job = findWorkJob(did);
+              const numMatch = /^dlg_(\d+)$/.exec(did);
+              const rawTag = numMatch ? "Task #" + numMatch[1] + " (" + did + ")" : did;
+              const title = job ? humanizeJobTitle(job.title || did, 72) : did;
+              const metaBits = [rawTag];
+              if (job) {
+                const slug = resolveJobSpaceSlug(job, store.spaces);
+                if (slug) metaBits.push(slug);
+                if (job.model_name)
+                  metaBits.push(
+                    job.model_name + (job.reasoning_effort ? " (" + job.reasoning_effort + ")" : "")
+                  );
+                if (job.isolation) metaBits.push(job.isolation);
+              }
+              return (
+                '<button type="button" class="drawer-item" data-action="drawer-open-delegation" data-delegation-id="' +
+                escapeHtml(did) +
+                '">' +
                 '<div class="drawer-item-top">' +
-                  '<span class="' + (job ? dotClassForState(job.state, job) : "dot") + '" aria-hidden="true"></span>' +
-                  '<span class="drawer-item-title">' + escapeHtml(title) + "</span>" +
+                '<span class="' +
+                (job ? dotClassForState(job.state, job) : "dot") +
+                '" aria-hidden="true"></span>' +
+                '<span class="drawer-item-title">' +
+                escapeHtml(title) +
+                "</span>" +
                 "</div>" +
-                '<div class="drawer-item-meta"><span>' + escapeHtml(metaBits.join(" · ")) + "</span><span>Open ›</span></div>" +
-              "</button>"
-            );
-          }).join("");
+                '<div class="drawer-item-meta"><span>' +
+                escapeHtml(metaBits.join(" · ")) +
+                "</span><span>Open ›</span></div>" +
+                "</button>"
+              );
+            })
+            .join("");
           sections.push(
             '<div class="drawer-section">' +
               '<div class="drawer-section-head"><span class="drawer-section-title">System provenance</span></div>' +
               provRows +
-            "</div>"
+              "</div>"
           );
         }
 
         if (telemetry.reasoning && telemetry.reasoning.length > 0) {
-          const reasonHtml = telemetry.reasoning.map(function (r) {
-            return '<div class="drawer-reasoning-block prose">' + renderProseMarkdown(r.text || "") + "</div>";
-          }).join("");
+          const reasonHtml = telemetry.reasoning
+            .map(function (r) {
+              return (
+                '<div class="drawer-reasoning-block prose">' +
+                renderProseMarkdown(r.text || "") +
+                "</div>"
+              );
+            })
+            .join("");
           sections.push(
             '<div class="drawer-section">' +
               '<div class="drawer-section-head"><span class="drawer-section-title">Reasoning</span></div>' +
               reasonHtml +
-            "</div>"
+              "</div>"
           );
         }
 
         if (telemetry.tools && telemetry.tools.length > 0) {
-          const toolsHtml = telemetry.tools.map(function (t) {
-            return '<div class="entry-tool">' + buildToolCardHtml(t) + "</div>";
-          }).join("");
+          const toolsHtml = telemetry.tools
+            .map(function (t) {
+              return '<div class="entry-tool">' + buildToolCardHtml(t) + "</div>";
+            })
+            .join("");
           sections.push(
             '<div class="drawer-section">' +
               '<div class="drawer-section-head"><span class="drawer-section-title">Tool steps</span></div>' +
-              '<div class="drawer-tool-list">' + toolsHtml + "</div>" +
-            "</div>"
+              '<div class="drawer-tool-list">' +
+              toolsHtml +
+              "</div>" +
+              "</div>"
           );
         }
 
-        els.activityDrawerBody.innerHTML = sections.join("") || '<div class="drawer-empty">No extra telemetry for this turn.</div>';
+        els.activityDrawerBody.innerHTML =
+          sections.join("") || '<div class="drawer-empty">No extra telemetry for this turn.</div>';
         return;
       }
 
       if (els.activityDrawerTitle) els.activityDrawerTitle.textContent = "Activity";
       if (els.activityDrawerBackBtn) els.activityDrawerBackBtn.classList.add("hidden");
-      if (els.activityDrawerMarkReadBtn) els.activityDrawerMarkReadBtn.classList.toggle("hidden", !hasAway);
+      if (els.activityDrawerMarkReadBtn)
+        els.activityDrawerMarkReadBtn.classList.toggle("hidden", !hasAway);
 
       const w = store.work || normalizeWork(null);
       const needs = w.needs_you || [];
-      const active = (w.active || []).concat((w.waiting || []).filter(function (j) {
-        return (j.state || j.own_state) !== "scheduled";
-      }));
-      const ready = (w.recent || []).filter(function (j) { return j.state === "ready"; });
+      const active = (w.active || []).concat(
+        (w.waiting || []).filter(function (j) {
+          return (j.state || j.own_state) !== "scheduled";
+        })
+      );
+      const ready = (w.recent || []).filter(function (j) {
+        return j.state === "ready";
+      });
       const failed = (w.recent || []).filter(function (j) {
         return !isJobCancelled(j) && (j.state === "failed" || j.state === "delivery_blocked");
       });
@@ -8127,131 +9298,196 @@
       const sections = [];
 
       if (needs.length > 0) {
-        const itemsHtml = needs.map(function (job) {
-          const title = humanizeJobTitle(job.title || "Decision required", 88);
-          const q = String(job.blocker_text || job.blocker || "Waiting for your input").trim();
-          const numMatch = /^dlg_(\d+)$/.exec(job.id);
-          const metaLeft = resolveJobSpaceSlug(job, store.spaces) + (numMatch ? " · #" + numMatch[1] : "");
-          return (
-            '<button type="button" class="drawer-item" data-action="drawer-open-delegation" data-delegation-id="' + escapeHtml(job.id) + '">' +
+        const itemsHtml = needs
+          .map(function (job) {
+            const title = humanizeJobTitle(job.title || "Decision required", 88);
+            const q = String(job.blocker_text || job.blocker || "Waiting for your input").trim();
+            const numMatch = /^dlg_(\d+)$/.exec(job.id);
+            const metaLeft =
+              resolveJobSpaceSlug(job, store.spaces) + (numMatch ? " · #" + numMatch[1] : "");
+            return (
+              '<button type="button" class="drawer-item" data-action="drawer-open-delegation" data-delegation-id="' +
+              escapeHtml(job.id) +
+              '">' +
               '<div class="drawer-item-top">' +
-                '<span class="dot amber" aria-hidden="true"></span>' +
-                '<span class="drawer-item-title">' + escapeHtml(title) + "</span>" +
+              '<span class="dot amber" aria-hidden="true"></span>' +
+              '<span class="drawer-item-title">' +
+              escapeHtml(title) +
+              "</span>" +
               "</div>" +
-              '<div class="drawer-item-snippet">' + escapeHtml(q) + "</div>" +
-              '<div class="drawer-item-meta"><span>' + escapeHtml(metaLeft) + "</span><span>Answer ›</span></div>" +
-            "</button>"
-          );
-        }).join("");
+              '<div class="drawer-item-snippet">' +
+              escapeHtml(q) +
+              "</div>" +
+              '<div class="drawer-item-meta"><span>' +
+              escapeHtml(metaLeft) +
+              "</span><span>Answer ›</span></div>" +
+              "</button>"
+            );
+          })
+          .join("");
         sections.push(
           '<div class="drawer-section" data-drawer-section="needs">' +
             '<div class="drawer-section-head"><span class="drawer-section-title is-needs">Needs decision</span></div>' +
             itemsHtml +
-          "</div>"
+            "</div>"
         );
       }
 
       if (hasAway) {
-        const awayHtml = store.awayChanges.map(function (item) {
-          const liveJob = findWorkJob(item.id) || item.job || { state: item.state };
-          const stLabel = stateLabel(liveJob.state || item.state, liveJob);
-          const capLabel = stLabel ? (stLabel.charAt(0).toUpperCase() + stLabel.slice(1)) : "Updated";
-          const age = formatRelativeAge(item.tsMs);
-          return (
-            '<button type="button" class="drawer-item" data-action="drawer-open-away" data-delegation-id="' + escapeHtml(item.id) + '">' +
+        const awayHtml = store.awayChanges
+          .map(function (item) {
+            const liveJob = findWorkJob(item.id) || item.job || { state: item.state };
+            const stLabel = stateLabel(liveJob.state || item.state, liveJob);
+            const capLabel = stLabel
+              ? stLabel.charAt(0).toUpperCase() + stLabel.slice(1)
+              : "Updated";
+            const age = formatRelativeAge(item.tsMs);
+            return (
+              '<button type="button" class="drawer-item" data-action="drawer-open-away" data-delegation-id="' +
+              escapeHtml(item.id) +
+              '">' +
               '<div class="drawer-item-top">' +
-                '<span class="' + dotClassForState(liveJob.state || item.state, liveJob) + '" aria-hidden="true"></span>' +
-                '<span class="drawer-item-title">' + escapeHtml(humanizeJobTitle(item.title || liveJob.title || "Background task", 92)) + "</span>" +
+              '<span class="' +
+              dotClassForState(liveJob.state || item.state, liveJob) +
+              '" aria-hidden="true"></span>' +
+              '<span class="drawer-item-title">' +
+              escapeHtml(humanizeJobTitle(item.title || liveJob.title || "Background task", 92)) +
+              "</span>" +
               "</div>" +
-              '<div class="drawer-item-meta"><span>' + escapeHtml(capLabel + (age ? " · " + age : "")) + "</span><span>Open ›</span></div>" +
-            "</button>"
-          );
-        }).join("");
+              '<div class="drawer-item-meta"><span>' +
+              escapeHtml(capLabel + (age ? " · " + age : "")) +
+              "</span><span>Open ›</span></div>" +
+              "</button>"
+            );
+          })
+          .join("");
         sections.push(
           '<div class="drawer-section" data-drawer-section="away">' +
             '<div class="drawer-section-head">' +
-              '<span class="drawer-section-title">Since you were away</span>' +
+            '<span class="drawer-section-title">Since you were away</span>' +
             "</div>" +
             awayHtml +
-          "</div>"
+            "</div>"
         );
       }
 
       if (active.length > 0) {
-        const workingHtml = active.map(function (job) {
-          const title = humanizeJobTitle(job.title || "Background task", 88);
-          const progress = humanizeProgressText(job.progress || "") || stateLabel(job.state, job);
-          const age = formatRelativeAge(job.updated_at_ms);
-          const numMatch = /^dlg_(\d+)$/.exec(job.id);
-          const metaLeft = resolveJobSpaceSlug(job, store.spaces) + (numMatch ? " · #" + numMatch[1] : "");
-          return (
-            '<button type="button" class="drawer-item" data-action="drawer-open-delegation" data-delegation-id="' + escapeHtml(job.id) + '">' +
+        const workingHtml = active
+          .map(function (job) {
+            const title = humanizeJobTitle(job.title || "Background task", 88);
+            const progress = humanizeProgressText(job.progress || "") || stateLabel(job.state, job);
+            const age = formatRelativeAge(job.updated_at_ms);
+            const numMatch = /^dlg_(\d+)$/.exec(job.id);
+            const metaLeft =
+              resolveJobSpaceSlug(job, store.spaces) + (numMatch ? " · #" + numMatch[1] : "");
+            return (
+              '<button type="button" class="drawer-item" data-action="drawer-open-delegation" data-delegation-id="' +
+              escapeHtml(job.id) +
+              '">' +
               '<div class="drawer-item-top">' +
-                '<span class="' + dotClassForState(job.state, job) + '" aria-hidden="true"></span>' +
-                '<span class="drawer-item-title">' + escapeHtml(title) + "</span>" +
+              '<span class="' +
+              dotClassForState(job.state, job) +
+              '" aria-hidden="true"></span>' +
+              '<span class="drawer-item-title">' +
+              escapeHtml(title) +
+              "</span>" +
               "</div>" +
-              (progress ? '<div class="drawer-item-snippet">' + escapeHtml(progress) + "</div>" : "") +
-              '<div class="drawer-item-meta"><span>' + escapeHtml(metaLeft + (age ? " · " + age : "")) + "</span><span>Open ›</span></div>" +
-            "</button>"
-          );
-        }).join("");
+              (progress
+                ? '<div class="drawer-item-snippet">' + escapeHtml(progress) + "</div>"
+                : "") +
+              '<div class="drawer-item-meta"><span>' +
+              escapeHtml(metaLeft + (age ? " · " + age : "")) +
+              "</span><span>Open ›</span></div>" +
+              "</button>"
+            );
+          })
+          .join("");
         sections.push(
           '<div class="drawer-section" data-drawer-section="working">' +
             '<div class="drawer-section-head"><span class="drawer-section-title">Working now</span></div>' +
             workingHtml +
-          "</div>"
+            "</div>"
         );
       }
 
       if (failed.length > 0) {
-        const failedHtml = failed.slice(0, 5).map(function (job) {
-          const title = humanizeJobTitle(job.title || "Background task", 88);
-          const err = String(job.error || job.outcome || "Failed").replace(/\s+/g, " ").trim();
-          return (
-            '<button type="button" class="drawer-item" data-action="drawer-open-delegation" data-delegation-id="' + escapeHtml(job.id) + '">' +
+        const failedHtml = failed
+          .slice(0, 5)
+          .map(function (job) {
+            const title = humanizeJobTitle(job.title || "Background task", 88);
+            const err = String(job.error || job.outcome || "Failed")
+              .replace(/\s+/g, " ")
+              .trim();
+            return (
+              '<button type="button" class="drawer-item" data-action="drawer-open-delegation" data-delegation-id="' +
+              escapeHtml(job.id) +
+              '">' +
               '<div class="drawer-item-top">' +
-                '<span class="' + dotClassForState(job.state, job) + '" aria-hidden="true"></span>' +
-                '<span class="drawer-item-title">' + escapeHtml(title) + "</span>" +
+              '<span class="' +
+              dotClassForState(job.state, job) +
+              '" aria-hidden="true"></span>' +
+              '<span class="drawer-item-title">' +
+              escapeHtml(title) +
+              "</span>" +
               "</div>" +
-              '<div class="drawer-item-snippet">' + escapeHtml(err.slice(0, 120)) + "</div>" +
-              '<div class="drawer-item-meta"><span>' + escapeHtml(resolveJobSpaceSlug(job, store.spaces)) + "</span><span>Inspect ›</span></div>" +
-            "</button>"
-          );
-        }).join("");
+              '<div class="drawer-item-snippet">' +
+              escapeHtml(err.slice(0, 120)) +
+              "</div>" +
+              '<div class="drawer-item-meta"><span>' +
+              escapeHtml(resolveJobSpaceSlug(job, store.spaces)) +
+              "</span><span>Inspect ›</span></div>" +
+              "</button>"
+            );
+          })
+          .join("");
         sections.push(
           '<div class="drawer-section" data-drawer-section="failed">' +
             '<div class="drawer-section-head"><span class="drawer-section-title">Needs attention</span></div>' +
             failedHtml +
-          "</div>"
+            "</div>"
         );
       }
 
       if (ready.length > 0) {
-        const readyHtml = ready.slice(0, 8).map(function (job) {
-          const title = humanizeJobTitle(job.title || "Background task", 88);
-          const snippet = String(job.outcome || "").replace(/\s+/g, " ").trim();
-          const age = formatRelativeAge(job.updated_at_ms);
-          return (
-            '<button type="button" class="drawer-item" data-action="drawer-open-delegation" data-delegation-id="' + escapeHtml(job.id) + '">' +
+        const readyHtml = ready
+          .slice(0, 8)
+          .map(function (job) {
+            const title = humanizeJobTitle(job.title || "Background task", 88);
+            const snippet = String(job.outcome || "")
+              .replace(/\s+/g, " ")
+              .trim();
+            const age = formatRelativeAge(job.updated_at_ms);
+            return (
+              '<button type="button" class="drawer-item" data-action="drawer-open-delegation" data-delegation-id="' +
+              escapeHtml(job.id) +
+              '">' +
               '<div class="drawer-item-top">' +
-                '<span class="dot live" aria-hidden="true"></span>' +
-                '<span class="drawer-item-title">' + escapeHtml(title) + "</span>" +
+              '<span class="dot live" aria-hidden="true"></span>' +
+              '<span class="drawer-item-title">' +
+              escapeHtml(title) +
+              "</span>" +
               "</div>" +
-              (snippet ? '<div class="drawer-item-snippet">' + escapeHtml(snippet.slice(0, 120)) + "</div>" : "") +
-              '<div class="drawer-item-meta"><span>' + escapeHtml(resolveJobSpaceSlug(job, store.spaces) + (age ? " · " + age : "")) + "</span><span>Review ›</span></div>" +
-            "</button>"
-          );
-        }).join("");
+              (snippet
+                ? '<div class="drawer-item-snippet">' + escapeHtml(snippet.slice(0, 120)) + "</div>"
+                : "") +
+              '<div class="drawer-item-meta"><span>' +
+              escapeHtml(resolveJobSpaceSlug(job, store.spaces) + (age ? " · " + age : "")) +
+              "</span><span>Review ›</span></div>" +
+              "</button>"
+            );
+          })
+          .join("");
         sections.push(
           '<div class="drawer-section" data-drawer-section="ready">' +
             '<div class="drawer-section-head"><span class="drawer-section-title">Ready to review</span></div>' +
             readyHtml +
-          "</div>"
+            "</div>"
         );
       }
 
       if (sections.length === 0) {
-        els.activityDrawerBody.innerHTML = '<div class="drawer-empty">All quiet. No active or unseen background work.</div>';
+        els.activityDrawerBody.innerHTML =
+          '<div class="drawer-empty">All quiet. No active or unseen background work.</div>';
       } else {
         els.activityDrawerBody.innerHTML = sections.join("");
       }
@@ -8259,9 +9495,12 @@
 
     function handleIncomingEvent(msg) {
       const previousWork = store.work;
-      const follow = store.activeThread.type === "assistant" &&
-        (msg?.type === "snapshot" || msg?.type === "work_update") && isNearBottom();
-      const anchor = msg?.type === "snapshot" && currentSocketIsReconnect ? readingPosition() : null;
+      const follow =
+        store.activeThread.type === "assistant" &&
+        (msg?.type === "snapshot" || msg?.type === "work_update") &&
+        isNearBottom();
+      const anchor =
+        msg?.type === "snapshot" && currentSocketIsReconnect ? readingPosition() : null;
       const hadDraftConflict = store.draft.conflict;
       const res = applyServerEvent(store, msg, { isReconnect: currentSocketIsReconnect });
       const changed = res.changed || [];
@@ -8276,12 +9515,16 @@
           text: store.draft.text,
           cursor: store.draft.cursor,
           base_rev: store.draft.rev,
-          client_id: store.clientId
+          client_id: store.clientId,
         });
       }
       // A matching remote draft or acknowledgement can clear a conflict without changing the text.
-      if (hadDraftConflict !== store.draft.conflict || changed.includes("draft_conflict") ||
-          changed.includes("draft") || changed.includes("snapshot")) {
+      if (
+        hadDraftConflict !== store.draft.conflict ||
+        changed.includes("draft_conflict") ||
+        changed.includes("draft") ||
+        changed.includes("snapshot")
+      ) {
         renderDraftConflictBar();
       }
 
@@ -8294,7 +9537,14 @@
         renderComposerControls();
         renderConnectionTurnIndicator();
       }
-      if (ade && (changed.includes("turn") || changed.includes("work") || changed.includes("meta") || changed.includes("entries") || changed.includes("snapshot"))) {
+      if (
+        ade &&
+        (changed.includes("turn") ||
+          changed.includes("work") ||
+          changed.includes("meta") ||
+          changed.includes("entries") ||
+          changed.includes("snapshot"))
+      ) {
         ade.onRender();
       }
       if (changed.includes("deepen")) renderDeepenControls();
@@ -8303,25 +9553,36 @@
       }
       if (changed.includes("work")) {
         const prevSelectedId = getActiveWorkSelectedId();
-        const prevResolvedDelegationId = currentRoute && currentRoute.kind === "delegation" ? currentRoute.delegationId : "";
+        const prevResolvedDelegationId =
+          currentRoute && currentRoute.kind === "delegation" ? currentRoute.delegationId : "";
         if (changed.includes("snapshot")) {
           receivedSnapshot = true;
           showReturnSummary();
         }
         reconcileRoute();
-        const activeIds = new Set(previousWork.active.map(function (job) { return job.id; }));
+        const activeIds = new Set(
+          previousWork.active.map(function (job) {
+            return job.id;
+          })
+        );
         const completed = store.work.recent.filter(function (job) {
           return job.state === "ready" && activeIds.has(job.id);
         });
         if (res.resolution && res.resolution.is_remote) {
           recordGhostResolution(res.resolution);
         }
-        const pending = new Set(store.work.needs_you.map(function (job) { return job.id; }));
+        const pending = new Set(
+          store.work.needs_you.map(function (job) {
+            return job.id;
+          })
+        );
         for (const id of answered.keys()) if (!pending.has(id)) answered.delete(id);
         for (const id of decisions.keys()) if (!pending.has(id)) decisions.delete(id);
         renderRail();
         for (const job of completed) {
-          const row = els.rail?.querySelector('[data-rail-key="job:' + escapeSelector(job.id) + '"]');
+          const row = els.rail?.querySelector(
+            '[data-rail-key="job:' + escapeSelector(job.id) + '"]'
+          );
           if (row) row.classList.add("just-finished");
         }
         renderAmbientPill();
@@ -8351,7 +9612,10 @@
           renderRouteRecoveryView();
         } else if (
           changed.includes("snapshot") ||
-          (currentRoute && currentRoute.kind === "delegation" && currentRoute.delegationId && currentRoute.delegationId !== prevResolvedDelegationId) ||
+          (currentRoute &&
+            currentRoute.kind === "delegation" &&
+            currentRoute.delegationId &&
+            currentRoute.delegationId !== prevResolvedDelegationId) ||
           (res.updatedDelegationIds && res.updatedDelegationIds.includes(store.activeThread.id))
         ) {
           renderHeader();
@@ -8394,8 +9658,14 @@
           renderAssistantStream(!anchor);
           if (follow) scrollToBottom(false);
           if (anchor) {
-            const row = els.streamInner.querySelector('[data-entry-id="' + escapeSelector(anchor.id) + '"]');
-            if (row) els.stream.scrollTop += row.getBoundingClientRect().top - els.stream.getBoundingClientRect().top - anchor.offset;
+            const row = els.streamInner.querySelector(
+              '[data-entry-id="' + escapeSelector(anchor.id) + '"]'
+            );
+            if (row)
+              els.stream.scrollTop +=
+                row.getBoundingClientRect().top -
+                els.stream.getBoundingClientRect().top -
+                anchor.offset;
             updateJumpLatestPill();
           }
         }
@@ -8454,10 +9724,10 @@
       const onWorkUpdate = Boolean(options.onWorkUpdate);
       const summary = findWorkJob(id);
       const summaryRev = extractDelegationRev(summary);
-      const summaryState = summary ? (summary.state || summary.own_state || "") : "";
+      const summaryState = summary ? summary.state || summary.own_state || "" : "";
       const detail = store.delegationDetails.get(id);
       const detailRev = extractDelegationRev(detail);
-      const detailState = detail ? (detail.state || detail.own_state || "") : "";
+      const detailState = detail ? detail.state || detail.own_state || "" : "";
       const err = store.delegationErrors.get(id);
 
       if (!force) {
@@ -8481,7 +9751,9 @@
       if (!id) return;
       const summaryAtStart = findWorkJob(id);
       const startRev = extractDelegationRev(summaryAtStart);
-      const startState = summaryAtStart ? (summaryAtStart.state || summaryAtStart.own_state || "") : "";
+      const startState = summaryAtStart
+        ? summaryAtStart.state || summaryAtStart.own_state || ""
+        : "";
       const gen = (delegationFetchGen.get(id) || 0) + 1;
       delegationFetchGen.set(id, gen);
       store.delegationLoading.add(id);
@@ -8496,7 +9768,7 @@
       let resolvedCanonicalId = id;
       try {
         const resp = await apiFetch("/api/delegations/" + encodeURIComponent(id), {
-          method: "GET"
+          method: "GET",
         });
         if (resp.status === 401 || signedOut) return;
         if (delegationFetchGen.get(id) !== gen) return;
@@ -8506,7 +9778,8 @@
           const rawDetail = data && data.delegation ? data.delegation : data;
           const normalized = normalizeDelegationDetail(rawDetail);
           resolvedCanonicalId = (normalized && normalized.id) || id;
-          const existing = store.delegationDetails.get(resolvedCanonicalId) || store.delegationDetails.get(id);
+          const existing =
+            store.delegationDetails.get(resolvedCanonicalId) || store.delegationDetails.get(id);
           const existingRev = extractDelegationRev(existing);
           const nextRev = extractDelegationRev(normalized);
           if (existingRev != null && nextRev != null && nextRev < existingRev) {
@@ -8524,7 +9797,7 @@
             rev: startRev,
             state: startState,
             status: resp.status,
-            message: "Could not load full details (HTTP " + resp.status + ")."
+            message: "Could not load full details (HTTP " + resp.status + ").",
           });
         }
       } catch (_) {
@@ -8533,7 +9806,7 @@
             rev: startRev,
             state: startState,
             status: 0,
-            message: "Could not load full details."
+            message: "Could not load full details.",
           });
         }
       } finally {
@@ -8541,15 +9814,18 @@
           store.delegationLoading.delete(id);
           const routeTargetsId = Boolean(
             currentRoute &&
-            currentRoute.kind === "delegation" &&
-            (currentRoute.delegationId === id ||
-              currentRoute.delegationId === resolvedCanonicalId ||
-              (currentRoute.ref && (currentRoute.ref.id === id || currentRoute.ref.decoded === id)))
+              currentRoute.kind === "delegation" &&
+              (currentRoute.delegationId === id ||
+                currentRoute.delegationId === resolvedCanonicalId ||
+                (currentRoute.ref &&
+                  (currentRoute.ref.id === id || currentRoute.ref.decoded === id)))
           );
           const workTargetsId = Boolean(
             currentRoute &&
-            currentRoute.kind === "work" &&
-            (getActiveWorkSelectedId() === id || getActiveWorkSelectedId() === resolvedCanonicalId || currentRoute.selectedId === id)
+              currentRoute.kind === "work" &&
+              (getActiveWorkSelectedId() === id ||
+                getActiveWorkSelectedId() === resolvedCanonicalId ||
+                currentRoute.selectedId === id)
           );
           if (routeTargetsId) {
             reconcileRoute();
@@ -8564,7 +9840,10 @@
           } else if (workTargetsId) {
             reconcileRoute();
             renderWorkDashboard();
-          } else if (store.activeThread.type === "assistant" && summaryAtStart?.state === "needs_you") {
+          } else if (
+            store.activeThread.type === "assistant" &&
+            summaryAtStart?.state === "needs_you"
+          ) {
             renderSurfacedNeedsYou();
           }
         }
@@ -8573,25 +9852,35 @@
 
     function findWorkJob(id) {
       if (!id) return null;
-      return store.work.jobs.find(function (j) {
-        return j.id === id || j.handle === id || ("#" + j.numeric_id) === id;
-      }) || null;
+      return (
+        store.work.jobs.find(function (j) {
+          return j.id === id || j.handle === id || "#" + j.numeric_id === id;
+        }) || null
+      );
     }
 
     function dotClassForState(state, job) {
       if (job && isJobCancelled(job)) return "dot cancelled";
       switch (state) {
-        case "needs_you": return "dot amber";
-        case "running": return "dot pulse";
-        case "queued": return "dot live";
-        case "ready": return "dot live";
-        case "cancelled": return "dot cancelled";
+        case "needs_you":
+          return "dot amber";
+        case "running":
+          return "dot pulse";
+        case "queued":
+          return "dot live";
+        case "ready":
+          return "dot live";
+        case "cancelled":
+          return "dot cancelled";
         case "failed":
-        case "contact_lost": return "dot danger";
+        case "contact_lost":
+          return "dot danger";
         case "waiting":
         case "scheduled":
-        case "paused": return "dot ring";
-        default: return "dot";
+        case "paused":
+          return "dot ring";
+        default:
+          return "dot";
       }
     }
 
@@ -8626,7 +9915,7 @@
 
     let railNeedsExpanded = false;
     let railArtifactsExpanded = false;
-    let railBucketLimits = new Map();
+    const railBucketLimits = new Map();
     let activeClusterSheetKey = null;
     let clusterSheetFilter = "";
     let clusterSheetLimit = CLUSTER_SHEET_BATCH;
@@ -8667,9 +9956,18 @@
     function persistRailSets() {
       try {
         if (!win.localStorage) return;
-        win.localStorage.setItem(RAIL_PINNED_STORAGE_KEY, JSON.stringify(Array.from(store.pinnedRailKeys)));
-        win.localStorage.setItem(RAIL_ARCHIVED_STORAGE_KEY, JSON.stringify(Array.from(store.archivedRailKeys)));
-        win.localStorage.setItem(RAIL_ARTIFACTS_COLLAPSED_KEY, store.artifactsCollapsed ? "1" : "0");
+        win.localStorage.setItem(
+          RAIL_PINNED_STORAGE_KEY,
+          JSON.stringify(Array.from(store.pinnedRailKeys))
+        );
+        win.localStorage.setItem(
+          RAIL_ARCHIVED_STORAGE_KEY,
+          JSON.stringify(Array.from(store.archivedRailKeys))
+        );
+        win.localStorage.setItem(
+          RAIL_ARTIFACTS_COLLAPSED_KEY,
+          store.artifactsCollapsed ? "1" : "0"
+        );
       } catch (_) {}
     }
 
@@ -8729,36 +10027,41 @@
       const entry = lastClusterByKey.get(targetKey);
       if (entry && entry.kind === "cluster") {
         const primary = entry.jobs[0];
-        const isRecent = entry.state === "ready" || entry.state === "failed" || entry.state === "cancelled";
+        const isRecent =
+          entry.state === "ready" || entry.state === "failed" || entry.state === "cancelled";
         openWorkDashboard({
           tab: isRecent ? "recent" : "now",
           spaceSlug: entry.spaceSlug || "",
           selectedId: primary ? primary.id : undefined,
-          openMobileDetail: true
+          openMobileDetail: true,
         });
         return;
       }
-      const jobId = fallbackJobId || (targetKey && targetKey.startsWith("job:") ? targetKey.slice(4) : targetKey);
+      const jobId =
+        fallbackJobId ||
+        (targetKey && targetKey.startsWith("job:") ? targetKey.slice(4) : targetKey);
       const job = jobId ? findWorkJob(jobId) : null;
-      const st = job ? (job.state || job.own_state || "") : "";
+      const st = job ? job.state || job.own_state || "" : "";
       const isRecent = st === "ready" || st === "failed" || st === "delivery_blocked";
       openWorkDashboard({
         tab: isRecent ? "recent" : "now",
         spaceSlug: job ? resolveJobSpaceSlug(job) : "",
         selectedId: jobId || undefined,
-        openMobileDetail: true
+        openMobileDetail: true,
       });
     }
 
     function jumpToPendingDecisions() {
-      const model = lastSidebarModel || buildSidebarModel(store.work, {
-        filter: "all",
-        pinnedSet: store.pinnedRailKeys,
-        archivedSet: store.archivedRailKeys,
-        railGroupMode: store.railGroupMode,
-        spaces: store.spaces,
-        artifacts: store.artifacts
-      });
+      const model =
+        lastSidebarModel ||
+        buildSidebarModel(store.work, {
+          filter: "all",
+          pinnedSet: store.pinnedRailKeys,
+          archivedSet: store.archivedRailKeys,
+          railGroupMode: store.railGroupMode,
+          spaces: store.spaces,
+          artifacts: store.artifacts,
+        });
       const pending = model.needsYou || [];
       if (pending.length === 0) {
         selectAssistantThread();
@@ -8774,7 +10077,10 @@
     }
 
     function toggleRailGroupMode() {
-      const grouped = groupWorkBySpaces(store.work, { mode: store.railGroupMode, spaces: store.spaces });
+      const grouped = groupWorkBySpaces(store.work, {
+        mode: store.railGroupMode,
+        spaces: store.spaces,
+      });
       const next = grouped.effectiveMode === "spaces" ? "status" : "spaces";
       store.railGroupMode = next;
       try {
@@ -8790,7 +10096,7 @@
       try {
         const resp = await win.fetch("/api/artifacts", {
           method: "GET",
-          credentials: "same-origin"
+          credentials: "same-origin",
         });
         if (!resp || !resp.ok) return;
         const data = await resp.json();
@@ -8807,7 +10113,7 @@
       activeSlug: "",
       reloadToken: 0,
       loading: false,
-      error: ""
+      error: "",
     };
 
     function renderRailPrototypes() {
@@ -8820,21 +10126,36 @@
         return;
       }
       els.railPrototypesSection.classList.remove("hidden");
-      els.railPrototypesSection.classList.toggle("is-collapsed", Boolean(store.prototypesCollapsed));
+      els.railPrototypesSection.classList.toggle(
+        "is-collapsed",
+        Boolean(store.prototypesCollapsed)
+      );
       if (els.railPrototypesToggle) {
-        els.railPrototypesToggle.setAttribute("aria-expanded", store.prototypesCollapsed ? "false" : "true");
+        els.railPrototypesToggle.setAttribute(
+          "aria-expanded",
+          store.prototypesCollapsed ? "false" : "true"
+        );
       }
       if (els.railPrototypesCount) els.railPrototypesCount.textContent = String(items.length);
       let html = "";
       for (let i = 0; i < items.length; i++) {
         const p = items[i];
-        const isActive = dockOpen && activeDockLensId === "prototypes" && dockProtoState.activeSlug === p.slug;
+        const isActive =
+          dockOpen && activeDockLensId === "prototypes" && dockProtoState.activeSlug === p.slug;
         const sizeLabel = p.sizeBytes ? formatBytes(p.sizeBytes) : "";
         html +=
-          '<button type="button" class="rail-proto-row' + (isActive ? " active" : "") + '"' +
-          ' data-action="open-prototype" data-proto-slug="' + escapeHtml(p.slug) + '"' +
-          ' title="' + escapeHtml(p.description || p.title || p.slug) + '">' +
-          '<span class="rail-proto-name">' + escapeHtml(p.title || p.slug) + "</span>" +
+          '<button type="button" class="rail-proto-row' +
+          (isActive ? " active" : "") +
+          '"' +
+          ' data-action="open-prototype" data-proto-slug="' +
+          escapeHtml(p.slug) +
+          '"' +
+          ' title="' +
+          escapeHtml(p.description || p.title || p.slug) +
+          '">' +
+          '<span class="rail-proto-name">' +
+          escapeHtml(p.title || p.slug) +
+          "</span>" +
           (sizeLabel ? '<span class="rail-proto-badge">' + escapeHtml(sizeLabel) + "</span>" : "") +
           "</button>";
       }
@@ -8856,8 +10177,10 @@
           return [];
         }
         const data = await resp.json();
-        const list = (data && Array.isArray(data.prototypes)) ? data.prototypes : [];
-        store.prototypes = list.filter(function (p) { return p && typeof p.slug === "string" && p.slug.length > 0; });
+        const list = data && Array.isArray(data.prototypes) ? data.prototypes : [];
+        store.prototypes = list.filter(function (p) {
+          return p && typeof p.slug === "string" && p.slug.length > 0;
+        });
         store.prototypesLoaded = true;
         dockProtoState.error = "";
         renderRailPrototypes();
@@ -8878,7 +10201,8 @@
     function renderArtifactDrawer() {
       if (!els.artifactDrawerBackdrop || !els.artifactDrawerBody) return;
       if (!activeArtifact) return;
-      if (els.artifactDrawerTitle) els.artifactDrawerTitle.textContent = activeArtifact.title || activeArtifact.name;
+      if (els.artifactDrawerTitle)
+        els.artifactDrawerTitle.textContent = activeArtifact.title || activeArtifact.name;
       if (els.artifactDrawerMeta) {
         const metaParts = [activeArtifact.path];
         if (activeArtifact.size > 0) metaParts.push(formatBytesCompact(activeArtifact.size));
@@ -8901,15 +10225,21 @@
         return;
       }
       if (cached && cached.error) {
-        els.artifactDrawerBody.innerHTML = '<div class="artifact-status">' + escapeHtml(cached.error) + "</div>";
+        els.artifactDrawerBody.innerHTML =
+          '<div class="artifact-status">' + escapeHtml(cached.error) + "</div>";
         return;
       }
       const text = typeof cached === "string" ? cached : String((cached && cached.content) || "");
-      const isMarkdown = activeArtifact.ext === "md" || activeArtifact.ext === "markdown" || activeArtifact.kind === "markdown";
+      const isMarkdown =
+        activeArtifact.ext === "md" ||
+        activeArtifact.ext === "markdown" ||
+        activeArtifact.kind === "markdown";
       if (artifactViewMode === "raw" || !isMarkdown) {
-        els.artifactDrawerBody.innerHTML = '<pre class="artifact-raw-pre">' + escapeHtml(text) + "</pre>";
+        els.artifactDrawerBody.innerHTML =
+          '<pre class="artifact-raw-pre">' + escapeHtml(text) + "</pre>";
       } else {
-        els.artifactDrawerBody.innerHTML = '<div class="prose">' + renderProseMarkdown(text) + "</div>";
+        els.artifactDrawerBody.innerHTML =
+          '<div class="prose">' + renderProseMarkdown(text) + "</div>";
       }
     }
 
@@ -8917,8 +10247,12 @@
       if (!els.artifactDrawerBackdrop) return;
       let art = null;
       if (typeof artifactOrPath === "string") {
-        art = store.artifacts.find(function (a) { return a.path === artifactOrPath || a.id === artifactOrPath || a.name === artifactOrPath; }) ||
-          normalizeArtifactsList([{ path: artifactOrPath }])[0];
+        art =
+          store.artifacts.find(function (a) {
+            return (
+              a.path === artifactOrPath || a.id === artifactOrPath || a.name === artifactOrPath
+            );
+          }) || normalizeArtifactsList([{ path: artifactOrPath }])[0];
       } else if (artifactOrPath && typeof artifactOrPath === "object") {
         art = artifactOrPath;
       }
@@ -8926,7 +10260,8 @@
 
       closeClusterSheet();
       activeArtifact = art;
-      artifactViewMode = (art.ext === "md" || art.ext === "markdown" || art.kind === "markdown") ? "rendered" : "raw";
+      artifactViewMode =
+        art.ext === "md" || art.ext === "markdown" || art.kind === "markdown" ? "rendered" : "raw";
       if (typeof art.content === "string") {
         artifactContentCache.set(art.path, art.content);
       }
@@ -8953,20 +10288,40 @@
 
       for (let i = 0; i < candidates.length; i++) {
         try {
-          const resp = await win.fetch(candidates[i], { method: "GET", credentials: "same-origin" });
+          const resp = await win.fetch(candidates[i], {
+            method: "GET",
+            credentials: "same-origin",
+          });
           if (gen !== artifactFetchGen) return;
           if (!resp || !resp.ok) continue;
-          const ctype = (resp.headers && typeof resp.headers.get === "function") ? String(resp.headers.get("content-type") || "") : "";
+          const ctype =
+            resp.headers && typeof resp.headers.get === "function"
+              ? String(resp.headers.get("content-type") || "")
+              : "";
           let text = "";
           if (ctype.includes("application/json")) {
             const payload = await resp.json();
-            if (payload && typeof payload === "object" && Array.isArray(payload.artifacts) &&
-                payload.content == null && payload.markdown == null && payload.text == null && payload.raw == null) {
+            if (
+              payload &&
+              typeof payload === "object" &&
+              Array.isArray(payload.artifacts) &&
+              payload.content == null &&
+              payload.markdown == null &&
+              payload.text == null &&
+              payload.raw == null
+            ) {
               continue;
             }
-            text = typeof payload === "string"
-              ? payload
-              : String(payload.content || payload.markdown || payload.text || payload.raw || JSON.stringify(payload, null, 2));
+            text =
+              typeof payload === "string"
+                ? payload
+                : String(
+                    payload.content ||
+                      payload.markdown ||
+                      payload.text ||
+                      payload.raw ||
+                      JSON.stringify(payload, null, 2)
+                  );
           } else {
             text = typeof resp.text === "function" ? await resp.text() : String(await resp.json());
           }
@@ -9020,7 +10375,11 @@
       }
       if (els.clusterSheetTitle) els.clusterSheetTitle.textContent = cluster.title;
       if (els.clusterSheetMeta) {
-        const meta = [cluster.spaceSlug !== "assistant" ? cluster.spaceSlug : "", cluster.members.length + " tasks", cluster.statusSummary].filter(Boolean);
+        const meta = [
+          cluster.spaceSlug !== "assistant" ? cluster.spaceSlug : "",
+          cluster.members.length + " tasks",
+          cluster.statusSummary,
+        ].filter(Boolean);
         els.clusterSheetMeta.textContent = meta.join(" · ");
       }
       if (els.clusterSheetPinBtn) {
@@ -9039,9 +10398,19 @@
       const q = clusterSheetFilter.trim().toLowerCase();
       const filtered = q
         ? cluster.members.filter(function (m) {
-          const hay = (m.memberTitle + " " + (m.job.progress || "") + " " + (m.job.outcome || "") + " " + (m.job.blocker || "") + " " + (m.job.state || "")).toLowerCase();
-          return hay.includes(q);
-        })
+            const hay = (
+              m.memberTitle +
+              " " +
+              (m.job.progress || "") +
+              " " +
+              (m.job.outcome || "") +
+              " " +
+              (m.job.blocker || "") +
+              " " +
+              (m.job.state || "")
+            ).toLowerCase();
+            return hay.includes(q);
+          })
         : cluster.members;
 
       const visible = filtered.slice(0, clusterSheetLimit);
@@ -9049,23 +10418,48 @@
       for (let i = 0; i < visible.length; i++) {
         const m = visible[i];
         const job = m.job;
-        const depthCls = m.depth > 0 ? (" depth-" + Math.min(m.depth, 2)) : "";
+        const depthCls = m.depth > 0 ? " depth-" + Math.min(m.depth, 2) : "";
         const st = jobDisplayState(job);
-        const stCls = st === "needs_you" ? " is-needs"
-          : (st === "running" || st === "queued" ? " is-live" : (st === "failed" || st === "delivery_blocked" ? " is-fail" : ""));
+        const stCls =
+          st === "needs_you"
+            ? " is-needs"
+            : st === "running" || st === "queued"
+              ? " is-live"
+              : st === "failed" || st === "delivery_blocked"
+                ? " is-fail"
+                : "";
         const sub = stripRawIdsAndNoise(job.blocker || job.progress || job.outcome || "");
         html +=
-          '<button type="button" class="cluster-sheet-row' + depthCls + '" data-action="cluster-sheet-open-job" data-job-id="' + escapeHtml(job.id) + '">' +
-            '<span class="' + dotClassForState(job.state, job) + ' cluster-sheet-row-dot" aria-hidden="true"></span>' +
-            '<span class="cluster-sheet-row-main">' +
-              '<span class="cluster-sheet-row-title">' + escapeHtml(m.memberTitle) + "</span>" +
-              (sub ? '<span class="cluster-sheet-row-sub">' + escapeHtml(truncateHumanTitle(sub, 92)) + "</span>" : "") +
-            "</span>" +
-            '<span class="cluster-sheet-row-state' + stCls + '">' + escapeHtml(stateLabel(job.state, job)) + "</span>" +
+          '<button type="button" class="cluster-sheet-row' +
+          depthCls +
+          '" data-action="cluster-sheet-open-job" data-job-id="' +
+          escapeHtml(job.id) +
+          '">' +
+          '<span class="' +
+          dotClassForState(job.state, job) +
+          ' cluster-sheet-row-dot" aria-hidden="true"></span>' +
+          '<span class="cluster-sheet-row-main">' +
+          '<span class="cluster-sheet-row-title">' +
+          escapeHtml(m.memberTitle) +
+          "</span>" +
+          (sub
+            ? '<span class="cluster-sheet-row-sub">' +
+              escapeHtml(truncateHumanTitle(sub, 92)) +
+              "</span>"
+            : "") +
+          "</span>" +
+          '<span class="cluster-sheet-row-state' +
+          stCls +
+          '">' +
+          escapeHtml(stateLabel(job.state, job)) +
+          "</span>" +
           "</button>";
       }
       if (filtered.length > visible.length) {
-        html += '<button type="button" class="rail-more-btn" data-action="cluster-sheet-more">Show more (' + (filtered.length - visible.length) + ' remaining)</button>';
+        html +=
+          '<button type="button" class="rail-more-btn" data-action="cluster-sheet-more">Show more (' +
+          (filtered.length - visible.length) +
+          " remaining)</button>";
       }
       if (!filtered.length) {
         html = '<div class="artifact-status">No matching tasks in this initiative.</div>';
@@ -9077,7 +10471,8 @@
       const wrap = doc.createElement("div");
       wrap.className = "rail-row-actions";
       const pinned = isRailEntryPinned(entry, store.pinnedRailKeys);
-      const jobId = entry.kind === "job" ? entry.id : (entry.jobs && entry.jobs[0] ? entry.jobs[0].id : "");
+      const jobId =
+        entry.kind === "job" ? entry.id : entry.jobs && entry.jobs[0] ? entry.jobs[0].id : "";
 
       if (!isArchivedView) {
         const pinBtn = doc.createElement("button");
@@ -9109,7 +10504,10 @@
       archBtn.setAttribute("data-target-key", entry.key);
       if (jobId) archBtn.setAttribute("data-target-id", jobId);
       archBtn.setAttribute("title", isArchivedView ? "Restore to sidebar" : "Archive from sidebar");
-      archBtn.setAttribute("aria-label", isArchivedView ? "Restore to sidebar" : "Archive from sidebar");
+      archBtn.setAttribute(
+        "aria-label",
+        isArchivedView ? "Restore to sidebar" : "Archive from sidebar"
+      );
       archBtn.textContent = isArchivedView ? "↺" : "×";
       wrap.appendChild(archBtn);
 
@@ -9119,11 +10517,13 @@
     function syncActionButtonsEl(actionsEl, entry, isArchivedView) {
       if (!actionsEl || !entry) return;
       const pinned = isRailEntryPinned(entry, store.pinnedRailKeys);
-      const jobId = entry.kind === "job" ? entry.id : (entry.jobs && entry.jobs[0] ? entry.jobs[0].id : "");
+      const jobId =
+        entry.kind === "job" ? entry.id : entry.jobs && entry.jobs[0] ? entry.jobs[0].id : "";
       for (let i = 0; i < actionsEl.children.length; i++) {
         const b = actionsEl.children[i];
         const act = b.getAttribute("data-action");
-        if (b.getAttribute("data-target-key") !== entry.key) b.setAttribute("data-target-key", entry.key);
+        if (b.getAttribute("data-target-key") !== entry.key)
+          b.setAttribute("data-target-key", entry.key);
         if (act === "rail-pin") {
           b.classList.toggle("hidden", Boolean(isArchivedView));
           b.classList.toggle("is-pinned", pinned);
@@ -9149,7 +10549,7 @@
       if (!container) return;
       const options = opts || {};
       const isArchivedView = Boolean(options.archivedView);
-      const keyPrefix = options.keyPrefix ? (options.keyPrefix + ":") : "";
+      const keyPrefix = options.keyPrefix ? options.keyPrefix + ":" : "";
       const extraBtnSpec = options.extraBtnSpec || null;
 
       const existingByKey = new Map();
@@ -9168,8 +10568,11 @@
         if (entry.kind === "cluster") {
           const domKey = keyPrefix + entry.key;
           const expanded = store.expandedClusters.has(entry.key);
-          const isActive = store.activeThread.type === "delegation" &&
-            entry.jobs.some(function (j) { return j.id === store.activeThread.id; });
+          const isActive =
+            store.activeThread.type === "delegation" &&
+            entry.jobs.some(function (j) {
+              return j.id === store.activeThread.id;
+            });
 
           let wrap = existingByKey.get(domKey);
           if (!wrap || !wrap.classList.contains("rail-cluster")) {
@@ -9237,10 +10640,16 @@
               if (dotEl && dotEl.className !== dotCls) dotEl.className = dotCls;
               if (titleEl && titleEl.textContent !== entry.title) titleEl.textContent = entry.title;
               if (metaEl) {
-                const metaCls = "rail-row-meta" +
-                  (entry.counts.needs_you > 0 ? " is-needs" : ((entry.counts.running + entry.counts.queued) > 0 ? " is-live" : ""));
+                const metaCls =
+                  "rail-row-meta" +
+                  (entry.counts.needs_you > 0
+                    ? " is-needs"
+                    : entry.counts.running + entry.counts.queued > 0
+                      ? " is-live"
+                      : "");
                 if (metaEl.className !== metaCls) metaEl.className = metaCls;
-                if (metaEl.textContent !== entry.statusSummary) metaEl.textContent = entry.statusSummary;
+                if (metaEl.textContent !== entry.statusSummary)
+                  metaEl.textContent = entry.statusSummary;
               }
             }
             if (actionsEl) syncActionButtonsEl(actionsEl, entry, isArchivedView);
@@ -9258,20 +10667,23 @@
                   job: m.job,
                   jobs: [m.job],
                   state: m.job.state || m.job.own_state || "ready",
-                  spaceSlug: resolveJobSpaceSlug(m.job)
+                  spaceSlug: resolveJobSpaceSlug(m.job),
                 };
               });
-              const inspectSpec = entry.members.length > RAIL_CLUSTER_INLINE_CAP ? {
-                key: "inspect-cluster:" + entry.key,
-                action: "open-cluster-sheet",
-                clusterKey: entry.key,
-                label: "Inspect all " + entry.members.length + " tasks →",
-                isClusterInspect: true
-              } : null;
+              const inspectSpec =
+                entry.members.length > RAIL_CLUSTER_INLINE_CAP
+                  ? {
+                      key: "inspect-cluster:" + entry.key,
+                      action: "open-cluster-sheet",
+                      clusterKey: entry.key,
+                      label: "Inspect all " + entry.members.length + " tasks →",
+                      isClusterInspect: true,
+                    }
+                  : null;
               renderRailEntries(childrenEl, peekMembers, {
                 archivedView: isArchivedView,
                 keyPrefix: domKey + ":peek",
-                extraBtnSpec: inspectSpec
+                extraBtnSpec: inspectSpec,
               });
             } else if (childrenEl.children.length > 0) {
               reconcileRailChildren(childrenEl, []);
@@ -9387,12 +10799,17 @@
         if (!moreBtn) {
           moreBtn = doc.createElement("button");
           moreBtn.type = "button";
-          moreBtn.className = extraBtnSpec.isClusterInspect ? "rail-cluster-inspect-btn" : "rail-more-btn";
+          moreBtn.className = extraBtnSpec.isClusterInspect
+            ? "rail-cluster-inspect-btn"
+            : "rail-more-btn";
           moreBtn.setAttribute("data-rail-key", extraBtnSpec.key);
           moreBtn.setAttribute("data-action", extraBtnSpec.action);
-          if (extraBtnSpec.spaceSlug) moreBtn.setAttribute("data-space-slug", extraBtnSpec.spaceSlug);
-          if (extraBtnSpec.clusterKey) moreBtn.setAttribute("data-cluster-key", extraBtnSpec.clusterKey);
-          if (extraBtnSpec.bucketKey) moreBtn.setAttribute("data-bucket-key", extraBtnSpec.bucketKey);
+          if (extraBtnSpec.spaceSlug)
+            moreBtn.setAttribute("data-space-slug", extraBtnSpec.spaceSlug);
+          if (extraBtnSpec.clusterKey)
+            moreBtn.setAttribute("data-cluster-key", extraBtnSpec.clusterKey);
+          if (extraBtnSpec.bucketKey)
+            moreBtn.setAttribute("data-bucket-key", extraBtnSpec.bucketKey);
         }
         if (extraBtnSpec.expanded != null) {
           moreBtn.setAttribute("aria-expanded", extraBtnSpec.expanded ? "true" : "false");
@@ -9412,7 +10829,10 @@
       els.railArtifactsSection.classList.toggle("hidden", list.length === 0);
       els.railArtifactsSection.classList.toggle("collapsed", store.artifactsCollapsed);
       if (els.railArtifactsToggle) {
-        els.railArtifactsToggle.setAttribute("aria-expanded", store.artifactsCollapsed ? "false" : "true");
+        els.railArtifactsToggle.setAttribute(
+          "aria-expanded",
+          store.artifactsCollapsed ? "false" : "true"
+        );
       }
       if (els.railArtifactsCount) els.railArtifactsCount.textContent = String(list.length);
       if (list.length === 0) {
@@ -9428,9 +10848,10 @@
       }
 
       const overflow = list.length > RAIL_ARTIFACTS_CAP;
-      const visible = (overflow && !railArtifactsExpanded && !store.railSearch)
-        ? list.slice(0, RAIL_ARTIFACTS_CAP)
-        : list;
+      const visible =
+        overflow && !railArtifactsExpanded && !store.railSearch
+          ? list.slice(0, RAIL_ARTIFACTS_CAP)
+          : list;
 
       const desired = [];
       for (let i = 0; i < visible.length; i++) {
@@ -9479,13 +10900,15 @@
           if (main.children[0] && main.children[0].textContent !== art.title) {
             main.children[0].textContent = art.title;
           }
-          const subText = [art.name, art.size > 0 ? formatBytesCompact(art.size) : ""].filter(Boolean).join(" · ");
+          const subText = [art.name, art.size > 0 ? formatBytesCompact(art.size) : ""]
+            .filter(Boolean)
+            .join(" · ");
           if (main.children[1] && main.children[1].textContent !== subText) {
             main.children[1].textContent = subText;
           }
         }
         if (extEl) {
-          const extLabel = art.ext ? ("." + art.ext) : "";
+          const extLabel = art.ext ? "." + art.ext : "";
           extEl.textContent = extLabel;
           extEl.classList.toggle("hidden", !extLabel);
         }
@@ -9503,7 +10926,9 @@
           moreBtn.setAttribute("data-action", "toggle-artifacts-all");
         }
         moreBtn.setAttribute("aria-expanded", railArtifactsExpanded ? "true" : "false");
-        moreBtn.textContent = railArtifactsExpanded ? "Show fewer artifacts" : ("Show all " + list.length + " artifacts");
+        moreBtn.textContent = railArtifactsExpanded
+          ? "Show fewer artifacts"
+          : "Show all " + list.length + " artifacts";
         desired.push(moreBtn);
       }
 
@@ -9549,7 +10974,8 @@
         const isAct = (slug || "").toLowerCase() === (activeSlug || "").toLowerCase();
         btn.classList.toggle("active", isAct);
         if (btn.children[0]) btn.children[0].classList.toggle("hidden", !(activeCount > 0));
-        if (btn.children[1] && btn.children[1].textContent !== label) btn.children[1].textContent = label;
+        if (btn.children[1] && btn.children[1].textContent !== label)
+          btn.children[1].textContent = label;
         return btn;
       };
 
@@ -9628,12 +11054,15 @@
             const bucketKey = "space:" + folder.slug;
             const limit = railBucketLimits.get(bucketKey) || RAIL_SPACE_ITEM_CAP;
             const visible = folder.entries.slice(0, limit);
-            const extraSpec = folder.entries.length > visible.length ? {
-              key: "more:" + bucketKey,
-              action: "rail-bucket-more",
-              bucketKey: bucketKey,
-              label: "Show more (" + (folder.entries.length - visible.length) + " more)"
-            } : null;
+            const extraSpec =
+              folder.entries.length > visible.length
+                ? {
+                    key: "more:" + bucketKey,
+                    action: "rail-bucket-more",
+                    bucketKey: bucketKey,
+                    label: "Show more (" + (folder.entries.length - visible.length) + " more)",
+                  }
+                : null;
             renderRailEntries(body, visible, { extraBtnSpec: extraSpec });
           }
         }
@@ -9653,7 +11082,7 @@
         archivedSet: store.archivedRailKeys,
         railGroupMode: store.railGroupMode,
         spaces: store.spaces,
-        artifacts: store.artifacts
+        artifacts: store.artifacts,
       });
       lastSidebarModel = model;
       lastClusterByKey = new Map();
@@ -9669,7 +11098,6 @@
       if (els.navWork) {
         els.navWork.classList.toggle("active", store.activeThread.type === "work");
       }
-
 
       // Search box clear button & "/" hint
       if (els.railSearchClearBtn) {
@@ -9705,15 +11133,25 @@
       if (els.railNeedsYouSection) {
         const hasNeeds = model.needsYou.length > 0;
         els.railNeedsYouSection.classList.toggle("hidden", !hasNeeds);
-        if (els.railNeedsYouCount) els.railNeedsYouCount.textContent = String(model.needsYou.length);
-        const capNeeds = !railNeedsExpanded && !model.hasQuery && model.filter === "all" && model.needsYou.length > RAIL_NEEDS_CAP;
+        if (els.railNeedsYouCount)
+          els.railNeedsYouCount.textContent = String(model.needsYou.length);
+        const capNeeds =
+          !railNeedsExpanded &&
+          !model.hasQuery &&
+          model.filter === "all" &&
+          model.needsYou.length > RAIL_NEEDS_CAP;
         const visNeeds = capNeeds ? model.needsYou.slice(0, RAIL_NEEDS_CAP) : model.needsYou;
-        const moreNeeds = (model.needsYou.length > RAIL_NEEDS_CAP && !model.hasQuery && model.filter === "all") ? {
-          key: "toggle-needs-all",
-          action: "toggle-needs-all",
-          expanded: railNeedsExpanded,
-          label: railNeedsExpanded ? "Show fewer decisions" : ("Show " + (model.needsYou.length - RAIL_NEEDS_CAP) + " more decisions")
-        } : null;
+        const moreNeeds =
+          model.needsYou.length > RAIL_NEEDS_CAP && !model.hasQuery && model.filter === "all"
+            ? {
+                key: "toggle-needs-all",
+                action: "toggle-needs-all",
+                expanded: railNeedsExpanded,
+                label: railNeedsExpanded
+                  ? "Show fewer decisions"
+                  : "Show " + (model.needsYou.length - RAIL_NEEDS_CAP) + " more decisions",
+              }
+            : null;
         renderRailEntries(els.railNeedsYouList, visNeeds, { extraBtnSpec: moreNeeds });
       }
 
@@ -9728,7 +11166,12 @@
       const useSpaces = model.effectiveMode === "spaces" && model.folders.length > 0;
 
       if (els.railGroupBar) {
-        const showToggle = model.canToggleSpaces && (model.folders.length > 0 || model.active.length > 0 || model.waiting.length > 0 || model.recent.length > 0);
+        const showToggle =
+          model.canToggleSpaces &&
+          (model.folders.length > 0 ||
+            model.active.length > 0 ||
+            model.waiting.length > 0 ||
+            model.recent.length > 0);
         els.railGroupBar.classList.toggle("hidden", !showToggle);
         if (els.railGroupCaption) {
           els.railGroupCaption.textContent = useSpaces ? "Spaces" : "Status";
@@ -9754,53 +11197,88 @@
         }
         const limit = railBucketLimits.get(bucketKey) || defaultCap;
         const visible = entries.slice(0, limit);
-        const extraSpec = entries.length > visible.length ? {
-          key: "more:" + bucketKey,
-          action: "rail-bucket-more",
-          bucketKey: bucketKey,
-          label: "Show more (" + (entries.length - visible.length) + " more)"
-        } : null;
+        const extraSpec =
+          entries.length > visible.length
+            ? {
+                key: "more:" + bucketKey,
+                action: "rail-bucket-more",
+                bucketKey: bucketKey,
+                label: "Show more (" + (entries.length - visible.length) + " more)",
+              }
+            : null;
         renderRailEntries(listEl, visible, { extraBtnSpec: extraSpec });
       };
 
-      renderBucket(els.railActiveSection, els.railActiveCount, els.railActiveList, useSpaces ? [] : model.active, "active", RAIL_BUCKET_ITEM_CAP);
-      renderBucket(els.railWaitingSection, els.railWaitingCount, els.railWaitingList, useSpaces ? [] : model.waiting, "waiting", RAIL_BUCKET_ITEM_CAP);
-      renderBucket(els.railScheduledSection, els.railScheduledCount, els.railScheduledList, model.scheduled, "scheduled", RAIL_BUCKET_ITEM_CAP);
+      renderBucket(
+        els.railActiveSection,
+        els.railActiveCount,
+        els.railActiveList,
+        useSpaces ? [] : model.active,
+        "active",
+        RAIL_BUCKET_ITEM_CAP
+      );
+      renderBucket(
+        els.railWaitingSection,
+        els.railWaitingCount,
+        els.railWaitingList,
+        useSpaces ? [] : model.waiting,
+        "waiting",
+        RAIL_BUCKET_ITEM_CAP
+      );
+      renderBucket(
+        els.railScheduledSection,
+        els.railScheduledCount,
+        els.railScheduledList,
+        model.scheduled,
+        "scheduled",
+        RAIL_BUCKET_ITEM_CAP
+      );
 
       if (els.railRecentSection) {
         const recentEntries = useSpaces ? [] : model.recent;
         els.railRecentSection.classList.toggle("hidden", recentEntries.length === 0);
         if (els.railRecentCount) els.railRecentCount.textContent = String(recentEntries.length);
-        const limit = recentRailExpanded ? (railBucketLimits.get("recent") || 50) : RECENT_RAIL_LIMIT;
+        const limit = recentRailExpanded ? railBucketLimits.get("recent") || 50 : RECENT_RAIL_LIMIT;
         const visibleRecent = recentEntries.slice(0, limit);
         const overflow = recentEntries.length > visibleRecent.length;
-        const moreSpec = overflow ? {
-          key: "toggle-recent-all",
-          action: "toggle-recent-all",
-          expanded: recentRailExpanded,
-          label: "Show more (" + (recentEntries.length - visibleRecent.length) + " more)"
-        } : (recentRailExpanded && recentEntries.length > RECENT_RAIL_LIMIT ? {
-          key: "toggle-recent-all",
-          action: "toggle-recent-all",
-          expanded: true,
-          label: "Show less"
-        } : null);
+        const moreSpec = overflow
+          ? {
+              key: "toggle-recent-all",
+              action: "toggle-recent-all",
+              expanded: recentRailExpanded,
+              label: "Show more (" + (recentEntries.length - visibleRecent.length) + " more)",
+            }
+          : recentRailExpanded && recentEntries.length > RECENT_RAIL_LIMIT
+            ? {
+                key: "toggle-recent-all",
+                action: "toggle-recent-all",
+                expanded: true,
+                label: "Show less",
+              }
+            : null;
         renderRailEntries(els.railRecentList, visibleRecent, { extraBtnSpec: moreSpec });
       }
 
       if (els.railArchivedSection) {
         const hasArch = model.archived.length > 0;
         els.railArchivedSection.classList.toggle("hidden", !hasArch);
-        if (els.railArchivedCount) els.railArchivedCount.textContent = String(model.archived.length);
+        if (els.railArchivedCount)
+          els.railArchivedCount.textContent = String(model.archived.length);
         const archLimit = railBucketLimits.get("archived") || RAIL_BUCKET_ITEM_CAP;
         const visArch = model.archived.slice(0, archLimit);
-        const moreArch = model.archived.length > visArch.length ? {
-          key: "more:archived",
-          action: "rail-bucket-more",
-          bucketKey: "archived",
-          label: "Show more (" + (model.archived.length - visArch.length) + " more)"
-        } : null;
-        renderRailEntries(els.railArchivedList, visArch, { archivedView: true, extraBtnSpec: moreArch });
+        const moreArch =
+          model.archived.length > visArch.length
+            ? {
+                key: "more:archived",
+                action: "rail-bucket-more",
+                bucketKey: "archived",
+                label: "Show more (" + (model.archived.length - visArch.length) + " more)",
+              }
+            : null;
+        renderRailEntries(els.railArchivedList, visArch, {
+          archivedView: true,
+          extraBtnSpec: moreArch,
+        });
       }
 
       // Calm empty state when search/filter matches nothing
@@ -9815,13 +11293,20 @@
           model.scheduled.length +
           model.recent.length +
           model.archived.length;
-        const showEmpty = totalRendered === 0 && (model.hasQuery || model.filter !== "all" || Boolean(model.spaceFilter));
+        const showEmpty =
+          totalRendered === 0 &&
+          (model.hasQuery || model.filter !== "all" || Boolean(model.spaceFilter));
         els.railEmptyState.classList.toggle("hidden", !showEmpty);
         if (showEmpty && els.railEmptyText) {
-          if (model.hasQuery) els.railEmptyText.textContent = 'No matches for "' + store.railSearch.trim() + '"';
-          else if (model.filter === "pinned") els.railEmptyText.textContent = "No pinned items yet. Hover any row and click ☆ to pin.";
-          else if (model.filter === "archived") els.railEmptyText.textContent = "No archived items.";
-          else if (model.filter === "needs_you") els.railEmptyText.textContent = "Nothing needs your decision right now.";
+          if (model.hasQuery)
+            els.railEmptyText.textContent = 'No matches for "' + store.railSearch.trim() + '"';
+          else if (model.filter === "pinned")
+            els.railEmptyText.textContent =
+              "No pinned items yet. Hover any row and click ☆ to pin.";
+          else if (model.filter === "archived")
+            els.railEmptyText.textContent = "No archived items.";
+          else if (model.filter === "needs_you")
+            els.railEmptyText.textContent = "Nothing needs your decision right now.";
           else els.railEmptyText.textContent = "No active work in this view.";
         }
         if (els.railEmptyResetBtn) {
@@ -9835,7 +11320,10 @@
       }
       if (els.railAmbientDot) {
         els.railAmbientDot.classList.toggle("is-needs", model.ambient.needsYouCount > 0);
-        els.railAmbientDot.classList.toggle("is-live", model.ambient.needsYouCount === 0 && model.ambient.workingCount > 0);
+        els.railAmbientDot.classList.toggle(
+          "is-live",
+          model.ambient.needsYouCount === 0 && model.ambient.workingCount > 0
+        );
       }
       if (els.railAmbientArchiveBtn) {
         const ac = model.ambient.archivedCount;
@@ -9856,19 +11344,28 @@
       const isDelegation = store.activeThread.type === "delegation";
       const isWork = store.activeThread.type === "work";
       const isNotFound = store.activeThread.type === "not_found";
-      if (els.backToAssistantBtn) els.backToAssistantBtn.classList.toggle("hidden", !isDelegation && !isWork && !isNotFound);
+      if (els.backToAssistantBtn)
+        els.backToAssistantBtn.classList.toggle("hidden", !isDelegation && !isWork && !isNotFound);
       if (els.headerReviewBtn) els.headerReviewBtn.classList.toggle("hidden", !isDelegation);
 
       if (isNotFound) {
-        const isAmbiguous = Boolean(currentRoute && currentRoute.kind === "delegation" && currentRoute.resolution === "ambiguous");
-        if (els.headerTitle) els.headerTitle.textContent = isAmbiguous ? "Choose Work Item" : "Not Found";
+        const isAmbiguous = Boolean(
+          currentRoute &&
+            currentRoute.kind === "delegation" &&
+            currentRoute.resolution === "ambiguous"
+        );
+        if (els.headerTitle)
+          els.headerTitle.textContent = isAmbiguous ? "Choose Work Item" : "Not Found";
         renderAmbientPill();
         return;
       }
 
       if (isWork) {
-        const spaceLbl = currentRoute && currentRoute.kind === "work" && currentRoute.spaceLabel ? currentRoute.spaceLabel : "";
-        if (els.headerTitle) els.headerTitle.textContent = spaceLbl ? ("Work · " + spaceLbl) : "Work";
+        const spaceLbl =
+          currentRoute && currentRoute.kind === "work" && currentRoute.spaceLabel
+            ? currentRoute.spaceLabel
+            : "";
+        if (els.headerTitle) els.headerTitle.textContent = spaceLbl ? "Work · " + spaceLbl : "Work";
       } else if (!isDelegation) {
         if (els.headerTitle) els.headerTitle.textContent = "Assistant";
       } else {
@@ -9876,19 +11373,28 @@
         const summary = findWorkJob(id);
         const detail = store.delegationDetails.get(id);
         const item = mergeWorkSummaryAndDetail(summary, detail) || {};
-        if (els.headerTitle) els.headerTitle.textContent = humanizeJobTitle(item.title || resolveDelegationLabel(id), 56);
+        if (els.headerTitle)
+          els.headerTitle.textContent = humanizeJobTitle(
+            item.title || resolveDelegationLabel(id),
+            56
+          );
       }
       renderAmbientPill();
     }
 
     function formatResolutionVerb(action) {
       switch (String(action || "").toLowerCase()) {
-        case "approved": return "Approved";
-        case "cancelled": return "Cancelled";
+        case "approved":
+          return "Approved";
+        case "cancelled":
+          return "Cancelled";
         case "done":
-        case "handled": return "Marked done";
-        case "steered": return "Steered";
-        default: return "Resolved";
+        case "handled":
+          return "Marked done";
+        case "steered":
+          return "Steered";
+        default:
+          return "Resolved";
       }
     }
 
@@ -9903,7 +11409,7 @@
         action: res.action || "resolved",
         surface_label: res.surface_label || "another surface",
         title: res.title || resolveDelegationLabel(id),
-        answer: res.answer
+        answer: res.answer,
       });
       const t = win.setTimeout(function () {
         ghostTimers.delete(id);
@@ -9927,7 +11433,11 @@
       const verb = receipt.answer
         ? "Answered · " + receipt.answer
         : formatResolutionVerb(receipt.action) + " on " + receipt.surface_label;
-      pill.textContent = "✓ " + receipt.title + " · " + verb +
+      pill.textContent =
+        "✓ " +
+        receipt.title +
+        " · " +
+        verb +
         (current && current.state === "running" ? " · Running" : "");
       host.appendChild(pill);
     }
@@ -9962,18 +11472,17 @@
         if (els.wdListPane) {
           threadScrollState.set(key, {
             scrollTop: els.wdListPane.scrollTop || 0,
-            pinnedToBottom: false
+            pinnedToBottom: false,
           });
         }
         return;
       }
       if (!els.stream) return;
-      const pinned = store.activeThread.type === "assistant"
-        ? (streamPinnedToBottom || isNearBottom())
-        : false;
+      const pinned =
+        store.activeThread.type === "assistant" ? streamPinnedToBottom || isNearBottom() : false;
       threadScrollState.set(key, {
         scrollTop: els.stream.scrollTop || 0,
-        pinnedToBottom: pinned
+        pinnedToBottom: pinned,
       });
     }
 
@@ -10009,10 +11518,22 @@
       const hasExplicitQuery = typeof options.query === "string";
       const hasExplicitSelected = typeof options.selectedId === "string";
       const nextUrl = buildWorkUrl({
-        tab: hasExplicitTab ? options.tab : (currentRoute && currentRoute.kind === "work" ? currentRoute.tab : "now"),
-        spaceSlug: hasExplicitSpace ? options.spaceSlug : (currentRoute && currentRoute.kind === "work" ? currentRoute.spaceSlug : ""),
-        query: hasExplicitQuery ? options.query : (currentRoute && currentRoute.kind === "work" ? currentRoute.query : ""),
-        selectedId: hasExplicitSelected ? options.selectedId : ""
+        tab: hasExplicitTab
+          ? options.tab
+          : currentRoute && currentRoute.kind === "work"
+            ? currentRoute.tab
+            : "now",
+        spaceSlug: hasExplicitSpace
+          ? options.spaceSlug
+          : currentRoute && currentRoute.kind === "work"
+            ? currentRoute.spaceSlug
+            : "",
+        query: hasExplicitQuery
+          ? options.query
+          : currentRoute && currentRoute.kind === "work"
+            ? currentRoute.query
+            : "",
+        selectedId: hasExplicitSelected ? options.selectedId : "",
       });
       const nav = router.navigate(nextUrl, { replace: Boolean(options.replace) });
       if (!nav.changed) {
@@ -10054,7 +11575,7 @@
       if (els.wdSpaceBar) {
         const spaceSlugs = new Map();
         for (const sp of normalizeSpaces(store.spaces || [])) spaceSlugs.set(sp.slug, sp.label);
-        for (const j of (w.jobs || [])) {
+        for (const j of w.jobs || []) {
           const slug = resolveJobSpaceSlug(j, store.spaces);
           if (!isWorktreeSlug(slug) && !spaceSlugs.has(slug)) {
             spaceSlugs.set(slug, slug === "assistant" ? "Assistant" : slug);
@@ -10064,10 +11585,19 @@
         const showSpaces = entries.length >= 2 || Boolean(wdSpaceSlug);
         els.wdSpaceBar.classList.toggle("hidden", !showSpaces);
         if (showSpaces) {
-          let barHtml = '<button type="button" class="wd-space-chip' + (!wdSpaceSlug ? " active" : "") + '" data-action="wd-space" data-space-slug="">All spaces</button>';
+          let barHtml =
+            '<button type="button" class="wd-space-chip' +
+            (!wdSpaceSlug ? " active" : "") +
+            '" data-action="wd-space" data-space-slug="">All spaces</button>';
           for (const [slug, label] of entries) {
-            barHtml += '<button type="button" class="wd-space-chip' + (wdSpaceSlug === slug ? " active" : "") +
-              '" data-action="wd-space" data-space-slug="' + escapeHtml(slug) + '">' + escapeHtml(label) + "</button>";
+            barHtml +=
+              '<button type="button" class="wd-space-chip' +
+              (wdSpaceSlug === slug ? " active" : "") +
+              '" data-action="wd-space" data-space-slug="' +
+              escapeHtml(slug) +
+              '">' +
+              escapeHtml(label) +
+              "</button>";
           }
           els.wdSpaceBar.innerHTML = barHtml;
         }
@@ -10078,39 +11608,63 @@
       const wdSelectedId = selection.selectedId;
 
       if (els.wdSplit) {
-        const mobileDetailOpen = Boolean(currentRoute && currentRoute.kind === "work" && currentRoute.selectedRef && wdSelectedId);
+        const mobileDetailOpen = Boolean(
+          currentRoute && currentRoute.kind === "work" && currentRoute.selectedRef && wdSelectedId
+        );
         els.wdSplit.classList.toggle("mobile-detail-open", mobileDetailOpen);
       }
 
       // Render left list pane (grouped status lanes)
       if (els.wdListPane) {
         if (filtered.lanes.length === 0) {
-          els.wdListPane.innerHTML = '<div class="wd-empty">No matching work items in ' + escapeHtml(wdTab === "now" ? "Now" : "Recent") + ".</div>";
+          els.wdListPane.innerHTML =
+            '<div class="wd-empty">No matching work items in ' +
+            escapeHtml(wdTab === "now" ? "Now" : "Recent") +
+            ".</div>";
         } else {
           let listHtml = "";
           for (const lane of filtered.lanes) {
             listHtml +=
               '<div class="wd-lane">' +
-                '<div class="wd-lane-head' + (lane.isNeeds ? " is-needs" : "") + '">' +
-                  "<span>" + escapeHtml(lane.label) + "</span>" +
-                  '<span class="wd-lane-count">' + lane.jobs.length + "</span>" +
-                "</div>";
+              '<div class="wd-lane-head' +
+              (lane.isNeeds ? " is-needs" : "") +
+              '">' +
+              "<span>" +
+              escapeHtml(lane.label) +
+              "</span>" +
+              '<span class="wd-lane-count">' +
+              lane.jobs.length +
+              "</span>" +
+              "</div>";
             for (const job of lane.jobs) {
               const selected = job.id === wdSelectedId;
               const handle = job.handle || (job.numeric_id ? "#" + job.numeric_id : "");
               const slug = resolveJobSpaceSlug(job, store.spaces);
-              const snippet = job.blocker_text || job.blocker || job.progress || job.outcome || job.goal || "";
+              const snippet =
+                job.blocker_text || job.blocker || job.progress || job.outcome || job.goal || "";
               listHtml +=
-                '<button type="button" class="wd-row' + (selected ? " selected" : "") + '" data-action="wd-select" data-delegation-id="' + escapeHtml(job.id) + '">' +
-                  '<div class="wd-row-top">' +
-                    '<span class="' + dotClassForState(job.state, job) + '" aria-hidden="true"></span>' +
-                    '<span class="wd-row-title">' + escapeHtml(job.title || job.id) + "</span>" +
-                    (handle ? '<span class="wd-row-handle">' + escapeHtml(handle) + "</span>" : "") +
-                  "</div>" +
-                  '<div class="wd-row-sub">' +
-                    '<span class="wd-space-tag">' + escapeHtml(slug) + "</span>" +
-                    '<span class="wd-row-snippet">' + escapeHtml(String(snippet).slice(0, 120)) + "</span>" +
-                  "</div>" +
+                '<button type="button" class="wd-row' +
+                (selected ? " selected" : "") +
+                '" data-action="wd-select" data-delegation-id="' +
+                escapeHtml(job.id) +
+                '">' +
+                '<div class="wd-row-top">' +
+                '<span class="' +
+                dotClassForState(job.state, job) +
+                '" aria-hidden="true"></span>' +
+                '<span class="wd-row-title">' +
+                escapeHtml(job.title || job.id) +
+                "</span>" +
+                (handle ? '<span class="wd-row-handle">' + escapeHtml(handle) + "</span>" : "") +
+                "</div>" +
+                '<div class="wd-row-sub">' +
+                '<span class="wd-space-tag">' +
+                escapeHtml(slug) +
+                "</span>" +
+                '<span class="wd-row-snippet">' +
+                escapeHtml(String(snippet).slice(0, 120)) +
+                "</span>" +
+                "</div>" +
                 "</button>";
             }
             listHtml += "</div>";
@@ -10124,7 +11678,8 @@
         if (!wdSelectedId) {
           if (els.wdDetailPane._wdRenderedId !== "") {
             els.wdDetailPane._wdRenderedId = "";
-            els.wdDetailPane.innerHTML = '<div class="wd-empty">Select a delegation to preview progress, review artifacts, or take action.</div>';
+            els.wdDetailPane.innerHTML =
+              '<div class="wd-empty">Select a delegation to preview progress, review artifacts, or take action.</div>';
           }
           return;
         }
@@ -10137,69 +11692,134 @@
         const slug = resolveJobSpaceSlug(item);
         const revNum = extractDelegationRev(item);
         const rev = revNum != null ? String(revNum) : "";
-        const seq = (item.guard && item.guard.decision_seq != null) ? item.guard.decision_seq : (item.decision_seq != null ? item.decision_seq : "");
-        const choices = rawState === "needs_you" && Array.isArray(item.question_choices) ? item.question_choices : [];
-        const isActive = rawState === "running" || rawState === "queued" || rawState === "waiting" || rawState === "needs_you" || rawState === "paused" || rawState === "scheduled";
+        const seq =
+          item.guard && item.guard.decision_seq != null
+            ? item.guard.decision_seq
+            : item.decision_seq != null
+              ? item.decision_seq
+              : "";
+        const choices =
+          rawState === "needs_you" && Array.isArray(item.question_choices)
+            ? item.question_choices
+            : [];
+        const isActive =
+          rawState === "running" ||
+          rawState === "queued" ||
+          rawState === "waiting" ||
+          rawState === "needs_you" ||
+          rawState === "paused" ||
+          rawState === "scheduled";
         const detailErr = store.delegationErrors.get(wdSelectedId);
-        const showDetailError = Boolean(detailErr && (!detail || detailErr.rev === extractDelegationRev(summary)));
+        const showDetailError = Boolean(
+          detailErr && (!detail || detailErr.rev === extractDelegationRev(summary))
+        );
 
         let actionBtns = "";
         if (rawState === "ready") {
           actionBtns +=
-            '<button type="button" class="wd-action-btn is-primary" data-action="wd-done" data-delegation-id="' + escapeHtml(item.id) +
-            (rev !== "" ? '" data-rev="' + escapeHtml(rev) : "") + '">Mark Done</button>';
+            '<button type="button" class="wd-action-btn is-primary" data-action="wd-done" data-delegation-id="' +
+            escapeHtml(item.id) +
+            (rev !== "" ? '" data-rev="' + escapeHtml(rev) : "") +
+            '">Mark Done</button>';
         }
         if (isActive) {
-          actionBtns += '<button type="button" class="wd-action-btn is-danger" data-action="wd-cancel" data-delegation-id="' + escapeHtml(item.id) + '">Cancel</button>';
+          actionBtns +=
+            '<button type="button" class="wd-action-btn is-danger" data-action="wd-cancel" data-delegation-id="' +
+            escapeHtml(item.id) +
+            '">Cancel</button>';
         }
         actionBtns +=
-          '<button type="button" class="wd-action-btn" data-action="wd-review" data-delegation-id="' + escapeHtml(item.id) + '">Review</button>' +
-          '<button type="button" class="wd-action-btn" data-action="open-delegation" data-delegation-id="' + escapeHtml(item.id) + '">Open Thread</button>';
+          '<button type="button" class="wd-action-btn" data-action="wd-review" data-delegation-id="' +
+          escapeHtml(item.id) +
+          '">Review</button>' +
+          '<button type="button" class="wd-action-btn" data-action="open-delegation" data-delegation-id="' +
+          escapeHtml(item.id) +
+          '">Open Thread</button>';
 
-        const errorBannerHtml = showDetailError ? (
-          '<div class="wd-detail-error" role="status">' +
-            "<span>" + escapeHtml(detailErr.message || "Could not load full details.") + " Showing summary.</span>" +
-            '<button type="button" class="quiet-inline-btn" data-action="wd-retry-detail" data-delegation-id="' + escapeHtml(item.id) + '">Retry</button>' +
-          "</div>"
-        ) : "";
+        const errorBannerHtml = showDetailError
+          ? '<div class="wd-detail-error" role="status">' +
+            "<span>" +
+            escapeHtml(detailErr.message || "Could not load full details.") +
+            " Showing summary.</span>" +
+            '<button type="button" class="quiet-inline-btn" data-action="wd-retry-detail" data-delegation-id="' +
+            escapeHtml(item.id) +
+            '">Retry</button>' +
+            "</div>"
+          : "";
 
         const blocker = item.blocker_text || item.blocker || "";
         const outcome = item.outcome || item.summary || item.progress || "";
         const events = Array.isArray(item.events) ? item.events.slice(-6) : [];
-        const eventsHtml = events.length > 0 ? (
-          '<div class="wd-detail-section">' +
-            '<div class="wd-detail-label">Recent Activity</div>' +
-            events.map(function (ev) {
-              const kind = eventKindLabel(ev.kind);
-              const txt = String(ev.text || "").trim();
-              if (!txt) return "";
-              return '<div class="system-pill"><strong>' + escapeHtml(kind) + ":</strong> " + escapeHtml(txt.slice(0, 220)) + "</div>";
-            }).filter(Boolean).join("") +
-          "</div>"
-        ) : "";
+        const eventsHtml =
+          events.length > 0
+            ? '<div class="wd-detail-section">' +
+              '<div class="wd-detail-label">Recent Activity</div>' +
+              events
+                .map(function (ev) {
+                  const kind = eventKindLabel(ev.kind);
+                  const txt = String(ev.text || "").trim();
+                  if (!txt) return "";
+                  return (
+                    '<div class="system-pill"><strong>' +
+                    escapeHtml(kind) +
+                    ":</strong> " +
+                    escapeHtml(txt.slice(0, 220)) +
+                    "</div>"
+                  );
+                })
+                .filter(Boolean)
+                .join("") +
+              "</div>"
+            : "";
 
         const topHtml =
           '<div class="wd-detail-header">' +
-            "<div>" +
-              '<h2 class="wd-detail-title">' + escapeHtml(item.title || item.id) + "</h2>" +
-              '<div class="wd-detail-meta">' +
-                '<span class="wd-pill state-' + escapeHtml(effState) + '">' + escapeHtml(stateLabel(effState, item)) + "</span>" +
-                '<span class="wd-space-tag">' + escapeHtml(slug) + "</span>" +
-                (handle ? "<span>" + escapeHtml(handle) + "</span>" : "") +
-                (item.branch_name || item.branch ? "<span>" + escapeHtml(item.branch_name || item.branch) + "</span>" : "") +
-              "</div>" +
-            "</div>" +
-            '<div class="wd-detail-actions">' + actionBtns + "</div>" +
+          "<div>" +
+          '<h2 class="wd-detail-title">' +
+          escapeHtml(item.title || item.id) +
+          "</h2>" +
+          '<div class="wd-detail-meta">' +
+          '<span class="wd-pill state-' +
+          escapeHtml(effState) +
+          '">' +
+          escapeHtml(stateLabel(effState, item)) +
+          "</span>" +
+          '<span class="wd-space-tag">' +
+          escapeHtml(slug) +
+          "</span>" +
+          (handle ? "<span>" + escapeHtml(handle) + "</span>" : "") +
+          (item.branch_name || item.branch
+            ? "<span>" + escapeHtml(item.branch_name || item.branch) + "</span>"
+            : "") +
+          "</div>" +
+          "</div>" +
+          '<div class="wd-detail-actions">' +
+          actionBtns +
+          "</div>" +
           "</div>" +
           errorBannerHtml +
-          (blocker && rawState !== "needs_you" ? '<div class="wd-detail-section"><div class="prose">' + renderProseMarkdown(blocker) + "</div></div>" : "");
+          (blocker && rawState !== "needs_you"
+            ? '<div class="wd-detail-section"><div class="prose">' +
+              renderProseMarkdown(blocker) +
+              "</div></div>"
+            : "");
 
         const bottomHtml =
-          (item.goal ? '<div class="wd-detail-section"><div class="wd-detail-label">Goal</div><div class="prose">' + renderProseMarkdown(item.goal) + "</div></div>" : "") +
-          (outcome ? '<div class="wd-detail-section"><div class="wd-detail-label">Latest Update</div><div class="prose">' + renderProseMarkdown(outcome) + "</div></div>" : "") +
+          (item.goal
+            ? '<div class="wd-detail-section"><div class="wd-detail-label">Goal</div><div class="prose">' +
+              renderProseMarkdown(item.goal) +
+              "</div></div>"
+            : "") +
+          (outcome
+            ? '<div class="wd-detail-section"><div class="wd-detail-label">Latest Update</div><div class="prose">' +
+              renderProseMarkdown(outcome) +
+              "</div></div>"
+            : "") +
           eventsHtml;
 
-        let shell = els.wdDetailPane.querySelector ? els.wdDetailPane.querySelector(".wd-detail-shell") : null;
+        let shell = els.wdDetailPane.querySelector
+          ? els.wdDetailPane.querySelector(".wd-detail-shell")
+          : null;
         const currentShellId = shell ? shell.getAttribute("data-wd-detail-id") : "";
 
         if (!shell || currentShellId !== item.id) {
@@ -10297,13 +11917,17 @@
               // Keep existing <form> and <input> nodes intact so focus & typed text survive updates!
               const labelEl = replySlot.querySelector(".wd-detail-label");
               if (labelEl && labelEl.textContent !== labelText) labelEl.textContent = labelText;
-              if (form.getAttribute("data-mode") !== formMode) form.setAttribute("data-mode", formMode);
+              if (form.getAttribute("data-mode") !== formMode)
+                form.setAttribute("data-mode", formMode);
               if (form.getAttribute("data-rev") !== rev) form.setAttribute("data-rev", rev);
-              if (form.getAttribute("data-decision-seq") !== String(seq)) form.setAttribute("data-decision-seq", String(seq));
+              if (form.getAttribute("data-decision-seq") !== String(seq))
+                form.setAttribute("data-decision-seq", String(seq));
               const input = form.querySelector(".wd-inline-input");
-              if (input && input.placeholder !== placeholderText) input.placeholder = placeholderText;
+              if (input && input.placeholder !== placeholderText)
+                input.placeholder = placeholderText;
               const submitBtn = form.querySelector('button[type="submit"]');
-              if (submitBtn && submitBtn.textContent !== submitText) submitBtn.textContent = submitText;
+              if (submitBtn && submitBtn.textContent !== submitText)
+                submitBtn.textContent = submitText;
             }
           } else if (replySlot.firstElementChild || replySlot.innerHTML) {
             replySlot.innerHTML = "";
@@ -10323,7 +11947,12 @@
     }
 
     function readingPosition() {
-      if (store.activeThread.type !== "assistant" || !els.stream?.getBoundingClientRect || isNearBottom()) return null;
+      if (
+        store.activeThread.type !== "assistant" ||
+        !els.stream?.getBoundingClientRect ||
+        isNearBottom()
+      )
+        return null;
       const bounds = els.stream.getBoundingClientRect();
       for (const row of els.streamInner.querySelectorAll("[data-entry-id]")) {
         const rect = row.getBoundingClientRect();
@@ -10345,7 +11974,7 @@
       store.unreadNewCount = 0;
       els.stream.scrollTo({
         top: els.stream.scrollHeight,
-        behavior: smooth ? "smooth" : "auto"
+        behavior: smooth ? "smooth" : "auto",
       });
       updateJumpLatestPill();
     }
@@ -10367,7 +11996,10 @@
 
     function cleanCalmProseText(raw) {
       const src = String(raw || "");
-      if (store.showInlineWorkSteps || (!src.includes("⋔") && !src.includes("#") && !src.includes("dlg_"))) {
+      if (
+        store.showInlineWorkSteps ||
+        (!src.includes("⋔") && !src.includes("#") && !src.includes("dlg_"))
+      ) {
         return src;
       }
       const parts = src.split(/(^```[\s\S]*?^```|`[^`]+`)/gm);
@@ -10400,7 +12032,7 @@
       const prepared = cleanCalmProseText(text);
       const html = renderMarkdown(prepared, {
         layoutMode: layoutOverride || getEffectiveLayoutMode(store),
-        resolveDelegationLabel: resolveDelegationLabel
+        resolveDelegationLabel: resolveDelegationLabel,
       });
       return store.showInlineWorkSteps ? html : upgradeCalmDelegationLinks(html);
     }
@@ -10409,7 +12041,7 @@
       return formatToolReasoningBodyHtml(card, fallbackCmd, {
         toolReasoningMode: store.toolReasoningMode,
         toolReasoningLines: store.toolReasoningLines,
-        resolveDelegationLabel: resolveDelegationLabel
+        resolveDelegationLabel: resolveDelegationLabel,
       });
     }
 
@@ -10436,7 +12068,7 @@
       if (state === "running") {
         metaBadges.push('<span class="tool-meta-running">running…</span>');
       } else if (state === "failed") {
-        const failTxt = card.exit_code != null ? ("✗ exit " + card.exit_code) : "✗ error";
+        const failTxt = card.exit_code != null ? "✗ exit " + card.exit_code : "✗ error";
         metaBadges.push('<span class="tool-meta-error">' + escapeHtml(failTxt) + "</span>");
       } else if (state === "denied") {
         metaBadges.push('<span class="tool-meta-error">✗ denied</span>');
@@ -10455,40 +12087,68 @@
       if (rawCommand) {
         detailSections.push(
           '<div class="tool-detail-section">' +
-            '<div class="tool-detail-label">' + escapeHtml(toolName || "Command") + "</div>" +
-            '<pre class="tool-detail-pre">' + escapeHtml(rawCommand) + "</pre>" +
-          "</div>"
+            '<div class="tool-detail-label">' +
+            escapeHtml(toolName || "Command") +
+            "</div>" +
+            '<pre class="tool-detail-pre">' +
+            escapeHtml(rawCommand) +
+            "</pre>" +
+            "</div>"
         );
       }
       if (rawOutput) {
         detailSections.push(
           '<div class="tool-detail-section">' +
             '<div class="tool-detail-label">Output</div>' +
-            '<pre class="tool-detail-pre">' + escapeHtml(rawOutput) + "</pre>" +
-          "</div>"
+            '<pre class="tool-detail-pre">' +
+            escapeHtml(rawOutput) +
+            "</pre>" +
+            "</div>"
         );
       }
       if (detailSections.length === 0) {
         detailSections.push('<div class="tool-detail-empty">No command output recorded.</div>');
       }
 
-      const depthCls = depth > 0 ? (" tool-depth-" + depth) : "";
+      const depthCls = depth > 0 ? " tool-depth-" + depth : "";
       const nestedCls = nested ? " tool-nested" : "";
 
       return (
-        '<div class="disclosure tool-card state-' + escapeHtml(state) + depthCls + nestedCls + (isOpen ? " open" : "") + '" data-disclosure-key="' + escapeHtml(key) + '">' +
-          '<div class="disclosure-toggle tool-card-toggle" role="button" tabindex="0" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
-            '<span class="tool-glyph state-' + escapeHtml(state) + (nested ? " nested-dot" : "") + '" aria-hidden="true">' + escapeHtml(glyph) + "</span>" +
-            '<span class="tool-card-main">' + body.html + "</span>" +
-            '<span class="tool-card-tail">' +
-              (metaBadges.length ? '<span class="disclosure-meta tool-card-meta">' + metaBadges.join("") + "</span>" : "") +
-              (hasDetails ? '<span class="disclosure-chevron tool-card-chevron" aria-hidden="true">▸</span>' : "") +
-            "</span>" +
-          "</div>" +
-          (showFailedCmdPreview
-            ? '<div class="tool-failed-cmd">' + escapeHtml(failedCmdOneLine) + "</div>"
-            : "") +
-          '<div class="disclosure-body tool-card-body">' + detailSections.join("") + "</div>" +
+        '<div class="disclosure tool-card state-' +
+        escapeHtml(state) +
+        depthCls +
+        nestedCls +
+        (isOpen ? " open" : "") +
+        '" data-disclosure-key="' +
+        escapeHtml(key) +
+        '">' +
+        '<div class="disclosure-toggle tool-card-toggle" role="button" tabindex="0" data-action="toggle-disclosure" aria-expanded="' +
+        (isOpen ? "true" : "false") +
+        '">' +
+        '<span class="tool-glyph state-' +
+        escapeHtml(state) +
+        (nested ? " nested-dot" : "") +
+        '" aria-hidden="true">' +
+        escapeHtml(glyph) +
+        "</span>" +
+        '<span class="tool-card-main">' +
+        body.html +
+        "</span>" +
+        '<span class="tool-card-tail">' +
+        (metaBadges.length
+          ? '<span class="disclosure-meta tool-card-meta">' + metaBadges.join("") + "</span>"
+          : "") +
+        (hasDetails
+          ? '<span class="disclosure-chevron tool-card-chevron" aria-hidden="true">▸</span>'
+          : "") +
+        "</span>" +
+        "</div>" +
+        (showFailedCmdPreview
+          ? '<div class="tool-failed-cmd">' + escapeHtml(failedCmdOneLine) + "</div>"
+          : "") +
+        '<div class="disclosure-body tool-card-body">' +
+        detailSections.join("") +
+        "</div>" +
         "</div>"
       );
     }
@@ -10498,16 +12158,25 @@
       const isOpen = store.openDisclosures.has(key);
       const raw = String(entry.text || "");
       const preview = raw.replace(/\s+/g, " ").trim();
-      const shortPreview = preview.length > 96 ? (preview.slice(0, 95) + "…") : preview;
+      const shortPreview = preview.length > 96 ? preview.slice(0, 95) + "…" : preview;
       return (
-        '<div class="disclosure reasoning-card' + (isOpen ? " open" : "") + '" data-disclosure-key="' + escapeHtml(key) + '">' +
-          '<button type="button" class="disclosure-toggle reasoning-toggle" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
-            '<span class="disclosure-chevron" aria-hidden="true">▸</span>' +
-            '<span class="reasoning-tag">Thinking</span>' +
-            (shortPreview ? '<span class="reasoning-preview">' + escapeHtml(shortPreview) + "</span>" : "") +
-
-          "</button>" +
-          '<div class="disclosure-body reasoning-disclosure-body"><div class="reasoning-body prose">' + renderProseMarkdown(raw) + "</div></div>" +
+        '<div class="disclosure reasoning-card' +
+        (isOpen ? " open" : "") +
+        '" data-disclosure-key="' +
+        escapeHtml(key) +
+        '">' +
+        '<button type="button" class="disclosure-toggle reasoning-toggle" data-action="toggle-disclosure" aria-expanded="' +
+        (isOpen ? "true" : "false") +
+        '">' +
+        '<span class="disclosure-chevron" aria-hidden="true">▸</span>' +
+        '<span class="reasoning-tag">Thinking</span>' +
+        (shortPreview
+          ? '<span class="reasoning-preview">' + escapeHtml(shortPreview) + "</span>"
+          : "") +
+        "</button>" +
+        '<div class="disclosure-body reasoning-disclosure-body"><div class="reasoning-body prose">' +
+        renderProseMarkdown(raw) +
+        "</div></div>" +
         "</div>"
       );
     }
@@ -10515,8 +12184,8 @@
     function buildFileIconSvg() {
       return (
         '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">' +
-          '<path d="M4.5 2h5.2L13 5.3V13a1 1 0 0 1-1 1H4.5a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>' +
-          '<path d="M9.5 2v3.5H13" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>' +
+        '<path d="M4.5 2h5.2L13 5.3V13a1 1 0 0 1-1 1H4.5a1 1 0 0 1-1-1V3a1 1 0 0 1 1-1z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>' +
+        '<path d="M9.5 2v3.5H13" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>' +
         "</svg>"
       );
     }
@@ -10532,30 +12201,63 @@
         if (att.is_image && url) {
           parts.push(
             '<button type="button" class="msg-att-img-btn" data-action="preview-attachment" data-url="' +
-              escapeHtml(url) + '" data-name="' + escapeHtml(name) + '" title="' + escapeHtml(name) + '">' +
-              '<img class="msg-att-thumb" src="' + escapeHtml(url) + '" alt="' + escapeHtml(name) + '" loading="lazy" />' +
-            "</button>"
+              escapeHtml(url) +
+              '" data-name="' +
+              escapeHtml(name) +
+              '" title="' +
+              escapeHtml(name) +
+              '">' +
+              '<img class="msg-att-thumb" src="' +
+              escapeHtml(url) +
+              '" alt="' +
+              escapeHtml(name) +
+              '" loading="lazy" />' +
+              "</button>"
           );
         } else if (url) {
           parts.push(
-            '<a class="msg-att-file" href="' + escapeHtml(url) + '" download="' + escapeHtml(name) + '" title="' + escapeHtml(name) + '">' +
-              '<span class="msg-att-file-icon" aria-hidden="true">' + buildFileIconSvg() + "</span>" +
-              '<span class="msg-att-file-name">' + escapeHtml(name) + "</span>" +
-              (sizeLabel ? '<span class="msg-att-file-size">' + escapeHtml(sizeLabel) + "</span>" : "") +
-            "</a>"
+            '<a class="msg-att-file" href="' +
+              escapeHtml(url) +
+              '" download="' +
+              escapeHtml(name) +
+              '" title="' +
+              escapeHtml(name) +
+              '">' +
+              '<span class="msg-att-file-icon" aria-hidden="true">' +
+              buildFileIconSvg() +
+              "</span>" +
+              '<span class="msg-att-file-name">' +
+              escapeHtml(name) +
+              "</span>" +
+              (sizeLabel
+                ? '<span class="msg-att-file-size">' + escapeHtml(sizeLabel) + "</span>"
+                : "") +
+              "</a>"
           );
         } else {
           parts.push(
             '<span class="msg-att-file">' +
-              '<span class="msg-att-file-icon" aria-hidden="true">' + buildFileIconSvg() + "</span>" +
-              '<span class="msg-att-file-name">' + escapeHtml(name) + "</span>" +
-              (sizeLabel ? '<span class="msg-att-file-size">' + escapeHtml(sizeLabel) + "</span>" : "") +
-            "</span>"
+              '<span class="msg-att-file-icon" aria-hidden="true">' +
+              buildFileIconSvg() +
+              "</span>" +
+              '<span class="msg-att-file-name">' +
+              escapeHtml(name) +
+              "</span>" +
+              (sizeLabel
+                ? '<span class="msg-att-file-size">' + escapeHtml(sizeLabel) + "</span>"
+                : "") +
+              "</span>"
           );
         }
       }
       if (parts.length === 0) return "";
-      return '<div class="msg-user-attachments' + (isPending ? " pending" : "") + '">' + parts.join("") + "</div>";
+      return (
+        '<div class="msg-user-attachments' +
+        (isPending ? " pending" : "") +
+        '">' +
+        parts.join("") +
+        "</div>"
+      );
     }
 
     function openImageLightbox(url, name) {
@@ -10584,7 +12286,9 @@
       if (!telemetry) return "";
       const stepCount = telemetry.tools ? telemetry.tools.length : 0;
       const hasReasoning = telemetry.reasoning && telemetry.reasoning.length > 0;
-      const hasHandoffs = (telemetry.handoffs && telemetry.handoffs.length > 0) || (telemetry.delegationIds && telemetry.delegationIds.length > 0);
+      const hasHandoffs =
+        (telemetry.handoffs && telemetry.handoffs.length > 0) ||
+        (telemetry.delegationIds && telemetry.delegationIds.length > 0);
       const dur = telemetry.durationText || "";
       if (!stepCount && !hasReasoning && !hasHandoffs && !dur) return "";
 
@@ -10599,39 +12303,55 @@
         const job = findWorkJob(did);
         if (job && job.title) {
           chips.push(
-            '<button type="button" class="turn-artifact-chip" data-action="open-delegation" data-delegation-id="' + escapeHtml(did) + '">' +
+            '<button type="button" class="turn-artifact-chip" data-action="open-delegation" data-delegation-id="' +
+              escapeHtml(did) +
+              '">' +
               escapeHtml(humanizeJobTitle(job.title, 44)) +
-            "</button>"
+              "</button>"
           );
         }
       }
 
       return (
         '<div class="turn-footer">' +
-          chips.join("") +
-          '<button type="button" class="turn-inspect-btn" data-action="inspect-turn" data-inspect-entry-id="' + escapeHtml(String(entryId)) + '">' +
-            '<span>' + escapeHtml(label) + '</span><span aria-hidden="true">▸</span>' +
-          "</button>" +
+        chips.join("") +
+        '<button type="button" class="turn-inspect-btn" data-action="inspect-turn" data-inspect-entry-id="' +
+        escapeHtml(String(entryId)) +
+        '">' +
+        "<span>" +
+        escapeHtml(label) +
+        '</span><span aria-hidden="true">▸</span>' +
+        "</button>" +
         "</div>"
       );
     }
 
     function buildNativeMetricCardHtml(card) {
-      const cells = (card.metrics || []).map(function (m) {
-        return (
-          '<div class="native-metric-cell">' +
-            '<span class="native-metric-key">' + escapeHtml(m.key) + "</span>" +
-            '<span class="native-metric-val">' + escapeHtml(m.value) + "</span>" +
-          "</div>"
-        );
-      }).join("");
+      const cells = (card.metrics || [])
+        .map(function (m) {
+          return (
+            '<div class="native-metric-cell">' +
+            '<span class="native-metric-key">' +
+            escapeHtml(m.key) +
+            "</span>" +
+            '<span class="native-metric-val">' +
+            escapeHtml(m.value) +
+            "</span>" +
+            "</div>"
+          );
+        })
+        .join("");
       return (
         '<div class="native-metric-card">' +
-          '<div class="native-metric-head">' +
-            '<span class="native-metric-title">' + escapeHtml(card.title) + "</span>" +
-            (card.subtitle ? '<span class="native-metric-sub">' + escapeHtml(card.subtitle) + "</span>" : "") +
-          "</div>" +
-          (cells ? '<div class="native-metric-grid">' + cells + "</div>" : "") +
+        '<div class="native-metric-head">' +
+        '<span class="native-metric-title">' +
+        escapeHtml(card.title) +
+        "</span>" +
+        (card.subtitle
+          ? '<span class="native-metric-sub">' + escapeHtml(card.subtitle) + "</span>"
+          : "") +
+        "</div>" +
+        (cells ? '<div class="native-metric-grid">' + cells + "</div>" : "") +
         "</div>"
       );
     }
@@ -10643,21 +12363,23 @@
 
       if (effectiveRole === "user") {
         const isPending = Boolean(entry.pending);
-        wrapper.className = "entry-row entry-user msg-user-wrap" + (isPending ? " is-optimistic" : "");
+        wrapper.className =
+          "entry-row entry-user msg-user-wrap" + (isPending ? " is-optimistic" : "");
         if (entry.submission_id) {
           wrapper.setAttribute("data-submission-id", String(entry.submission_id));
         }
         const attsHtml = buildUserAttachmentsHtml(entry.attachments, false);
         const text = entry.text || "";
-        const textHtml = text.length > 0
-          ? '<div class="msg-user-text">' + escapeHtml(text) + "</div>"
-          : "";
+        const textHtml =
+          text.length > 0 ? '<div class="msg-user-text">' + escapeHtml(text) + "</div>" : "";
         wrapper.innerHTML =
-          '<div class="msg-user' + (isPending ? " pending" : "") + '">' +
-            '<div class="msg-user-body">' +
-              textHtml +
-              attsHtml +
-            "</div>" +
+          '<div class="msg-user' +
+          (isPending ? " pending" : "") +
+          '">' +
+          '<div class="msg-user-body">' +
+          textHtml +
+          attsHtml +
+          "</div>" +
           "</div>" +
           (isPending ? '<div class="msg-user-meta">Sending…</div>' : "");
         return wrapper;
@@ -10667,7 +12389,8 @@
         wrapper.className = "entry-row entry-assistant msg-assistant";
         const eid = entry.id != null ? String(entry.id) : "";
         const footerHtml = !store.showInlineWorkSteps ? buildTurnFooterHtml(eid, telemetry) : "";
-        wrapper.innerHTML = '<div class="prose">' + renderProseMarkdown(entry.text || "") + "</div>" + footerHtml;
+        wrapper.innerHTML =
+          '<div class="prose">' + renderProseMarkdown(entry.text || "") + "</div>" + footerHtml;
         if (ade) ade.enhanceEntryElement(wrapper, entry);
         return wrapper;
       }
@@ -10691,11 +12414,16 @@
         const handle = did ? resolveDelegationLabel(did) : "";
         const rawLabel = String(entry.text || did || "Delegation queued").replace(/^[⋔↳]\s+/, "");
         wrapper.innerHTML =
-          '<button type="button" class="transcript-divider-label transcript-divider-action" data-action="open-delegation" data-delegation-id="' + escapeHtml(did) + '">' +
-            '<span aria-hidden="true">⋔</span> ' + escapeHtml(rawLabel) + " " +
-            '<span class="transcript-divider-action-tail">' + (handle ? escapeHtml(handle) + " " : "") +
-              '<span aria-hidden="true">›</span>' +
-            "</span>" +
+          '<button type="button" class="transcript-divider-label transcript-divider-action" data-action="open-delegation" data-delegation-id="' +
+          escapeHtml(did) +
+          '">' +
+          '<span aria-hidden="true">⋔</span> ' +
+          escapeHtml(rawLabel) +
+          " " +
+          '<span class="transcript-divider-action-tail">' +
+          (handle ? escapeHtml(handle) + " " : "") +
+          '<span aria-hidden="true">›</span>' +
+          "</span>" +
           "</button>";
         return wrapper;
       }
@@ -10705,13 +12433,15 @@
         const formatted = formatSystemEventText(entry.text || "");
         wrapper.innerHTML =
           '<span class="transcript-divider-label"><span aria-hidden="true">↳</span> ' +
-            renderInlineMarkdown(formatted, { resolveDelegationLabel: resolveDelegationLabel }) + "</span>";
+          renderInlineMarkdown(formatted, { resolveDelegationLabel: resolveDelegationLabel }) +
+          "</span>";
         return wrapper;
       }
 
       if (effectiveRole === "turn_summary") {
         wrapper.className = "entry-row entry-turn-summary transcript-divider";
-        wrapper.innerHTML = '<span class="transcript-divider-label">' + escapeHtml(entry.text || "") + "</span>";
+        wrapper.innerHTML =
+          '<span class="transcript-divider-label">' + escapeHtml(entry.text || "") + "</span>";
         if (ade) ade.enhanceEntryElement(wrapper, entry);
         return wrapper;
       }
@@ -10731,15 +12461,18 @@
       }
       if (ANSI_SGR_TEST_RE.test(rawNotice)) {
         wrapper.className = "entry-row entry-notice entry-ansi-card";
-        wrapper.innerHTML = '<pre class="ansi-terminal-card">' + renderAnsiTerminalHtml(rawNotice) + "</pre>";
+        wrapper.innerHTML =
+          '<pre class="ansi-terminal-card">' + renderAnsiTerminalHtml(rawNotice) + "</pre>";
         return wrapper;
       }
       wrapper.className = "entry-row entry-notice entry-system-event";
       const noticeText = formatSystemEventText(entry.text || "");
       wrapper.innerHTML =
         '<div class="system-event system-event-notice notice-row">' +
-          '<span class="system-event-glyph notice-glyph" aria-hidden="true">·</span>' +
-          '<span class="system-event-text">' + renderInlineMarkdown(noticeText, { resolveDelegationLabel: resolveDelegationLabel }) + "</span>" +
+        '<span class="system-event-glyph notice-glyph" aria-hidden="true">·</span>' +
+        '<span class="system-event-text">' +
+        renderInlineMarkdown(noticeText, { resolveDelegationLabel: resolveDelegationLabel }) +
+        "</span>" +
         "</div>";
       return wrapper;
     }
@@ -10750,13 +12483,22 @@
       el.setAttribute("data-failed-id", rec.submission_id);
       el.innerHTML =
         '<div class="submit-error-info">' +
-          '<div class="submit-error-title">' + (rec.status === "delivery_unknown" ? "Delivery unknown · " : "Failed to send · ") + escapeHtml(rec.message) + "</div>" +
-          (rec.text ? '<div class="submit-error-preview">' + escapeHtml(rec.text) + "</div>" : "") +
+        '<div class="submit-error-title">' +
+        (rec.status === "delivery_unknown" ? "Delivery unknown · " : "Failed to send · ") +
+        escapeHtml(rec.message) +
+        "</div>" +
+        (rec.text ? '<div class="submit-error-preview">' + escapeHtml(rec.text) + "</div>" : "") +
         "</div>" +
         '<div class="submit-error-actions">' +
-          '<button type="button" class="btn-deny" data-action="edit-failed" data-failed-id="' + escapeHtml(rec.submission_id) + '">Edit</button>' +
-          '<button type="button" class="btn-approve" data-action="retry-failed" data-failed-id="' + escapeHtml(rec.submission_id) + '">Retry</button>' +
-          '<button type="button" class="ann-del" data-action="dismiss-failed" data-failed-id="' + escapeHtml(rec.submission_id) + '" aria-label="Dismiss">×</button>' +
+        '<button type="button" class="btn-deny" data-action="edit-failed" data-failed-id="' +
+        escapeHtml(rec.submission_id) +
+        '">Edit</button>' +
+        '<button type="button" class="btn-approve" data-action="retry-failed" data-failed-id="' +
+        escapeHtml(rec.submission_id) +
+        '">Retry</button>' +
+        '<button type="button" class="ann-del" data-action="dismiss-failed" data-failed-id="' +
+        escapeHtml(rec.submission_id) +
+        '" aria-label="Dismiss">×</button>' +
         "</div>";
       return el;
     }
@@ -10798,8 +12540,15 @@
         }
       });
       submit.addEventListener("click", function () {
-        const current = mergeWorkSummaryAndDetail(findWorkJob(job.id), store.delegationDetails.get(job.id));
-        if (!current || current.state !== "needs_you" || approvalRevisionKey(current) !== card.getAttribute("data-approval-rev")) {
+        const current = mergeWorkSummaryAndDetail(
+          findWorkJob(job.id),
+          store.delegationDetails.get(job.id)
+        );
+        if (
+          !current ||
+          current.state !== "needs_you" ||
+          approvalRevisionKey(current) !== card.getAttribute("data-approval-rev")
+        ) {
           showToast("Question changed. Review the latest version.");
           return;
         }
@@ -10817,7 +12566,8 @@
       card.choices = choices;
       card.setAttribute("data-approval-rev", key);
       const title = job.title || resolveDelegationLabel(job.id);
-      const prompt = (job.question && job.question.prompt) || job.blocker_text || job.blocker || title;
+      const prompt =
+        (job.question && job.question.prompt) || job.blocker_text || job.blocker || title;
       const meta = card.querySelector(".b3-meta");
       meta.textContent = title;
       meta.classList.toggle("hidden", store.activeThread.type !== "assistant" || title === prompt);
@@ -10834,7 +12584,8 @@
           btn.type = "button";
           btn.className = "btn-choice";
           btn.setAttribute("data-decision", value);
-          btn.textContent = choices && choices.length ? value : (value === "approve" ? "Approve" : "Deny");
+          btn.textContent =
+            choices && choices.length ? value : value === "approve" ? "Approve" : "Deny";
           btn.addEventListener("click", function () {
             if (decisions.get(job.id)?.value === value) decisions.delete(job.id);
             else decisions.set(job.id, { signature, value });
@@ -10854,17 +12605,27 @@
       const toggle = card.querySelector(".b3-toggle");
       const submit = card.querySelector('[data-action="send-answer"]');
       if (draft.text) card.noteOpen = true;
-      const attached = store.reviewNotes.filter(function (n) { return n.threadId === job.id; });
+      const attached = store.reviewNotes.filter(function (n) {
+        return n.threadId === job.id;
+      });
       const count = card.querySelector(".b3-review-count");
       count.classList.toggle("hidden", !attached.length);
-      count.textContent = attached.length + (attached.length === 1 ? " review note attached" : " review notes attached");
+      count.textContent =
+        attached.length +
+        (attached.length === 1 ? " review note attached" : " review notes attached");
       card.querySelector(".b3-note-stale").classList.toggle("hidden", !draft.revChanged);
       note.classList.toggle("hidden", !card.noteOpen);
       note.placeholder = selected ? "Optional note…" : "Write your answer…";
       note.setAttribute("aria-label", selected ? "Optional approval note" : "Your answer");
       if (note.value !== draft.text) note.value = draft.text;
       note.disabled = toggle.disabled = busy;
-      toggle.textContent = card.noteOpen ? (selected ? "Remove note" : "Clear answer") : (selected ? "+ Add note" : "Write answer");
+      toggle.textContent = card.noteOpen
+        ? selected
+          ? "Remove note"
+          : "Clear answer"
+        : selected
+          ? "+ Add note"
+          : "Write answer";
       toggle.setAttribute("aria-expanded", String(Boolean(card.noteOpen)));
       submit.disabled = busy || (!selected && !draft.text.trim());
       submit.textContent = busy ? "Sending…" : "Send answer";
@@ -10923,17 +12684,25 @@
       } else if (host.parentNode !== els.streamInner) {
         els.streamInner.appendChild(host);
       }
-      const items = store.work.needs_you.map(function (summary) {
-        return mergeWorkSummaryAndDetail(summary, store.delegationDetails.get(summary.id));
-      }).filter(function (job) {
-        return job.state === "needs_you" && answered.get(job.id) !== approvalRevisionKey(job);
-      }).map(function (job) {
-        return { job: job, choices: job.question_choices };
-      });
+      const items = store.work.needs_you
+        .map(function (summary) {
+          return mergeWorkSummaryAndDetail(summary, store.delegationDetails.get(summary.id));
+        })
+        .filter(function (job) {
+          return job.state === "needs_you" && answered.get(job.id) !== approvalRevisionKey(job);
+        })
+        .map(function (job) {
+          return { job: job, choices: job.question_choices };
+        });
       patchApprovalHost(host, items);
 
       for (const g of ghosts) {
-        if (!items.some(function (item) { return item.job.id === g.delegation_id; })) renderReceipt(host, g);
+        if (
+          !items.some(function (item) {
+            return item.job.id === g.delegation_id;
+          })
+        )
+          renderReceipt(host, g);
       }
       renderNeedsYouStrip();
     }
@@ -10954,12 +12723,16 @@
       const curToggle = cardEl.querySelector(".tool-card-toggle");
       const nextToggle = nextCard.querySelector(".tool-card-toggle");
       if (curToggle && nextToggle) {
-        curToggle.setAttribute("aria-expanded", nextToggle.getAttribute("aria-expanded") || "false");
+        curToggle.setAttribute(
+          "aria-expanded",
+          nextToggle.getAttribute("aria-expanded") || "false"
+        );
         const curGlyph = curToggle.querySelector(".tool-glyph");
         const nextGlyph = nextToggle.querySelector(".tool-glyph");
         if (curGlyph && nextGlyph) {
           curGlyph.className = nextGlyph.className;
-          if (curGlyph.textContent !== nextGlyph.textContent) curGlyph.textContent = nextGlyph.textContent;
+          if (curGlyph.textContent !== nextGlyph.textContent)
+            curGlyph.textContent = nextGlyph.textContent;
         }
         const curMain = curToggle.querySelector(".tool-card-main");
         const nextMain = nextToggle.querySelector(".tool-card-main");
@@ -10978,7 +12751,8 @@
       const curBody = cardEl.querySelector(".tool-card-body");
       if (nextFailed) {
         if (curFailed) {
-          if (curFailed.textContent !== nextFailed.textContent) curFailed.textContent = nextFailed.textContent;
+          if (curFailed.textContent !== nextFailed.textContent)
+            curFailed.textContent = nextFailed.textContent;
         } else if (curBody) {
           cardEl.insertBefore(nextFailed, curBody);
         } else {
@@ -11000,24 +12774,38 @@
       const gkey = groupEl.getAttribute("data-tool-group-key");
       if (!gkey) return;
       const segments = buildStreamSegments(store.entries);
-      const seg = segments.find(function (s) { return s.kind === "tool_group" && s.groupKey === gkey; });
+      const seg = segments.find(function (s) {
+        return s.kind === "tool_group" && s.groupKey === gkey;
+      });
       if (!seg) return;
       const expanded = store.expandedToolGroups.has(seg.groupKey);
-      const durText = seg.totalDurationMs > 0 ? (" · " + formatDuration(seg.totalDurationMs)) : "";
-      const metaText = durText ? (durText.slice(3) + " · 0 errors") : "0 errors";
+      const durText = seg.totalDurationMs > 0 ? " · " + formatDuration(seg.totalDurationMs) : "";
+      const metaText = durText ? durText.slice(3) + " · 0 errors" : "0 errors";
       const titleEl = groupEl.querySelector(".tool-step-group-title");
       const metaEl = groupEl.querySelector(".tool-step-group-meta");
       if (titleEl) titleEl.textContent = seg.count + " completed steps";
       if (metaEl) metaEl.textContent = metaText;
-      groupEl._renderSig = seg.groupKey + "|" + seg.count + "|" + seg.totalDurationMs + "|" + (expanded ? "1" : "0") + "|" + store.layoutMode;
+      groupEl._renderSig =
+        seg.groupKey +
+        "|" +
+        seg.count +
+        "|" +
+        seg.totalDurationMs +
+        "|" +
+        (expanded ? "1" : "0") +
+        "|" +
+        store.layoutMode;
     }
 
     function reconcileToolRunForEntry(entry, existingEl) {
       if (!els.streamInner || !entry) return false;
-      const idx = store.entries.findIndex(function (e) { return e === entry || (e && e.id === entry.id); });
+      const idx = store.entries.findIndex(function (e) {
+        return e === entry || (e && e.id === entry.id);
+      });
       if (idx < 0) return false;
 
-      const parentGroup = existingEl && existingEl.closest ? existingEl.closest(".tool-step-group") : null;
+      const parentGroup =
+        existingEl && existingEl.closest ? existingEl.closest(".tool-step-group") : null;
       const nowFoldable = isFoldableCompletedToolEntry(entry);
 
       let start = idx;
@@ -11028,7 +12816,9 @@
         const groupCards = parentGroup.querySelectorAll("[data-entry-id]");
         for (let i = 0; i < groupCards.length; i++) {
           const cid = groupCards[i].getAttribute("data-entry-id");
-          const cIdx = store.entries.findIndex(function (e) { return e && String(e.id) === cid; });
+          const cIdx = store.entries.findIndex(function (e) {
+            return e && String(e.id) === cid;
+          });
           if (cIdx >= 0) {
             if (cIdx < start) start = cIdx;
             if (cIdx > end) end = cIdx;
@@ -11039,13 +12829,18 @@
       while (start > 0 && isFoldableCompletedToolEntry(store.entries[start - 1])) {
         start -= 1;
       }
-      while (end + 1 < store.entries.length && isFoldableCompletedToolEntry(store.entries[end + 1])) {
+      while (
+        end + 1 < store.entries.length &&
+        isFoldableCompletedToolEntry(store.entries[end + 1])
+      ) {
         end += 1;
       }
 
       const affectedEntries = store.entries.slice(start, end + 1);
       const newSegments = buildStreamSegments(affectedEntries);
-      const producesGroup = newSegments.some(function (seg) { return seg.kind === "tool_group"; });
+      const producesGroup = newSegments.some(function (seg) {
+        return seg.kind === "tool_group";
+      });
 
       // If membership did not change (not in a group before and still below fold threshold), keep fast single-card patch
       if (!parentGroup && (!nowFoldable || !producesGroup)) {
@@ -11057,7 +12852,9 @@
       for (let i = 0; i < affectedEntries.length; i++) {
         const ae = affectedEntries[i];
         if (!ae || ae.id == null) continue;
-        const node = els.streamInner.querySelector('[data-entry-id="' + escapeSelector(String(ae.id)) + '"]');
+        const node = els.streamInner.querySelector(
+          '[data-entry-id="' + escapeSelector(String(ae.id)) + '"]'
+        );
         if (!node) continue;
         let top = node;
         if (node.closest) {
@@ -11074,7 +12871,9 @@
 
       // Sort topNodes by actual DOM order inside els.streamInner
       const streamChildren = Array.from(els.streamInner.children || []);
-      topNodes.sort(function (a, b) { return streamChildren.indexOf(a) - streamChildren.indexOf(b); });
+      topNodes.sort(function (a, b) {
+        return streamChildren.indexOf(a) - streamChildren.indexOf(b);
+      });
 
       const anchor = topNodes[0];
       for (let s = 0; s < newSegments.length; s++) {
@@ -11083,7 +12882,16 @@
         if (seg.kind === "tool_group") {
           const expanded = store.expandedToolGroups.has(seg.groupKey);
           built = buildToolStepGroupDom(seg);
-          built._renderSig = seg.groupKey + "|" + seg.count + "|" + seg.totalDurationMs + "|" + (expanded ? "1" : "0") + "|" + store.layoutMode;
+          built._renderSig =
+            seg.groupKey +
+            "|" +
+            seg.count +
+            "|" +
+            seg.totalDurationMs +
+            "|" +
+            (expanded ? "1" : "0") +
+            "|" +
+            store.layoutMode;
         } else {
           built = buildEntryDom(seg.entry);
           built._renderSig = entryRenderSignature(seg.entry);
@@ -11101,13 +12909,21 @@
       if (!els.streamInner) return;
       if (!store.showInlineWorkSteps && entry) {
         const eff = normalizeEntryRole(entry.role, entry.text, entry.attachments);
-        if (eff === "tool" || eff === "reasoning" || eff === "handoff_sent" || eff === "delegation_queued" || eff === "turn_summary") {
+        if (
+          eff === "tool" ||
+          eff === "reasoning" ||
+          eff === "handoff_sent" ||
+          eff === "delegation_queued" ||
+          eff === "turn_summary"
+        ) {
           renderAssistantStream(false);
           return;
         }
       }
       const options = opts && typeof opts === "object" ? opts : {};
-      const existing = els.streamInner.querySelector('[data-entry-id="' + escapeSelector(String(entry.id)) + '"]');
+      const existing = els.streamInner.querySelector(
+        '[data-entry-id="' + escapeSelector(String(entry.id)) + '"]'
+      );
       if (options.foldableChanged) {
         if (reconcileToolRunForEntry(entry, existing)) {
           return;
@@ -11196,7 +13012,8 @@
         if (hasReasoning && !store.showInlineWorkSteps) {
           if (!hasText) {
             if (reasoningSlot._calmThinking !== true) {
-              reasoningSlot.innerHTML = '<div class="calm-live-status"><span class="calm-live-status-dot" aria-hidden="true"></span><span>Thinking…</span></div>';
+              reasoningSlot.innerHTML =
+                '<div class="calm-live-status"><span class="calm-live-status-dot" aria-hidden="true"></span><span>Thinking…</span></div>';
               reasoningSlot._calmThinking = true;
             }
           } else if (reasoningSlot.innerHTML) {
@@ -11208,17 +13025,21 @@
           const isOpen = store.openDisclosures.has("live_reasoning");
           const rawR = store.turn.streaming_reasoning;
           const preview = rawR.slice(0, 240).replace(/\s+/g, " ").trim();
-          const shortPreview = preview.length > 96 ? (preview.slice(0, 95) + "…") : preview;
+          const shortPreview = preview.length > 96 ? preview.slice(0, 95) + "…" : preview;
           let card = reasoningSlot.querySelector(".live-reasoning");
           if (!card) {
             reasoningSlot.innerHTML =
-              '<div class="disclosure reasoning-card live-reasoning' + (isOpen ? " open" : "") + '" data-disclosure-key="live_reasoning">' +
-                '<button type="button" class="disclosure-toggle reasoning-toggle" data-action="toggle-disclosure" aria-expanded="' + (isOpen ? "true" : "false") + '">' +
-                  '<span class="disclosure-chevron" aria-hidden="true">▸</span>' +
-                  '<span class="reasoning-tag">Thinking…</span>' +
-                  '<span class="reasoning-preview"></span>' +
-                "</button>" +
-                '<div class="disclosure-body reasoning-disclosure-body"><div class="reasoning-body prose"></div></div>' +
+              '<div class="disclosure reasoning-card live-reasoning' +
+              (isOpen ? " open" : "") +
+              '" data-disclosure-key="live_reasoning">' +
+              '<button type="button" class="disclosure-toggle reasoning-toggle" data-action="toggle-disclosure" aria-expanded="' +
+              (isOpen ? "true" : "false") +
+              '">' +
+              '<span class="disclosure-chevron" aria-hidden="true">▸</span>' +
+              '<span class="reasoning-tag">Thinking…</span>' +
+              '<span class="reasoning-preview"></span>' +
+              "</button>" +
+              '<div class="disclosure-body reasoning-disclosure-body"><div class="reasoning-body prose"></div></div>' +
               "</div>";
             card = reasoningSlot.querySelector(".live-reasoning");
           }
@@ -11231,10 +13052,15 @@
             if (isOpen) {
               const bodyEl = card.querySelector(".reasoning-body");
               if (bodyEl) {
-                patchStreamingMarkdownContainer(bodyEl, rawR, {
-                  layoutMode: getEffectiveLayoutMode(store),
-                  resolveDelegationLabel: resolveDelegationLabel
-                }, doc);
+                patchStreamingMarkdownContainer(
+                  bodyEl,
+                  rawR,
+                  {
+                    layoutMode: getEffectiveLayoutMode(store),
+                    resolveDelegationLabel: resolveDelegationLabel,
+                  },
+                  doc
+                );
               }
             }
           }
@@ -11252,10 +13078,15 @@
             proseEl.className = "prose";
             proseSlot.appendChild(proseEl);
           }
-          patchStreamingMarkdownContainer(proseEl, store.turn.streaming_text, {
-            layoutMode: getEffectiveLayoutMode(store),
-            resolveDelegationLabel: resolveDelegationLabel
-          }, doc);
+          patchStreamingMarkdownContainer(
+            proseEl,
+            store.turn.streaming_text,
+            {
+              layoutMode: getEffectiveLayoutMode(store),
+              resolveDelegationLabel: resolveDelegationLabel,
+            },
+            doc
+          );
         } else if (proseSlot.firstElementChild || proseSlot.innerHTML) {
           proseSlot.innerHTML = "";
         }
@@ -11265,7 +13096,10 @@
         if (showBusy) {
           const phaseTxt = store.turn.phase === "thinking" ? "Thinking…" : "Working…";
           if (busySlot._renderedPhase !== phaseTxt) {
-            busySlot.innerHTML = '<div class="stream-indicator"><span class="dot pulse" aria-hidden="true"></span><span>' + escapeHtml(phaseTxt) + "</span></div>";
+            busySlot.innerHTML =
+              '<div class="stream-indicator"><span class="dot pulse" aria-hidden="true"></span><span>' +
+              escapeHtml(phaseTxt) +
+              "</span></div>";
             busySlot._renderedPhase = phaseTxt;
           }
         } else if (busySlot._renderedPhase != null || busySlot.innerHTML) {
@@ -11287,14 +13121,25 @@
             telemetry.tools ? telemetry.tools.length : 0,
             telemetry.reasoning ? telemetry.reasoning.length : 0,
             telemetry.durationText || "",
-            telemetry.delegationIds ? telemetry.delegationIds.join(",") : ""
+            telemetry.delegationIds ? telemetry.delegationIds.join(",") : "",
           ].join(":")
         : "";
       const cacheKey = (store.showInlineWorkSteps ? "1" : "0") + "|" + telSig;
-      if (entry._sigCache && entry._sigCacheKey === cacheKey && !entry.pending && !entry.tool_card) {
+      if (
+        entry._sigCache &&
+        entry._sigCacheKey === cacheKey &&
+        !entry.pending &&
+        !entry.tool_card
+      ) {
         return entry._sigCache;
       }
-      if (entry._sigCache && entry._sigCacheKey === cacheKey && entry.tool_card && entry.tool_card.state !== "running" && entry.tool_card.state !== "pending") {
+      if (
+        entry._sigCache &&
+        entry._sigCacheKey === cacheKey &&
+        entry.tool_card &&
+        entry.tool_card.state !== "running" &&
+        entry.tool_card.state !== "pending"
+      ) {
         return entry._sigCache;
       }
       const sig = [
@@ -11305,9 +13150,13 @@
         entry.delegation_id || "",
         entry.tool_card ? JSON.stringify(entry.tool_card) : "",
         entry.attachments ? JSON.stringify(entry.attachments) : "",
-        telSig
+        telSig,
       ].join("\u0000");
-      if (!entry.pending && (!entry.tool_card || (entry.tool_card.state !== "running" && entry.tool_card.state !== "pending"))) {
+      if (
+        !entry.pending &&
+        (!entry.tool_card ||
+          (entry.tool_card.state !== "running" && entry.tool_card.state !== "pending"))
+      ) {
         entry._sigCache = sig;
         entry._sigCacheKey = cacheKey;
       }
@@ -11320,7 +13169,7 @@
       const count = store.unreadNewCount || 0;
       const isLiveStreaming = Boolean(
         store.activeThread.type === "assistant" &&
-        (store.turn.busy || store.turn.streaming_text || store.turn.streaming_reasoning)
+          (store.turn.busy || store.turn.streaming_text || store.turn.streaming_reasoning)
       );
       if (nearBottom) {
         store.unreadNewCount = 0;
@@ -11344,7 +13193,12 @@
     }
 
     async function loadEarlierTranscript() {
-      if (store.transcriptLoadingEarlier || !store.transcriptHasMore || !store.transcriptOldestCursor) return;
+      if (
+        store.transcriptLoadingEarlier ||
+        !store.transcriptHasMore ||
+        !store.transcriptOldestCursor
+      )
+        return;
       const reqGen = store.transcriptGeneration || 0;
       const reqCursor = store.transcriptOldestCursor;
       store.transcriptLoadingEarlier = true;
@@ -11352,15 +13206,23 @@
       try {
         const url = "/api/transcript?before=" + encodeURIComponent(reqCursor) + "&limit=50";
         const resp = await apiFetch(url, { method: "GET" });
-        if ((store.transcriptGeneration || 0) !== reqGen || store.transcriptOldestCursor !== reqCursor) return;
+        if (
+          (store.transcriptGeneration || 0) !== reqGen ||
+          store.transcriptOldestCursor !== reqCursor
+        )
+          return;
         if (!resp.ok) return;
         const page = await resp.json();
-        if ((store.transcriptGeneration || 0) !== reqGen || store.transcriptOldestCursor !== reqCursor) return;
+        if (
+          (store.transcriptGeneration || 0) !== reqGen ||
+          store.transcriptOldestCursor !== reqCursor
+        )
+          return;
         const prevHeight = els.stream ? els.stream.scrollHeight : 0;
         const prevTop = els.stream ? els.stream.scrollTop : 0;
         const res = prependTranscriptPage(store, page, {
           expectedGeneration: reqGen,
-          expectedCursor: reqCursor
+          expectedCursor: reqCursor,
         });
         if (res.discarded) return;
         store.transcriptLoadingEarlier = false;
@@ -11385,12 +13247,18 @@
 
     async function loadEarlierDelegationEvents(id) {
       const detail = store.delegationDetails.get(id);
-      if (!detail || !detail.has_more || detail.oldest_cursor == null || detail._loadingEarlier) return;
+      if (!detail || !detail.has_more || detail.oldest_cursor == null || detail._loadingEarlier)
+        return;
       const reqCursor = detail.oldest_cursor;
       detail._loadingEarlier = true;
       renderDelegationStream();
       try {
-        const url = "/api/delegations/" + encodeURIComponent(id) + "?before=" + encodeURIComponent(String(reqCursor)) + "&limit=50";
+        const url =
+          "/api/delegations/" +
+          encodeURIComponent(id) +
+          "?before=" +
+          encodeURIComponent(String(reqCursor)) +
+          "&limit=50";
         const resp = await apiFetch(url, { method: "GET" });
         if (!resp.ok || signedOut) return;
         const data = await resp.json();
@@ -11416,14 +13284,19 @@
           syncReviewSheetFromRoute();
         }
       } catch (_) {
-        if (!signedOut && store.activeThread.type === "delegation" && store.activeThread.id === id) {
+        if (
+          !signedOut &&
+          store.activeThread.type === "delegation" &&
+          store.activeThread.id === id
+        ) {
           showToast("Could not load earlier delegation events.");
         }
       } finally {
         const cur = store.delegationDetails.get(id);
         if (cur && cur._loadingEarlier) {
           cur._loadingEarlier = false;
-          if (store.activeThread.type === "delegation" && store.activeThread.id === id) renderDelegationStream();
+          if (store.activeThread.type === "delegation" && store.activeThread.id === id)
+            renderDelegationStream();
         }
       }
     }
@@ -11434,8 +13307,8 @@
       wrap.className = "tool-step-group" + (expanded ? " expanded" : "");
       wrap.setAttribute("data-tool-group-key", seg.groupKey);
 
-      const durText = seg.totalDurationMs > 0 ? (" · " + formatDuration(seg.totalDurationMs)) : "";
-      const metaText = durText ? (durText.slice(3) + " · 0 errors") : "0 errors";
+      const durText = seg.totalDurationMs > 0 ? " · " + formatDuration(seg.totalDurationMs) : "";
+      const metaText = durText ? durText.slice(3) + " · 0 errors" : "0 errors";
       const toggle = doc.createElement("button");
       toggle.type = "button";
       toggle.className = "tool-step-group-toggle";
@@ -11444,8 +13317,12 @@
       toggle.setAttribute("aria-expanded", expanded ? "true" : "false");
       toggle.innerHTML =
         '<span class="tool-step-group-chevron" aria-hidden="true">▸</span>' +
-        '<span class="tool-step-group-title">' + escapeHtml(seg.count + " completed steps") + "</span>" +
-        '<span class="tool-step-group-meta">' + escapeHtml(metaText) + "</span>";
+        '<span class="tool-step-group-title">' +
+        escapeHtml(seg.count + " completed steps") +
+        "</span>" +
+        '<span class="tool-step-group-meta">' +
+        escapeHtml(metaText) +
+        "</span>";
 
       const body = doc.createElement("div");
       body.className = "tool-step-group-body";
@@ -11466,13 +13343,13 @@
       const wasAssistant = els.streamInner.classList.contains("stream-assistant");
       els.streamInner.classList.add("stream-assistant");
 
-      const isEmpty = (
+      const isEmpty =
         store.entries.length === 0 &&
         store.failedSubmissions.length === 0 &&
         !store.turn.busy &&
-        store.work.needs_you.length === 0 && store.ghostResolutions.size === 0 &&
-        !store.transcriptHasMore
-      );
+        store.work.needs_you.length === 0 &&
+        store.ghostResolutions.size === 0 &&
+        !store.transcriptHasMore;
 
       if (isEmpty) {
         cancelScheduledLiveStreamPatch();
@@ -11531,17 +13408,22 @@
           bar = doc.createElement("div");
           bar.id = "loadEarlierBar";
           bar.className = "load-earlier-bar";
-          bar.innerHTML = '<button type="button" class="load-earlier-btn" data-action="load-earlier-transcript">Load earlier messages</button>';
+          bar.innerHTML =
+            '<button type="button" class="load-earlier-btn" data-action="load-earlier-transcript">Load earlier messages</button>';
         }
         const btn = bar.querySelector("button");
         if (btn) {
           btn.disabled = Boolean(store.transcriptLoadingEarlier);
-          btn.textContent = store.transcriptLoadingEarlier ? "Loading earlier messages…" : "Load earlier messages";
+          btn.textContent = store.transcriptLoadingEarlier
+            ? "Loading earlier messages…"
+            : "Load earlier messages";
         }
         desiredNodes.push(bar);
       }
 
-      const calmGrouped = groupCalmStreamTurns(store.entries, { showInlineWorkSteps: store.showInlineWorkSteps });
+      const calmGrouped = groupCalmStreamTurns(store.entries, {
+        showInlineWorkSteps: store.showInlineWorkSteps,
+      });
       latestTurnTelemetry = calmGrouped.telemetryByEntryId;
 
       if (calmGrouped.showInline) {
@@ -11550,7 +13432,16 @@
           const seg = segments[s];
           if (seg.kind === "tool_group") {
             const expanded = store.expandedToolGroups.has(seg.groupKey);
-            const groupSig = seg.groupKey + "|" + seg.count + "|" + seg.totalDurationMs + "|" + (expanded ? "1" : "0") + "|" + store.layoutMode;
+            const groupSig =
+              seg.groupKey +
+              "|" +
+              seg.count +
+              "|" +
+              seg.totalDurationMs +
+              "|" +
+              (expanded ? "1" : "0") +
+              "|" +
+              store.layoutMode;
             let gEl = existingGroups.get(seg.groupKey);
             if (!gEl || gEl._renderSig !== groupSig) {
               const builtGroup = buildToolStepGroupDom(seg);
@@ -11566,7 +13457,7 @@
           if (store.unreadDividerEntryId != null && entry.id === store.unreadDividerEntryId) {
             let div = existingUnreadDivider;
             const timeLabel = formatTimestamp(store.unreadDividerTsMs || entry.ts_ms);
-            const divText = timeLabel ? ("New since " + timeLabel) : "New messages";
+            const divText = timeLabel ? "New since " + timeLabel : "New messages";
             if (!div) {
               div = doc.createElement("div");
               div.id = "unreadDivider";
@@ -11576,7 +13467,7 @@
             desiredNodes.push(div);
           }
 
-          const eid = entry.id != null ? String(entry.id) : ("idx_" + seg.index);
+          const eid = entry.id != null ? String(entry.id) : "idx_" + seg.index;
           const sig = entryRenderSignature(entry, null);
           let el = existingEntries.get(eid);
           if (!el && entry.submission_id && entry.role === "user") {
@@ -11597,7 +13488,12 @@
               if (entry.role === "tool" && el.classList.contains("entry-tool")) {
                 patchToolCardInPlace(el, entry);
                 el._renderSig = sig;
-              } else if (entry.role === "user" && el.classList.contains("entry-user") && !entry.pending && el.classList.contains("is-optimistic")) {
+              } else if (
+                entry.role === "user" &&
+                el.classList.contains("entry-user") &&
+                !entry.pending &&
+                el.classList.contains("is-optimistic")
+              ) {
                 el.classList.remove("is-optimistic");
                 const bubble = el.querySelector(".msg-user");
                 if (bubble) bubble.classList.remove("pending");
@@ -11624,7 +13520,7 @@
           if (store.unreadDividerEntryId != null && entry.id === store.unreadDividerEntryId) {
             let div = existingUnreadDivider;
             const timeLabel = formatTimestamp(store.unreadDividerTsMs || entry.ts_ms);
-            const divText = timeLabel ? ("New since " + timeLabel) : "New messages";
+            const divText = timeLabel ? "New since " + timeLabel : "New messages";
             if (!div) {
               div = doc.createElement("div");
               div.id = "unreadDivider";
@@ -11634,7 +13530,7 @@
             desiredNodes.push(div);
           }
 
-          const eid = entry.id != null ? String(entry.id) : ("idx_" + item.index);
+          const eid = entry.id != null ? String(entry.id) : "idx_" + item.index;
           const telemetry = calmGrouped.telemetryByEntryId.get(eid) || null;
           const sig = entryRenderSignature(entry, telemetry);
           let el = existingEntries.get(eid);
@@ -11653,7 +13549,12 @@
           }
           if (el) {
             if (el._renderSig !== sig) {
-              if (entry.role === "user" && el.classList.contains("entry-user") && !entry.pending && el.classList.contains("is-optimistic")) {
+              if (
+                entry.role === "user" &&
+                el.classList.contains("entry-user") &&
+                !entry.pending &&
+                el.classList.contains("is-optimistic")
+              ) {
                 el.classList.remove("is-optimistic");
                 const bubble = el.querySelector(".msg-user");
                 if (bubble) bubble.classList.remove("pending");
@@ -11674,17 +13575,27 @@
           desiredNodes.push(el);
         }
 
-        if (calmGrouped.liveTools && calmGrouped.liveTools.length > 0 && !store.turn.streaming_text) {
+        if (
+          calmGrouped.liveTools &&
+          calmGrouped.liveTools.length > 0 &&
+          !store.turn.streaming_text
+        ) {
           const latestLive = calmGrouped.liveTools[calmGrouped.liveTools.length - 1];
           const card = latestLive.tool_card || {};
-          const phrase = humanizeProgressText(card.command ? ("$ " + card.command) : (card.tool_name || "Working")) || "Working";
+          const phrase =
+            humanizeProgressText(
+              card.command ? "$ " + card.command : card.tool_name || "Working"
+            ) || "Working";
           let statusEl = doc.getElementById("calmLiveToolStatus");
           if (!statusEl) {
             statusEl = doc.createElement("div");
             statusEl.id = "calmLiveToolStatus";
             statusEl.className = "entry-row calm-live-status";
           }
-          const nextHtml = '<span class="calm-live-status-dot" aria-hidden="true"></span><span>' + escapeHtml(phrase) + "…</span>";
+          const nextHtml =
+            '<span class="calm-live-status-dot" aria-hidden="true"></span><span>' +
+            escapeHtml(phrase) +
+            "…</span>";
           if (statusEl.innerHTML !== nextHtml) statusEl.innerHTML = nextHtml;
           desiredNodes.push(statusEl);
         }
@@ -11701,7 +13612,8 @@
 
       const liveHost = doc.getElementById("liveStreamHost");
       if (liveHost && liveHost.parentNode === els.streamInner) desiredNodes.push(liveHost);
-      if (existingNeedsHost && existingNeedsHost.parentNode === els.streamInner) desiredNodes.push(existingNeedsHost);
+      if (existingNeedsHost && existingNeedsHost.parentNode === els.streamInner)
+        desiredNodes.push(existingNeedsHost);
 
       const desiredSet = new Set(desiredNodes);
       let child = els.streamInner.firstElementChild;
@@ -11731,33 +13643,60 @@
       if (els.composerDock) els.composerDock.classList.add("hidden");
 
       const urlDisplay = router.getUrl();
-      if (currentRoute && currentRoute.kind === "delegation" && currentRoute.resolution === "ambiguous") {
-        const matches = Array.isArray(currentRoute.ambiguousMatches) ? currentRoute.ambiguousMatches : [];
-        const rowsHtml = matches.map(function (job) {
-          const slug = Router.buildDelegationSlug(job.id, job.title);
-          const st = jobDisplayState(job);
-          const space = resolveJobSpaceSlug(job);
-          return (
-            '<button type="button" class="route-disambig-row" data-action="open-delegation" data-delegation-id="' + escapeHtml(job.id) + '">' +
+      if (
+        currentRoute &&
+        currentRoute.kind === "delegation" &&
+        currentRoute.resolution === "ambiguous"
+      ) {
+        const matches = Array.isArray(currentRoute.ambiguousMatches)
+          ? currentRoute.ambiguousMatches
+          : [];
+        const rowsHtml = matches
+          .map(function (job) {
+            const slug = Router.buildDelegationSlug(job.id, job.title);
+            const st = jobDisplayState(job);
+            const space = resolveJobSpaceSlug(job);
+            return (
+              '<button type="button" class="route-disambig-row" data-action="open-delegation" data-delegation-id="' +
+              escapeHtml(job.id) +
+              '">' +
               '<span class="route-disambig-main">' +
-                '<span class="' + dotClassForState(job.state, job) + '" aria-hidden="true"></span>' +
-                '<span class="route-disambig-title">' + escapeHtml(job.title || job.id) + "</span>" +
+              '<span class="' +
+              dotClassForState(job.state, job) +
+              '" aria-hidden="true"></span>' +
+              '<span class="route-disambig-title">' +
+              escapeHtml(job.title || job.id) +
               "</span>" +
-              '<span class="route-disambig-meta">' + escapeHtml((job.handle || job.id) + " · " + space + (st ? " · " + stateLabel(st, job) : "") + " · /work/" + slug) + "</span>" +
-            "</button>"
-          );
-        }).join("");
+              "</span>" +
+              '<span class="route-disambig-meta">' +
+              escapeHtml(
+                (job.handle || job.id) +
+                  " · " +
+                  space +
+                  (st ? " · " + stateLabel(st, job) : "") +
+                  " · /work/" +
+                  slug
+              ) +
+              "</span>" +
+              "</button>"
+            );
+          })
+          .join("");
 
         els.streamInner.innerHTML =
           '<div class="route-recovery-card" data-route-recovery="ambiguous">' +
-            '<div class="route-recovery-eyebrow">Multiple matches</div>' +
-            '<h1 class="route-recovery-title">More than one work item matches &ldquo;' + escapeHtml(currentRoute.ref ? currentRoute.ref.decoded : "") + '&rdquo;</h1>' +
-            '<p class="route-recovery-body">Choose the exact work item you meant. Canonical links include each item&#39;s stable ID so duplicate titles never collide.</p>' +
-            '<div class="route-disambig-list">' + rowsHtml + "</div>" +
-            '<div class="route-recovery-actions">' +
-              '<button type="button" class="btn-primary" data-action="route-go-work">Open Work Dashboard</button>' +
-              '<button type="button" class="quiet-btn" data-action="route-go-assistant">Go to Assistant</button>' +
-            "</div>" +
+          '<div class="route-recovery-eyebrow">Multiple matches</div>' +
+          '<h1 class="route-recovery-title">More than one work item matches &ldquo;' +
+          escapeHtml(currentRoute.ref ? currentRoute.ref.decoded : "") +
+          "&rdquo;</h1>" +
+          '<p class="route-recovery-body">Choose the exact work item you meant. Canonical links include each item&#39;s stable ID so duplicate titles never collide.</p>' +
+          '<div class="route-disambig-list">' +
+          rowsHtml +
+          "</div>" +
+          '<div class="route-recovery-actions">' +
+          '<button type="button" class="btn-primary" data-action="route-go-work">Open Work Dashboard</button>' +
+          '<button type="button" class="quiet-btn" data-action="route-go-assistant">Go to Assistant</button>' +
+          "</div>" +
           "</div>";
         return;
       }
@@ -11767,28 +13706,50 @@
       let body = "This link does not match a Simplex surface or view.";
       let recoveryKind = "unknown_route";
 
-      if (currentRoute && currentRoute.kind === "delegation" && currentRoute.resolution === "not_found") {
+      if (
+        currentRoute &&
+        currentRoute.kind === "delegation" &&
+        currentRoute.resolution === "not_found"
+      ) {
         recoveryKind = "unknown_delegation";
         eyebrow = "Work item not found";
         title = "We couldn&#39;t find that work item";
-        body = "This delegation may have been deleted, pruned, or belong to another daemon session.";
-      } else if (currentRoute && currentRoute.kind === "not_found" && currentRoute.reason === "unknown_space") {
+        body =
+          "This delegation may have been deleted, pruned, or belong to another daemon session.";
+      } else if (
+        currentRoute &&
+        currentRoute.kind === "not_found" &&
+        currentRoute.reason === "unknown_space"
+      ) {
         recoveryKind = "unknown_space";
         eyebrow = "Space not found";
-        title = 'Space &ldquo;' + escapeHtml(currentRoute.missingSpace || "") + '&rdquo; wasn&#39;t found';
+        title =
+          "Space &ldquo;" +
+          escapeHtml(currentRoute.missingSpace || "") +
+          "&rdquo; wasn&#39;t found";
         body = "No registered Space or active work item matches that slug.";
       }
 
       els.streamInner.innerHTML =
-        '<div class="route-recovery-card" data-route-recovery="' + escapeHtml(recoveryKind) + '">' +
-          '<div class="route-recovery-eyebrow">' + eyebrow + "</div>" +
-          '<h1 class="route-recovery-title">' + title + "</h1>" +
-          '<p class="route-recovery-body">' + body + "</p>" +
-          '<div class="route-recovery-path">' + escapeHtml(urlDisplay) + "</div>" +
-          '<div class="route-recovery-actions">' +
-            '<button type="button" class="btn-primary" data-action="route-go-assistant">Go to Assistant</button>' +
-            '<button type="button" class="quiet-btn" data-action="route-go-work">Open Work Dashboard</button>' +
-          "</div>" +
+        '<div class="route-recovery-card" data-route-recovery="' +
+        escapeHtml(recoveryKind) +
+        '">' +
+        '<div class="route-recovery-eyebrow">' +
+        eyebrow +
+        "</div>" +
+        '<h1 class="route-recovery-title">' +
+        title +
+        "</h1>" +
+        '<p class="route-recovery-body">' +
+        body +
+        "</p>" +
+        '<div class="route-recovery-path">' +
+        escapeHtml(urlDisplay) +
+        "</div>" +
+        '<div class="route-recovery-actions">' +
+        '<button type="button" class="btn-primary" data-action="route-go-assistant">Go to Assistant</button>' +
+        '<button type="button" class="quiet-btn" data-action="route-go-work">Open Work Dashboard</button>' +
+        "</div>" +
         "</div>";
     }
 
@@ -11801,162 +13762,262 @@
       const detail = store.delegationDetails.get(id);
       const data = mergeWorkSummaryAndDetail(summary, detail) || { id: id };
       const detailErr = store.delegationErrors.get(id);
-      const loading = (store.delegationLoading.has(id) || (currentRoute && currentRoute.kind === "delegation" && currentRoute.resolution === "pending")) && !detail && !detailErr;
+      const loading =
+        (store.delegationLoading.has(id) ||
+          (currentRoute &&
+            currentRoute.kind === "delegation" &&
+            currentRoute.resolution === "pending")) &&
+        !detail &&
+        !detailErr;
       const state = data.state || data.own_state || "";
-      const isActive = state === "running" || state === "queued" || state === "waiting" || state === "needs_you" || state === "paused" || state === "scheduled";
+      const isActive =
+        state === "running" ||
+        state === "queued" ||
+        state === "waiting" ||
+        state === "needs_you" ||
+        state === "paused" ||
+        state === "scheduled";
 
       const metaParts = [];
-      const effRev = (data.guard && data.guard.rev != null) ? data.guard.rev : data.rev;
+      const effRev = data.guard && data.guard.rev != null ? data.guard.rev : data.rev;
       const branchLabel = data.branch || data.branch_name;
       const placeLabel = data.cwd || data.place;
       if (data.isolation) metaParts.push(data.isolation);
       if (branchLabel) metaParts.push(branchLabel);
       if (placeLabel) metaParts.push(placeLabel);
       if (data.model_name) {
-        metaParts.push(data.model_name + (data.reasoning_effort ? " · " + data.reasoning_effort : ""));
+        metaParts.push(
+          data.model_name + (data.reasoning_effort ? " · " + data.reasoning_effort : "")
+        );
       }
 
       const tabs = buildReviewTabsForDelegation(detail, summary);
-      const artifactsHtml = tabs.length > 0 ? (
-        '<div class="delegation-section-heading">Artifacts &amp; Inspection</div>' +
-        '<div class="artifact-list">' +
-          tabs.map(function (tab) {
-            const diffStat = tab.kind === "diff" ? countDiffStats(tab.content) : null;
-            const noteCount = store.reviewNotes.filter(function (n) {
-              return n.threadId === id && n.tabId === tab.id;
-            }).length;
-            return (
-              '<button type="button" class="artifact-row" data-action="open-review" data-tab-id="' + escapeHtml(tab.id) + '">' +
-                '<span class="artifact-row-left">' +
-                  '<span class="artifact-glyph" aria-hidden="true">' + (tab.kind === "diff" ? "±" : "≡") + "</span>" +
-                  '<span class="artifact-name">' + escapeHtml(tab.title) + "</span>" +
-                "</span>" +
-                '<span class="artifact-row-right">' +
-                  (diffStat ? (
-                    '<span class="artifact-diff-stat">' +
-                      '<span class="diff-plus">+' + diffStat.added + "</span>" +
-                      '<span class="diff-minus">-' + diffStat.removed + "</span>" +
-                    "</span>"
-                  ) : "") +
-                  (noteCount > 0 ? '<span class="artifact-meta">' + noteCount + (noteCount === 1 ? " note" : " notes") + "</span>" : "") +
+      const artifactsHtml =
+        tabs.length > 0
+          ? '<div class="delegation-section-heading">Artifacts &amp; Inspection</div>' +
+            '<div class="artifact-list">' +
+            tabs
+              .map(function (tab) {
+                const diffStat = tab.kind === "diff" ? countDiffStats(tab.content) : null;
+                const noteCount = store.reviewNotes.filter(function (n) {
+                  return n.threadId === id && n.tabId === tab.id;
+                }).length;
+                return (
+                  '<button type="button" class="artifact-row" data-action="open-review" data-tab-id="' +
+                  escapeHtml(tab.id) +
+                  '">' +
+                  '<span class="artifact-row-left">' +
+                  '<span class="artifact-glyph" aria-hidden="true">' +
+                  (tab.kind === "diff" ? "±" : "≡") +
+                  "</span>" +
+                  '<span class="artifact-name">' +
+                  escapeHtml(tab.title) +
+                  "</span>" +
+                  "</span>" +
+                  '<span class="artifact-row-right">' +
+                  (diffStat
+                    ? '<span class="artifact-diff-stat">' +
+                      '<span class="diff-plus">+' +
+                      diffStat.added +
+                      "</span>" +
+                      '<span class="diff-minus">-' +
+                      diffStat.removed +
+                      "</span>" +
+                      "</span>"
+                    : "") +
+                  (noteCount > 0
+                    ? '<span class="artifact-meta">' +
+                      noteCount +
+                      (noteCount === 1 ? " note" : " notes") +
+                      "</span>"
+                    : "") +
                   '<span class="artifact-chevron" aria-hidden="true">›</span>' +
-                "</span>" +
-              "</button>"
-            );
-          }).join("") +
-        "</div>"
-      ) : "";
+                  "</span>" +
+                  "</button>"
+                );
+              })
+              .join("") +
+            "</div>"
+          : "";
 
       const actionBtns = [];
       if (els.composerDock) els.composerDock.classList.toggle("hidden", state === "needs_you");
       const actions = data.actions && typeof data.actions === "object" ? data.actions : null;
       const canHandle = actions ? Boolean(actions.handle) : state === "ready";
-      const canWake = actions ? Boolean(actions.run_now || actions.snooze || actions.drop) : (state === "scheduled" || Boolean(data.is_wake));
+      const canWake = actions
+        ? Boolean(actions.run_now || actions.snooze || actions.drop)
+        : state === "scheduled" || Boolean(data.is_wake);
       const canCancel = actions ? Boolean(actions.cancel) : isActive;
       const revAttr = effRev != null ? ' data-rev="' + escapeHtml(String(effRev)) + '"' : "";
 
       if (canHandle) {
         actionBtns.push(
           '<button type="button" class="btn-approve" data-action="delegation-done" data-delegation-id="' +
-          escapeHtml(id) + '"' + revAttr +
-          ">Mark done</button>"
+            escapeHtml(id) +
+            '"' +
+            revAttr +
+            ">Mark done</button>"
         );
       }
       if (canWake) {
         if (!actions || actions.run_now) {
-          actionBtns.push('<button type="button" class="quiet-btn" data-action="wake-control" data-delegation-id="' + escapeHtml(id) + '" data-wake-action="run_now">Run now</button>');
+          actionBtns.push(
+            '<button type="button" class="quiet-btn" data-action="wake-control" data-delegation-id="' +
+              escapeHtml(id) +
+              '" data-wake-action="run_now">Run now</button>'
+          );
         }
         if (!actions || actions.snooze) {
-          actionBtns.push('<button type="button" class="quiet-btn" data-action="wake-control" data-delegation-id="' + escapeHtml(id) + '" data-wake-action="snooze">Snooze 30m</button>');
+          actionBtns.push(
+            '<button type="button" class="quiet-btn" data-action="wake-control" data-delegation-id="' +
+              escapeHtml(id) +
+              '" data-wake-action="snooze">Snooze 30m</button>'
+          );
         }
         if (!actions || actions.drop) {
-          actionBtns.push('<button type="button" class="btn-deny" data-action="wake-control" data-delegation-id="' + escapeHtml(id) + '" data-wake-action="drop">Drop</button>');
+          actionBtns.push(
+            '<button type="button" class="btn-deny" data-action="wake-control" data-delegation-id="' +
+              escapeHtml(id) +
+              '" data-wake-action="drop">Drop</button>'
+          );
         }
       } else if (canCancel) {
         actionBtns.push(
           '<button type="button" class="btn-deny" data-action="delegation-cancel" data-delegation-id="' +
-          escapeHtml(id) + '"' + revAttr +
-          ">Cancel</button>"
+            escapeHtml(id) +
+            '"' +
+            revAttr +
+            ">Cancel</button>"
         );
       }
 
-      const detailChoices = (data.question && Array.isArray(data.question.choices)) ? data.question.choices : data.question_choices;
-      const fetchErrHtml = (detailErr && detailErr.status !== 404 && !detail) ? (
-        '<div class="wd-detail-error" role="status">' +
-          "<span>" + escapeHtml(detailErr.message || "Could not load delegation details.") + "</span>" +
-          '<button type="button" class="quiet-inline-btn" data-action="retry-delegation-detail" data-delegation-id="' + escapeHtml(id) + '">Retry</button>' +
-        "</div>"
-      ) : "";
-      const errorHtml = fetchErrHtml + ((data.error && data.error !== data.outcome) ? (
-        '<div class="delegation-section-heading">Error</div>' +
-        '<div class="notice-row">' + escapeHtml(data.error) + "</div>"
-      ) : "");
+      const detailChoices =
+        data.question && Array.isArray(data.question.choices)
+          ? data.question.choices
+          : data.question_choices;
+      const fetchErrHtml =
+        detailErr && detailErr.status !== 404 && !detail
+          ? '<div class="wd-detail-error" role="status">' +
+            "<span>" +
+            escapeHtml(detailErr.message || "Could not load delegation details.") +
+            "</span>" +
+            '<button type="button" class="quiet-inline-btn" data-action="retry-delegation-detail" data-delegation-id="' +
+            escapeHtml(id) +
+            '">Retry</button>' +
+            "</div>"
+          : "";
+      const errorHtml =
+        fetchErrHtml +
+        (data.error && data.error !== data.outcome
+          ? '<div class="delegation-section-heading">Error</div>' +
+            '<div class="notice-row">' +
+            escapeHtml(data.error) +
+            "</div>"
+          : "");
 
-      const outcomeHtml = data.outcome ? (
-        '<div class="delegation-section-heading">Outcome</div>' +
-        '<div class="prose">' + renderProseMarkdown(data.outcome) + "</div>"
-      ) : "";
+      const outcomeHtml = data.outcome
+        ? '<div class="delegation-section-heading">Outcome</div>' +
+          '<div class="prose">' +
+          renderProseMarkdown(data.outcome) +
+          "</div>"
+        : "";
 
       const events = Array.isArray(data.events) ? data.events : [];
-      const loadEarlierDelegHtml = data.has_more ? (
-        '<div class="load-earlier-bar"><button type="button" class="load-earlier-btn" data-action="load-earlier-delegation" data-delegation-id="' +
-        escapeHtml(id) + '"' + (data._loadingEarlier ? " disabled" : "") + ">" +
-        (data._loadingEarlier ? "Loading earlier events…" : "Load earlier events") +
-        "</button></div>"
-      ) : "";
-      const timelineHtml = events.length > 0 ? (
-        '<div class="delegation-section-heading">Worker Transcript</div>' +
-        loadEarlierDelegHtml +
-        '<div class="delegation-timeline">' +
-          events.map(function (ev) {
-            const kind = ev.kind || "status";
-            const ts = formatTimestamp(ev.timestamp_ms);
-            return (
-              '<div class="timeline-event kind-' + escapeHtml(kind) + '">' +
-                '<div class="timeline-head">' +
-                  '<span class="timeline-kind">' + escapeHtml(eventKindLabel(kind)) + "</span>" +
+      const loadEarlierDelegHtml = data.has_more
+        ? '<div class="load-earlier-bar"><button type="button" class="load-earlier-btn" data-action="load-earlier-delegation" data-delegation-id="' +
+          escapeHtml(id) +
+          '"' +
+          (data._loadingEarlier ? " disabled" : "") +
+          ">" +
+          (data._loadingEarlier ? "Loading earlier events…" : "Load earlier events") +
+          "</button></div>"
+        : "";
+      const timelineHtml =
+        events.length > 0
+          ? '<div class="delegation-section-heading">Worker Transcript</div>' +
+            loadEarlierDelegHtml +
+            '<div class="delegation-timeline">' +
+            events
+              .map(function (ev) {
+                const kind = ev.kind || "status";
+                const ts = formatTimestamp(ev.timestamp_ms);
+                return (
+                  '<div class="timeline-event kind-' +
+                  escapeHtml(kind) +
+                  '">' +
+                  '<div class="timeline-head">' +
+                  '<span class="timeline-kind">' +
+                  escapeHtml(eventKindLabel(kind)) +
+                  "</span>" +
                   (ts ? '<span class="timeline-time">' + escapeHtml(ts) + "</span>" : "") +
-                "</div>" +
-                (ev.text ? '<div class="timeline-body prose">' + renderProseMarkdown(ev.text) + "</div>" : "") +
-              "</div>"
-            );
-          }).join("") +
-        "</div>"
-      ) : (loading ? '<div class="notice-row">Loading delegation history…</div>' : "");
+                  "</div>" +
+                  (ev.text
+                    ? '<div class="timeline-body prose">' + renderProseMarkdown(ev.text) + "</div>"
+                    : "") +
+                  "</div>"
+                );
+              })
+              .join("") +
+            "</div>"
+          : loading
+            ? '<div class="notice-row">Loading delegation history…</div>'
+            : "";
 
       const detailRows = [];
       const numMatch = /^dlg_(\d+)$/.exec(id);
-      detailRows.push(["ID", numMatch ? ("#" + numMatch[1] + " (" + id + ")") : id]);
+      detailRows.push(["ID", numMatch ? "#" + numMatch[1] + " (" + id + ")" : id]);
       if (state) detailRows.push(["State", stateLabel(state, data)]);
       if (data.isolation) detailRows.push(["Isolation", data.isolation]);
       if (branchLabel) detailRows.push(["Branch", branchLabel]);
       if (placeLabel) detailRows.push(["Workspace", placeLabel]);
       if (data.model_name) {
-        detailRows.push(["Model", data.model_name + (data.reasoning_effort ? " (" + data.reasoning_effort + ")" : "")]);
+        detailRows.push([
+          "Model",
+          data.model_name + (data.reasoning_effort ? " (" + data.reasoning_effort + ")" : ""),
+        ]);
       }
-      const detailsHtml = detailRows.length > 0 ? (
-        '<details class="delegation-details-disclosure">' +
-          '<summary>Details</summary>' +
-          '<div class="delegation-details-grid">' +
-            detailRows.map(function (kv) {
-              return '<span class="delegation-details-k">' + escapeHtml(kv[0]) + '</span><span class="delegation-details-v">' + escapeHtml(kv[1]) + "</span>";
-            }).join("") +
-          "</div>" +
-        "</details>"
-      ) : "";
+      const detailsHtml =
+        detailRows.length > 0
+          ? '<details class="delegation-details-disclosure">' +
+            "<summary>Details</summary>" +
+            '<div class="delegation-details-grid">' +
+            detailRows
+              .map(function (kv) {
+                return (
+                  '<span class="delegation-details-k">' +
+                  escapeHtml(kv[0]) +
+                  '</span><span class="delegation-details-v">' +
+                  escapeHtml(kv[1]) +
+                  "</span>"
+                );
+              })
+              .join("") +
+            "</div>" +
+            "</details>"
+          : "";
 
       const topHtml =
         '<div class="delegation-hero">' +
-          (data.goal && data.goal !== data.title ? '<div class="delegation-goal prose">' + renderProseMarkdown(data.goal) + "</div>" : "") +
-          (data.progress ? '<div class="delegation-progress">' + escapeHtml(humanizeProgressText(data.progress) || data.progress) + "</div>" : "") +
-          '<div class="delegation-actions">' + actionBtns.join("") + "</div>" +
-          detailsHtml +
+        (data.goal && data.goal !== data.title
+          ? '<div class="delegation-goal prose">' + renderProseMarkdown(data.goal) + "</div>"
+          : "") +
+        (data.progress
+          ? '<div class="delegation-progress">' +
+            escapeHtml(humanizeProgressText(data.progress) || data.progress) +
+            "</div>"
+          : "") +
+        '<div class="delegation-actions">' +
+        actionBtns.join("") +
+        "</div>" +
+        detailsHtml +
         "</div>";
 
       const bottomHtml = errorHtml + artifactsHtml + outcomeHtml + timelineHtml;
 
       // Preserve #delegationApprovalHost in place so live detail refreshes never wipe a focused approval note
-      let shell = els.streamInner.querySelector('.delegation-shell[data-thread-id="' + escapeSelector(id) + '"]');
+      let shell = els.streamInner.querySelector(
+        '.delegation-shell[data-thread-id="' + escapeSelector(id) + '"]'
+      );
       if (!shell) {
         els.streamInner.innerHTML = "";
         shell = doc.createElement("div");
@@ -11990,8 +14051,9 @@
       const isMobile = win.innerWidth < MOBILE_BREAKPOINT;
       const isMobileActive = Boolean(
         isMobile &&
-        els.app &&
-        (els.app.classList.contains("mobile-composer-focused") || els.app.classList.contains("mobile-kb-open"))
+          els.app &&
+          (els.app.classList.contains("mobile-composer-focused") ||
+            els.app.classList.contains("mobile-kb-open"))
       );
       if (isMobileActive) {
         const vh = (win.visualViewport && win.visualViewport.height) || win.innerHeight || 640;
@@ -12003,7 +14065,8 @@
     function autoResizeComposer() {
       if (!els.composerInput) return;
       els.composerInput.style.height = "auto";
-      els.composerInput.style.height = Math.min(els.composerInput.scrollHeight, composerMaxHeightPx()) + "px";
+      els.composerInput.style.height =
+        Math.min(els.composerInput.scrollHeight, composerMaxHeightPx()) + "px";
     }
 
     function cancelPendingMobileScroll() {
@@ -12071,17 +14134,18 @@
       }
 
       const vv = win.visualViewport;
-      const scale = (vv && typeof vv.scale === "number" && vv.scale > 0) ? vv.scale : 1;
+      const scale = vv && typeof vv.scale === "number" && vv.scale > 0 ? vv.scale : 1;
       const isPinchZoomed = Math.abs(scale - 1) > 0.03;
-      const currentVh = (vv && typeof vv.height === "number" && vv.height > 0)
-        ? vv.height
-        : win.innerHeight;
-      const currentVw = (vv && typeof vv.width === "number" && vv.width > 0)
-        ? vv.width
-        : win.innerWidth;
+      const currentVh =
+        vv && typeof vv.height === "number" && vv.height > 0 ? vv.height : win.innerHeight;
+      const currentVw =
+        vv && typeof vv.width === "number" && vv.width > 0 ? vv.width : win.innerWidth;
 
       if (!isPinchZoomed) {
-        if (Math.abs(currentVw - mobileBaselineViewportWidth) > 80 || mobileBaselineViewportHeight === 0) {
+        if (
+          Math.abs(currentVw - mobileBaselineViewportWidth) > 80 ||
+          mobileBaselineViewportHeight === 0
+        ) {
           mobileBaselineViewportWidth = currentVw;
           mobileBaselineViewportHeight = Math.max(win.innerHeight || 0, currentVh || 0);
         } else if (!mobileComposerFocused && currentVh > mobileBaselineViewportHeight) {
@@ -12096,21 +14160,25 @@
       }
 
       const editableFocused = isEditableElement(doc.activeElement);
-      const shrunkFromInner = vv ? (win.innerHeight - vv.height > 110) : false;
+      const shrunkFromInner = vv ? win.innerHeight - vv.height > 110 : false;
       const shrunkFromBaseline = mobileBaselineViewportHeight - currentVh > 110;
       // Separate focus, keyboard occlusion, and pinch-zoom:
       // only treat as soft keyboard open when scale ≈ 1, editable is focused (or composer focused), and height actually occluded.
       const kbOpen = Boolean(
         !isPinchZoomed &&
-        (editableFocused || mobileComposerFocused) &&
-        (shrunkFromInner || shrunkFromBaseline)
+          (editableFocused || mobileComposerFocused) &&
+          (shrunkFromInner || shrunkFromBaseline)
       );
 
       // Handle Android Back dismissing the soft keyboard while composerInput retains DOM focus
       const kbJustClosed = mobileKbWasOpen && !kbOpen && !isPinchZoomed;
       if (kbJustClosed && mobileComposerFocused) {
         mobileComposerFocused = false;
-        if (els.composerInput && doc.activeElement === els.composerInput && typeof els.composerInput.blur === "function") {
+        if (
+          els.composerInput &&
+          doc.activeElement === els.composerInput &&
+          typeof els.composerInput.blur === "function"
+        ) {
           els.composerInput.blur();
         }
       }
@@ -12120,14 +14188,23 @@
       syncRailInertState();
       autoResizeComposer();
 
-      if (kbOpen && vv && vv.offsetTop > 0 && !isPinchZoomed && typeof win.scrollTo === "function") {
+      if (
+        kbOpen &&
+        vv &&
+        vv.offsetTop > 0 &&
+        !isPinchZoomed &&
+        typeof win.scrollTo === "function"
+      ) {
         win.scrollTo(0, 0);
       }
 
       const kbJustOpened = kbOpen && !mobileKbWasOpen;
       mobileKbWasOpen = kbOpen;
 
-      if (kbJustOpened || (options.keepBottom && !isPinchZoomed && (mobileComposerFocused || kbOpen))) {
+      if (
+        kbJustOpened ||
+        (options.keepBottom && !isPinchZoomed && (mobileComposerFocused || kbOpen))
+      ) {
         keepLatestMessageVisibleOnMobile(kbJustOpened);
       }
     }
@@ -12148,12 +14225,14 @@
       if (!show) return;
       const info = store.draft.conflict_info || {
         origin_label: store.draft.origin_label || "another surface",
-        server_text: store.draft.server_text || ""
+        server_text: store.draft.server_text || "",
       };
       const origin = info.origin_label || "another surface";
       if (els.draftConflictPreview) {
         const preview = String(info.server_text || "").trim();
-        els.draftConflictPreview.textContent = preview ? (origin + ": " + preview) : (origin + " cleared the draft.");
+        els.draftConflictPreview.textContent = preview
+          ? origin + ": " + preview
+          : origin + " cleared the draft.";
         els.draftConflictPreview.classList.remove("hidden");
       }
     }
@@ -12165,7 +14244,9 @@
       store.draft.dirty = true;
       renderDraftConflictBar();
       const text = els.composerInput ? els.composerInput.value : store.draft.text;
-      const cursor = els.composerInput ? (els.composerInput.selectionStart || text.length) : text.length;
+      const cursor = els.composerInput
+        ? els.composerInput.selectionStart || text.length
+        : text.length;
       setLocalDraft(store, text, cursor);
       markDraftSent(store, text, cursor);
       sendOp({
@@ -12173,7 +14254,7 @@
         text: text,
         cursor: cursor,
         base_rev: store.draft.rev,
-        client_id: store.clientId
+        client_id: store.clientId,
       });
       showToast("Kept local draft");
     }
@@ -12199,21 +14280,29 @@
         els.failedQueueDock.innerHTML = "";
         return;
       }
-      els.failedQueueDock.innerHTML = items.map(function (rec) {
-        const isUnknown = rec.status === "delivery_unknown";
-        const snippet = String(rec.text || "").trim() || "(attachment)";
-        return (
-          '<div class="failed-queue-row' + (isUnknown ? " is-unknown" : "") + '">' +
+      els.failedQueueDock.innerHTML = items
+        .map(function (rec) {
+          const isUnknown = rec.status === "delivery_unknown";
+          const snippet = String(rec.text || "").trim() || "(attachment)";
+          return (
+            '<div class="failed-queue-row' +
+            (isUnknown ? " is-unknown" : "") +
+            '">' +
             '<span class="failed-queue-text">' +
-              escapeHtml((isUnknown ? "Delivery unknown: " : "Failed to send: ") + snippet) +
+            escapeHtml((isUnknown ? "Delivery unknown: " : "Failed to send: ") + snippet) +
             "</span>" +
             '<span class="failed-queue-actions">' +
-              '<button type="button" class="quiet-inline-btn" data-action="retry-failed" data-submission-id="' + escapeHtml(rec.submission_id) + '">Retry</button>' +
-              '<button type="button" class="quiet-inline-btn" data-action="dismiss-failed" data-submission-id="' + escapeHtml(rec.submission_id) + '">Dismiss</button>' +
+            '<button type="button" class="quiet-inline-btn" data-action="retry-failed" data-submission-id="' +
+            escapeHtml(rec.submission_id) +
+            '">Retry</button>' +
+            '<button type="button" class="quiet-inline-btn" data-action="dismiss-failed" data-submission-id="' +
+            escapeHtml(rec.submission_id) +
+            '">Dismiss</button>' +
             "</span>" +
-          "</div>"
-        );
-      }).join("");
+            "</div>"
+          );
+        })
+        .join("");
     }
 
     function hideSlashMenu() {
@@ -12237,16 +14326,28 @@
       slashMatch = match;
       if (slashSelectedIdx >= match.items.length) slashSelectedIdx = 0;
       els.slashMenu.classList.remove("hidden");
-      els.slashMenu.innerHTML = match.items.map(function (cmd, idx) {
-        return (
-          '<button type="button" class="slash-item' + (idx === slashSelectedIdx ? " selected" : "") +
-          '" role="option" aria-selected="' + (idx === slashSelectedIdx ? "true" : "false") +
-          '" data-action="pick-slash" data-slash-cmd="' + escapeHtml(cmd.name) + '" data-slash-args="' + escapeHtml(cmd.args || "") + '">' +
-            '<span class="slash-item-cmd">' + escapeHtml(cmd.name + (cmd.args ? " " + cmd.args : "")) + "</span>" +
-            '<span class="slash-item-desc">' + escapeHtml(cmd.description) + "</span>" +
-          "</button>"
-        );
-      }).join("");
+      els.slashMenu.innerHTML = match.items
+        .map(function (cmd, idx) {
+          return (
+            '<button type="button" class="slash-item' +
+            (idx === slashSelectedIdx ? " selected" : "") +
+            '" role="option" aria-selected="' +
+            (idx === slashSelectedIdx ? "true" : "false") +
+            '" data-action="pick-slash" data-slash-cmd="' +
+            escapeHtml(cmd.name) +
+            '" data-slash-args="' +
+            escapeHtml(cmd.args || "") +
+            '">' +
+            '<span class="slash-item-cmd">' +
+            escapeHtml(cmd.name + (cmd.args ? " " + cmd.args : "")) +
+            "</span>" +
+            '<span class="slash-item-desc">' +
+            escapeHtml(cmd.description) +
+            "</span>" +
+            "</button>"
+          );
+        })
+        .join("");
     }
 
     function applySlashSelection(cmdName, cmdArgs) {
@@ -12275,37 +14376,58 @@
     function renderModelPicker(statusMsg) {
       if (!els.modelPickerPopover) return;
       if (els.effortChips) {
-        const efforts = store.availableEfforts && store.availableEfforts.length
-          ? store.availableEfforts
-          : ["none", "minimal", "low", "medium", "high", "max"];
+        const efforts =
+          store.availableEfforts && store.availableEfforts.length
+            ? store.availableEfforts
+            : ["none", "minimal", "low", "medium", "high", "max"];
         const curEffort = String(store.effort || "").toLowerCase();
-        els.effortChips.innerHTML = efforts.map(function (ef) {
-          const active = curEffort === ef.toLowerCase();
-          return '<button type="button" class="effort-chip' + (active ? " active" : "") +
-            '" data-action="pick-effort" data-effort="' + escapeHtml(ef) + '">' + escapeHtml(ef) + "</button>";
-        }).join("");
+        els.effortChips.innerHTML = efforts
+          .map(function (ef) {
+            const active = curEffort === ef.toLowerCase();
+            return (
+              '<button type="button" class="effort-chip' +
+              (active ? " active" : "") +
+              '" data-action="pick-effort" data-effort="' +
+              escapeHtml(ef) +
+              '">' +
+              escapeHtml(ef) +
+              "</button>"
+            );
+          })
+          .join("");
       }
       if (els.modelPickerList) {
-        const models = store.availableModels && store.availableModels.length
-          ? store.availableModels
-          : (store.model ? [store.model] : []);
+        const models =
+          store.availableModels && store.availableModels.length
+            ? store.availableModels
+            : store.model
+              ? [store.model]
+              : [];
         if (models.length === 0) {
           els.modelPickerList.innerHTML = '<div class="model-picker-status">Loading models…</div>';
         } else {
-          els.modelPickerList.innerHTML = models.map(function (m) {
-            const active = m === store.model;
-            return (
-              '<button type="button" class="model-picker-item' + (active ? " active" : "") +
-              '" data-action="pick-model" data-model="' + escapeHtml(m) + '">' +
-                "<span>" + escapeHtml(m) + "</span>" +
+          els.modelPickerList.innerHTML = models
+            .map(function (m) {
+              const active = m === store.model;
+              return (
+                '<button type="button" class="model-picker-item' +
+                (active ? " active" : "") +
+                '" data-action="pick-model" data-model="' +
+                escapeHtml(m) +
+                '">' +
+                "<span>" +
+                escapeHtml(m) +
+                "</span>" +
                 (active ? '<span aria-hidden="true">✓</span>' : "") +
-              "</button>"
-            );
-          }).join("");
+                "</button>"
+              );
+            })
+            .join("");
         }
       }
       if (els.modelPickerStatus) {
-        const msg = statusMsg || (store.turn.busy ? "Wait for current turn to finish before switching." : "");
+        const msg =
+          statusMsg || (store.turn.busy ? "Wait for current turn to finish before switching." : "");
         els.modelPickerStatus.textContent = msg;
         els.modelPickerStatus.classList.toggle("hidden", !msg);
       }
@@ -12317,9 +14439,11 @@
         if (!resp.ok) return;
         const data = await resp.json();
         if (Array.isArray(data.models)) store.availableModels = data.models;
-        if (Array.isArray(data.efforts) && data.efforts.length) store.availableEfforts = data.efforts;
+        if (Array.isArray(data.efforts) && data.efforts.length)
+          store.availableEfforts = data.efforts;
         if (data.current) {
-          if (typeof data.current.model === "string" && data.current.model) store.model = data.current.model;
+          if (typeof data.current.model === "string" && data.current.model)
+            store.model = data.current.model;
           if (typeof data.current.effort === "string") store.effort = data.current.effort;
         }
         modelsLoaded = true;
@@ -12332,7 +14456,8 @@
       if (store.activeThread.type !== "assistant" || !els.modelPickerPopover) return;
       modelPickerOpen = !modelPickerOpen;
       els.modelPickerPopover.classList.toggle("hidden", !modelPickerOpen);
-      if (els.modelLabel) els.modelLabel.setAttribute("aria-expanded", modelPickerOpen ? "true" : "false");
+      if (els.modelLabel)
+        els.modelLabel.setAttribute("aria-expanded", modelPickerOpen ? "true" : "false");
       if (modelPickerOpen) {
         renderModelPicker();
         if (!modelsLoaded) loadAvailableModels();
@@ -12351,9 +14476,11 @@
       try {
         const resp = await apiFetch("/api/model", {
           method: "POST",
-          body: JSON.stringify(payload)
+          body: JSON.stringify(payload),
         });
-        const data = await resp.json().catch(function () { return {}; });
+        const data = await resp.json().catch(function () {
+          return {};
+        });
         if (!resp.ok || data.ok === false) {
           renderModelPicker(data.message || "Could not update model/effort.");
           return;
@@ -12403,7 +14530,9 @@
 
     function revokePreviewUrl(item) {
       if (item && item.previewUrl && win.URL && typeof win.URL.revokeObjectURL === "function") {
-        try { win.URL.revokeObjectURL(item.previewUrl); } catch (_) {}
+        try {
+          win.URL.revokeObjectURL(item.previewUrl);
+        } catch (_) {}
       }
     }
 
@@ -12419,32 +14548,60 @@
       const html = [];
       for (const item of store.pendingAttachments) {
         const displayName = (item.meta && item.meta.name) || item.name || "file";
-        const sizeVal = (item.meta && typeof item.meta.size === "number") ? item.meta.size : item.size;
-        const imgSrc = item.previewUrl || (item.meta && item.meta.is_image && isSafeUploadUrl(item.meta.url) ? item.meta.url : "");
-        const metaText = item.status === "uploading"
-          ? "Uploading…"
-          : (item.status === "error" ? (item.error || "Upload failed") : formatBytes(sizeVal));
-        const chipClass = "pending-att-chip" + (item.status === "uploading" ? " uploading" : "") + (item.status === "error" ? " error" : "");
+        const sizeVal =
+          item.meta && typeof item.meta.size === "number" ? item.meta.size : item.size;
+        const imgSrc =
+          item.previewUrl ||
+          (item.meta && item.meta.is_image && isSafeUploadUrl(item.meta.url) ? item.meta.url : "");
+        const metaText =
+          item.status === "uploading"
+            ? "Uploading…"
+            : item.status === "error"
+              ? item.error || "Upload failed"
+              : formatBytes(sizeVal);
+        const chipClass =
+          "pending-att-chip" +
+          (item.status === "uploading" ? " uploading" : "") +
+          (item.status === "error" ? " error" : "");
         const thumbHtml = imgSrc
-          ? '<img class="pending-att-thumb" src="' + escapeHtml(imgSrc) + '" alt="' + escapeHtml(displayName) + '" />'
+          ? '<img class="pending-att-thumb" src="' +
+            escapeHtml(imgSrc) +
+            '" alt="' +
+            escapeHtml(displayName) +
+            '" />'
           : '<span class="pending-att-icon" aria-hidden="true">' + buildFileIconSvg() + "</span>";
         html.push(
-          '<div class="' + chipClass + '" data-pending-att="' + escapeHtml(item.localId) + '">' +
+          '<div class="' +
+            chipClass +
+            '" data-pending-att="' +
+            escapeHtml(item.localId) +
+            '">' +
             thumbHtml +
             '<span class="pending-att-info">' +
-              '<span class="pending-att-name" title="' + escapeHtml(displayName) + '">' + escapeHtml(displayName) + "</span>" +
-              '<span class="pending-att-meta">' + escapeHtml(metaText) + "</span>" +
+            '<span class="pending-att-name" title="' +
+            escapeHtml(displayName) +
+            '">' +
+            escapeHtml(displayName) +
+            "</span>" +
+            '<span class="pending-att-meta">' +
+            escapeHtml(metaText) +
+            "</span>" +
             "</span>" +
             '<button type="button" class="pending-att-remove" data-action="remove-attachment" data-att-id="' +
-              escapeHtml(item.localId) + '" aria-label="Remove ' + escapeHtml(displayName) + '">×</button>' +
-          "</div>"
+            escapeHtml(item.localId) +
+            '" aria-label="Remove ' +
+            escapeHtml(displayName) +
+            '">×</button>' +
+            "</div>"
         );
       }
       els.composerAttachments.innerHTML = html.join("");
     }
 
     function removePendingAttachment(localId) {
-      const idx = store.pendingAttachments.findIndex(function (a) { return a.localId === localId; });
+      const idx = store.pendingAttachments.findIndex(function (a) {
+        return a.localId === localId;
+      });
       if (idx < 0) return;
       const removed = store.pendingAttachments.splice(idx, 1)[0];
       revokePreviewUrl(removed);
@@ -12471,11 +14628,13 @@
 
     async function uploadSingleFile(file) {
       const mime = file.type || "application/octet-stream";
-      const fileName = file.name && file.name.trim() ? file.name.trim() : fallbackFilenameForMime(mime);
+      const fileName =
+        file.name && file.name.trim() ? file.name.trim() : fallbackFilenameForMime(mime);
       const isLikelyImage = /^image\/(png|jpeg|webp|gif)$/i.test(mime);
-      const previewUrl = (isLikelyImage && win.URL && typeof win.URL.createObjectURL === "function")
-        ? win.URL.createObjectURL(file)
-        : "";
+      const previewUrl =
+        isLikelyImage && win.URL && typeof win.URL.createObjectURL === "function"
+          ? win.URL.createObjectURL(file)
+          : "";
       const item = {
         localId: generateId("att"),
         name: fileName,
@@ -12484,7 +14643,7 @@
         status: "uploading",
         error: null,
         previewUrl: previewUrl,
-        meta: null
+        meta: null,
       };
 
       if (item.size > MAX_UPLOAD_BYTES) {
@@ -12507,9 +14666,9 @@
           credentials: "same-origin",
           headers: {
             "Content-Type": mime,
-            "X-Filename": encodeURIComponent(fileName)
+            "X-Filename": encodeURIComponent(fileName),
           },
-          body: file
+          body: file,
         });
         if (res.status === 401) {
           item.status = "error";
@@ -12574,8 +14733,12 @@
       const isAssistant = store.activeThread.type === "assistant";
       const hasInput = Boolean(els.composerInput && els.composerInput.value.trim().length > 0);
       const hasNotes = getThreadReviewNotes().length > 0;
-      const readyAttachments = store.pendingAttachments.filter(function (a) { return a.status === "ready" && a.meta; });
-      const hasUploading = store.pendingAttachments.some(function (a) { return a.status === "uploading"; });
+      const readyAttachments = store.pendingAttachments.filter(function (a) {
+        return a.status === "ready" && a.meta;
+      });
+      const hasUploading = store.pendingAttachments.some(function (a) {
+        return a.status === "uploading";
+      });
 
       if (els.attachBtn) {
         els.attachBtn.classList.toggle("hidden", !isAssistant);
@@ -12585,7 +14748,9 @@
       }
       const hasAdeChips = Boolean(ade && ade.hasContextChips());
       if (els.sendBtn) {
-        els.sendBtn.disabled = hasUploading || !(hasInput || hasNotes || (isAssistant && (readyAttachments.length > 0 || hasAdeChips)));
+        els.sendBtn.disabled =
+          hasUploading ||
+          !(hasInput || hasNotes || (isAssistant && (readyAttachments.length > 0 || hasAdeChips)));
       }
       renderPendingAttachments();
       renderDeepenControls();
@@ -12616,14 +14781,17 @@
           }
         }
         if (els.deepenCancelBtn) els.deepenCancelBtn.classList.toggle("hidden", !d.running);
-        if (els.deepenUndoBtn) els.deepenUndoBtn.classList.toggle("hidden", !(!d.running && d.can_undo));
+        if (els.deepenUndoBtn)
+          els.deepenUndoBtn.classList.toggle("hidden", !(!d.running && d.can_undo));
       }
     }
 
     function scheduleDraftSync() {
       if (store.activeThread.type !== "assistant") return;
       const text = els.composerInput ? els.composerInput.value : "";
-      const cursor = els.composerInput ? (els.composerInput.selectionStart || text.length) : text.length;
+      const cursor = els.composerInput
+        ? els.composerInput.selectionStart || text.length
+        : text.length;
       setLocalDraft(store, text, cursor);
 
       if (draftDebounceTimer) win.clearTimeout(draftDebounceTimer);
@@ -12637,7 +14805,7 @@
           text: store.draft.text,
           cursor: store.draft.cursor,
           base_rev: store.draft.rev,
-          client_id: store.clientId
+          client_id: store.clientId,
         });
       }, DRAFT_DEBOUNCE_MS);
     }
@@ -12648,7 +14816,9 @@
 
     function getThreadReviewNotes() {
       const tid = currentThreadId();
-      return store.reviewNotes.filter(function (n) { return n.threadId === tid; });
+      return store.reviewNotes.filter(function (n) {
+        return n.threadId === tid;
+      });
     }
 
     function renderReviewNotesTray() {
@@ -12656,21 +14826,32 @@
       if (!els.reviewNotesTray) return;
       els.reviewNotesTray.classList.toggle("has-notes", notes.length > 0);
       if (els.traySummaryLabel) {
-        els.traySummaryLabel.textContent = notes.length + (notes.length === 1 ? " review note attached" : " review notes attached");
+        els.traySummaryLabel.textContent =
+          notes.length + (notes.length === 1 ? " review note attached" : " review notes attached");
       }
       if (els.trayList) {
-        els.trayList.innerHTML = notes.map(function (note) {
-          return (
-            '<div class="tray-row">' +
-              '<button type="button" class="tray-note-btn" data-action="jump-note" data-note-id="' + escapeHtml(note.id) + '">' +
-                '<span class="tray-note-glyph" aria-hidden="true">◆</span>' +
-                '<span class="tray-note-anchor">' + escapeHtml(note.tabTitle + (note.anchorLabel ? " · " + note.anchorLabel : "")) + "</span>" +
-                '<span class="tray-note-snippet">' + escapeHtml(note.body) + "</span>" +
+        els.trayList.innerHTML = notes
+          .map(function (note) {
+            return (
+              '<div class="tray-row">' +
+              '<button type="button" class="tray-note-btn" data-action="jump-note" data-note-id="' +
+              escapeHtml(note.id) +
+              '">' +
+              '<span class="tray-note-glyph" aria-hidden="true">◆</span>' +
+              '<span class="tray-note-anchor">' +
+              escapeHtml(note.tabTitle + (note.anchorLabel ? " · " + note.anchorLabel : "")) +
+              "</span>" +
+              '<span class="tray-note-snippet">' +
+              escapeHtml(note.body) +
+              "</span>" +
               "</button>" +
-              '<button type="button" class="tray-note-del" data-action="delete-note" data-note-id="' + escapeHtml(note.id) + '" aria-label="Remove note">×</button>' +
-            "</div>"
-          );
-        }).join("");
+              '<button type="button" class="tray-note-del" data-action="delete-note" data-note-id="' +
+              escapeHtml(note.id) +
+              '" aria-label="Remove note">×</button>' +
+              "</div>"
+            );
+          })
+          .join("");
       }
       renderComposerControls();
       syncReviewFooter();
@@ -12686,7 +14867,8 @@
         els.reviewFooter.classList.toggle("has-notes", notes.length > 0);
       }
       if (els.reviewAttachedCount) {
-        els.reviewAttachedCount.textContent = notes.length + (notes.length === 1 ? " note attached" : " notes attached");
+        els.reviewAttachedCount.textContent =
+          notes.length + (notes.length === 1 ? " note attached" : " notes attached");
       }
       if (els.reviewDraftHint) {
         const draftLen = els.composerInput ? els.composerInput.value.trim().length : 0;
@@ -12707,10 +14889,17 @@
         if (store.activeThread.type === "delegation") {
           const id = store.activeThread.id;
           const job = mergeWorkSummaryAndDetail(findWorkJob(id), store.delegationDetails.get(id));
-          canApprove = Boolean(job && job.state === "needs_you" && answered.get(id) !== approvalRevisionKey(job));
+          canApprove = Boolean(
+            job && job.state === "needs_you" && answered.get(id) !== approvalRevisionKey(job)
+          );
           const revNum = extractDelegationRev(job);
           revStr = revNum != null ? String(revNum) : "";
-          const seqVal = job && job.guard && job.guard.decision_seq != null ? job.guard.decision_seq : (job && job.decision_seq != null ? job.decision_seq : "");
+          const seqVal =
+            job && job.guard && job.guard.decision_seq != null
+              ? job.guard.decision_seq
+              : job && job.decision_seq != null
+                ? job.decision_seq
+                : "";
           seqStr = seqVal != null ? String(seqVal) : "";
         }
         els.reviewApproveBtn.classList.toggle("hidden", !canApprove);
@@ -12729,8 +14918,13 @@
       let tabSlug = "";
       if (preferredTabId) {
         const detail = store.delegationDetails.get(id);
-        const tabs = buildReviewTabsForDelegation(mergeWorkSummaryAndDetail(match, detail) || detail, match);
-        const found = tabs.find(function (t) { return t.id === preferredTabId; });
+        const tabs = buildReviewTabsForDelegation(
+          mergeWorkSummaryAndDetail(match, detail) || detail,
+          match
+        );
+        const found = tabs.find(function (t) {
+          return t.id === preferredTabId;
+        });
         tabSlug = found ? Router.buildReviewTabSlug(found) : String(preferredTabId);
       }
       const url = buildDelegationUrl(id, tabSlug);
@@ -12748,7 +14942,7 @@
         return;
       }
       const tabSlug = preferredTabId ? String(preferredTabId) : "latest";
-      const url = tabSlug ? ("/review/" + encodeURIComponent(tabSlug)) : "/review";
+      const url = tabSlug ? "/review/" + encodeURIComponent(tabSlug) : "/review";
       const nav = router.navigate(url);
       if (!nav.changed) {
         reconcileRoute();
@@ -12760,7 +14954,9 @@
       if (currentRoute && currentRoute.kind === "delegation" && currentRoute.review) {
         const parentUrl = currentRoute.delegationId
           ? buildDelegationUrl(currentRoute.delegationId, null)
-          : (currentRoute.ref && currentRoute.ref.raw ? ("/work/" + currentRoute.ref.raw) : "/work");
+          : currentRoute.ref && currentRoute.ref.raw
+            ? "/work/" + currentRoute.ref.raw
+            : "/work";
         const nav = router.navigate(parentUrl);
         if (!nav.changed) reconcileRoute();
         return;
@@ -12777,7 +14973,9 @@
     function selectReviewTab(tabId) {
       if (!tabId) return;
       editingAnchor = null;
-      const tab = reviewTabs.find(function (t) { return t.id === tabId; });
+      const tab = reviewTabs.find(function (t) {
+        return t.id === tabId;
+      });
       const tabSlug = tab ? Router.buildReviewTabSlug(tab) : String(tabId);
       if (currentRoute && currentRoute.kind === "delegation" && currentRoute.delegationId) {
         const url = buildDelegationUrl(currentRoute.delegationId, tabSlug);
@@ -12785,7 +14983,7 @@
         if (!nav.changed) reconcileRoute();
         return;
       }
-      const url = tabSlug ? ("/review/" + encodeURIComponent(tabSlug)) : "/review";
+      const url = tabSlug ? "/review/" + encodeURIComponent(tabSlug) : "/review";
       const nav = router.navigate(url);
       if (!nav.changed) reconcileRoute();
     }
@@ -12793,24 +14991,34 @@
     function renderReviewTabs() {
       if (!els.reviewTabs) return;
       if (isReviewSheetLoading()) {
-        els.reviewTabs.innerHTML = '<span class="review-tabs-loading" role="status">Loading artifacts…</span>';
+        els.reviewTabs.innerHTML =
+          '<span class="review-tabs-loading" role="status">Loading artifacts…</span>';
         return;
       }
       const tid = currentThreadId();
       const activeId = getActiveReviewTabId();
-      els.reviewTabs.innerHTML = reviewTabs.map(function (tab) {
-        const count = store.reviewNotes.filter(function (n) {
-          return n.threadId === tid && n.tabId === tab.id;
-        }).length;
-        const active = tab.id === activeId;
-        return (
-          '<button type="button" class="art-tab' + (active ? " active" : "") + '" role="tab" data-action="select-review-tab" data-tab-id="' +
-          escapeHtml(tab.id) + '" aria-selected="' + (active ? "true" : "false") + '">' +
-            "<span>" + escapeHtml(tab.title) + "</span>" +
+      els.reviewTabs.innerHTML = reviewTabs
+        .map(function (tab) {
+          const count = store.reviewNotes.filter(function (n) {
+            return n.threadId === tid && n.tabId === tab.id;
+          }).length;
+          const active = tab.id === activeId;
+          return (
+            '<button type="button" class="art-tab' +
+            (active ? " active" : "") +
+            '" role="tab" data-action="select-review-tab" data-tab-id="' +
+            escapeHtml(tab.id) +
+            '" aria-selected="' +
+            (active ? "true" : "false") +
+            '">' +
+            "<span>" +
+            escapeHtml(tab.title) +
+            "</span>" +
             (count > 0 ? '<span class="tab-count">' + count + "</span>" : "") +
-          "</button>"
-        );
-      }).join("");
+            "</button>"
+          );
+        })
+        .join("");
     }
 
     function renderInlineCommentsHtml(tabId, anchorKey, anchorLabel) {
@@ -12818,25 +15026,41 @@
       const matching = store.reviewNotes.filter(function (n) {
         return n.threadId === tid && n.tabId === tabId && n.anchorKey === anchorKey;
       });
-      let html = matching.map(function (note) {
-        if (editingAnchor && editingAnchor.noteId === note.id) {
-          return renderInlineEditorHtml(editingAnchor, note.body);
-        }
-        return (
-          '<div class="inline-comment-card' + (activeNoteId === note.id ? " active" : "") +
-          '" data-action="edit-note" data-note-id="' + escapeHtml(note.id) + '">' +
+      let html = matching
+        .map(function (note) {
+          if (editingAnchor && editingAnchor.noteId === note.id) {
+            return renderInlineEditorHtml(editingAnchor, note.body);
+          }
+          return (
+            '<div class="inline-comment-card' +
+            (activeNoteId === note.id ? " active" : "") +
+            '" data-action="edit-note" data-note-id="' +
+            escapeHtml(note.id) +
+            '">' +
             '<div class="inline-comment-meta">' +
-              "<span>" + escapeHtml(note.anchorLabel || anchorLabel) + "</span>" +
-              '<span class="inline-comment-actions">' +
-                '<button type="button" class="ann-del" data-action="delete-note" data-note-id="' + escapeHtml(note.id) + '" aria-label="Delete note">×</button>' +
-              "</span>" +
+            "<span>" +
+            escapeHtml(note.anchorLabel || anchorLabel) +
+            "</span>" +
+            '<span class="inline-comment-actions">' +
+            '<button type="button" class="ann-del" data-action="delete-note" data-note-id="' +
+            escapeHtml(note.id) +
+            '" aria-label="Delete note">×</button>' +
+            "</span>" +
             "</div>" +
-            "<div>" + escapeHtml(note.body) + "</div>" +
-          "</div>"
-        );
-      }).join("");
+            "<div>" +
+            escapeHtml(note.body) +
+            "</div>" +
+            "</div>"
+          );
+        })
+        .join("");
 
-      if (editingAnchor && !editingAnchor.noteId && editingAnchor.tabId === tabId && editingAnchor.anchorKey === anchorKey) {
+      if (
+        editingAnchor &&
+        !editingAnchor.noteId &&
+        editingAnchor.tabId === tabId &&
+        editingAnchor.anchorKey === anchorKey
+      ) {
         html += renderInlineEditorHtml(editingAnchor, "");
       }
       return html;
@@ -12845,13 +15069,21 @@
     function renderInlineEditorHtml(anchor, initialBody) {
       return (
         '<div class="inline-editor" data-inline-editor="true">' +
-          '<div class="inline-comment-meta"><span>Note on ' + escapeHtml(anchor.anchorLabel) + "</span></div>" +
-          '<textarea id="inlineNoteTextarea" placeholder="Add review note…">' + escapeHtml(initialBody || "") + "</textarea>" +
-          '<div class="inline-editor-actions">' +
-            (anchor.noteId ? '<button type="button" class="btn-danger-quiet" data-action="delete-note" data-note-id="' + escapeHtml(anchor.noteId) + '">Delete</button>' : "") +
-            '<button type="button" class="btn-secondary" data-action="cancel-inline-note">Cancel</button>' +
-            '<button type="button" class="btn-primary" data-action="save-inline-note">Save note</button>' +
-          "</div>" +
+        '<div class="inline-comment-meta"><span>Note on ' +
+        escapeHtml(anchor.anchorLabel) +
+        "</span></div>" +
+        '<textarea id="inlineNoteTextarea" placeholder="Add review note…">' +
+        escapeHtml(initialBody || "") +
+        "</textarea>" +
+        '<div class="inline-editor-actions">' +
+        (anchor.noteId
+          ? '<button type="button" class="btn-danger-quiet" data-action="delete-note" data-note-id="' +
+            escapeHtml(anchor.noteId) +
+            '">Delete</button>'
+          : "") +
+        '<button type="button" class="btn-secondary" data-action="cancel-inline-note">Cancel</button>' +
+        '<button type="button" class="btn-primary" data-action="save-inline-note">Save note</button>' +
+        "</div>" +
         "</div>"
       );
     }
@@ -12861,21 +15093,28 @@
       if (isReviewSheetLoading()) {
         els.reviewStage.innerHTML =
           '<div class="review-loading" role="status">' +
-            '<span class="dot pulse" aria-hidden="true"></span>' +
-            "<span>Loading code diff, artifacts, and transcript…</span>" +
+          '<span class="dot pulse" aria-hidden="true"></span>' +
+          "<span>Loading code diff, artifacts, and transcript…</span>" +
           "</div>";
         return;
       }
       const activeId = getActiveReviewTabId();
-      const tab = reviewTabs.find(function (t) { return t.id === activeId; }) || reviewTabs[0];
+      const tab =
+        reviewTabs.find(function (t) {
+          return t.id === activeId;
+        }) || reviewTabs[0];
       if (!tab) {
         const errId = getReviewSheetDelegationId();
         const detailErr = errId ? store.delegationErrors.get(errId) : null;
         if (detailErr && detailErr.status !== 404) {
           els.reviewStage.innerHTML =
             '<div class="wd-detail-error" role="status">' +
-              "<span>" + escapeHtml(detailErr.message || "Could not load delegation details.") + "</span>" +
-              '<button type="button" class="quiet-inline-btn" data-action="retry-delegation-detail" data-delegation-id="' + escapeHtml(errId) + '">Retry</button>' +
+            "<span>" +
+            escapeHtml(detailErr.message || "Could not load delegation details.") +
+            "</span>" +
+            '<button type="button" class="quiet-inline-btn" data-action="retry-delegation-detail" data-delegation-id="' +
+            escapeHtml(errId) +
+            '">Retry</button>' +
             "</div>";
           return;
         }
@@ -12902,63 +15141,111 @@
           if (hasAnn) cls += " has-ann";
 
           rowsHtml +=
-            '<div class="' + cls + '">' +
-              '<button type="button" class="diff-gutter-btn" data-action="start-note" data-tab-id="' + escapeHtml(tab.id) +
-              '" data-anchor-key="' + anchorKey + '" data-anchor-label="' + anchorLabel +
-              '" data-quote="' + escapeHtml(line.slice(0, 120)) + '" title="Add note on ' + anchorLabel + '">+</button>' +
-              '<span class="diff-ln">' + ln + "</span>" +
-              '<span class="diff-code">' + escapeHtml(line) + "</span>" +
+            '<div class="' +
+            cls +
+            '">' +
+            '<button type="button" class="diff-gutter-btn" data-action="start-note" data-tab-id="' +
+            escapeHtml(tab.id) +
+            '" data-anchor-key="' +
+            anchorKey +
+            '" data-anchor-label="' +
+            anchorLabel +
+            '" data-quote="' +
+            escapeHtml(line.slice(0, 120)) +
+            '" title="Add note on ' +
+            anchorLabel +
+            '">+</button>' +
+            '<span class="diff-ln">' +
+            ln +
+            "</span>" +
+            '<span class="diff-code">' +
+            escapeHtml(line) +
+            "</span>" +
             "</div>" +
             renderInlineCommentsHtml(tab.id, anchorKey, anchorLabel);
         });
 
         els.reviewStage.innerHTML =
           (tab.path ? '<div class="diff-file-name">' + escapeHtml(tab.path) + "</div>" : "") +
-          '<div class="diff-table">' + rowsHtml + "</div>";
+          '<div class="diff-table">' +
+          rowsHtml +
+          "</div>";
       } else if (tab.kind === "sections") {
         const sections = tab.sections || [];
         els.reviewStage.innerHTML =
           '<article class="doc-article">' +
-            sections.map(function (sec, idx) {
+          sections
+            .map(function (sec, idx) {
               const anchorKey = "sec_" + idx;
-              const anchorLabel = sec.label || ("Section " + (idx + 1));
+              const anchorLabel = sec.label || "Section " + (idx + 1);
               const hasAnn = store.reviewNotes.some(function (n) {
                 return n.threadId === tid && n.tabId === tab.id && n.anchorKey === anchorKey;
               });
               return (
-                '<div class="doc-block-wrap' + (hasAnn ? " has-ann" : "") + '">' +
-                  '<button type="button" class="doc-gutter-btn" data-action="start-note" data-tab-id="' + escapeHtml(tab.id) +
-                  '" data-anchor-key="' + anchorKey + '" data-anchor-label="' + escapeHtml(anchorLabel) +
-                  '" data-quote="' + escapeHtml(sec.text.slice(0, 120)) + '" title="Add note">+</button>' +
-                  '<div class="doc-block-label">' + escapeHtml(anchorLabel) + "</div>" +
-                  '<div class="prose">' + renderMarkdown(sec.text) + "</div>" +
-                  renderInlineCommentsHtml(tab.id, anchorKey, anchorLabel) +
+                '<div class="doc-block-wrap' +
+                (hasAnn ? " has-ann" : "") +
+                '">' +
+                '<button type="button" class="doc-gutter-btn" data-action="start-note" data-tab-id="' +
+                escapeHtml(tab.id) +
+                '" data-anchor-key="' +
+                anchorKey +
+                '" data-anchor-label="' +
+                escapeHtml(anchorLabel) +
+                '" data-quote="' +
+                escapeHtml(sec.text.slice(0, 120)) +
+                '" title="Add note">+</button>' +
+                '<div class="doc-block-label">' +
+                escapeHtml(anchorLabel) +
+                "</div>" +
+                '<div class="prose">' +
+                renderMarkdown(sec.text) +
+                "</div>" +
+                renderInlineCommentsHtml(tab.id, anchorKey, anchorLabel) +
                 "</div>"
               );
-            }).join("") +
+            })
+            .join("") +
           "</article>";
       } else {
-        const paragraphs = String(tab.content || "").split(/\n\n+/).filter(function (p) { return p.trim().length > 0; });
+        const paragraphs = String(tab.content || "")
+          .split(/\n\n+/)
+          .filter(function (p) {
+            return p.trim().length > 0;
+          });
         const blocks = paragraphs.length > 0 ? paragraphs : [String(tab.content || "")];
         els.reviewStage.innerHTML =
           (tab.path ? '<div class="diff-file-name">' + escapeHtml(tab.path) + "</div>" : "") +
           '<article class="doc-article">' +
-            blocks.map(function (blk, idx) {
+          blocks
+            .map(function (blk, idx) {
               const anchorKey = "blk_" + idx;
               const anchorLabel = "§" + (idx + 1);
               const hasAnn = store.reviewNotes.some(function (n) {
                 return n.threadId === tid && n.tabId === tab.id && n.anchorKey === anchorKey;
               });
               return (
-                '<div class="doc-block-wrap' + (hasAnn ? " has-ann" : "") + '">' +
-                  '<button type="button" class="doc-gutter-btn" data-action="start-note" data-tab-id="' + escapeHtml(tab.id) +
-                  '" data-anchor-key="' + anchorKey + '" data-anchor-label="' + anchorLabel +
-                  '" data-quote="' + escapeHtml(blk.slice(0, 120)) + '" title="Add note on ' + anchorLabel + '">+</button>' +
-                  '<div class="prose">' + renderMarkdown(blk) + "</div>" +
-                  renderInlineCommentsHtml(tab.id, anchorKey, anchorLabel) +
+                '<div class="doc-block-wrap' +
+                (hasAnn ? " has-ann" : "") +
+                '">' +
+                '<button type="button" class="doc-gutter-btn" data-action="start-note" data-tab-id="' +
+                escapeHtml(tab.id) +
+                '" data-anchor-key="' +
+                anchorKey +
+                '" data-anchor-label="' +
+                anchorLabel +
+                '" data-quote="' +
+                escapeHtml(blk.slice(0, 120)) +
+                '" title="Add note on ' +
+                anchorLabel +
+                '">+</button>' +
+                '<div class="prose">' +
+                renderMarkdown(blk) +
+                "</div>" +
+                renderInlineCommentsHtml(tab.id, anchorKey, anchorLabel) +
                 "</div>"
               );
-            }).join("") +
+            })
+            .join("") +
           "</article>";
       }
 
@@ -12981,9 +15268,13 @@
         return;
       }
 
-      const tab = reviewTabs.find(function (t) { return t.id === editingAnchor.tabId; });
+      const tab = reviewTabs.find(function (t) {
+        return t.id === editingAnchor.tabId;
+      });
       if (editingAnchor.noteId) {
-        const existing = store.reviewNotes.find(function (n) { return n.id === editingAnchor.noteId; });
+        const existing = store.reviewNotes.find(function (n) {
+          return n.id === editingAnchor.noteId;
+        });
         if (existing) existing.body = body;
       } else {
         const note = {
@@ -12994,7 +15285,7 @@
           anchorKey: editingAnchor.anchorKey,
           anchorLabel: editingAnchor.anchorLabel,
           quote: editingAnchor.quote || "",
-          body: body
+          body: body,
         };
         store.reviewNotes.push(note);
         activeNoteId = note.id;
@@ -13006,7 +15297,9 @@
     }
 
     function deleteReviewNote(noteId) {
-      store.reviewNotes = store.reviewNotes.filter(function (n) { return n.id !== noteId; });
+      store.reviewNotes = store.reviewNotes.filter(function (n) {
+        return n.id !== noteId;
+      });
       if (editingAnchor && editingAnchor.noteId === noteId) editingAnchor = null;
       if (activeNoteId === noteId) activeNoteId = "";
       renderReviewTabs();
@@ -13017,7 +15310,9 @@
 
     function clearThreadReviewNotes() {
       const tid = currentThreadId();
-      store.reviewNotes = store.reviewNotes.filter(function (n) { return n.threadId !== tid; });
+      store.reviewNotes = store.reviewNotes.filter(function (n) {
+        return n.threadId !== tid;
+      });
       editingAnchor = null;
       activeNoteId = "";
       renderReviewTabs();
@@ -13036,17 +15331,26 @@
       const resp = await apiFetch(path, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(payload || {})
+        body: JSON.stringify(payload || {}),
       });
       if (resp.status === 401) return { ok: false, authExpired: true };
       let body = null;
-      try { body = await resp.json(); } catch (_) {}
+      try {
+        body = await resp.json();
+      } catch (_) {}
       if (resp.ok && (!body || body.ok !== false)) {
         return { ok: true, body: body };
       }
       const errCode = body && (body.error || body.code) ? String(body.error || body.code) : "";
-      const errMsg = body && body.message ? String(body.message) : (errCode || "Request failed (" + resp.status + ").");
-      if (resp.status === 409 || errCode === "stale_revision" || errCode === "no_pending_decision") {
+      const errMsg =
+        body && body.message
+          ? String(body.message)
+          : errCode || "Request failed (" + resp.status + ").";
+      if (
+        resp.status === 409 ||
+        errCode === "stale_revision" ||
+        errCode === "no_pending_decision"
+      ) {
         showToast("Delegation changed elsewhere — refreshed");
         if (delegationId) loadDelegationDetail(delegationId, true);
         return { ok: false, conflict: true, code: errCode, message: errMsg };
@@ -13054,7 +15358,6 @@
       showToast(errMsg);
       return { ok: false, code: errCode, message: errMsg };
     }
-
 
     function mountSideChatLens(container, ctx) {
       store.sideChatOpen = true;
@@ -13071,7 +15374,7 @@
         els.sideChatToggleBtn.setAttribute("aria-expanded", "true");
       }
       renderSideChatDrawer();
-      const opts = (ctx && ctx.payload && typeof ctx.payload === "object") ? ctx.payload : {};
+      const opts = ctx && ctx.payload && typeof ctx.payload === "object" ? ctx.payload : {};
       if (!opts.skipFocus && els.sideChatInput && !els.sideChatInput.disabled) {
         if (typeof els.sideChatInput.focus === "function") els.sideChatInput.focus();
       }
@@ -13123,7 +15426,7 @@
         actionLabel: "Undo",
         onAction: function () {
           sendOp({ op: "side_chat_undo_close", side_chat_id: sideChatId });
-        }
+        },
       });
     }
 
@@ -13134,7 +15437,7 @@
       }
       if (els.composerInput) {
         const existing = els.composerInput.value.trim();
-        const nextVal = existing ? (existing + "\n\n" + framedText) : framedText;
+        const nextVal = existing ? existing + "\n\n" + framedText : framedText;
         els.composerInput.value = nextVal;
         autoResizeComposer();
         setLocalDraft(store, nextVal, nextVal.length);
@@ -13220,7 +15523,7 @@
       }
 
       if (els.sideChatModelLabel) {
-        els.sideChatModelLabel.textContent = (active && active.model) ? active.model : "Local fast";
+        els.sideChatModelLabel.textContent = active && active.model ? active.model : "Local fast";
       }
       if (els.sideChatEscalateBtn) {
         const escalated = Boolean(active && active.escalated);
@@ -13232,7 +15535,12 @@
       if (els.sideChatEraseBtn) els.sideChatEraseBtn.classList.toggle("hidden", !hasLive);
       if (els.sideChatFrozenBanner) els.sideChatFrozenBanner.classList.toggle("hidden", !isFrozen);
 
-      const hasAssistantReply = Boolean(active && active.entries.some(function (e) { return e.role === "assistant"; }));
+      const hasAssistantReply = Boolean(
+        active &&
+          active.entries.some(function (e) {
+            return e.role === "assistant";
+          })
+      );
       if (els.sideChatPromoteBar) {
         els.sideChatPromoteBar.classList.toggle("hidden", !(hasLive && hasAssistantReply));
       }
@@ -13242,18 +15550,24 @@
       }
 
       if (els.sideChatInput) {
-        if (els.sideChatInput.value !== store.sideChatDraft && doc.activeElement !== els.sideChatInput) {
+        if (
+          els.sideChatInput.value !== store.sideChatDraft &&
+          doc.activeElement !== els.sideChatInput
+        ) {
           els.sideChatInput.value = store.sideChatDraft;
         }
         els.sideChatInput.disabled = isFrozen;
         els.sideChatInput.placeholder = isFrozen
           ? "Frozen after promotion — click New for another side chat"
-          : (displayMode === "fork" ? "Ask about this thread… (/btw)" : "Ask in blank scratchpad…");
+          : displayMode === "fork"
+            ? "Ask about this thread… (/btw)"
+            : "Ask in blank scratchpad…";
       }
       if (els.sideChatStopBtn) els.sideChatStopBtn.classList.toggle("hidden", !isBusy);
       if (els.sideChatSendBtn) {
         els.sideChatSendBtn.classList.toggle("hidden", isBusy);
-        els.sideChatSendBtn.disabled = isFrozen || !(els.sideChatInput && els.sideChatInput.value.trim().length > 0);
+        els.sideChatSendBtn.disabled =
+          isFrozen || !(els.sideChatInput && els.sideChatInput.value.trim().length > 0);
       }
 
       if (!els.sideChatStream) return;
@@ -13275,29 +15589,31 @@
         if (entry.role === "user") {
           chunks.push(
             '<div class="side-entry side-entry-user"><div class="side-bubble">' +
-            escapeHtml(entry.text) +
-            "</div></div>"
+              escapeHtml(entry.text) +
+              "</div></div>"
           );
         } else if (entry.role === "notice") {
           chunks.push(
-            '<div class="side-entry side-entry-notice">' +
-            escapeHtml(entry.text) +
-            "</div>"
+            '<div class="side-entry side-entry-notice">' + escapeHtml(entry.text) + "</div>"
           );
         } else {
-          const meta = entry.model ? '<div class="side-entry-meta">' + escapeHtml(entry.model) + "</div>" : "";
+          const meta = entry.model
+            ? '<div class="side-entry-meta">' + escapeHtml(entry.model) + "</div>"
+            : "";
           chunks.push(
             '<div class="side-entry side-entry-assistant"><div class="side-bubble">' +
-            renderMarkdown(entry.text, { layoutMode: store.layoutMode }) +
-            "</div>" + meta + "</div>"
+              renderMarkdown(entry.text, { layoutMode: store.layoutMode }) +
+              "</div>" +
+              meta +
+              "</div>"
           );
         }
       }
       if (active.streaming_text) {
         chunks.push(
           '<div class="side-entry side-entry-assistant is-streaming"><div class="side-bubble">' +
-          renderMarkdown(active.streaming_text, { layoutMode: store.layoutMode }) +
-          "</div></div>"
+            renderMarkdown(active.streaming_text, { layoutMode: store.layoutMode }) +
+            "</div></div>"
         );
       } else if (active.busy) {
         chunks.push('<div class="side-entry side-entry-notice">Thinking…</div>');
@@ -13339,7 +15655,10 @@
         return;
       }
       selectedStreamQuote = text;
-      const left = Math.max(80, Math.min((win.innerWidth || 1000) - 80, rect.left + rect.width / 2));
+      const left = Math.max(
+        80,
+        Math.min((win.innerWidth || 1000) - 80, rect.left + rect.width / 2)
+      );
       const top = Math.max(54, rect.top - 8);
       els.selectionSideAskBtn.style.left = Math.round(left) + "px";
       els.selectionSideAskBtn.style.top = Math.round(top) + "px";
@@ -13350,9 +15669,12 @@
       const options = opts && typeof opts === "object" ? opts : {};
       const isDirectRetry = Boolean(options.reuseSubmissionId);
       const hasOverrideText = options.overrideText != null;
-      const rawText = (isDirectRetry || hasOverrideText)
-        ? String(options.overrideText || "").trim()
-        : (els.composerInput ? els.composerInput.value.trim() : "");
+      const rawText =
+        isDirectRetry || hasOverrideText
+          ? String(options.overrideText || "").trim()
+          : els.composerInput
+            ? els.composerInput.value.trim()
+            : "";
       const notes = isDirectRetry ? [] : getThreadReviewNotes();
       const notesBlock = formatReviewNotesBlock(notes);
       const combined = [rawText, notesBlock].filter(Boolean).join("\n\n");
@@ -13365,7 +15687,13 @@
             autoResizeComposer();
             setLocalDraft(store, "", 0);
             markDraftSent(store, "", 0);
-            sendOp({ op: "draft_update", text: "", cursor: 0, base_rev: store.draft.rev, client_id: store.clientId });
+            sendOp({
+              op: "draft_update",
+              text: "",
+              cursor: 0,
+              base_rev: store.draft.rev,
+              client_id: store.clientId,
+            });
           }
           openSideChatDrawer();
           if (btw.question) {
@@ -13383,13 +15711,18 @@
         const id = store.activeThread.id;
         const detail = store.delegationDetails.get(id);
         const summary = findWorkJob(id);
-        const effRev = (detail && detail.guard && detail.guard.rev != null)
-          ? detail.guard.rev
-          : (detail && detail.rev != null ? detail.rev : (summary && summary.rev != null ? summary.rev : null));
+        const effRev =
+          detail && detail.guard && detail.guard.rev != null
+            ? detail.guard.rev
+            : detail && detail.rev != null
+              ? detail.rev
+              : summary && summary.rev != null
+                ? summary.rev
+                : null;
         const payload = {
           id: id,
           instruction: combined,
-          client_id: store.clientId
+          client_id: store.clientId,
         };
         if (effRev != null) payload.rev = effRev;
 
@@ -13412,23 +15745,35 @@
         return;
       }
 
-      if (!isDirectRetry && store.pendingAttachments.some(function (a) { return a.status === "uploading"; })) {
+      if (
+        !isDirectRetry &&
+        store.pendingAttachments.some(function (a) {
+          return a.status === "uploading";
+        })
+      ) {
         showToast("Waiting for upload to finish…");
         return;
       }
       const attachments = isDirectRetry
-        ? (Array.isArray(options.overrideAttachments) ? options.overrideAttachments.slice() : [])
+        ? Array.isArray(options.overrideAttachments)
+          ? options.overrideAttachments.slice()
+          : []
         : store.pendingAttachments
-            .filter(function (a) { return a.status === "ready" && a.meta; })
-            .map(function (a) { return a.meta; });
-      const adePrep = (ade && !isDirectRetry)
-        ? ade.prepareSubmission(combined, attachments, {
-            mode: options.mode,
-            bypassQueue: Boolean(options.bypassQueue),
-            skipContextChips: Boolean(options.skipContextChips),
-            skipModePrefix: Boolean(options.skipModePrefix)
-          })
-        : { queued: false, text: combined, mode: options.mode || "agent", hadChips: false };
+            .filter(function (a) {
+              return a.status === "ready" && a.meta;
+            })
+            .map(function (a) {
+              return a.meta;
+            });
+      const adePrep =
+        ade && !isDirectRetry
+          ? ade.prepareSubmission(combined, attachments, {
+              mode: options.mode,
+              bypassQueue: Boolean(options.bypassQueue),
+              skipContextChips: Boolean(options.skipContextChips),
+              skipModePrefix: Boolean(options.skipModePrefix),
+            })
+          : { queued: false, text: combined, mode: options.mode || "agent", hadChips: false };
       if (adePrep && adePrep.queued) {
         if (els.composerInput) {
           els.composerInput.value = "";
@@ -13449,7 +15794,7 @@
         op: "submit",
         text: finalText,
         submission_id: submissionId,
-        client_id: store.clientId
+        client_id: store.clientId,
       };
       if (adePrep && adePrep.mode && adePrep.mode !== "agent") {
         submitOp.mode = adePrep.mode;
@@ -13459,16 +15804,19 @@
       }
 
       if (!sendOp(submitOp)) {
-        const existingIdx = store.failedSubmissions.findIndex(function (f) { return f.submission_id === submissionId; });
+        const existingIdx = store.failedSubmissions.findIndex(function (f) {
+          return f.submission_id === submissionId;
+        });
         const failedRec = {
           submission_id: submissionId,
           text: combined,
           attachments: attachments,
           code: "disconnected",
-          status: existingIdx >= 0 && store.failedSubmissions[existingIdx].status
-            ? store.failedSubmissions[existingIdx].status
-            : "failed",
-          message: "Not connected to daemon."
+          status:
+            existingIdx >= 0 && store.failedSubmissions[existingIdx].status
+              ? store.failedSubmissions[existingIdx].status
+              : "failed",
+          message: "Not connected to daemon.",
         };
         if (existingIdx >= 0) {
           store.failedSubmissions[existingIdx] = failedRec;
@@ -13482,7 +15830,9 @@
       }
 
       if (store.failedSubmissions.length > 0) {
-        store.failedSubmissions = store.failedSubmissions.filter(function (f) { return f.submission_id !== submissionId; });
+        store.failedSubmissions = store.failedSubmissions.filter(function (f) {
+          return f.submission_id !== submissionId;
+        });
       }
 
       store.pendingSubmissions.set(submissionId, {
@@ -13493,7 +15843,7 @@
         ts_ms: now,
         acked: false,
         entry_seen: false,
-        hub_entry_id: null
+        hub_entry_id: null,
       });
 
       store.entries.push({
@@ -13503,7 +15853,7 @@
         attachments: attachments.length > 0 ? attachments : undefined,
         ts_ms: now,
         submission_id: submissionId,
-        pending: true
+        pending: true,
       });
       if (ade && !isDirectRetry) ade.afterSubmitSent();
 
@@ -13530,12 +15880,14 @@
 
     function retryFailedSubmission(submissionId) {
       if (!submissionId) return false;
-      const rec = store.failedSubmissions.find(function (f) { return f.submission_id === submissionId; });
+      const rec = store.failedSubmissions.find(function (f) {
+        return f.submission_id === submissionId;
+      });
       if (!rec) return false;
       return submitComposerMessage({
         reuseSubmissionId: rec.submission_id,
         overrideText: rec.text,
-        overrideAttachments: rec.attachments
+        overrideAttachments: rec.attachments,
       });
     }
 
@@ -13545,7 +15897,10 @@
       if (rev != null && rev !== "" && !Number.isNaN(Number(rev))) {
         payload.rev = Number(rev);
       } else {
-        const cur = mergeWorkSummaryAndDetail(findWorkJob(delegationId), store.delegationDetails.get(delegationId));
+        const cur = mergeWorkSummaryAndDetail(
+          findWorkJob(delegationId),
+          store.delegationDetails.get(delegationId)
+        );
         const curRev = extractDelegationRev(cur);
         if (curRev != null) payload.rev = curRev;
       }
@@ -13572,7 +15927,9 @@
       const rev = extractDelegationRev(job);
       const decisionSeq = job.guard?.decision_seq ?? job.decision_seq;
       const inlineNote = getApprovalNoteDraft(store, delegationId, key).text.trim();
-      const attachedNotes = store.reviewNotes.filter(function (n) { return n.threadId === delegationId; });
+      const attachedNotes = store.reviewNotes.filter(function (n) {
+        return n.threadId === delegationId;
+      });
       const notesBlock = formatReviewNotesBlock(attachedNotes);
       const fullNote = [inlineNote, notesBlock].filter(Boolean).join("\n\n");
 
@@ -13580,12 +15937,13 @@
       const payload = {
         id: delegationId,
         answer: answer,
-        client_id: store.clientId
+        client_id: store.clientId,
       };
       if (decision) payload.decision = decision;
       if (fullNote) payload.note = fullNote;
       if (rev != null && rev !== "" && !Number.isNaN(Number(rev))) payload.rev = Number(rev);
-      if (decisionSeq != null && decisionSeq !== "" && !Number.isNaN(Number(decisionSeq))) payload.decision_seq = Number(decisionSeq);
+      if (decisionSeq != null && decisionSeq !== "" && !Number.isNaN(Number(decisionSeq)))
+        payload.decision_seq = Number(decisionSeq);
 
       submitting.add(delegationId);
       refreshDecisions();
@@ -13598,10 +15956,15 @@
         clearApprovalNoteDraft(store, delegationId);
         answered.set(delegationId, key);
         recordGhostResolution({
-          delegation_id: delegationId, title: job.title, answer: decision || inlineNote, action: "answered"
+          delegation_id: delegationId,
+          title: job.title,
+          answer: decision || inlineNote,
+          action: "answered",
         });
         if (attachedNotes.length > 0) {
-          store.reviewNotes = store.reviewNotes.filter(function (n) { return !attachedNotes.includes(n); });
+          store.reviewNotes = store.reviewNotes.filter(function (n) {
+            return !attachedNotes.includes(n);
+          });
           renderReviewNotesTray();
         }
         if (
@@ -13676,34 +16039,47 @@
       const isMobile = win.innerWidth < MOBILE_BREAKPOINT;
 
       if (isMobile && wasCollapsed && !nextCollapsed) {
-        railTriggerEl = (doc.activeElement && els.mainPane && els.mainPane.contains(doc.activeElement))
-          ? doc.activeElement
-          : els.railToggleBtn;
+        railTriggerEl =
+          doc.activeElement && els.mainPane && els.mainPane.contains(doc.activeElement)
+            ? doc.activeElement
+            : els.railToggleBtn;
       }
 
       els.app.classList.toggle("rail-collapsed", nextCollapsed);
       syncRailInertState();
       syncActiveRailWidthCss();
       if (dockOpen) {
-        applyDockWidth(dockTheater ? getExpandedDockWidthPx(win.innerWidth, getActiveRailWidth()) : dockWidth, false);
+        applyDockWidth(
+          dockTheater ? getExpandedDockWidthPx(win.innerWidth, getActiveRailWidth()) : dockWidth,
+          false
+        );
       }
 
       const isOpenOnMobile = isMobile && !nextCollapsed;
       if (isOpenOnMobile) {
         closeMenus();
-        if (els.composerInput && doc.activeElement === els.composerInput && typeof els.composerInput.blur === "function") {
+        if (
+          els.composerInput &&
+          doc.activeElement === els.composerInput &&
+          typeof els.composerInput.blur === "function"
+        ) {
           els.composerInput.blur();
         }
         if (!options.skipFocus && els.rail) {
-          const focusTarget = els.navAssistant || els.rail.querySelector('button:not([disabled]), [tabindex]:not([tabindex="-1"])');
+          const focusTarget =
+            els.navAssistant ||
+            els.rail.querySelector('button:not([disabled]), [tabindex]:not([tabindex="-1"])');
           if (focusTarget && typeof focusTarget.focus === "function") {
             focusTarget.focus();
           }
         }
       } else if (isMobile && !wasCollapsed && nextCollapsed && !options.skipFocus) {
-        const restoreEl = (railTriggerEl && typeof railTriggerEl.focus === "function" && (!els.rail || !els.rail.contains(railTriggerEl)))
-          ? railTriggerEl
-          : els.railToggleBtn;
+        const restoreEl =
+          railTriggerEl &&
+          typeof railTriggerEl.focus === "function" &&
+          (!els.rail || !els.rail.contains(railTriggerEl))
+            ? railTriggerEl
+            : els.railToggleBtn;
         railTriggerEl = null;
         if (restoreEl && typeof restoreEl.focus === "function") {
           restoreEl.focus();
@@ -13714,8 +16090,22 @@
     function getSwitcherItems(query) {
       const parsed = parseWorkDashboardQuery(query);
       const items = [
-        { kind: "assistant", id: "assistant", title: "Assistant", meta: "Main chat", group: "Navigation", space: "" },
-        { kind: "work", id: "work", title: "Work Dashboard", meta: "Execution · Spaces", group: "Navigation", space: "" }
+        {
+          kind: "assistant",
+          id: "assistant",
+          title: "Assistant",
+          meta: "Main chat",
+          group: "Navigation",
+          space: "",
+        },
+        {
+          kind: "work",
+          id: "work",
+          title: "Work Dashboard",
+          meta: "Execution · Spaces",
+          group: "Navigation",
+          space: "",
+        },
       ];
 
       // Include Artifacts in Cmd+K instant jump
@@ -13728,7 +16118,7 @@
           meta: art.name + (art.size ? " · " + formatBytesCompact(art.size) : ""),
           group: "Artifacts",
           space: "",
-          searchExtra: art.path + " " + (art.preview || "")
+          searchExtra: art.path + " " + (art.preview || ""),
         });
       }
 
@@ -13746,7 +16136,7 @@
             state: c.state,
             space: c.spaceSlug.toLowerCase(),
             group: "Initiatives",
-            searchExtra: c.searchText
+            searchExtra: c.searchText,
           });
         }
       }
@@ -13763,7 +16153,7 @@
             state: jobDisplayState(j),
             space: slug.toLowerCase(),
             group: groupName,
-            searchExtra: (j.title || "") + " " + (j.outcome || "") + " " + (j.blocker || "")
+            searchExtra: (j.title || "") + " " + (j.outcome || "") + " " + (j.blocker || ""),
           });
         });
       };
@@ -13772,45 +16162,122 @@
       pushGroup(store.work.waiting, "Waiting");
       pushGroup(store.work.recent, "Recent");
 
-      const curTheme = (doc.documentElement && doc.documentElement.getAttribute("data-theme")) || "dark";
+      const curTheme =
+        (doc.documentElement && doc.documentElement.getAttribute("data-theme")) || "dark";
       const effMode = getEffectiveLayoutMode(store);
       const commands = [
-        { kind: "command", id: "toggle-rail", title: "Toggle Work Rail", meta: "Sidebar panel", kbd: "⌘B", group: "Commands", space: "" },
-        { kind: "command", id: "mode-codeshape", title: "Reading Mode: CodeShape", meta: effMode === "codeshape" ? "Active" : "Switch mode", group: "Commands", space: "" },
-        { kind: "command", id: "mode-calm", title: "Reading Mode: Calm", meta: effMode === "calm" ? "Active" : "Switch mode", group: "Commands", space: "" },
-        { kind: "command", id: "mode-plain", title: "Reading Mode: Plain", meta: effMode === "plain" ? "Active" : "Switch mode", group: "Commands", space: "" },
-        { kind: "command", id: "toggle-theme", title: "Toggle Theme (" + (curTheme === "dark" ? "Light" : "Dark") + ")", meta: "Appearance", group: "Commands", space: "" },
-        { kind: "command", id: "model-picker", title: "Switch Model / Effort", meta: store.model || "Model picker", group: "Commands", space: "" },
-        { kind: "command", id: "jump-live", title: "Jump to Live / Latest", meta: "Scroll to bottom", group: "Commands", space: "" },
-        { kind: "command", id: "focus-composer", title: "Focus Composer", meta: "Write message", group: "Commands", space: "" },
-        { kind: "command", id: "toggle-rail-group", title: "Toggle Rail Grouping", meta: "Spaces / Status", group: "Commands", space: "" }
+        {
+          kind: "command",
+          id: "toggle-rail",
+          title: "Toggle Work Rail",
+          meta: "Sidebar panel",
+          kbd: "⌘B",
+          group: "Commands",
+          space: "",
+        },
+        {
+          kind: "command",
+          id: "mode-codeshape",
+          title: "Reading Mode: CodeShape",
+          meta: effMode === "codeshape" ? "Active" : "Switch mode",
+          group: "Commands",
+          space: "",
+        },
+        {
+          kind: "command",
+          id: "mode-calm",
+          title: "Reading Mode: Calm",
+          meta: effMode === "calm" ? "Active" : "Switch mode",
+          group: "Commands",
+          space: "",
+        },
+        {
+          kind: "command",
+          id: "mode-plain",
+          title: "Reading Mode: Plain",
+          meta: effMode === "plain" ? "Active" : "Switch mode",
+          group: "Commands",
+          space: "",
+        },
+        {
+          kind: "command",
+          id: "toggle-theme",
+          title: "Toggle Theme (" + (curTheme === "dark" ? "Light" : "Dark") + ")",
+          meta: "Appearance",
+          group: "Commands",
+          space: "",
+        },
+        {
+          kind: "command",
+          id: "model-picker",
+          title: "Switch Model / Effort",
+          meta: store.model || "Model picker",
+          group: "Commands",
+          space: "",
+        },
+        {
+          kind: "command",
+          id: "jump-live",
+          title: "Jump to Live / Latest",
+          meta: "Scroll to bottom",
+          group: "Commands",
+          space: "",
+        },
+        {
+          kind: "command",
+          id: "focus-composer",
+          title: "Focus Composer",
+          meta: "Write message",
+          group: "Commands",
+          space: "",
+        },
+        {
+          kind: "command",
+          id: "toggle-rail-group",
+          title: "Toggle Rail Grouping",
+          meta: "Spaces / Status",
+          group: "Commands",
+          space: "",
+        },
       ];
       if (store.turn.busy) {
-        commands.unshift({ kind: "command", id: "cancel-turn", title: "Stop Active Turn", meta: "Interrupt stream", kbd: "Esc", group: "Commands", space: "" });
+        commands.unshift({
+          kind: "command",
+          id: "cancel-turn",
+          title: "Stop Active Turn",
+          meta: "Interrupt stream",
+          kbd: "Esc",
+          group: "Commands",
+          space: "",
+        });
       }
       for (let ci = 0; ci < commands.length; ci++) items.push(commands[ci]);
 
-      if (parsed.spaceTokens.length === 0 && parsed.textTerms.length === 0) return items.slice(0, 80);
-      return items.filter(function (it) {
-        if (parsed.spaceTokens.length > 0) {
-          if (!it.space) return false;
-          const hitSpace = parsed.spaceTokens.some(function (st) {
-            return it.space === st || it.space.includes(st);
-          });
-          if (!hitSpace) return false;
-        }
-        const hay = (it.title + " " + it.meta + " " + (it.searchExtra || "")).toLowerCase();
-        for (const term of parsed.textTerms) {
-          if (!hay.includes(term)) return false;
-        }
-        return true;
-      }).slice(0, 80);
+      if (parsed.spaceTokens.length === 0 && parsed.textTerms.length === 0)
+        return items.slice(0, 80);
+      return items
+        .filter(function (it) {
+          if (parsed.spaceTokens.length > 0) {
+            if (!it.space) return false;
+            const hitSpace = parsed.spaceTokens.some(function (st) {
+              return it.space === st || it.space.includes(st);
+            });
+            if (!hitSpace) return false;
+          }
+          const hay = (it.title + " " + it.meta + " " + (it.searchExtra || "")).toLowerCase();
+          for (const term of parsed.textTerms) {
+            if (!hay.includes(term)) return false;
+          }
+          return true;
+        })
+        .slice(0, 80);
     }
 
     function renderWorkModal() {
       if (!els.workResults) return;
       const items = getSwitcherItems(els.workSearchInput ? els.workSearchInput.value : "");
-      if (workModalSelectedIdx >= items.length) workModalSelectedIdx = Math.max(0, items.length - 1);
+      if (workModalSelectedIdx >= items.length)
+        workModalSelectedIdx = Math.max(0, items.length - 1);
 
       let html = "";
       let lastGroup = "";
@@ -13819,24 +16286,35 @@
           html += '<div class="work-group-label">' + escapeHtml(it.group) + "</div>";
           lastGroup = it.group;
         }
-        const dotHtml = it.kind === "assistant"
-          ? '<span class="brand-glyph" aria-hidden="true">⋔</span>'
-          : (it.kind === "work"
-            ? '<span class="rail-work-glyph" aria-hidden="true">⊞</span>'
-            : (it.kind === "command"
-              ? '<span class="cmd-glyph" aria-hidden="true">⌘</span>'
-              : (it.kind === "artifact"
-                ? '<span class="rail-artifact-icon" aria-hidden="true">≡</span>'
-                : '<span class="' + dotClassForState(it.state) + '" aria-hidden="true"></span>')));
+        const dotHtml =
+          it.kind === "assistant"
+            ? '<span class="brand-glyph" aria-hidden="true">⋔</span>'
+            : it.kind === "work"
+              ? '<span class="rail-work-glyph" aria-hidden="true">⊞</span>'
+              : it.kind === "command"
+                ? '<span class="cmd-glyph" aria-hidden="true">⌘</span>'
+                : it.kind === "artifact"
+                  ? '<span class="rail-artifact-icon" aria-hidden="true">≡</span>'
+                  : '<span class="' + dotClassForState(it.state) + '" aria-hidden="true"></span>';
         const kbdHtml = it.kbd ? '<kbd class="kbd-hint">' + escapeHtml(it.kbd) + "</kbd>" : "";
         html +=
-          '<button type="button" class="work-item' + (idx === workModalSelectedIdx ? " selected" : "") +
-          '" data-action="switcher-pick" data-kind="' + it.kind + '" data-id="' + escapeHtml(it.id) + '">' +
-            '<span class="work-item-left">' +
-              dotHtml +
-              '<span class="work-item-title">' + escapeHtml(it.title) + "</span>" +
-            "</span>" +
-            '<span class="work-item-meta">' + escapeHtml(it.meta) + kbdHtml + "</span>" +
+          '<button type="button" class="work-item' +
+          (idx === workModalSelectedIdx ? " selected" : "") +
+          '" data-action="switcher-pick" data-kind="' +
+          it.kind +
+          '" data-id="' +
+          escapeHtml(it.id) +
+          '">' +
+          '<span class="work-item-left">' +
+          dotHtml +
+          '<span class="work-item-title">' +
+          escapeHtml(it.title) +
+          "</span>" +
+          "</span>" +
+          '<span class="work-item-meta">' +
+          escapeHtml(it.meta) +
+          kbdHtml +
+          "</span>" +
           "</button>";
       });
       if (!items.length) {
@@ -13874,7 +16352,8 @@
         applyLayoutOverride("plain");
         showToast("Reading mode: Plain");
       } else if (cmdId === "toggle-theme") {
-        const cur = (doc.documentElement && doc.documentElement.getAttribute("data-theme")) || "dark";
+        const cur =
+          (doc.documentElement && doc.documentElement.getAttribute("data-theme")) || "dark";
         applyTheme(cur === "dark" ? "light" : "dark");
       } else if (cmdId === "model-picker") {
         if (store.activeThread.type !== "assistant") selectAssistantThread();
@@ -13882,7 +16361,8 @@
       } else if (cmdId === "jump-live") {
         scrollToBottom(true);
       } else if (cmdId === "focus-composer") {
-        if (els.composerInput && typeof els.composerInput.focus === "function") els.composerInput.focus();
+        if (els.composerInput && typeof els.composerInput.focus === "function")
+          els.composerInput.focus();
       } else if (cmdId === "toggle-rail-group") {
         toggleRailGroupMode();
       } else if (cmdId === "cancel-turn") {
@@ -13930,7 +16410,6 @@
       }
     }
 
-
     /* =====================================================================
      * UNIFIED CONTEXTUAL RIGHT-DOCK & COMPOSABLE LENS REGISTRY
      * Collapsed by default (0px). Built-in Files, Diffs, Terminal lenses
@@ -13945,7 +16424,7 @@
     let dockWidth = DOCK_DEFAULT_WIDTH;
     let dockHasUserSavedWidth = false;
     let dockPreTheaterWidth = null;
-    let dockLenses = [];
+    const dockLenses = [];
     let activeDockLensId = null;
     let mountedDockLensId = null;
     let activeDockLensPayload = null;
@@ -13964,7 +16443,7 @@
       rawMode: false,
       searchTimer: null,
       fileReqSeq: 0,
-      listReqSeq: 0
+      listReqSeq: 0,
     };
 
     const dockDiffState = {
@@ -13973,7 +16452,7 @@
       error: null,
       mode: "unified",
       collapsedPaths: new Set(),
-      reqSeq: 0
+      reqSeq: 0,
     };
 
     const dockTermState = {
@@ -13985,14 +16464,18 @@
       entries: [],
       history: [],
       historyIdx: -1,
-      procReqSeq: 0
+      procReqSeq: 0,
     };
 
     const DOCK_ICONS = {
-      files: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 2.5h5.5l3.5 3.5v7.5a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M9 2.5V6h3.5" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>',
-      diffs: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5 3.5v9M3 5.5l2-2 2 2M11 12.5v-9M9 10.5l2 2 2-2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-      terminal: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2" stroke="currentColor" stroke-width="1.3"/><path d="M4.5 6.2 6.8 8 4.5 9.8M8.2 9.8h3.3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
-      default: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.2" stroke="currentColor" stroke-width="1.3"/></svg>'
+      files:
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M3.5 2.5h5.5l3.5 3.5v7.5a1 1 0 0 1-1 1h-8a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M9 2.5V6h3.5" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>',
+      diffs:
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M5 3.5v9M3 5.5l2-2 2 2M11 12.5v-9M9 10.5l2 2 2-2" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+      terminal:
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.75" y="2.75" width="12.5" height="10.5" rx="2" stroke="currentColor" stroke-width="1.3"/><path d="M4.5 6.2 6.8 8 4.5 9.8M8.2 9.8h3.3" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round"/></svg>',
+      default:
+        '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="2.2" y="2.2" width="11.6" height="11.6" rx="2.2" stroke="currentColor" stroke-width="1.3"/></svg>',
     };
 
     function setPaneResizingState(active) {
@@ -14025,13 +16508,19 @@
       const vw = win && win.innerWidth ? win.innerWidth : 1440;
       railWidth = clampRailWidthPx(px, vw, dockOpen);
       setCssVarOnApp("--rail-w", railWidth + "px");
-      if (els.railResizer) els.railResizer.setAttribute("aria-valuenow", String(Math.round(railWidth)));
+      if (els.railResizer)
+        els.railResizer.setAttribute("aria-valuenow", String(Math.round(railWidth)));
       syncActiveRailWidthCss();
       if (persist && win && win.localStorage) {
-        try { win.localStorage.setItem(RAIL_WIDTH_KEY, String(railWidth)); } catch (_) {}
+        try {
+          win.localStorage.setItem(RAIL_WIDTH_KEY, String(railWidth));
+        } catch (_) {}
       }
       if (dockOpen) {
-        applyDockWidth(dockTheater ? getExpandedDockWidthPx(vw, getActiveRailWidth()) : dockWidth, false);
+        applyDockWidth(
+          dockTheater ? getExpandedDockWidthPx(vw, getActiveRailWidth()) : dockWidth,
+          false
+        );
       }
     }
 
@@ -14061,10 +16550,13 @@
     function applyDockWidth(px, persist) {
       dockWidth = clampDockWidth(px);
       setCssVarOnApp("--dock-w", dockWidth + "px");
-      if (els.dockResizer) els.dockResizer.setAttribute("aria-valuenow", String(Math.round(dockWidth)));
+      if (els.dockResizer)
+        els.dockResizer.setAttribute("aria-valuenow", String(Math.round(dockWidth)));
       if (persist && win && win.localStorage) {
         dockHasUserSavedWidth = true;
-        try { win.localStorage.setItem(DOCK_WIDTH_KEY, String(dockWidth)); } catch (_) {}
+        try {
+          win.localStorage.setItem(DOCK_WIDTH_KEY, String(dockWidth));
+        } catch (_) {}
       }
     }
 
@@ -14074,7 +16566,9 @@
       dockHasUserSavedWidth = false;
       dockPreTheaterWidth = null;
       if (win && win.localStorage) {
-        try { win.localStorage.removeItem(DOCK_WIDTH_KEY); } catch (_) {}
+        try {
+          win.localStorage.removeItem(DOCK_WIDTH_KEY);
+        } catch (_) {}
       }
       applyDockWidth(getDefaultDockWidthForLens(activeDockLensId, vw, getActiveRailWidth()), false);
       syncDockDomState();
@@ -14105,7 +16599,7 @@
 
     function resolveLensBadgeText(lens) {
       if (!lens) return "";
-      let val = typeof lens.badge === "function" ? lens.badge() : lens.badge;
+      const val = typeof lens.badge === "function" ? lens.badge() : lens.badge;
       if (val == null || val === false || val === "" || val === 0 || val === "0") return "";
       return String(val);
     }
@@ -14119,15 +16613,34 @@
         const badgeText = resolveLensBadgeText(lens);
         const iconHtml = lens.icon || DOCK_ICONS[lens.id] || DOCK_ICONS.default;
         const title = lens.shortcut
-          ? lens.label + " (" + (typeof lens.shortcut === "string" ? lens.shortcut : ("Cmd+" + (lens.shortcut.shift ? "Shift+" : "") + String(lens.shortcut.key || "").toUpperCase())) + ")"
+          ? lens.label +
+            " (" +
+            (typeof lens.shortcut === "string"
+              ? lens.shortcut
+              : "Cmd+" +
+                (lens.shortcut.shift ? "Shift+" : "") +
+                String(lens.shortcut.key || "").toUpperCase()) +
+            ")"
           : lens.label;
         html +=
-          '<button type="button" class="dock-lens-tab' + (isActive ? " active" : "") + '"' +
-          ' role="tab" aria-selected="' + (isActive ? "true" : "false") + '"' +
-          ' data-dock-lens="' + escapeHtml(lens.id) + '"' +
-          ' title="' + escapeHtml(title) + '">' +
-          '<span class="dock-lens-icon">' + iconHtml + "</span>" +
-          '<span class="dock-lens-label">' + escapeHtml(lens.label) + "</span>" +
+          '<button type="button" class="dock-lens-tab' +
+          (isActive ? " active" : "") +
+          '"' +
+          ' role="tab" aria-selected="' +
+          (isActive ? "true" : "false") +
+          '"' +
+          ' data-dock-lens="' +
+          escapeHtml(lens.id) +
+          '"' +
+          ' title="' +
+          escapeHtml(title) +
+          '">' +
+          '<span class="dock-lens-icon">' +
+          iconHtml +
+          "</span>" +
+          '<span class="dock-lens-label">' +
+          escapeHtml(lens.label) +
+          "</span>" +
           (badgeText ? '<span class="dock-lens-badge">' + escapeHtml(badgeText) + "</span>" : "") +
           "</button>";
       }
@@ -14147,7 +16660,8 @@
         els.rightDock.setAttribute("aria-hidden", dockOpen ? "false" : "true");
         els.rightDock.inert = !dockOpen;
         if (dockOpen) {
-          if (typeof els.rightDock.removeAttribute === "function") els.rightDock.removeAttribute("inert");
+          if (typeof els.rightDock.removeAttribute === "function")
+            els.rightDock.removeAttribute("inert");
         } else {
           els.rightDock.setAttribute("inert", "");
         }
@@ -14156,7 +16670,8 @@
         els.dockResizer.setAttribute("aria-hidden", dockOpen ? "false" : "true");
         els.dockResizer.inert = !dockOpen;
         if (dockOpen) {
-          if (typeof els.dockResizer.removeAttribute === "function") els.dockResizer.removeAttribute("inert");
+          if (typeof els.dockResizer.removeAttribute === "function")
+            els.dockResizer.removeAttribute("inert");
         } else {
           els.dockResizer.setAttribute("inert", "");
         }
@@ -14171,8 +16686,14 @@
       if (els.dockWideBtn) {
         els.dockWideBtn.setAttribute("aria-pressed", dockTheater ? "true" : "false");
         els.dockWideBtn.classList.toggle("is-active", dockTheater);
-        els.dockWideBtn.setAttribute("aria-label", dockTheater ? "Restore dock width" : "Expand dock width");
-        els.dockWideBtn.setAttribute("title", dockTheater ? "Restore comfortable width" : "Expand dock width (comfortable / wide)");
+        els.dockWideBtn.setAttribute(
+          "aria-label",
+          dockTheater ? "Restore dock width" : "Expand dock width"
+        );
+        els.dockWideBtn.setAttribute(
+          "title",
+          dockTheater ? "Restore comfortable width" : "Expand dock width (comfortable / wide)"
+        );
       }
       updateSplitAxisButtonUi();
       if (els.browserExpandBtn) {
@@ -14195,8 +16716,10 @@
         apiFetch: apiFetch,
         store: store,
         showToast: showToast,
-        setBadge: function (val) { setRightDockLensBadge(lensId, val); },
-        openDelegation: openDelegationThread
+        setBadge: function (val) {
+          setRightDockLensBadge(lensId, val);
+        },
+        openDelegation: openDelegationThread,
       };
     }
 
@@ -14222,7 +16745,9 @@
         unmountActiveDockLens();
       } else if (mountedDockLensId === lens.id) {
         if (typeof lens.unmount === "function") {
-          try { lens.unmount(els.dockBody); } catch (_) {}
+          try {
+            lens.unmount(els.dockBody);
+          } catch (_) {}
         }
         els.dockBody.innerHTML = "";
       }
@@ -14249,9 +16774,11 @@
         parsedShortcut: parseDockShortcut(spec.shortcut),
         badge: spec.badge != null ? spec.badge : null,
         mount: typeof spec.mount === "function" ? spec.mount : null,
-        unmount: typeof spec.unmount === "function" ? spec.unmount : null
+        unmount: typeof spec.unmount === "function" ? spec.unmount : null,
       };
-      const existingIdx = dockLenses.findIndex(function (l) { return l.id === id; });
+      const existingIdx = dockLenses.findIndex(function (l) {
+        return l.id === id;
+      });
       if (existingIdx >= 0) {
         dockLenses[existingIdx] = entry;
       } else {
@@ -14265,7 +16792,9 @@
     }
 
     function unregisterRightDockLens(id) {
-      const idx = dockLenses.findIndex(function (l) { return l.id === id; });
+      const idx = dockLenses.findIndex(function (l) {
+        return l.id === id;
+      });
       if (idx < 0) return false;
       if (mountedDockLensId === id) {
         unmountActiveDockLens();
@@ -14297,13 +16826,14 @@
           id: l.id,
           label: l.label,
           shortcut: l.shortcut,
-          badge: resolveLensBadgeText(l)
+          badge: resolveLensBadgeText(l),
         };
       });
     }
 
     function openRightDock(lensId, payload) {
-      const target = (lensId && findDockLens(lensId)) || findDockLens(activeDockLensId) || dockLenses[0];
+      const target =
+        (lensId && findDockLens(lensId)) || findDockLens(activeDockLensId) || dockLenses[0];
       if (!target) return false;
       const vw = win && win.innerWidth ? win.innerWidth : 1440;
       dockOpen = true;
@@ -14333,7 +16863,9 @@
     }
 
     function toggleRightDock(lensId, payload) {
-      const desiredId = lensId ? String(lensId) : (activeDockLensId || (dockLenses[0] && dockLenses[0].id));
+      const desiredId = lensId
+        ? String(lensId)
+        : activeDockLensId || (dockLenses[0] && dockLenses[0].id);
       if (dockOpen && (!lensId || activeDockLensId === desiredId)) {
         return closeRightDock();
       }
@@ -14350,7 +16882,9 @@
         applyDockWidth(getExpandedDockWidthPx(vw, getActiveRailWidth()), false);
       } else if (!next && dockTheater) {
         dockTheater = false;
-        const restoreTarget = dockPreTheaterWidth || getDefaultDockWidthForLens(activeDockLensId, vw, getActiveRailWidth());
+        const restoreTarget =
+          dockPreTheaterWidth ||
+          getDefaultDockWidthForLens(activeDockLensId, vw, getActiveRailWidth());
         dockPreTheaterWidth = null;
         applyDockWidth(restoreTarget, false);
       } else {
@@ -14369,16 +16903,22 @@
       const cleanPath = String(filePath || "").trim();
       if (!cleanPath) return false;
       const options = opts || {};
-      const startLine = options.startLine != null && Number.isFinite(Number(options.startLine)) && Number(options.startLine) > 0
-        ? Math.floor(Number(options.startLine))
-        : null;
-      const endLine = options.endLine != null && Number.isFinite(Number(options.endLine)) && Number(options.endLine) > 0
-        ? Math.floor(Number(options.endLine))
-        : startLine;
+      const startLine =
+        options.startLine != null &&
+        Number.isFinite(Number(options.startLine)) &&
+        Number(options.startLine) > 0
+          ? Math.floor(Number(options.startLine))
+          : null;
+      const endLine =
+        options.endLine != null &&
+        Number.isFinite(Number(options.endLine)) &&
+        Number(options.endLine) > 0
+          ? Math.floor(Number(options.endLine))
+          : startLine;
       return openRightDock("files", {
         path: cleanPath,
         startLine: startLine,
-        endLine: endLine
+        endLine: endLine,
       });
     }
 
@@ -14390,14 +16930,16 @@
         activeLensId: activeDockLensId,
         mountedLensId: mountedDockLensId,
         lenses: getRightDockLenses(),
-        file: dockFilesState.currentFile ? {
-          path: dockFilesState.currentFile.path,
-          relPath: dockFilesState.currentFile.rel_path,
-          startLine: dockFilesState.startLine,
-          endLine: dockFilesState.endLine,
-          rawMode: dockFilesState.rawMode
-        } : null,
-        diffMode: dockDiffState.mode
+        file: dockFilesState.currentFile
+          ? {
+              path: dockFilesState.currentFile.path,
+              relPath: dockFilesState.currentFile.rel_path,
+              startLine: dockFilesState.startLine,
+              endLine: dockFilesState.endLine,
+              rawMode: dockFilesState.rawMode,
+            }
+          : null,
+        diffMode: dockDiffState.mode,
       };
     }
 
@@ -14413,50 +16955,85 @@
       let pickerHtml = "";
       if (showPicker) {
         if (st.loadingFiles && st.files.length === 0) {
-          pickerHtml = '<div class="dock-file-picker' + (hasFile ? "" : " is-full") + '"><div class="dock-empty"><div class="dock-empty-sub">Searching workspace files…</div></div></div>';
+          pickerHtml =
+            '<div class="dock-file-picker' +
+            (hasFile ? "" : " is-full") +
+            '"><div class="dock-empty"><div class="dock-empty-sub">Searching workspace files…</div></div></div>';
         } else if (st.files.length === 0) {
-          pickerHtml = '<div class="dock-file-picker' + (hasFile ? "" : " is-full") + '"><div class="dock-empty"><div class="dock-empty-title">No matching files</div><div class="dock-empty-sub">Type a filename or click any file:// link in chat.</div></div></div>';
+          pickerHtml =
+            '<div class="dock-file-picker' +
+            (hasFile ? "" : " is-full") +
+            '"><div class="dock-empty"><div class="dock-empty-title">No matching files</div><div class="dock-empty-sub">Type a filename or click any file:// link in chat.</div></div></div>';
         } else {
           let rows = "";
           for (let i = 0; i < st.files.length; i++) {
             const f = st.files[i];
             const isSel = hasFile && st.currentFile.path === f.path;
             rows +=
-              '<button type="button" class="dock-file-item' + (isSel ? " is-selected" : "") + '" data-dock-open-file="' + escapeHtml(f.path) + '">' +
-              '<span class="dock-file-item-path">' + escapeHtml(f.rel_path) + "</span>" +
-              '<span class="dock-file-item-lang">' + escapeHtml(f.language || "text") + "</span>" +
+              '<button type="button" class="dock-file-item' +
+              (isSel ? " is-selected" : "") +
+              '" data-dock-open-file="' +
+              escapeHtml(f.path) +
+              '">' +
+              '<span class="dock-file-item-path">' +
+              escapeHtml(f.rel_path) +
+              "</span>" +
+              '<span class="dock-file-item-lang">' +
+              escapeHtml(f.language || "text") +
+              "</span>" +
               "</button>";
           }
-          pickerHtml = '<div class="dock-file-picker' + (hasFile ? "" : " is-full") + '">' + rows + "</div>";
+          pickerHtml =
+            '<div class="dock-file-picker' + (hasFile ? "" : " is-full") + '">' + rows + "</div>";
         }
       }
 
       let viewerHtml = "";
       if (st.error) {
-        viewerHtml = '<div class="dock-error-banner" role="alert">' + escapeHtml(st.error) + "</div>";
+        viewerHtml =
+          '<div class="dock-error-banner" role="alert">' + escapeHtml(st.error) + "</div>";
       } else if (st.loadingFile) {
-        viewerHtml = '<div class="dock-empty"><div class="dock-empty-sub">Loading file…</div></div>';
+        viewerHtml =
+          '<div class="dock-empty"><div class="dock-empty-sub">Loading file…</div></div>';
       } else if (hasFile) {
         const f = st.currentFile;
-        const rangeLabel = st.startLine != null
-          ? (st.endLine != null && st.endLine !== st.startLine ? "L" + st.startLine + "–L" + st.endLine : "L" + st.startLine)
-          : "";
+        const rangeLabel =
+          st.startLine != null
+            ? st.endLine != null && st.endLine !== st.startLine
+              ? "L" + st.startLine + "–L" + st.endLine
+              : "L" + st.startLine
+            : "";
         let contentHtml = "";
         if (f.binary) {
-          contentHtml = '<div class="dock-empty"><div class="dock-empty-title">Binary file</div><div class="dock-empty-sub">' + escapeHtml(formatBytes(f.size_bytes || 0)) + "</div></div>";
+          contentHtml =
+            '<div class="dock-empty"><div class="dock-empty-title">Binary file</div><div class="dock-empty-sub">' +
+            escapeHtml(formatBytes(f.size_bytes || 0)) +
+            "</div></div>";
         } else if (st.rawMode) {
-          contentHtml = '<pre class="dock-code-raw" id="dockCodeRaw">' + escapeHtml(f.content || "") + "</pre>";
+          contentHtml =
+            '<pre class="dock-code-raw" id="dockCodeRaw">' + escapeHtml(f.content || "") + "</pre>";
         } else {
           const lines = String(f.content || "").split("\n");
           if (lines.length > 1 && lines[lines.length - 1] === "") lines.pop();
           let linesHtml = '<div class="dock-code-lines" id="dockCodeLines">';
           for (let idx = 0; idx < lines.length; idx++) {
             const ln = idx + 1;
-            const hl = st.startLine != null && ln >= st.startLine && ln <= (st.endLine != null ? st.endLine : st.startLine);
+            const hl =
+              st.startLine != null &&
+              ln >= st.startLine &&
+              ln <= (st.endLine != null ? st.endLine : st.startLine);
             linesHtml +=
-              '<div class="dock-code-row' + (hl ? " is-highlighted" : "") + '" data-line-number="' + ln + '">' +
-              '<span class="dock-code-ln">' + ln + "</span>" +
-              '<span class="dock-code-text">' + (lines[idx] ? escapeHtml(lines[idx]) : " ") + "</span>" +
+              '<div class="dock-code-row' +
+              (hl ? " is-highlighted" : "") +
+              '" data-line-number="' +
+              ln +
+              '">' +
+              '<span class="dock-code-ln">' +
+              ln +
+              "</span>" +
+              '<span class="dock-code-text">' +
+              (lines[idx] ? escapeHtml(lines[idx]) : " ") +
+              "</span>" +
               "</div>";
           }
           linesHtml += "</div>";
@@ -14465,30 +17042,50 @@
         viewerHtml =
           '<div class="dock-file-meta-bar">' +
           '<div class="dock-file-breadcrumb">' +
-          '<span class="dock-file-relpath" title="' + escapeHtml(f.path || "") + '">' + escapeHtml(f.rel_path || f.path || "") + "</span>" +
-          (rangeLabel ? '<span class="dock-file-range-pill">' + escapeHtml(rangeLabel) + "</span>" : "") +
+          '<span class="dock-file-relpath" title="' +
+          escapeHtml(f.path || "") +
+          '">' +
+          escapeHtml(f.rel_path || f.path || "") +
+          "</span>" +
+          (rangeLabel
+            ? '<span class="dock-file-range-pill">' + escapeHtml(rangeLabel) + "</span>"
+            : "") +
           (f.truncated ? '<span class="dock-file-range-pill">truncated</span>' : "") +
           "</div>" +
           '<div class="dock-file-actions">' +
           '<button type="button" class="dock-pill-btn" data-dock-file-action="copy">Copy</button>' +
-          '<button type="button" class="dock-pill-btn' + (st.rawMode ? " active" : "") + '" data-dock-file-action="toggle-raw">' + (st.rawMode ? "Lines" : "Raw") + "</button>" +
+          '<button type="button" class="dock-pill-btn' +
+          (st.rawMode ? " active" : "") +
+          '" data-dock-file-action="toggle-raw">' +
+          (st.rawMode ? "Lines" : "Raw") +
+          "</button>" +
           "</div>" +
           "</div>" +
-          '<div class="dock-code-scroll" id="dockCodeScroll">' + contentHtml + "</div>";
+          '<div class="dock-code-scroll" id="dockCodeScroll">' +
+          contentHtml +
+          "</div>";
       }
 
       container.innerHTML =
         '<div class="dock-lens-pane" data-lens-pane="files">' +
         '<div class="dock-subbar">' +
-        '<input type="text" class="dock-search-input" id="dockFileSearchInput" placeholder="Jump to workspace file…" aria-label="Jump to workspace file" value="' + escapeHtml(st.query) + '" />' +
-        (hasFile ? '<button type="button" class="dock-pill-btn' + (st.pickerOpen ? " active" : "") + '" data-dock-file-action="toggle-picker">Files</button>' : "") +
+        '<input type="text" class="dock-search-input" id="dockFileSearchInput" placeholder="Jump to workspace file…" aria-label="Jump to workspace file" value="' +
+        escapeHtml(st.query) +
+        '" />' +
+        (hasFile
+          ? '<button type="button" class="dock-pill-btn' +
+            (st.pickerOpen ? " active" : "") +
+            '" data-dock-file-action="toggle-picker">Files</button>'
+          : "") +
         "</div>" +
         pickerHtml +
         viewerHtml +
         "</div>";
 
       if (hasFile && !st.rawMode && st.startLine != null) {
-        const targetRow = container.querySelector('[data-line-number="' + String(st.startLine) + '"]');
+        const targetRow = container.querySelector(
+          '[data-line-number="' + String(st.startLine) + '"]'
+        );
         if (targetRow && typeof targetRow.scrollIntoView === "function") {
           targetRow.scrollIntoView({ block: "center" });
         } else if (targetRow) {
@@ -14505,7 +17102,9 @@
       try {
         const url = "/api/dock/files?q=" + encodeURIComponent(query || "") + "&limit=60";
         const resp = await apiFetch(url, { method: "GET" });
-        const data = await resp.json().catch(function () { return {}; });
+        const data = await resp.json().catch(function () {
+          return {};
+        });
         if (seq !== dockFilesState.listReqSeq) return;
         dockFilesState.loadingFiles = false;
         if (resp.ok && data && Array.isArray(data.files)) {
@@ -14529,7 +17128,9 @@
       try {
         const url = "/api/dock/file?path=" + encodeURIComponent(filePath);
         const resp = await apiFetch(url, { method: "GET" });
-        const data = await resp.json().catch(function () { return {}; });
+        const data = await resp.json().catch(function () {
+          return {};
+        });
         if (seq !== dockFilesState.fileReqSeq) return;
         dockFilesState.loadingFile = false;
         if (resp.ok && data && data.ok) {
@@ -14556,12 +17157,22 @@
         const e = Math.max(s, dockFilesState.endLine != null ? dockFilesState.endLine : s);
         text = lines.slice(s - 1, e).join("\n");
       }
-      if (win && win.navigator && win.navigator.clipboard && typeof win.navigator.clipboard.writeText === "function") {
-        win.navigator.clipboard.writeText(text).then(function () {
-          showToast(dockFilesState.startLine != null ? "Copied highlighted lines" : "Copied file");
-        }).catch(function () {
-          showToast("Copy failed");
-        });
+      if (
+        win &&
+        win.navigator &&
+        win.navigator.clipboard &&
+        typeof win.navigator.clipboard.writeText === "function"
+      ) {
+        win.navigator.clipboard
+          .writeText(text)
+          .then(function () {
+            showToast(
+              dockFilesState.startLine != null ? "Copied highlighted lines" : "Copied file"
+            );
+          })
+          .catch(function () {
+            showToast("Copy failed");
+          });
       } else {
         showToast(dockFilesState.startLine != null ? "Copied highlighted lines" : "Copied file");
       }
@@ -14571,13 +17182,15 @@
 
     function mountFilesLens(container, ctx) {
       const onClick = function (e) {
-        const openBtn = e.target && e.target.closest ? e.target.closest("[data-dock-open-file]") : null;
+        const openBtn =
+          e.target && e.target.closest ? e.target.closest("[data-dock-open-file]") : null;
         if (openBtn) {
           const p = openBtn.getAttribute("data-dock-open-file");
           if (p) fetchDockFileContent(container, p, null, null);
           return;
         }
-        const actBtn = e.target && e.target.closest ? e.target.closest("[data-dock-file-action]") : null;
+        const actBtn =
+          e.target && e.target.closest ? e.target.closest("[data-dock-file-action]") : null;
         if (!actBtn) return;
         const act = actBtn.getAttribute("data-dock-file-action");
         if (act === "copy") {
@@ -14621,7 +17234,12 @@
       if (payload && payload.path) {
         fetchDockFileContent(container, payload.path, payload.startLine, payload.endLine);
       } else if (payload && payload.refresh && dockFilesState.currentFile) {
-        fetchDockFileContent(container, dockFilesState.currentFile.path, dockFilesState.startLine, dockFilesState.endLine);
+        fetchDockFileContent(
+          container,
+          dockFilesState.currentFile.path,
+          dockFilesState.startLine,
+          dockFilesState.endLine
+        );
       } else {
         renderFilesLensInto(container);
         fetchDockFilesList(container, dockFilesState.query);
@@ -14655,17 +17273,34 @@
         for (let i = 0; i < pairs.length; i++) {
           const p = pairs[i];
           if (p.kind === "hunk") {
-            html += '<tr class="dock-diff-row-hunk"><td colspan="4">' + escapeHtml(p.text) + "</td></tr>";
+            html +=
+              '<tr class="dock-diff-row-hunk"><td colspan="4">' + escapeHtml(p.text) + "</td></tr>";
             continue;
           }
           const lCls = p.left && p.left.type === "del" ? " dock-diff-row-del" : "";
           const rCls = p.right && p.right.type === "add" ? " dock-diff-row-add" : "";
           html +=
             "<tr>" +
-            '<td class="dock-diff-split-ln' + lCls + '">' + (p.left && p.left.oldLine != null ? p.left.oldLine : "") + "</td>" +
-            '<td class="dock-diff-split-code' + lCls + '">' + (p.left ? escapeHtml(p.left.text) : "") + "</td>" +
-            '<td class="dock-diff-split-ln' + rCls + '">' + (p.right && p.right.newLine != null ? p.right.newLine : "") + "</td>" +
-            '<td class="dock-diff-split-code' + rCls + '">' + (p.right ? escapeHtml(p.right.text) : "") + "</td>" +
+            '<td class="dock-diff-split-ln' +
+            lCls +
+            '">' +
+            (p.left && p.left.oldLine != null ? p.left.oldLine : "") +
+            "</td>" +
+            '<td class="dock-diff-split-code' +
+            lCls +
+            '">' +
+            (p.left ? escapeHtml(p.left.text) : "") +
+            "</td>" +
+            '<td class="dock-diff-split-ln' +
+            rCls +
+            '">' +
+            (p.right && p.right.newLine != null ? p.right.newLine : "") +
+            "</td>" +
+            '<td class="dock-diff-split-code' +
+            rCls +
+            '">' +
+            (p.right ? escapeHtml(p.right.text) : "") +
+            "</td>" +
             "</tr>";
         }
         html += "</tbody></table>";
@@ -14675,15 +17310,30 @@
       let html = '<table class="dock-diff-table"><tbody>';
       for (let i = 0; i < rows.length; i++) {
         const r = rows[i];
-        const rowCls = r.type === "add"
-          ? "dock-diff-row-add"
-          : (r.type === "del" ? "dock-diff-row-del" : (r.type === "hunk" ? "dock-diff-row-hunk" : ""));
+        const rowCls =
+          r.type === "add"
+            ? "dock-diff-row-add"
+            : r.type === "del"
+              ? "dock-diff-row-del"
+              : r.type === "hunk"
+                ? "dock-diff-row-hunk"
+                : "";
         html +=
-          '<tr class="' + rowCls + '">' +
-          '<td class="dock-diff-ln">' + (r.oldLine != null ? r.oldLine : "") + "</td>" +
-          '<td class="dock-diff-ln">' + (r.newLine != null ? r.newLine : "") + "</td>" +
-          '<td class="dock-diff-sign">' + escapeHtml(r.sign) + "</td>" +
-          '<td class="dock-diff-code">' + escapeHtml(r.text) + "</td>" +
+          '<tr class="' +
+          rowCls +
+          '">' +
+          '<td class="dock-diff-ln">' +
+          (r.oldLine != null ? r.oldLine : "") +
+          "</td>" +
+          '<td class="dock-diff-ln">' +
+          (r.newLine != null ? r.newLine : "") +
+          "</td>" +
+          '<td class="dock-diff-sign">' +
+          escapeHtml(r.sign) +
+          "</td>" +
+          '<td class="dock-diff-code">' +
+          escapeHtml(r.text) +
+          "</td>" +
           "</tr>";
       }
       html += "</tbody></table>";
@@ -14694,43 +17344,73 @@
       if (!container) return;
       const st = dockDiffState;
       const data = st.data;
-      const files = (data && Array.isArray(data.files)) ? data.files : [];
+      const files = data && Array.isArray(data.files) ? data.files : [];
       const branch = data && data.branch ? data.branch : "";
 
       let bodyHtml = "";
       if (st.error) {
         bodyHtml = '<div class="dock-error-banner" role="alert">' + escapeHtml(st.error) + "</div>";
       } else if (st.loading && !data) {
-        bodyHtml = '<div class="dock-empty"><div class="dock-empty-sub">Checking git status…</div></div>';
+        bodyHtml =
+          '<div class="dock-empty"><div class="dock-empty-sub">Checking git status…</div></div>';
       } else if (data && !data.is_git_repo) {
-        bodyHtml = '<div class="dock-empty"><div class="dock-empty-title">Not a git repository</div><div class="dock-empty-sub">No git working tree detected for this workspace.</div></div>';
+        bodyHtml =
+          '<div class="dock-empty"><div class="dock-empty-title">Not a git repository</div><div class="dock-empty-sub">No git working tree detected for this workspace.</div></div>';
       } else if (!data || data.clean || files.length === 0) {
         bodyHtml =
           '<div class="dock-empty">' +
           '<div class="dock-empty-title">Working tree clean</div>' +
-          '<div class="dock-empty-sub">' + (branch ? "On branch " + escapeHtml(branch) + " · no uncommitted changes." : "No uncommitted changes.") + "</div>" +
+          '<div class="dock-empty-sub">' +
+          (branch
+            ? "On branch " + escapeHtml(branch) + " · no uncommitted changes."
+            : "No uncommitted changes.") +
+          "</div>" +
           "</div>";
       } else {
         let cards = "";
         for (let i = 0; i < files.length; i++) {
           const f = files[i];
           const collapsed = st.collapsedPaths.has(f.rel_path);
-          const statusKey = f.status === "?" ? "Q" : (f.status || "M");
+          const statusKey = f.status === "?" ? "Q" : f.status || "M";
           cards +=
-            '<article class="dock-diff-card' + (collapsed ? " is-collapsed" : "") + '" data-diff-file="' + escapeHtml(f.rel_path) + '">' +
+            '<article class="dock-diff-card' +
+            (collapsed ? " is-collapsed" : "") +
+            '" data-diff-file="' +
+            escapeHtml(f.rel_path) +
+            '">' +
             '<div class="dock-diff-card-head">' +
             '<div class="dock-diff-card-left">' +
-            '<button type="button" class="dock-diff-chevron" data-dock-diff-action="toggle-file" data-rel-path="' + escapeHtml(f.rel_path) + '" aria-expanded="' + (collapsed ? "false" : "true") + '" aria-label="Toggle file diff">' + (collapsed ? "▸" : "▾") + "</button>" +
-            '<span class="dock-diff-status status-' + escapeHtml(statusKey) + '">' + escapeHtml(f.status || "M") + "</span>" +
-            '<button type="button" class="dock-diff-path-btn" data-dock-diff-action="open-file" data-file-path="' + escapeHtml(f.path || f.rel_path) + '" title="Open in Files lens">' + escapeHtml(f.rel_path) + "</button>" +
+            '<button type="button" class="dock-diff-chevron" data-dock-diff-action="toggle-file" data-rel-path="' +
+            escapeHtml(f.rel_path) +
+            '" aria-expanded="' +
+            (collapsed ? "false" : "true") +
+            '" aria-label="Toggle file diff">' +
+            (collapsed ? "▸" : "▾") +
+            "</button>" +
+            '<span class="dock-diff-status status-' +
+            escapeHtml(statusKey) +
+            '">' +
+            escapeHtml(f.status || "M") +
+            "</span>" +
+            '<button type="button" class="dock-diff-path-btn" data-dock-diff-action="open-file" data-file-path="' +
+            escapeHtml(f.path || f.rel_path) +
+            '" title="Open in Files lens">' +
+            escapeHtml(f.rel_path) +
+            "</button>" +
             "</div>" +
             '<div class="dock-diff-card-stats">' +
-            '<span class="dock-stat-add">+' + String(f.additions || 0) + "</span>" +
-            '<span class="dock-stat-del">-' + String(f.deletions || 0) + "</span>" +
+            '<span class="dock-stat-add">+' +
+            String(f.additions || 0) +
+            "</span>" +
+            '<span class="dock-stat-del">-' +
+            String(f.deletions || 0) +
+            "</span>" +
             "</div>" +
             "</div>" +
             '<div class="dock-diff-card-body">' +
-            (f.binary ? '<div class="dock-empty"><div class="dock-empty-sub">Binary file changed</div></div>' : renderDiffPatchHtml(f.patch, st.mode)) +
+            (f.binary
+              ? '<div class="dock-empty"><div class="dock-empty-sub">Binary file changed</div></div>'
+              : renderDiffPatchHtml(f.patch, st.mode)) +
             "</div>" +
             "</article>";
         }
@@ -14745,15 +17425,26 @@
             '<div class="dock-diff-meta">' +
             (branch ? '<span class="dock-branch-pill">' + escapeHtml(branch) + "</span>" : "") +
             (files.length > 0
-              ? '<span>' + files.length + (files.length === 1 ? " file" : " files") + "</span>" +
-                '<span class="dock-stat-add">+' + String(data.total_additions || 0) + "</span>" +
-                '<span class="dock-stat-del">-' + String(data.total_deletions || 0) + "</span>"
+              ? "<span>" +
+                files.length +
+                (files.length === 1 ? " file" : " files") +
+                "</span>" +
+                '<span class="dock-stat-add">+' +
+                String(data.total_additions || 0) +
+                "</span>" +
+                '<span class="dock-stat-del">-' +
+                String(data.total_deletions || 0) +
+                "</span>"
               : "<span>Clean</span>") +
             "</div>" +
             (files.length > 0
               ? '<div class="dock-diff-mode-group" role="group" aria-label="Diff view mode">' +
-                '<button type="button" class="dock-diff-mode-btn' + (st.mode === "unified" ? " active" : "") + '" data-dock-diff-action="mode" data-mode="unified">Unified</button>' +
-                '<button type="button" class="dock-diff-mode-btn' + (st.mode === "split" ? " active" : "") + '" data-dock-diff-action="mode" data-mode="split">Split</button>' +
+                '<button type="button" class="dock-diff-mode-btn' +
+                (st.mode === "unified" ? " active" : "") +
+                '" data-dock-diff-action="mode" data-mode="unified">Unified</button>' +
+                '<button type="button" class="dock-diff-mode-btn' +
+                (st.mode === "split" ? " active" : "") +
+                '" data-dock-diff-action="mode" data-mode="split">Split</button>' +
                 "</div>"
               : "") +
             "</div>"
@@ -14769,7 +17460,9 @@
       if (dockOpen && activeDockLensId === "diffs") renderDiffLensInto(container);
       try {
         const resp = await apiFetch("/api/dock/diff", { method: "GET" });
-        const data = await resp.json().catch(function () { return {}; });
+        const data = await resp.json().catch(function () {
+          return {};
+        });
         if (seq !== dockDiffState.reqSeq) return;
         dockDiffState.loading = false;
         if (resp.ok && data && data.ok) {
@@ -14791,7 +17484,8 @@
 
     function mountDiffLens(container) {
       const onClick = function (e) {
-        const actEl = e.target && e.target.closest ? e.target.closest("[data-dock-diff-action]") : null;
+        const actEl =
+          e.target && e.target.closest ? e.target.closest("[data-dock-diff-action]") : null;
         if (!actEl) return;
         const act = actEl.getAttribute("data-dock-diff-action");
         if (act === "toggle-file") {
@@ -14831,7 +17525,9 @@
     function renderTerminalLensInto(container) {
       if (!container) return;
       const st = dockTermState;
-      const activeProcs = st.processes.filter(function (p) { return !p.recent && !p.canceled; });
+      const activeProcs = st.processes.filter(function (p) {
+        return !p.recent && !p.canceled;
+      });
 
       let procHtml = "";
       if (activeProcs.length > 0) {
@@ -14839,18 +17535,30 @@
         for (let i = 0; i < activeProcs.length; i++) {
           const p = activeProcs[i];
           items +=
-            '<button type="button" class="dock-proc-item" data-dock-term-action="open-delegation" data-delegation-id="' + escapeHtml(p.id) + '">' +
+            '<button type="button" class="dock-proc-item" data-dock-term-action="open-delegation" data-delegation-id="' +
+            escapeHtml(p.id) +
+            '">' +
             '<span class="dock-proc-item-main">' +
-            '<span class="dock-proc-dot state-' + escapeHtml(p.state || "running") + '"></span>' +
-            '<span class="dock-proc-title">' + escapeHtml(p.title || p.id) + "</span>" +
+            '<span class="dock-proc-dot state-' +
+            escapeHtml(p.state || "running") +
+            '"></span>' +
+            '<span class="dock-proc-title">' +
+            escapeHtml(p.title || p.id) +
             "</span>" +
-            '<span class="dock-proc-state">' + escapeHtml(p.id) + "</span>" +
+            "</span>" +
+            '<span class="dock-proc-state">' +
+            escapeHtml(p.id) +
+            "</span>" +
             "</button>";
         }
         procHtml =
           '<div class="dock-proc-section">' +
-          '<div class="dock-proc-head"><span>Active processes (' + activeProcs.length + ')</span></div>' +
-          '<div class="dock-proc-list">' + items + "</div>" +
+          '<div class="dock-proc-head"><span>Active processes (' +
+          activeProcs.length +
+          ")</span></div>" +
+          '<div class="dock-proc-list">' +
+          items +
+          "</div>" +
           "</div>";
       }
 
@@ -14859,24 +17567,44 @@
         logHtml =
           '<div class="dock-empty">' +
           '<div class="dock-empty-title">Workspace terminal</div>' +
-          '<div class="dock-empty-sub">Run bounded workspace commands here without cluttering chat.' + (st.root ? " CWD: " + escapeHtml(st.root) : "") + "</div>" +
+          '<div class="dock-empty-sub">Run bounded workspace commands here without cluttering chat.' +
+          (st.root ? " CWD: " + escapeHtml(st.root) : "") +
+          "</div>" +
           "</div>";
       } else {
         for (let i = 0; i < st.entries.length; i++) {
           const entry = st.entries[i];
-          const exitCls = entry.running ? "" : (entry.exit_code === 0 ? "dock-term-exit-ok" : "dock-term-exit-err");
-          const exitLabel = entry.running ? "running…" : (entry.timed_out ? "timeout" : "exit " + String(entry.exit_code));
+          const exitCls = entry.running
+            ? ""
+            : entry.exit_code === 0
+              ? "dock-term-exit-ok"
+              : "dock-term-exit-err";
+          const exitLabel = entry.running
+            ? "running…"
+            : entry.timed_out
+              ? "timeout"
+              : "exit " + String(entry.exit_code);
           logHtml +=
             '<div class="dock-term-entry">' +
             '<div class="dock-term-entry-head">' +
-            '<span class="dock-term-cmd"><span class="dock-term-prompt-sigil">$</span>' + escapeHtml(entry.command) + "</span>" +
+            '<span class="dock-term-cmd"><span class="dock-term-prompt-sigil">$</span>' +
+            escapeHtml(entry.command) +
+            "</span>" +
             '<span class="dock-term-meta">' +
             (entry.duration_ms != null ? "<span>" + String(entry.duration_ms) + "ms</span>" : "") +
-            '<span class="' + exitCls + '">' + escapeHtml(exitLabel) + "</span>" +
+            '<span class="' +
+            exitCls +
+            '">' +
+            escapeHtml(exitLabel) +
+            "</span>" +
             "</span>" +
             "</div>" +
-            (entry.stdout ? '<pre class="dock-term-pre">' + escapeHtml(entry.stdout) + "</pre>" : "") +
-            (entry.stderr ? '<pre class="dock-term-pre is-stderr">' + escapeHtml(entry.stderr) + "</pre>" : "") +
+            (entry.stdout
+              ? '<pre class="dock-term-pre">' + escapeHtml(entry.stdout) + "</pre>"
+              : "") +
+            (entry.stderr
+              ? '<pre class="dock-term-pre is-stderr">' + escapeHtml(entry.stderr) + "</pre>"
+              : "") +
             "</div>";
         }
       }
@@ -14884,15 +17612,29 @@
       container.innerHTML =
         '<div class="dock-lens-pane" data-lens-pane="terminal">' +
         '<div class="dock-subbar">' +
-        '<span class="dock-file-relpath" title="' + escapeHtml(st.root || "") + '">' + escapeHtml(st.root || "Workspace") + "</span>" +
-        (st.entries.length > 0 ? '<button type="button" class="dock-pill-btn" data-dock-term-action="clear">Clear</button>' : "") +
+        '<span class="dock-file-relpath" title="' +
+        escapeHtml(st.root || "") +
+        '">' +
+        escapeHtml(st.root || "Workspace") +
+        "</span>" +
+        (st.entries.length > 0
+          ? '<button type="button" class="dock-pill-btn" data-dock-term-action="clear">Clear</button>'
+          : "") +
         "</div>" +
         procHtml +
-        '<div class="dock-term-log" id="dockTermLog">' + logHtml + "</div>" +
+        '<div class="dock-term-log" id="dockTermLog">' +
+        logHtml +
+        "</div>" +
         '<form class="dock-term-form" id="dockTermForm" autocomplete="off">' +
         '<span class="dock-term-prompt-sigil" aria-hidden="true">$</span>' +
-        '<input type="text" class="dock-term-input" id="dockTermInput" placeholder="Run command in workspace…" aria-label="Workspace command" ' + (st.running ? "disabled" : "") + " />" +
-        '<button type="submit" class="dock-pill-btn" ' + (st.running ? "disabled" : "") + ">" + (st.running ? "Running" : "Run") + "</button>" +
+        '<input type="text" class="dock-term-input" id="dockTermInput" placeholder="Run command in workspace…" aria-label="Workspace command" ' +
+        (st.running ? "disabled" : "") +
+        " />" +
+        '<button type="submit" class="dock-pill-btn" ' +
+        (st.running ? "disabled" : "") +
+        ">" +
+        (st.running ? "Running" : "Run") +
+        "</button>" +
         "</form>" +
         "</div>";
 
@@ -14905,14 +17647,18 @@
       dockTermState.loadingProcesses = true;
       try {
         const resp = await apiFetch("/api/dock/processes", { method: "GET" });
-        const data = await resp.json().catch(function () { return {}; });
+        const data = await resp.json().catch(function () {
+          return {};
+        });
         if (seq !== dockTermState.procReqSeq) return;
         dockTermState.loadingProcesses = false;
         if (resp.ok && data && data.ok) {
           dockTermState.root = data.root || "";
           dockTermState.pid = data.pid || null;
           dockTermState.processes = Array.isArray(data.processes) ? data.processes : [];
-          const activeCount = dockTermState.processes.filter(function (p) { return !p.recent && !p.canceled; }).length;
+          const activeCount = dockTermState.processes.filter(function (p) {
+            return !p.recent && !p.canceled;
+          }).length;
           setRightDockLensBadge("terminal", activeCount > 0 ? activeCount : null);
         }
       } catch (_) {
@@ -14935,7 +17681,7 @@
         timed_out: false,
         duration_ms: null,
         stdout: "",
-        stderr: ""
+        stderr: "",
       };
       dockTermState.entries.push(entry);
       if (dockTermState.entries.length > 30) dockTermState.entries.shift();
@@ -14944,9 +17690,11 @@
         const resp = await apiFetch("/api/dock/exec", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ command: cmd })
+          body: JSON.stringify({ command: cmd }),
         });
-        const data = await resp.json().catch(function () { return {}; });
+        const data = await resp.json().catch(function () {
+          return {};
+        });
         entry.running = false;
         if (resp.ok && data) {
           entry.exit_code = data.exit_code != null ? data.exit_code : 0;
@@ -14990,7 +17738,10 @@
           splitWrap.setAttribute("data-split-axis", effectiveAxis);
           const resizer = splitWrap.querySelector(".dock-split-resizer");
           if (resizer) {
-            resizer.setAttribute("aria-orientation", effectiveAxis === "horizontal" ? "vertical" : "horizontal");
+            resizer.setAttribute(
+              "aria-orientation",
+              effectiveAxis === "horizontal" ? "vertical" : "horizontal"
+            );
           }
         }
       }
@@ -15006,7 +17757,12 @@
     }
 
     function hasGhosttyTerminalController() {
-      return Boolean(win && win.SimplexTerminal && typeof win.SimplexTerminal.activate === "function" && els.dockTerminalPane);
+      return Boolean(
+        win &&
+          win.SimplexTerminal &&
+          typeof win.SimplexTerminal.activate === "function" &&
+          els.dockTerminalPane
+      );
     }
 
     function mountTerminalLens(container) {
@@ -15031,7 +17787,8 @@
       };
 
       const onClick = function (e) {
-        const actEl = e.target && e.target.closest ? e.target.closest("[data-dock-term-action]") : null;
+        const actEl =
+          e.target && e.target.closest ? e.target.closest("[data-dock-term-action]") : null;
         if (!actEl) return;
         const act = actEl.getAttribute("data-dock-term-action");
         if (act === "clear") {
@@ -15051,7 +17808,10 @@
           e.target.value = dockTermState.history[dockTermState.historyIdx] || "";
         } else if (e.key === "ArrowDown" && dockTermState.history.length > 0) {
           e.preventDefault();
-          dockTermState.historyIdx = Math.min(dockTermState.history.length, dockTermState.historyIdx + 1);
+          dockTermState.historyIdx = Math.min(
+            dockTermState.history.length,
+            dockTermState.historyIdx + 1
+          );
           e.target.value = dockTermState.history[dockTermState.historyIdx] || "";
         }
       };
@@ -15103,7 +17863,10 @@
       resizer.className = "dock-split-resizer";
       resizer.setAttribute("role", "separator");
       resizer.setAttribute("aria-label", "Resize browser and terminal split");
-      resizer.setAttribute("aria-orientation", effectiveAxis === "horizontal" ? "vertical" : "horizontal");
+      resizer.setAttribute(
+        "aria-orientation",
+        effectiveAxis === "horizontal" ? "vertical" : "horizontal"
+      );
       resizer.tabIndex = 0;
 
       const termSlot = doc.createElement("div");
@@ -15156,7 +17919,7 @@
       updateSplitAxisButtonUi();
     }
 
-        let protoLensHandlers = null;
+    let protoLensHandlers = null;
 
     function openPrototypeViewer(slug) {
       const clean = String(slug || "").trim();
@@ -15174,13 +17937,17 @@
           "</div></div>";
         return;
       }
-      let active = list.find(function (p) { return p.slug === dockProtoState.activeSlug; }) || list[0];
+      let active =
+        list.find(function (p) {
+          return p.slug === dockProtoState.activeSlug;
+        }) || list[0];
       if (!active) active = list[0];
       dockProtoState.activeSlug = active.slug;
       const protoUrl = "/prototypes/" + encodeURIComponent(active.slug) + "/";
-      const iframeSrc = dockProtoState.reloadToken > 0
-        ? (protoUrl + "?r=" + String(dockProtoState.reloadToken))
-        : protoUrl;
+      const iframeSrc =
+        dockProtoState.reloadToken > 0
+          ? protoUrl + "?r=" + String(dockProtoState.reloadToken)
+          : protoUrl;
 
       let tabsHtml = "";
       for (let i = 0; i < list.length; i++) {
@@ -15188,25 +17955,42 @@
         const isCurrent = item.slug === active.slug;
         const shortTitle = item.title ? String(item.title).split("—")[0].trim() : item.slug;
         tabsHtml +=
-          '<button type="button" class="dock-proto-tab' + (isCurrent ? " active" : "") + '"' +
-          ' role="tab" aria-selected="' + (isCurrent ? "true" : "false") + '"' +
-          ' data-proto-select="' + escapeHtml(item.slug) + '"' +
-          ' title="' + escapeHtml(item.title || item.slug) + '">' +
-          escapeHtml(shortTitle) + "</button>";
+          '<button type="button" class="dock-proto-tab' +
+          (isCurrent ? " active" : "") +
+          '"' +
+          ' role="tab" aria-selected="' +
+          (isCurrent ? "true" : "false") +
+          '"' +
+          ' data-proto-select="' +
+          escapeHtml(item.slug) +
+          '"' +
+          ' title="' +
+          escapeHtml(item.title || item.slug) +
+          '">' +
+          escapeHtml(shortTitle) +
+          "</button>";
       }
 
       container.innerHTML =
         '<div class="dock-proto-root">' +
-          '<div class="dock-proto-bar">' +
-            '<div class="dock-proto-tabs" role="tablist" aria-label="Workspace prototypes">' + tabsHtml + "</div>" +
-            '<div class="dock-proto-actions">' +
-              '<button type="button" class="quiet-inline-btn" data-proto-action="reload" title="Reload prototype">Reload</button>' +
-              '<a class="quiet-inline-btn" href="' + escapeHtml(protoUrl) + '" target="_blank" rel="noopener noreferrer" title="Open prototype in new tab">New tab</a>' +
-            "</div>" +
-          "</div>" +
-          '<div class="dock-proto-stage">' +
-            '<iframe class="prototype-viewer-iframe" id="prototypeViewerIframe" src="' + escapeHtml(iframeSrc) + '" title="' + escapeHtml(active.title || active.slug) + '"></iframe>' +
-          "</div>" +
+        '<div class="dock-proto-bar">' +
+        '<div class="dock-proto-tabs" role="tablist" aria-label="Workspace prototypes">' +
+        tabsHtml +
+        "</div>" +
+        '<div class="dock-proto-actions">' +
+        '<button type="button" class="quiet-inline-btn" data-proto-action="reload" title="Reload prototype">Reload</button>' +
+        '<a class="quiet-inline-btn" href="' +
+        escapeHtml(protoUrl) +
+        '" target="_blank" rel="noopener noreferrer" title="Open prototype in new tab">New tab</a>' +
+        "</div>" +
+        "</div>" +
+        '<div class="dock-proto-stage">' +
+        '<iframe class="prototype-viewer-iframe" id="prototypeViewerIframe" src="' +
+        escapeHtml(iframeSrc) +
+        '" title="' +
+        escapeHtml(active.title || active.slug) +
+        '"></iframe>' +
+        "</div>" +
         "</div>";
       renderRailPrototypes();
     }
@@ -15229,7 +18013,8 @@
           }
           return;
         }
-        const actBtn = e.target && e.target.closest ? e.target.closest("[data-proto-action]") : null;
+        const actBtn =
+          e.target && e.target.closest ? e.target.closest("[data-proto-action]") : null;
         if (actBtn && actBtn.getAttribute("data-proto-action") === "reload") {
           dockProtoState.reloadToken++;
           renderPrototypesLensBody(container);
@@ -15249,7 +18034,6 @@
       }
       protoLensHandlers = null;
     }
-
 
     /* =====================================================================
      * LIVE INTERACTIVE BROWSER LENS + REAL-BROWSER STREAM MODE SWITCHER
@@ -15288,7 +18072,7 @@
       resizeObserver: null,
       eventsBound: false,
       lastFrameSeq: 0,
-      inspectHit: null
+      inspectHit: null,
     };
 
     function loadBrowserPersistence() {
@@ -15309,16 +18093,35 @@
 
     function saveBrowserPersistence() {
       if (!win || !win.localStorage) return;
-      try { win.localStorage.setItem(BROWSER_BOOKMARKS_STORAGE_KEY, JSON.stringify(browserState.bookmarks.slice(0, 60))); } catch (_) {}
-      try { win.localStorage.setItem(BROWSER_HISTORY_STORAGE_KEY, JSON.stringify(browserState.history.slice(0, 120))); } catch (_) {}
-      try { win.localStorage.setItem(BROWSER_PINNED_TABS_STORAGE_KEY, JSON.stringify(Array.from(browserState.pinnedTabs))); } catch (_) {}
+      try {
+        win.localStorage.setItem(
+          BROWSER_BOOKMARKS_STORAGE_KEY,
+          JSON.stringify(browserState.bookmarks.slice(0, 60))
+        );
+      } catch (_) {}
+      try {
+        win.localStorage.setItem(
+          BROWSER_HISTORY_STORAGE_KEY,
+          JSON.stringify(browserState.history.slice(0, 120))
+        );
+      } catch (_) {}
+      try {
+        win.localStorage.setItem(
+          BROWSER_PINNED_TABS_STORAGE_KEY,
+          JSON.stringify(Array.from(browserState.pinnedTabs))
+        );
+      } catch (_) {}
     }
 
     function recordBrowserHistory(url, title) {
       const cleanUrl = String(url || "").trim();
       if (!cleanUrl || cleanUrl === "about:blank") return;
-      const cleanTitle = String(title || formatOmniboxDisplayParts(cleanUrl).host || cleanUrl).trim();
-      browserState.history = browserState.history.filter(function (h) { return h && h.url !== cleanUrl; });
+      const cleanTitle = String(
+        title || formatOmniboxDisplayParts(cleanUrl).host || cleanUrl
+      ).trim();
+      browserState.history = browserState.history.filter(function (h) {
+        return h && h.url !== cleanUrl;
+      });
       browserState.history.unshift({ url: cleanUrl, title: cleanTitle, ts: Date.now() });
       if (browserState.history.length > 120) browserState.history.length = 120;
       saveBrowserPersistence();
@@ -15326,7 +18129,12 @@
 
     function isUrlBookmarked(url) {
       const target = String(url || "").trim();
-      return Boolean(target && browserState.bookmarks.some(function (b) { return b && b.url === target; }));
+      return Boolean(
+        target &&
+          browserState.bookmarks.some(function (b) {
+            return b && b.url === target;
+          })
+      );
     }
 
     function renderBrowserBookmarkStar() {
@@ -15341,12 +18149,14 @@
       const url = String(browserState.activeUrl || "").trim();
       if (!url || url === "about:blank") return;
       if (isUrlBookmarked(url)) {
-        browserState.bookmarks = browserState.bookmarks.filter(function (b) { return b && b.url !== url; });
+        browserState.bookmarks = browserState.bookmarks.filter(function (b) {
+          return b && b.url !== url;
+        });
       } else {
         browserState.bookmarks.unshift({
           url: url,
           title: browserState.activeTitle || formatOmniboxDisplayParts(url).host || url,
-          ts: Date.now()
+          ts: Date.now(),
         });
       }
       saveBrowserPersistence();
@@ -15358,22 +18168,45 @@
       if (!els.browserBookmarksPopover || !els.browserBmList) return;
       els.browserBookmarksPopover.classList.toggle("hidden", !browserState.bookmarksOpen);
       if (!browserState.bookmarksOpen) return;
-      if (els.browserBmTabBookmarks) els.browserBmTabBookmarks.classList.toggle("is-active", browserState.bookmarksTab === "bookmarks");
-      if (els.browserBmTabHistory) els.browserBmTabHistory.classList.toggle("is-active", browserState.bookmarksTab === "history");
-      const rows = browserState.bookmarksTab === "history" ? browserState.history : browserState.bookmarks;
+      if (els.browserBmTabBookmarks)
+        els.browserBmTabBookmarks.classList.toggle(
+          "is-active",
+          browserState.bookmarksTab === "bookmarks"
+        );
+      if (els.browserBmTabHistory)
+        els.browserBmTabHistory.classList.toggle(
+          "is-active",
+          browserState.bookmarksTab === "history"
+        );
+      const rows =
+        browserState.bookmarksTab === "history" ? browserState.history : browserState.bookmarks;
       if (!rows.length) {
-        els.browserBmList.innerHTML = '<div class="browser-bm-empty">' + (browserState.bookmarksTab === "history" ? "No browsing history yet." : "No bookmarks saved yet.") + "</div>";
+        els.browserBmList.innerHTML =
+          '<div class="browser-bm-empty">' +
+          (browserState.bookmarksTab === "history"
+            ? "No browsing history yet."
+            : "No bookmarks saved yet.") +
+          "</div>";
         return;
       }
-      els.browserBmList.innerHTML = rows.slice(0, 30).map(function (item) {
-        const parts = formatOmniboxDisplayParts(item.url);
-        return (
-          '<button type="button" class="browser-bm-row" data-bm-url="' + escapeHtml(item.url) + '">' +
-            '<span class="browser-bm-title">' + escapeHtml(item.title || parts.host || item.url) + "</span>" +
-            '<span class="browser-bm-host">' + escapeHtml(parts.host || item.url) + "</span>" +
-          "</button>"
-        );
-      }).join("");
+      els.browserBmList.innerHTML = rows
+        .slice(0, 30)
+        .map(function (item) {
+          const parts = formatOmniboxDisplayParts(item.url);
+          return (
+            '<button type="button" class="browser-bm-row" data-bm-url="' +
+            escapeHtml(item.url) +
+            '">' +
+            '<span class="browser-bm-title">' +
+            escapeHtml(item.title || parts.host || item.url) +
+            "</span>" +
+            '<span class="browser-bm-host">' +
+            escapeHtml(parts.host || item.url) +
+            "</span>" +
+            "</button>"
+          );
+        })
+        .join("");
     }
 
     function setBrowserError(msg) {
@@ -15395,7 +18228,13 @@
       const sock = browserState.ws;
       browserState.ws = null;
       if (sock) {
-        try { sock.onopen = null; sock.onmessage = null; sock.onerror = null; sock.onclose = null; sock.close(); } catch (_) {}
+        try {
+          sock.onopen = null;
+          sock.onmessage = null;
+          sock.onerror = null;
+          sock.onclose = null;
+          sock.close();
+        } catch (_) {}
       }
       if (!allowReconnect) {
         browserState.wsStatus = "idle";
@@ -15418,28 +18257,39 @@
       if (seq) browserState.lastFrameSeq = seq;
       const canvas = els.browserViewportCanvas;
       const fallbackImg = els.browserViewportImg;
-      if (typeof win.createImageBitmap === "function" && typeof win.atob === "function" && typeof Blob === "function") {
+      if (
+        typeof win.createImageBitmap === "function" &&
+        typeof win.atob === "function" &&
+        typeof Blob === "function"
+      ) {
         try {
           const bin = win.atob(b64);
           const bytes = new Uint8Array(bin.length);
           for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
           const blob = new Blob([bytes], { type: "image/jpeg" });
-          win.createImageBitmap(blob).then(function (bmp) {
-            if (!canvas) { if (bmp && typeof bmp.close === "function") bmp.close(); return; }
-            const ctx2d = canvas.getContext && canvas.getContext("2d");
-            if (ctx2d) {
-              if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
-                canvas.width = bmp.width;
-                canvas.height = bmp.height;
+          win
+            .createImageBitmap(blob)
+            .then(function (bmp) {
+              if (!canvas) {
+                if (bmp && typeof bmp.close === "function") bmp.close();
+                return;
               }
-              ctx2d.drawImage(bmp, 0, 0);
-              canvas.classList.remove("hidden");
-              if (fallbackImg) fallbackImg.classList.add("hidden");
-              if (els.browserViewportPlaceholder) els.browserViewportPlaceholder.classList.add("hidden");
-            }
-            if (bmp && typeof bmp.close === "function") bmp.close();
-            sendBrowserWs({ type: "frame_ack", seq: seq || 0 });
-          }).catch(function () {});
+              const ctx2d = canvas.getContext && canvas.getContext("2d");
+              if (ctx2d) {
+                if (canvas.width !== bmp.width || canvas.height !== bmp.height) {
+                  canvas.width = bmp.width;
+                  canvas.height = bmp.height;
+                }
+                ctx2d.drawImage(bmp, 0, 0);
+                canvas.classList.remove("hidden");
+                if (fallbackImg) fallbackImg.classList.add("hidden");
+                if (els.browserViewportPlaceholder)
+                  els.browserViewportPlaceholder.classList.add("hidden");
+              }
+              if (bmp && typeof bmp.close === "function") bmp.close();
+              sendBrowserWs({ type: "frame_ack", seq: seq || 0 });
+            })
+            .catch(function () {});
           return;
         } catch (_) {}
       }
@@ -15452,25 +18302,48 @@
     }
 
     function syncBrowserViewportNow() {
-      if (!browserState.open || browserState.streamMode !== "canvas" || !browserState.activeSession || !els.browserViewportStage) return;
-      const rect = els.browserViewportStage.getBoundingClientRect ? els.browserViewportStage.getBoundingClientRect() : null;
+      if (
+        !browserState.open ||
+        browserState.streamMode !== "canvas" ||
+        !browserState.activeSession ||
+        !els.browserViewportStage
+      )
+        return;
+      const rect = els.browserViewportStage.getBoundingClientRect
+        ? els.browserViewportStage.getBoundingClientRect()
+        : null;
       if (!rect || rect.width < 120 || rect.height < 120) return;
       const w = Math.max(320, Math.min(1920, Math.round(rect.width)));
       const h = Math.max(240, Math.min(1200, Math.round(rect.height)));
       const scale = Math.min(2, Math.max(1, Math.round((win && win.devicePixelRatio) || 2)));
-      if (Math.abs(w - browserState.viewportWidth) < 8 && Math.abs(h - browserState.viewportHeight) < 8 && scale === browserState.scale) return;
+      if (
+        Math.abs(w - browserState.viewportWidth) < 8 &&
+        Math.abs(h - browserState.viewportHeight) < 8 &&
+        scale === browserState.scale
+      )
+        return;
       browserState.viewportWidth = w;
       browserState.viewportHeight = h;
       browserState.scale = scale;
       apiFetch("/api/browser/sessions/viewport", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ session: browserState.activeSession, width: w, height: h, scale: scale })
+        body: JSON.stringify({
+          session: browserState.activeSession,
+          width: w,
+          height: h,
+          scale: scale,
+        }),
       }).catch(function () {});
     }
 
     function ensureBrowserViewportObserver() {
-      if (browserState.resizeObserver || !els.browserViewportStage || typeof win.ResizeObserver !== "function") return;
+      if (
+        browserState.resizeObserver ||
+        !els.browserViewportStage ||
+        typeof win.ResizeObserver !== "function"
+      )
+        return;
       browserState.resizeObserver = new win.ResizeObserver(function () {
         if (browserState.viewportSyncTimer) clearTimeout(browserState.viewportSyncTimer);
         browserState.viewportSyncTimer = setTimeout(syncBrowserViewportNow, 180);
@@ -15480,7 +18353,10 @@
 
     function renderBrowserTabs() {
       if (!els.browserTabBar || !els.browserTabsList) return;
-      const show = browserState.streamMode === "canvas" && Boolean(browserState.activeSession) && browserState.tabs.length > 0;
+      const show =
+        browserState.streamMode === "canvas" &&
+        Boolean(browserState.activeSession) &&
+        browserState.tabs.length > 0;
       els.browserTabBar.classList.toggle("hidden", !show);
       if (!show) return;
       const sorted = browserState.tabs.slice().sort(function (a, b) {
@@ -15488,21 +18364,38 @@
         const bp = browserState.pinnedTabs.has(b.id) ? 0 : 1;
         return ap - bp;
       });
-      els.browserTabsList.innerHTML = sorted.map(function (t) {
-        const active = t.id === browserState.activeTabId || t.active;
-        const title = t.title || formatOmniboxDisplayParts(t.url).host || "Tab";
-        return (
-          '<div class="browser-tab' + (active ? " is-active" : "") + '" role="tab" aria-selected="' + (active ? "true" : "false") + '" data-browser-tab-id="' + escapeHtml(String(t.id)) + '">' +
-            '<span class="browser-tab-title">' + escapeHtml(title) + "</span>" +
-            (sorted.length > 1 ? '<button type="button" class="browser-tab-close" data-browser-tab-close="' + escapeHtml(String(t.id)) + '" aria-label="Close tab">×</button>' : "") +
-          "</div>"
-        );
-      }).join("");
+      els.browserTabsList.innerHTML = sorted
+        .map(function (t) {
+          const active = t.id === browserState.activeTabId || t.active;
+          const title = t.title || formatOmniboxDisplayParts(t.url).host || "Tab";
+          return (
+            '<div class="browser-tab' +
+            (active ? " is-active" : "") +
+            '" role="tab" aria-selected="' +
+            (active ? "true" : "false") +
+            '" data-browser-tab-id="' +
+            escapeHtml(String(t.id)) +
+            '">' +
+            '<span class="browser-tab-title">' +
+            escapeHtml(title) +
+            "</span>" +
+            (sorted.length > 1
+              ? '<button type="button" class="browser-tab-close" data-browser-tab-close="' +
+                escapeHtml(String(t.id)) +
+                '" aria-label="Close tab">×</button>'
+              : "") +
+            "</div>"
+          );
+        })
+        .join("");
     }
 
     function renderBrowserOwnershipBar() {
       if (!els.browserOwnershipBar) return;
-      const show = browserState.streamMode === "canvas" && Boolean(browserState.activeSession) && !browserState.showLauncher;
+      const show =
+        browserState.streamMode === "canvas" &&
+        Boolean(browserState.activeSession) &&
+        !browserState.showLauncher;
       els.browserOwnershipBar.classList.toggle("hidden", !show);
       if (els.browserPickBtn) {
         els.browserPickBtn.classList.toggle("hidden", !show);
@@ -15518,7 +18411,9 @@
       if (els.browserOwnershipText) {
         els.browserOwnershipText.textContent = browserState.picking
           ? "Element picker active — click viewport"
-          : (browserState.humanControl ? "You have control" : "Agent browsing");
+          : browserState.humanControl
+            ? "You have control"
+            : "Agent browsing";
       }
       if (els.browserHandbackBtn) {
         els.browserHandbackBtn.classList.toggle("hidden", !browserState.humanControl);
@@ -15533,13 +18428,23 @@
       const mode = browserState.streamMode || "canvas";
       const isReal = mode !== "canvas" && isValidRealBrowserStreamUrl(browserState.realStreamUrl);
       if (els.browserStreamModeBtn) {
-        const labelMap = { canvas: "Stream ▾", selkies: "Selkies ▾", neko: "Neko ▾", kasm: "Kasm ▾" };
+        const labelMap = {
+          canvas: "Stream ▾",
+          selkies: "Selkies ▾",
+          neko: "Neko ▾",
+          kasm: "Kasm ▾",
+        };
         els.browserStreamModeBtn.textContent = labelMap[mode] || "Stream ▾";
-        els.browserStreamModeBtn.setAttribute("aria-expanded", browserState.streamMenuOpen ? "true" : "false");
+        els.browserStreamModeBtn.setAttribute(
+          "aria-expanded",
+          browserState.streamMenuOpen ? "true" : "false"
+        );
       }
       if (els.browserStreamModePopover) {
         els.browserStreamModePopover.classList.toggle("hidden", !browserState.streamMenuOpen);
-        const opts = els.browserStreamModePopover.querySelectorAll ? els.browserStreamModePopover.querySelectorAll("[data-stream-mode]") : [];
+        const opts = els.browserStreamModePopover.querySelectorAll
+          ? els.browserStreamModePopover.querySelectorAll("[data-stream-mode]")
+          : [];
         for (let i = 0; i < opts.length; i++) {
           const isCur = opts[i].getAttribute("data-stream-mode") === mode;
           opts[i].classList.toggle("active", isCur);
@@ -15551,13 +18456,21 @@
       }
       if (isReal) {
         const modeTitle = mode.charAt(0).toUpperCase() + mode.slice(1);
-        if (els.browserRealStreamLabel) els.browserRealStreamLabel.textContent = "Real-Browser Stream · " + modeTitle;
-        if (els.browserRealStreamNewTab) els.browserRealStreamNewTab.setAttribute("href", browserState.realStreamUrl);
+        if (els.browserRealStreamLabel)
+          els.browserRealStreamLabel.textContent = "Real-Browser Stream · " + modeTitle;
+        if (els.browserRealStreamNewTab)
+          els.browserRealStreamNewTab.setAttribute("href", browserState.realStreamUrl);
         if (els.browserRealStreamHost) {
-          const existing = els.browserRealStreamHost.querySelector ? els.browserRealStreamHost.querySelector("iframe") : null;
+          const existing = els.browserRealStreamHost.querySelector
+            ? els.browserRealStreamHost.querySelector("iframe")
+            : null;
           if (!existing || existing.getAttribute("src") !== browserState.realStreamUrl) {
             els.browserRealStreamHost.innerHTML =
-              '<iframe class="browser-stream-iframe" src="' + escapeHtml(browserState.realStreamUrl) + '" title="Real Browser Stream (' + escapeHtml(modeTitle) + ')" allow="clipboard-read; clipboard-write; fullscreen"></iframe>';
+              '<iframe class="browser-stream-iframe" src="' +
+              escapeHtml(browserState.realStreamUrl) +
+              '" title="Real Browser Stream (' +
+              escapeHtml(modeTitle) +
+              ')" allow="clipboard-read; clipboard-write; fullscreen"></iframe>';
           }
         }
       } else if (els.browserRealStreamHost && els.browserRealStreamHost.innerHTML) {
@@ -15577,7 +18490,7 @@
         }
         return true;
       }
-      const targetUrl = String(streamUrl || ("/__arena/" + cleanMode + "/")).trim();
+      const targetUrl = String(streamUrl || "/__arena/" + cleanMode + "/").trim();
       if (!isValidRealBrowserStreamUrl(targetUrl)) {
         setBrowserError("Blocked non-same-origin stream URL for CSP safety.");
         return false;
@@ -15591,35 +18504,68 @@
     }
 
     function renderBrowserPanel() {
-      const isReal = browserState.streamMode !== "canvas" && isValidRealBrowserStreamUrl(browserState.realStreamUrl);
+      const isReal =
+        browserState.streamMode !== "canvas" &&
+        isValidRealBrowserStreamUrl(browserState.realStreamUrl);
       const hasSession = Boolean(browserState.activeSession) && !browserState.showLauncher;
       renderBrowserStreamModeUi();
       if (els.browserStatusBadge) {
         els.browserStatusBadge.textContent = isReal
-          ? ("Stream · " + browserState.streamMode)
-          : (browserState.wsStatus === "live" ? "Live" : (browserState.wsStatus === "connecting" ? "Connecting" : (hasSession ? "Ready" : "Idle")));
+          ? "Stream · " + browserState.streamMode
+          : browserState.wsStatus === "live"
+            ? "Live"
+            : browserState.wsStatus === "connecting"
+              ? "Connecting"
+              : hasSession
+                ? "Ready"
+                : "Idle";
       }
       if (els.browserConnDot) {
         els.browserConnDot.classList.toggle("is-live", isReal || browserState.wsStatus === "live");
       }
-      if (els.browserStopBtn) els.browserStopBtn.classList.toggle("hidden", isReal || !browserState.activeSession);
+      if (els.browserStopBtn)
+        els.browserStopBtn.classList.toggle("hidden", isReal || !browserState.activeSession);
       if (els.browserNavBar) els.browserNavBar.classList.toggle("hidden", isReal || !hasSession);
-      if (els.browserViewportWrap) els.browserViewportWrap.classList.toggle("hidden", isReal || !hasSession);
-      if (els.browserEmptyState) els.browserEmptyState.classList.toggle("hidden", isReal || hasSession);
-      if (els.browserLaunchCancelBtn) els.browserLaunchCancelBtn.classList.toggle("hidden", !browserState.activeSession || !browserState.showLauncher);
+      if (els.browserViewportWrap)
+        els.browserViewportWrap.classList.toggle("hidden", isReal || !hasSession);
+      if (els.browserEmptyState)
+        els.browserEmptyState.classList.toggle("hidden", isReal || hasSession);
+      if (els.browserLaunchCancelBtn)
+        els.browserLaunchCancelBtn.classList.toggle(
+          "hidden",
+          !browserState.activeSession || !browserState.showLauncher
+        );
       if (els.browserSessionSelect) {
-        els.browserSessionSelect.classList.toggle("hidden", isReal || browserState.sessions.length < 2);
-        els.browserSessionSelect.innerHTML = browserState.sessions.map(function (s) {
-          const name = typeof s === "string" ? s : (s.session || s.name || "default");
-          return '<option value="' + escapeHtml(name) + '"' + (name === browserState.activeSession ? " selected" : "") + ">" + escapeHtml(name) + "</option>";
-        }).join("");
+        els.browserSessionSelect.classList.toggle(
+          "hidden",
+          isReal || browserState.sessions.length < 2
+        );
+        els.browserSessionSelect.innerHTML = browserState.sessions
+          .map(function (s) {
+            const name = typeof s === "string" ? s : s.session || s.name || "default";
+            return (
+              '<option value="' +
+              escapeHtml(name) +
+              '"' +
+              (name === browserState.activeSession ? " selected" : "") +
+              ">" +
+              escapeHtml(name) +
+              "</option>"
+            );
+          })
+          .join("");
       }
       if (els.browserUrlInput && doc.activeElement !== els.browserUrlInput) {
         els.browserUrlInput.value = browserState.activeUrl || "";
       }
       if (els.browserViewportMeta) {
         els.browserViewportMeta.textContent = browserState.activeSession
-          ? (browserState.viewportWidth + "×" + browserState.viewportHeight + " @" + browserState.scale + "x")
+          ? browserState.viewportWidth +
+            "×" +
+            browserState.viewportHeight +
+            " @" +
+            browserState.scale +
+            "x"
           : "";
       }
       renderBrowserBookmarkStar();
@@ -15666,7 +18612,9 @@
         };
         sock.onmessage = function (ev) {
           if (browserState.ws !== sock) return;
-          try { handleBrowserStreamMessage(JSON.parse(ev.data)); } catch (_) {}
+          try {
+            handleBrowserStreamMessage(JSON.parse(ev.data));
+          } catch (_) {}
         };
         sock.onerror = function () {
           if (browserState.ws !== sock) return;
@@ -15696,18 +18644,29 @@
         const sessions = Array.isArray(data && data.sessions) ? data.sessions : [];
         browserState.sessions = sessions;
         if (Array.isArray(data && data.profiles)) browserState.profiles = data.profiles;
-        if (o.preferSession && sessions.some(function (s) { return (s.session || s.name || s) === o.preferSession; })) {
+        if (
+          o.preferSession &&
+          sessions.some(function (s) {
+            return (s.session || s.name || s) === o.preferSession;
+          })
+        ) {
           browserState.activeSession = o.preferSession;
         } else if (!browserState.activeSession && sessions.length > 0) {
           const first = sessions[0];
-          browserState.activeSession = typeof first === "string" ? first : (first.session || first.name || "default");
+          browserState.activeSession =
+            typeof first === "string" ? first : first.session || first.name || "default";
           if (first && typeof first === "object") {
             if (first.url) browserState.activeUrl = first.url;
             if (first.title) browserState.activeTitle = first.title;
           }
         }
         renderBrowserPanel();
-        if (browserState.open && browserState.streamMode === "canvas" && browserState.activeSession && !browserState.ws) {
+        if (
+          browserState.open &&
+          browserState.streamMode === "canvas" &&
+          browserState.activeSession &&
+          !browserState.ws
+        ) {
           connectBrowserStream(browserState.activeSession);
         }
       } catch (_) {
@@ -15724,15 +18683,20 @@
           body: JSON.stringify({
             url: String(url || "").trim() || "https://example.com",
             profile: String(profile || "").trim(),
-            session: String(session || "").trim() || "default"
-          })
+            session: String(session || "").trim() || "default",
+          }),
         });
-        const data = resp ? await resp.json().catch(function () { return {}; }) : {};
+        const data = resp
+          ? await resp.json().catch(function () {
+              return {};
+            })
+          : {};
         if (!resp || !resp.ok) {
           setBrowserError((data && data.error) || "Could not launch browser session.");
           return;
         }
-        browserState.activeSession = (data && data.session) || String(session || "").trim() || "default";
+        browserState.activeSession =
+          (data && data.session) || String(session || "").trim() || "default";
         browserState.activeUrl = (data && data.url) || String(url || "").trim();
         browserState.showLauncher = false;
         await refreshBrowserSessions({ preferSession: browserState.activeSession });
@@ -15751,7 +18715,10 @@
         let u = String(actionOrUrl || "").trim();
         if (!u) return;
         if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(u)) {
-          u = /\s/.test(u) || !u.includes(".") ? ("https://duckduckgo.com/?q=" + encodeURIComponent(u)) : ("https://" + u);
+          u =
+            /\s/.test(u) || !u.includes(".")
+              ? "https://duckduckgo.com/?q=" + encodeURIComponent(u)
+              : "https://" + u;
         }
         body.url = u;
         browserState.activeUrl = u;
@@ -15762,24 +18729,41 @@
         const resp = await apiFetch("/api/browser/sessions/navigate", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
         });
         if (resp && !resp.ok) {
-          const data = await resp.json().catch(function () { return {}; });
+          const data = await resp.json().catch(function () {
+            return {};
+          });
           setBrowserError((data && data.error) || "Navigation failed.");
         }
       } catch (_) {}
     }
 
     function viewportPointFromEvent(clientX, clientY) {
-      if (!els.browserViewportStage || typeof els.browserViewportStage.getBoundingClientRect !== "function") {
+      if (
+        !els.browserViewportStage ||
+        typeof els.browserViewportStage.getBoundingClientRect !== "function"
+      ) {
         return { x: 0, y: 0 };
       }
       const rect = els.browserViewportStage.getBoundingClientRect();
       if (!rect.width || !rect.height) return { x: 0, y: 0 };
       return {
-        x: Math.max(0, Math.min(browserState.viewportWidth, ((clientX - rect.left) / rect.width) * browserState.viewportWidth)),
-        y: Math.max(0, Math.min(browserState.viewportHeight, ((clientY - rect.top) / rect.height) * browserState.viewportHeight))
+        x: Math.max(
+          0,
+          Math.min(
+            browserState.viewportWidth,
+            ((clientX - rect.left) / rect.width) * browserState.viewportWidth
+          )
+        ),
+        y: Math.max(
+          0,
+          Math.min(
+            browserState.viewportHeight,
+            ((clientY - rect.top) / rect.height) * browserState.viewportHeight
+          )
+        ),
       };
     }
 
@@ -15795,10 +18779,14 @@
         });
       }
       if (els.browserCloseBtn) {
-        els.browserCloseBtn.addEventListener("click", function () { closeRightDock(); });
+        els.browserCloseBtn.addEventListener("click", function () {
+          closeRightDock();
+        });
       }
       if (els.browserExpandBtn) {
-        els.browserExpandBtn.addEventListener("click", function () { toggleDockTheater(); });
+        els.browserExpandBtn.addEventListener("click", function () {
+          toggleDockTheater();
+        });
       }
       if (els.browserStreamModeBtn) {
         els.browserStreamModeBtn.addEventListener("click", function (e) {
@@ -15811,7 +18799,10 @@
         els.browserStreamModePopover.addEventListener("click", function (e) {
           const btn = e.target && e.target.closest ? e.target.closest("[data-stream-mode]") : null;
           if (!btn) return;
-          setBrowserStreamMode(btn.getAttribute("data-stream-mode"), btn.getAttribute("data-stream-url"));
+          setBrowserStreamMode(
+            btn.getAttribute("data-stream-mode"),
+            btn.getAttribute("data-stream-url")
+          );
         });
       }
       if (els.browserRealStreamBackBtn) {
@@ -15834,7 +18825,9 @@
         });
       }
       if (els.browserRefreshBtn) {
-        els.browserRefreshBtn.addEventListener("click", function () { refreshBrowserSessions(); });
+        els.browserRefreshBtn.addEventListener("click", function () {
+          refreshBrowserSessions();
+        });
       }
       if (els.browserStopBtn) {
         els.browserStopBtn.addEventListener("click", async function () {
@@ -15845,7 +18838,7 @@
             await apiFetch("/api/browser/sessions/stop", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ session: target })
+              body: JSON.stringify({ session: target }),
             });
           } catch (_) {}
           browserState.activeSession = "";
@@ -15870,10 +18863,20 @@
           if (els.browserUrlInput) navigateBrowser(els.browserUrlInput.value);
         });
       }
-      if (els.browserBackBtn) els.browserBackBtn.addEventListener("click", function () { navigateBrowser("back"); });
-      if (els.browserForwardBtn) els.browserForwardBtn.addEventListener("click", function () { navigateBrowser("forward"); });
-      if (els.browserReloadBtn) els.browserReloadBtn.addEventListener("click", function () { navigateBrowser("reload"); });
-      if (els.browserBookmarkBtn) els.browserBookmarkBtn.addEventListener("click", toggleBookmarkCurrentPage);
+      if (els.browserBackBtn)
+        els.browserBackBtn.addEventListener("click", function () {
+          navigateBrowser("back");
+        });
+      if (els.browserForwardBtn)
+        els.browserForwardBtn.addEventListener("click", function () {
+          navigateBrowser("forward");
+        });
+      if (els.browserReloadBtn)
+        els.browserReloadBtn.addEventListener("click", function () {
+          navigateBrowser("reload");
+        });
+      if (els.browserBookmarkBtn)
+        els.browserBookmarkBtn.addEventListener("click", toggleBookmarkCurrentPage);
       if (els.browserBookmarksBtn) {
         els.browserBookmarksBtn.addEventListener("click", function () {
           browserState.bookmarksOpen = !browserState.bookmarksOpen;
@@ -15917,7 +18920,9 @@
       if (els.browserAskChatBtn) {
         els.browserAskChatBtn.addEventListener("click", function () {
           if (els.composerInput) {
-            const ctxPrefix = browserState.activeUrl ? ("Regarding " + browserState.activeUrl + ": ") : "";
+            const ctxPrefix = browserState.activeUrl
+              ? "Regarding " + browserState.activeUrl + ": "
+              : "";
             els.composerInput.value = ctxPrefix + (els.composerInput.value || "");
             els.composerInput.focus();
             autoResizeComposer();
@@ -15930,28 +18935,38 @@
           apiFetch("/api/browser/sessions/tab", {
             method: "POST",
             headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ session: browserState.activeSession, action: "new" })
+            body: JSON.stringify({ session: browserState.activeSession, action: "new" }),
           }).catch(function () {});
         });
       }
       if (els.browserTabsList) {
         els.browserTabsList.addEventListener("click", function (e) {
           if (!browserState.activeSession) return;
-          const closeBtn = e.target && e.target.closest ? e.target.closest("[data-browser-tab-close]") : null;
+          const closeBtn =
+            e.target && e.target.closest ? e.target.closest("[data-browser-tab-close]") : null;
           if (closeBtn) {
             apiFetch("/api/browser/sessions/tab", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ session: browserState.activeSession, action: "close", tabId: closeBtn.getAttribute("data-browser-tab-close") })
+              body: JSON.stringify({
+                session: browserState.activeSession,
+                action: "close",
+                tabId: closeBtn.getAttribute("data-browser-tab-close"),
+              }),
             }).catch(function () {});
             return;
           }
-          const tabEl = e.target && e.target.closest ? e.target.closest("[data-browser-tab-id]") : null;
+          const tabEl =
+            e.target && e.target.closest ? e.target.closest("[data-browser-tab-id]") : null;
           if (tabEl) {
             apiFetch("/api/browser/sessions/tab", {
               method: "POST",
               headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ session: browserState.activeSession, action: "activate", tabId: tabEl.getAttribute("data-browser-tab-id") })
+              body: JSON.stringify({
+                session: browserState.activeSession,
+                action: "activate",
+                tabId: tabEl.getAttribute("data-browser-tab-id"),
+              }),
             }).catch(function () {});
           }
         });
@@ -15976,14 +18991,24 @@
               const resp = await apiFetch("/api/browser/sessions/inspect", {
                 method: "POST",
                 headers: { "Content-Type": "application/json" },
-                body: JSON.stringify({ session: browserState.activeSession, x: Math.round(pt.x), y: Math.round(pt.y) })
+                body: JSON.stringify({
+                  session: browserState.activeSession,
+                  x: Math.round(pt.x),
+                  y: Math.round(pt.y),
+                }),
               });
               if (resp && resp.ok) {
-                const hit = await resp.json().catch(function () { return null; });
+                const hit = await resp.json().catch(function () {
+                  return null;
+                });
                 if (hit && els.composerInput) {
                   const tag = hit.selector || hit.tag || "element";
-                  els.composerInput.value = (els.composerInput.value ? els.composerInput.value + "\n" : "") +
-                    "Picked browser element (" + tag + (browserState.activeUrl ? " on " + browserState.activeUrl : "") + "): ";
+                  els.composerInput.value =
+                    (els.composerInput.value ? els.composerInput.value + "\n" : "") +
+                    "Picked browser element (" +
+                    tag +
+                    (browserState.activeUrl ? " on " + browserState.activeUrl : "") +
+                    "): ";
                   els.composerInput.focus();
                   autoResizeComposer();
                   showToast("Attached picked element to composer");
@@ -15994,16 +19019,37 @@
           }
           browserState.humanControl = true;
           renderBrowserOwnershipBar();
-          if (typeof els.browserViewportStage.focus === "function") els.browserViewportStage.focus();
-          sendBrowserWs(buildBrowserMouseMessage("mousePressed", pt, e, { clickCount: e.detail || 1 }));
+          if (typeof els.browserViewportStage.focus === "function")
+            els.browserViewportStage.focus();
+          sendBrowserWs(
+            buildBrowserMouseMessage("mousePressed", pt, e, { clickCount: e.detail || 1 })
+          );
         });
         els.browserViewportStage.addEventListener("mouseup", function (e) {
-          sendBrowserWs(buildBrowserMouseMessage("mouseReleased", viewportPointFromEvent(e.clientX, e.clientY), e, { clickCount: e.detail || 1 }));
+          sendBrowserWs(
+            buildBrowserMouseMessage(
+              "mouseReleased",
+              viewportPointFromEvent(e.clientX, e.clientY),
+              e,
+              { clickCount: e.detail || 1 }
+            )
+          );
         });
-        els.browserViewportStage.addEventListener("wheel", function (e) {
-          e.preventDefault();
-          sendBrowserWs(buildBrowserMouseMessage("mouseWheel", viewportPointFromEvent(e.clientX, e.clientY), e, { deltaX: e.deltaX, deltaY: e.deltaY }));
-        }, { passive: false });
+        els.browserViewportStage.addEventListener(
+          "wheel",
+          function (e) {
+            e.preventDefault();
+            sendBrowserWs(
+              buildBrowserMouseMessage(
+                "mouseWheel",
+                viewportPointFromEvent(e.clientX, e.clientY),
+                e,
+                { deltaX: e.deltaX, deltaY: e.deltaY }
+              )
+            );
+          },
+          { passive: false }
+        );
         els.browserViewportStage.addEventListener("keydown", function (e) {
           e.preventDefault();
           browserState.humanControl = true;
@@ -16027,7 +19073,7 @@
         els.browserPanel.classList.remove("hidden");
         els.browserPanel.setAttribute("aria-hidden", "false");
       }
-      const payload = (ctx && ctx.payload && typeof ctx.payload === "object") ? ctx.payload : {};
+      const payload = ctx && ctx.payload && typeof ctx.payload === "object" ? ctx.payload : {};
       if (payload.streamMode) {
         setBrowserStreamMode(payload.streamMode, payload.streamUrl);
       } else {
@@ -16063,7 +19109,7 @@
         icon: DOCK_ICONS.files,
         shortcut: "Cmd+Shift+O",
         mount: mountFilesLens,
-        unmount: unmountFilesLens
+        unmount: unmountFilesLens,
       });
       registerRightDockLens({
         id: "diffs",
@@ -16071,7 +19117,7 @@
         icon: DOCK_ICONS.diffs,
         shortcut: "Cmd+Shift+D",
         mount: mountDiffLens,
-        unmount: unmountDiffLens
+        unmount: unmountDiffLens,
       });
       registerRightDockLens({
         id: "terminal",
@@ -16079,7 +19125,7 @@
         icon: DOCK_ICONS.terminal,
         shortcut: "Cmd+Shift+J",
         mount: mountTerminalLens,
-        unmount: unmountTerminalLens
+        unmount: unmountTerminalLens,
       });
       registerRightDockLens({
         id: "sidechat",
@@ -16087,7 +19133,7 @@
         icon: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H6.6L3.4 14v-2.3H2.5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>',
         shortcut: "Cmd+;",
         mount: mountSideChatLens,
-        unmount: unmountSideChatLens
+        unmount: unmountSideChatLens,
       });
       registerRightDockLens({
         id: "browser",
@@ -16095,7 +19141,7 @@
         icon: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.75" y="2.5" width="12.5" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/><path d="M1.75 5.5h12.5" stroke="currentColor" stroke-width="1.2"/></svg>',
         shortcut: "Cmd+Shift+B",
         mount: mountBrowserLens,
-        unmount: unmountBrowserLens
+        unmount: unmountBrowserLens,
       });
       registerRightDockLens({
         id: "split",
@@ -16103,7 +19149,7 @@
         icon: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.75" y="2.5" width="12.5" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/><path d="M8 2.5v11" stroke="currentColor" stroke-width="1.2"/></svg>',
         shortcut: "Cmd+Shift+\\",
         mount: mountSplitLens,
-        unmount: unmountSplitLens
+        unmount: unmountSplitLens,
       });
       registerRightDockLens({
         id: "prototypes",
@@ -16111,7 +19157,7 @@
         icon: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.2 13.4 5.2v5.6L8 13.8 2.6 10.8V5.2L8 2.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M8 7.8v6M8 7.8 13.4 5.2M8 7.8 2.6 5.2" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
         shortcut: "Cmd+Shift+P",
         mount: mountPrototypesLens,
-        unmount: unmountPrototypesLens
+        unmount: unmountPrototypesLens,
       });
       syncDockDomState();
       if (win && typeof win === "object") {
@@ -16144,7 +19190,7 @@
             const base = getRightDockState();
             base.splitAxis = dockSplitAxis;
             return base;
-          }
+          },
         };
         win.registerRightDockLens = registerRightDockLens;
         win.SimplexRightDock = {
@@ -16156,7 +19202,7 @@
           toggle: toggleRightDock,
           openFile: openDockFile,
           setBadge: setRightDockLensBadge,
-          getState: getRightDockState
+          getState: getRightDockState,
         };
       }
     }
@@ -16184,7 +19230,7 @@
       if (typeof e.stopPropagation === "function") e.stopPropagation();
       openDockFile(path, {
         startLine: startLine != null && startLine !== "" ? parseInt(startLine, 10) : null,
-        endLine: endLine != null && endLine !== "" ? parseInt(endLine, 10) : null
+        endLine: endLine != null && endLine !== "" ? parseInt(endLine, 10) : null,
       });
       return true;
     }
@@ -16247,7 +19293,9 @@
           setPaneResizingState(true);
           if (els.app) els.app.classList.add("rail-resizing");
           if (typeof els.railResizer.setPointerCapture === "function" && e.pointerId != null) {
-            try { els.railResizer.setPointerCapture(e.pointerId); } catch (_) {}
+            try {
+              els.railResizer.setPointerCapture(e.pointerId);
+            } catch (_) {}
           }
           const pointerId = e.pointerId;
           const startX = e.clientX;
@@ -16263,7 +19311,9 @@
             if (els.app) els.app.classList.remove("rail-resizing");
             setPaneResizingState(dockResizing || railResizing);
             if (typeof els.railResizer.releasePointerCapture === "function" && pointerId != null) {
-              try { els.railResizer.releasePointerCapture(pointerId); } catch (_) {}
+              try {
+                els.railResizer.releasePointerCapture(pointerId);
+              } catch (_) {}
             }
             if (typeof win.removeEventListener === "function") {
               win.removeEventListener("pointermove", onMove);
@@ -16283,7 +19333,9 @@
           if (win.innerWidth < MOBILE_BREAKPOINT) return;
           e.preventDefault();
           if (win && win.localStorage) {
-            try { win.localStorage.removeItem(RAIL_WIDTH_KEY); } catch (_) {}
+            try {
+              win.localStorage.removeItem(RAIL_WIDTH_KEY);
+            } catch (_) {}
           }
           applyRailWidth(RAIL_DEFAULT_WIDTH, false);
         });
@@ -16306,7 +19358,10 @@
       }
       if (els.railPrototypesList) {
         els.railPrototypesList.addEventListener("click", function (e) {
-          const btn = e.target && e.target.closest ? e.target.closest('[data-action="open-prototype"]') : null;
+          const btn =
+            e.target && e.target.closest
+              ? e.target.closest('[data-action="open-prototype"]')
+              : null;
           if (!btn) return;
           const slug = btn.getAttribute("data-proto-slug");
           if (slug) {
@@ -16332,7 +19387,9 @@
           dockPreTheaterWidth = null;
           syncDockDomState();
           if (typeof els.dockResizer.setPointerCapture === "function" && e.pointerId != null) {
-            try { els.dockResizer.setPointerCapture(e.pointerId); } catch (_) {}
+            try {
+              els.dockResizer.setPointerCapture(e.pointerId);
+            } catch (_) {}
           }
           const pointerId = e.pointerId;
           const startX = e.clientX;
@@ -16347,7 +19404,9 @@
             applyDockWidth(dockWidth, true);
             syncDockDomState();
             if (typeof els.dockResizer.releasePointerCapture === "function" && pointerId != null) {
-              try { els.dockResizer.releasePointerCapture(pointerId); } catch (_) {}
+              try {
+                els.dockResizer.releasePointerCapture(pointerId);
+              } catch (_) {}
             }
             if (typeof win.removeEventListener === "function") {
               win.removeEventListener("pointermove", onMove);
@@ -16389,19 +19448,24 @@
 
     initDefaultDockLenses();
 
-
     function ensureAdeInitialized() {
       if (ade) return ade;
-      var adeApi = (win && win.SimplexADE) ? win.SimplexADE : null;
+      var adeApi = win && win.SimplexADE ? win.SimplexADE : null;
       if (!adeApi && typeof require === "function") {
-        try { adeApi = require("./ade/bridge.js"); } catch (_) {}
+        try {
+          adeApi = require("./ade/bridge.js");
+        } catch (_) {}
       }
       if (!adeApi || typeof adeApi.createAdeOrchestrator !== "function") return null;
       ade = adeApi.createAdeOrchestrator({
         doc: doc,
         win: win,
-        getStore: function () { return store; },
-        getComposerInput: function () { return els.composerInput; },
+        getStore: function () {
+          return store;
+        },
+        getComposerInput: function () {
+          return els.composerInput;
+        },
         apiFetch: apiFetch,
         renderComposerControls: renderComposerControls,
         onComposerMutated: function () {
@@ -16424,7 +19488,7 @@
             bypassQueue: true,
             skipContextChips: true,
             skipModePrefix: true,
-            mode: o.mode || "agent"
+            mode: o.mode || "agent",
           });
           if (o.clearComposer && els.composerInput) {
             els.composerInput.value = "";
@@ -16437,9 +19501,11 @@
           els.composerInput.value = text;
           autoResizeComposer();
           renderComposerControls();
-          try { els.composerInput.focus(); } catch (_) {}
+          try {
+            els.composerInput.focus();
+          } catch (_) {}
         },
-        showToast: showToast
+        showToast: showToast,
       });
       return ade;
     }
@@ -16452,17 +19518,27 @@
       }
       if (doc && typeof doc.addEventListener === "function") {
         doc.addEventListener("click", function (e) {
-          if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
-          const link = e.target && typeof e.target.closest === "function" ? e.target.closest("a[href]") : null;
+          if (
+            e.defaultPrevented ||
+            e.button !== 0 ||
+            e.metaKey ||
+            e.ctrlKey ||
+            e.shiftKey ||
+            e.altKey
+          )
+            return;
+          const link =
+            e.target && typeof e.target.closest === "function" ? e.target.closest("a[href]") : null;
           if (!link) return;
           if (link.hasAttribute("download")) return;
           const targetAttr = (link.getAttribute("target") || "").trim().toLowerCase();
           if (targetAttr && targetAttr !== "_self") return;
           const href = link.getAttribute("href");
           if (!href || href.startsWith("#")) return;
-          const origin = win && win.location && win.location.protocol && win.location.host
-            ? (win.location.protocol + "//" + win.location.host)
-            : "";
+          const origin =
+            win && win.location && win.location.protocol && win.location.host
+              ? win.location.protocol + "//" + win.location.host
+              : "";
           if (!Router.isSpaNavigableUrl(href, origin)) return;
           e.preventDefault();
           router.navigate(href);
@@ -16471,7 +19547,9 @@
       ensureAdeInitialized();
       bindDockEvents();
       if (els.railCloseBtn) {
-        els.railCloseBtn.addEventListener("click", function () { toggleRail(true); });
+        els.railCloseBtn.addEventListener("click", function () {
+          toggleRail(true);
+        });
       }
       if (els.ambientPill) {
         els.ambientPill.addEventListener("click", function () {
@@ -16546,25 +19624,38 @@
       }
 
       if (els.railToggleBtn) {
-        els.railToggleBtn.addEventListener("click", function () { toggleRail(); });
+        els.railToggleBtn.addEventListener("click", function () {
+          toggleRail();
+        });
       }
       if (els.railBackdrop) {
-        els.railBackdrop.addEventListener("click", function () { toggleRail(true); });
+        els.railBackdrop.addEventListener("click", function () {
+          toggleRail(true);
+        });
       }
       if (els.navAssistant) {
-        els.navAssistant.addEventListener("click", function () { selectAssistantThread(); });
+        els.navAssistant.addEventListener("click", function () {
+          selectAssistantThread();
+        });
       }
       if (els.navWork) {
-        els.navWork.addEventListener("click", function () { openWorkDashboard(); });
+        els.navWork.addEventListener("click", function () {
+          openWorkDashboard();
+        });
       }
       if (els.railGroupToggleBtn) {
         els.railGroupToggleBtn.addEventListener("click", toggleRailGroupMode);
       }
       if (els.backToAssistantBtn) {
-        els.backToAssistantBtn.addEventListener("click", function () { selectAssistantThread(); });
+        els.backToAssistantBtn.addEventListener("click", function () {
+          selectAssistantThread();
+        });
       }
       if (els.headerReviewBtn) {
-        els.headerReviewBtn.addEventListener("click", function () { closeMenus(); openReviewSheet(); });
+        els.headerReviewBtn.addEventListener("click", function () {
+          closeMenus();
+          openReviewSheet();
+        });
       }
 
       if (els.quickJumpItem) {
@@ -16597,7 +19688,9 @@
           if (act === "retry-failed") {
             retryFailedSubmission(sid);
           } else if (act === "dismiss-failed") {
-            store.failedSubmissions = store.failedSubmissions.filter(function (f) { return f.submission_id !== sid; });
+            store.failedSubmissions = store.failedSubmissions.filter(function (f) {
+              return f.submission_id !== sid;
+            });
             renderFailedQueueDock();
             renderAssistantStream(false);
           }
@@ -16626,7 +19719,10 @@
         els.slashMenu.addEventListener("click", function (e) {
           const btn = e.target.closest('[data-action="pick-slash"]');
           if (!btn) return;
-          applySlashSelection(btn.getAttribute("data-slash-cmd"), btn.getAttribute("data-slash-args"));
+          applySlashSelection(
+            btn.getAttribute("data-slash-cmd"),
+            btn.getAttribute("data-slash-args")
+          );
         });
       }
       if (els.wdTabNow) {
@@ -16635,7 +19731,7 @@
             tab: "now",
             spaceSlug: getWorkSpaceSlug(),
             query: getWorkQuery(),
-            selectedId: ""
+            selectedId: "",
           });
           router.navigate(nextUrl);
         });
@@ -16646,7 +19742,7 @@
             tab: "recent",
             spaceSlug: getWorkSpaceSlug(),
             query: getWorkQuery(),
-            selectedId: ""
+            selectedId: "",
           });
           router.navigate(nextUrl);
         });
@@ -16659,7 +19755,10 @@
             tab: getWorkTab(),
             spaceSlug: getWorkSpaceSlug(),
             query: rawVal,
-            selectedId: currentRoute && currentRoute.kind === "work" && currentRoute.selectedRef ? (currentRoute.selectedId || "") : ""
+            selectedId:
+              currentRoute && currentRoute.kind === "work" && currentRoute.selectedRef
+                ? currentRoute.selectedId || ""
+                : "",
           });
           const nav = router.navigate(nextUrl, { replace: true, meta: { fromSearchInput: true } });
           if (!nav.changed) {
@@ -16694,7 +19793,7 @@
               tab: getWorkTab(),
               spaceSlug: nextSpace,
               query: getWorkQuery(),
-              selectedId: ""
+              selectedId: "",
             });
             router.navigate(nextUrl);
           } else if (act === "wd-select") {
@@ -16703,7 +19802,7 @@
               tab: getWorkTab(),
               spaceSlug: getWorkSpaceSlug(),
               query: getWorkQuery(),
-              selectedId: nextId
+              selectedId: nextId,
             });
             const nav = router.navigate(nextUrl);
             if (!nav.changed && nextId && !store.delegationDetails.has(nextId)) {
@@ -16717,7 +19816,7 @@
               tab: getWorkTab(),
               spaceSlug: getWorkSpaceSlug(),
               query: getWorkQuery(),
-              selectedId: ""
+              selectedId: "",
             });
             router.navigate(nextUrl);
           } else if (act === "wd-done") {
@@ -16725,7 +19824,11 @@
             markDelegationDone(did, btn.getAttribute("data-rev"), btn);
           } else if (act === "wd-cancel") {
             const did = btn.getAttribute("data-delegation-id");
-            postDelegationMutation("/api/delegations/" + encodeURIComponent(did) + "/cancel", { client_id: store.clientId }, did);
+            postDelegationMutation(
+              "/api/delegations/" + encodeURIComponent(did) + "/cancel",
+              { client_id: store.clientId },
+              did
+            );
           } else if (act === "wd-review") {
             const did = btn.getAttribute("data-delegation-id");
             openDelegationReview(did);
@@ -16743,7 +19846,10 @@
           const val = input ? input.value.trim() : "";
           if (!val) return;
           if (mode === "steer") {
-            const job = mergeWorkSummaryAndDetail(findWorkJob(did), store.delegationDetails.get(did));
+            const job = mergeWorkSummaryAndDetail(
+              findWorkJob(did),
+              store.delegationDetails.get(did)
+            );
             const rev = extractDelegationRev(job);
             const payload = { id: did, instruction: val, client_id: store.clientId };
             if (rev != null) payload.rev = rev;
@@ -16803,7 +19909,7 @@
         els.layoutFollowItem,
         els.layoutPlainItem,
         els.layoutCalmItem,
-        els.layoutCodeshapeItem
+        els.layoutCodeshapeItem,
       ];
       for (let i = 0; i < layoutItems.length; i++) {
         const itemEl = layoutItems[i];
@@ -16846,29 +19952,44 @@
             activeCoyoteEl = null;
           }
         };
-        els.rail.addEventListener("pointerover", function (e) {
-          const row = e.target && typeof e.target.closest === "function" ? e.target.closest(".rail-row") : null;
-          if (!row) return;
-          clearCoyote(row);
-          row.classList.add("coyote-hover");
-          activeCoyoteEl = row;
-        }, { passive: true });
-        els.rail.addEventListener("pointerout", function (e) {
-          const row = e.target && typeof e.target.closest === "function" ? e.target.closest(".rail-row") : null;
-          if (!row || row !== activeCoyoteEl) return;
-          const nextTarget = e.relatedTarget && typeof e.relatedTarget.closest === "function"
-            ? e.relatedTarget.closest(".rail-row")
-            : null;
-          if (nextTarget === row) return;
-          if (coyoteTimer) win.clearTimeout(coyoteTimer);
-          coyoteTimer = win.setTimeout(function () {
-            coyoteTimer = null;
-            if (activeCoyoteEl === row) {
-              row.classList.remove("coyote-hover");
-              activeCoyoteEl = null;
-            }
-          }, 95);
-        }, { passive: true });
+        els.rail.addEventListener(
+          "pointerover",
+          function (e) {
+            const row =
+              e.target && typeof e.target.closest === "function"
+                ? e.target.closest(".rail-row")
+                : null;
+            if (!row) return;
+            clearCoyote(row);
+            row.classList.add("coyote-hover");
+            activeCoyoteEl = row;
+          },
+          { passive: true }
+        );
+        els.rail.addEventListener(
+          "pointerout",
+          function (e) {
+            const row =
+              e.target && typeof e.target.closest === "function"
+                ? e.target.closest(".rail-row")
+                : null;
+            if (!row || row !== activeCoyoteEl) return;
+            const nextTarget =
+              e.relatedTarget && typeof e.relatedTarget.closest === "function"
+                ? e.relatedTarget.closest(".rail-row")
+                : null;
+            if (nextTarget === row) return;
+            if (coyoteTimer) win.clearTimeout(coyoteTimer);
+            coyoteTimer = win.setTimeout(function () {
+              coyoteTimer = null;
+              if (activeCoyoteEl === row) {
+                row.classList.remove("coyote-hover");
+                activeCoyoteEl = null;
+              }
+            }, 95);
+          },
+          { passive: true }
+        );
       }
       if (els.navNeedsBadge) {
         els.navNeedsBadge.addEventListener("click", jumpToPendingDecisions);
@@ -16889,7 +20010,11 @@
               els.railSearchInput.blur();
             }
           } else if (e.key === "Enter") {
-            const firstTarget = els.railScroll && els.railScroll.querySelector('[data-action="open-delegation"], [data-action="open-cluster-sheet"], [data-action="open-artifact"]');
+            const firstTarget =
+              els.railScroll &&
+              els.railScroll.querySelector(
+                '[data-action="open-delegation"], [data-action="open-cluster-sheet"], [data-action="open-artifact"]'
+              );
             if (firstTarget) {
               e.preventDefault();
               firstTarget.click();
@@ -16954,16 +20079,22 @@
           }
           if (act === "rail-telemetry") {
             e.stopPropagation();
-            openTelemetryForTarget(actionEl.getAttribute("data-target-key"), actionEl.getAttribute("data-target-id"));
+            openTelemetryForTarget(
+              actionEl.getAttribute("data-target-key"),
+              actionEl.getAttribute("data-target-id")
+            );
             return;
           }
           if (act === "rail-archive") {
             e.stopPropagation();
             const key = actionEl.getAttribute("data-target-key");
             const entry = lastClusterByKey.get(key);
-            const memberIds = entry && entry.kind === "cluster"
-              ? entry.jobs.map(function (j) { return j.id; })
-              : null;
+            const memberIds =
+              entry && entry.kind === "cluster"
+                ? entry.jobs.map(function (j) {
+                    return j.id;
+                  })
+                : null;
             toggleArchiveRailKey(key, memberIds);
             return;
           }
@@ -17076,7 +20207,12 @@
         els.clusterSheetArchiveBtn.addEventListener("click", function () {
           if (!activeClusterSheetKey) return;
           const entry = lastClusterByKey.get(activeClusterSheetKey);
-          const ids = entry && entry.kind === "cluster" ? entry.jobs.map(function (j) { return j.id; }) : null;
+          const ids =
+            entry && entry.kind === "cluster"
+              ? entry.jobs.map(function (j) {
+                  return j.id;
+                })
+              : null;
           toggleArchiveRailKey(activeClusterSheetKey, ids);
         });
       }
@@ -17131,25 +20267,45 @@
           const cached = artifactContentCache.get(activeArtifact.path);
           const text = typeof cached === "string" ? cached : "";
           if (!text) return;
-          if (win.navigator && win.navigator.clipboard && typeof win.navigator.clipboard.writeText === "function") {
-            win.navigator.clipboard.writeText(text).then(function () {
-              showToast("Copied " + activeArtifact.name);
-            }).catch(function () {});
+          if (
+            win.navigator &&
+            win.navigator.clipboard &&
+            typeof win.navigator.clipboard.writeText === "function"
+          ) {
+            win.navigator.clipboard
+              .writeText(text)
+              .then(function () {
+                showToast("Copied " + activeArtifact.name);
+              })
+              .catch(function () {});
           }
         });
         let railTouchStartX = 0;
         let railTouchStartY = 0;
-        els.rail.addEventListener("touchstart", function (e) {
-          if (win.innerWidth >= MOBILE_BREAKPOINT || !e.touches || e.touches.length !== 1) return;
-          railTouchStartX = e.touches[0].clientX;
-          railTouchStartY = e.touches[0].clientY;
-        }, { passive: true });
-        els.rail.addEventListener("touchend", function (e) {
-          if (win.innerWidth >= MOBILE_BREAKPOINT || !e.changedTouches || e.changedTouches.length !== 1) return;
-          const dx = e.changedTouches[0].clientX - railTouchStartX;
-          const dy = Math.abs(e.changedTouches[0].clientY - railTouchStartY);
-          if (dx < -48 && dy < 40) toggleRail(true);
-        }, { passive: true });
+        els.rail.addEventListener(
+          "touchstart",
+          function (e) {
+            if (win.innerWidth >= MOBILE_BREAKPOINT || !e.touches || e.touches.length !== 1) return;
+            railTouchStartX = e.touches[0].clientX;
+            railTouchStartY = e.touches[0].clientY;
+          },
+          { passive: true }
+        );
+        els.rail.addEventListener(
+          "touchend",
+          function (e) {
+            if (
+              win.innerWidth >= MOBILE_BREAKPOINT ||
+              !e.changedTouches ||
+              e.changedTouches.length !== 1
+            )
+              return;
+            const dx = e.changedTouches[0].clientX - railTouchStartX;
+            const dy = Math.abs(e.changedTouches[0].clientY - railTouchStartY);
+            if (dx < -48 && dy < 40) toggleRail(true);
+          },
+          { passive: true }
+        );
       }
 
       if (els.cmdPaletteBtn) {
@@ -17176,16 +20332,20 @@
             loadEarlierTranscript();
           }
         };
-        els.stream.addEventListener("scroll", function () {
-          streamPinnedToBottom = isNearBottom();
-          if (typeof win.requestAnimationFrame === "function") {
-            if (streamScrollRaf == null) {
-              streamScrollRaf = win.requestAnimationFrame(flushStreamScrollUi);
+        els.stream.addEventListener(
+          "scroll",
+          function () {
+            streamPinnedToBottom = isNearBottom();
+            if (typeof win.requestAnimationFrame === "function") {
+              if (streamScrollRaf == null) {
+                streamScrollRaf = win.requestAnimationFrame(flushStreamScrollUi);
+              }
+            } else {
+              flushStreamScrollUi();
             }
-          } else {
-            flushStreamScrollUi();
-          }
-        }, { passive: true });
+          },
+          { passive: true }
+        );
         els.stream.addEventListener("click", function (e) {
           if (win.innerWidth >= MOBILE_BREAKPOINT) return;
           if (!els.composerInput || doc.activeElement !== els.composerInput) return;
@@ -17193,7 +20353,11 @@
           if (sel && String(sel).trim().length > 0) return;
           const target = e.target;
           if (target && typeof target.closest === "function") {
-            if (target.closest('a, button, input, textarea, select, label, summary, [role="button"], [data-action], [contenteditable="true"]')) {
+            if (
+              target.closest(
+                'a, button, input, textarea, select, label, summary, [role="button"], [data-action], [contenteditable="true"]'
+              )
+            ) {
               return;
             }
           }
@@ -17201,13 +20365,18 @@
         });
       }
       if (els.jumpLatestBtn) {
-        els.jumpLatestBtn.addEventListener("click", function () { scrollToBottom(true); });
+        els.jumpLatestBtn.addEventListener("click", function () {
+          scrollToBottom(true);
+        });
       }
 
       if (els.streamInner) {
         els.streamInner.addEventListener("keydown", function (e) {
           if (e.key !== "Enter" && e.key !== " ") return;
-          const toggle = e.target && e.target.closest ? e.target.closest('[role="button"][data-action="toggle-disclosure"]') : null;
+          const toggle =
+            e.target && e.target.closest
+              ? e.target.closest('[role="button"][data-action="toggle-disclosure"]')
+              : null;
           if (!toggle || e.target !== toggle) return;
           e.preventDefault();
           toggle.click();
@@ -17268,21 +20437,33 @@
             if (codeEl) {
               const diffLines = codeEl.querySelectorAll(".code-diff-line");
               if (diffLines && diffLines.length > 0) {
-                text = Array.from(diffLines).map(function (ln) { return ln.textContent || ""; }).join("\n");
+                text = Array.from(diffLines)
+                  .map(function (ln) {
+                    return ln.textContent || "";
+                  })
+                  .join("\n");
               } else {
                 text = codeEl.textContent || "";
               }
             }
             const onCopied = function () {
               actionEl.textContent = "Copied";
-              win.setTimeout(function () { actionEl.textContent = "Copy"; }, 1400);
+              win.setTimeout(function () {
+                actionEl.textContent = "Copy";
+              }, 1400);
             };
             const onCopyFailed = function () {
               actionEl.textContent = "Copy failed";
               showToast("Could not copy to clipboard.");
-              win.setTimeout(function () { actionEl.textContent = "Copy"; }, 1800);
+              win.setTimeout(function () {
+                actionEl.textContent = "Copy";
+              }, 1800);
             };
-            if (win.navigator && win.navigator.clipboard && typeof win.navigator.clipboard.writeText === "function") {
+            if (
+              win.navigator &&
+              win.navigator.clipboard &&
+              typeof win.navigator.clipboard.writeText === "function"
+            ) {
               win.navigator.clipboard.writeText(text).then(onCopied).catch(onCopyFailed);
             } else {
               onCopyFailed();
@@ -17331,16 +20512,23 @@
           if (action === "delegation-cancel") {
             const did = actionEl.getAttribute("data-delegation-id");
             actionEl.disabled = true;
-            postDelegationMutation("/api/delegations/" + encodeURIComponent(did) + "/cancel", {}, did).then(function (result) {
-              if (result.ok) {
-                showToast("Cancel requested");
-                loadDelegationDetail(did, true);
-              }
-            }).catch(function () {
-              showToast("Disconnected — could not cancel delegation.");
-            }).finally(function () {
-              actionEl.disabled = false;
-            });
+            postDelegationMutation(
+              "/api/delegations/" + encodeURIComponent(did) + "/cancel",
+              {},
+              did
+            )
+              .then(function (result) {
+                if (result.ok) {
+                  showToast("Cancel requested");
+                  loadDelegationDetail(did, true);
+                }
+              })
+              .catch(function () {
+                showToast("Disconnected — could not cancel delegation.");
+              })
+              .finally(function () {
+                actionEl.disabled = false;
+              });
             return;
           }
 
@@ -17350,21 +20538,27 @@
             const payload = { id: did, action: wakeAction, client_id: store.clientId };
             if (wakeAction === "snooze") payload.snooze_ms = 30 * 60 * 1000;
             actionEl.disabled = true;
-            postDelegationMutation("/api/wake", payload, did).then(function (result) {
-              if (result.ok) {
-                showToast("Wake " + wakeAction.replace("_", " "));
-                loadDelegationDetail(did, true);
-              }
-            }).catch(function () {
-              showToast("Disconnected — could not update wake.");
-            }).finally(function () {
-              actionEl.disabled = false;
-            });
+            postDelegationMutation("/api/wake", payload, did)
+              .then(function (result) {
+                if (result.ok) {
+                  showToast("Wake " + wakeAction.replace("_", " "));
+                  loadDelegationDetail(did, true);
+                }
+              })
+              .catch(function () {
+                showToast("Disconnected — could not update wake.");
+              })
+              .finally(function () {
+                actionEl.disabled = false;
+              });
             return;
           }
 
           if (action === "preview-attachment") {
-            openImageLightbox(actionEl.getAttribute("data-url") || "", actionEl.getAttribute("data-name") || "Image");
+            openImageLightbox(
+              actionEl.getAttribute("data-url") || "",
+              actionEl.getAttribute("data-name") || "Image"
+            );
             return;
           }
 
@@ -17376,7 +20570,9 @@
 
           if (action === "edit-failed") {
             const fid = actionEl.getAttribute("data-failed-id");
-            const idx = store.failedSubmissions.findIndex(function (f) { return f.submission_id === fid; });
+            const idx = store.failedSubmissions.findIndex(function (f) {
+              return f.submission_id === fid;
+            });
             if (idx >= 0) {
               const rec = store.failedSubmissions.splice(idx, 1)[0];
               if (els.composerInput) {
@@ -17395,7 +20591,7 @@
                     status: "ready",
                     error: null,
                     previewUrl: "",
-                    meta: meta
+                    meta: meta,
                   });
                 }
               }
@@ -17407,7 +20603,9 @@
 
           if (action === "dismiss-failed") {
             const fid = actionEl.getAttribute("data-failed-id");
-            store.failedSubmissions = store.failedSubmissions.filter(function (f) { return f.submission_id !== fid; });
+            store.failedSubmissions = store.failedSubmissions.filter(function (f) {
+              return f.submission_id !== fid;
+            });
             renderAssistantStream(false);
             return;
           }
@@ -17514,7 +20712,8 @@
             }
             if (e.key === "ArrowUp") {
               e.preventDefault();
-              slashSelectedIdx = (slashSelectedIdx - 1 + slashMatch.items.length) % slashMatch.items.length;
+              slashSelectedIdx =
+                (slashSelectedIdx - 1 + slashMatch.items.length) % slashMatch.items.length;
               renderSlashMenu();
               return;
             }
@@ -17602,7 +20801,7 @@
             op: "deepen_start",
             text: text,
             base_rev: store.draft.rev,
-            client_id: store.clientId
+            client_id: store.clientId,
           });
         });
       }
@@ -17637,7 +20836,9 @@
           if (action === "delete-note") {
             deleteReviewNote(noteId);
           } else if (action === "jump-note") {
-            const note = store.reviewNotes.find(function (n) { return n.id === noteId; });
+            const note = store.reviewNotes.find(function (n) {
+              return n.id === noteId;
+            });
             if (note) openReviewSheet(note.tabId, note.id);
           }
         });
@@ -17705,7 +20906,9 @@
         els.commentCountBtn.addEventListener("click", function () {
           const notes = getThreadReviewNotes();
           if (!notes.length) return;
-          const curIdx = notes.findIndex(function (n) { return n.id === activeNoteId; });
+          const curIdx = notes.findIndex(function (n) {
+            return n.id === activeNoteId;
+          });
           const next = notes[(curIdx + 1) % notes.length];
           activeNoteId = next.id;
           selectReviewTab(next.tabId);
@@ -17723,7 +20926,10 @@
           const actionEl = e.target.closest("[data-action]");
           if (!actionEl) {
             // Touch-native tap-line / tap-block annotation (no hover + required)
-            if (e.target.closest("a, button, input, textarea, .inline-note-editor, .inline-note-card")) return;
+            if (
+              e.target.closest("a, button, input, textarea, .inline-note-editor, .inline-note-card")
+            )
+              return;
             const rowOrBlock = e.target.closest(".diff-row, .doc-block-wrap");
             if (rowOrBlock) {
               const trigger = rowOrBlock.querySelector('[data-action="start-note"]');
@@ -17732,7 +20938,7 @@
                   tabId: trigger.getAttribute("data-tab-id"),
                   anchorKey: trigger.getAttribute("data-anchor-key"),
                   anchorLabel: trigger.getAttribute("data-anchor-label"),
-                  quote: trigger.getAttribute("data-quote") || ""
+                  quote: trigger.getAttribute("data-quote") || "",
                 };
                 renderReviewStage();
               }
@@ -17752,7 +20958,7 @@
               tabId: actionEl.getAttribute("data-tab-id"),
               anchorKey: actionEl.getAttribute("data-anchor-key"),
               anchorLabel: actionEl.getAttribute("data-anchor-label"),
-              quote: actionEl.getAttribute("data-quote") || ""
+              quote: actionEl.getAttribute("data-quote") || "",
             };
             renderReviewStage();
             return;
@@ -17760,14 +20966,16 @@
           if (action === "edit-note") {
             if (e.target.closest('[data-action="delete-note"]')) return;
             const noteId = actionEl.getAttribute("data-note-id");
-            const note = store.reviewNotes.find(function (n) { return n.id === noteId; });
+            const note = store.reviewNotes.find(function (n) {
+              return n.id === noteId;
+            });
             if (note) {
               editingAnchor = {
                 noteId: note.id,
                 tabId: note.tabId,
                 anchorKey: note.anchorKey,
                 anchorLabel: note.anchorLabel,
-                quote: note.quote
+                quote: note.quote,
               };
               renderReviewStage();
             }
@@ -17873,14 +21081,33 @@
         els.sideChatCopyBtn.addEventListener("click", function () {
           const active = getActiveSideChat(store);
           if (!active) return;
-          const lastAssistant = active.entries.slice().reverse().find(function (e) { return e.role === "assistant"; });
-          const text = lastAssistant ? lastAssistant.text : active.entries.map(function (e) { return e.text; }).join("\n\n");
-          if (text && win.navigator && win.navigator.clipboard && typeof win.navigator.clipboard.writeText === "function") {
-            win.navigator.clipboard.writeText(text).then(function () {
-              showToast("Copied side chat reply");
-            }).catch(function () {
-              showToast("Copy unavailable");
+          const lastAssistant = active.entries
+            .slice()
+            .reverse()
+            .find(function (e) {
+              return e.role === "assistant";
             });
+          const text = lastAssistant
+            ? lastAssistant.text
+            : active.entries
+                .map(function (e) {
+                  return e.text;
+                })
+                .join("\n\n");
+          if (
+            text &&
+            win.navigator &&
+            win.navigator.clipboard &&
+            typeof win.navigator.clipboard.writeText === "function"
+          ) {
+            win.navigator.clipboard
+              .writeText(text)
+              .then(function () {
+                showToast("Copied side chat reply");
+              })
+              .catch(function () {
+                showToast("Copy unavailable");
+              });
           } else if (text) {
             showToast("Copied side chat reply");
           }
@@ -17908,7 +21135,9 @@
           store.sideChatDraft = els.sideChatInput.value;
           if (els.sideChatSendBtn) {
             const active = getActiveSideChat(store);
-            els.sideChatSendBtn.disabled = Boolean(active && active.state === "frozen") || els.sideChatInput.value.trim().length === 0;
+            els.sideChatSendBtn.disabled =
+              Boolean(active && active.state === "frozen") ||
+              els.sideChatInput.value.trim().length === 0;
           }
         });
         els.sideChatInput.addEventListener("keydown", function (e) {
@@ -17990,9 +21219,17 @@
           return;
         }
         if (e.key === "/" && !mod && !e.altKey) {
-          const activeTag = doc.activeElement && doc.activeElement.tagName ? doc.activeElement.tagName.toLowerCase() : "";
-          const isEditable = activeTag === "input" || activeTag === "textarea" || activeTag === "select" ||
-            (doc.activeElement && doc.activeElement.getAttribute && doc.activeElement.getAttribute("contenteditable") === "true");
+          const activeTag =
+            doc.activeElement && doc.activeElement.tagName
+              ? doc.activeElement.tagName.toLowerCase()
+              : "";
+          const isEditable =
+            activeTag === "input" ||
+            activeTag === "textarea" ||
+            activeTag === "select" ||
+            (doc.activeElement &&
+              doc.activeElement.getAttribute &&
+              doc.activeElement.getAttribute("contenteditable") === "true");
           if (!isEditable && els.railSearchInput) {
             e.preventDefault();
             if (els.app && els.app.classList.contains("rail-collapsed")) {
@@ -18043,16 +21280,29 @@
             closeActivityDrawer();
             return;
           }
-          if (win.innerWidth < MOBILE_BREAKPOINT && els.app && !els.app.classList.contains("rail-collapsed")) {
+          if (
+            win.innerWidth < MOBILE_BREAKPOINT &&
+            els.app &&
+            !els.app.classList.contains("rail-collapsed")
+          ) {
             toggleRail(true);
             return;
           }
-          if (dockOpen && (win.innerWidth < 1024 || dockTheater || (els.rightDock && doc.activeElement && els.rightDock.contains(doc.activeElement)))) {
+          if (
+            dockOpen &&
+            (win.innerWidth < 1024 ||
+              dockTheater ||
+              (els.rightDock && doc.activeElement && els.rightDock.contains(doc.activeElement)))
+          ) {
             e.preventDefault();
             closeRightDock();
             return;
           }
-          if (store.activeThread.type === "assistant" && store.turn.busy && doc.activeElement !== els.composerInput) {
+          if (
+            store.activeThread.type === "assistant" &&
+            store.turn.busy &&
+            doc.activeElement !== els.composerInput
+          ) {
             sendOp({ op: "cancel_turn", client_id: store.clientId });
             showToast("Stopping turn…");
           }
@@ -18091,11 +21341,14 @@
             if (mobile) desktopRailCollapsed = els.app.classList.contains("rail-collapsed");
             mobileLayout = mobile;
             toggleRail(mobile || desktopRailCollapsed, { skipFocus: true });
-            if (streamPinnedToBottom && store.activeThread.type === "assistant") scrollToBottom(false);
+            if (streamPinnedToBottom && store.activeThread.type === "assistant")
+              scrollToBottom(false);
           }
           applyRailWidth(railWidth, false);
           if (dockOpen) {
-            const nextW = dockTheater ? getExpandedDockWidthPx(win.innerWidth, getActiveRailWidth()) : dockWidth;
+            const nextW = dockTheater
+              ? getExpandedDockWidthPx(win.innerWidth, getActiveRailWidth())
+              : dockWidth;
             applyDockWidth(nextW, false);
           }
           scheduleMobileViewportSync({ keepBottom: mobileComposerFocused });
@@ -18117,8 +21370,10 @@
       }
       if (doc && typeof doc.addEventListener === "function") {
         doc.addEventListener("visibilitychange", function () {
-          if (doc.visibilityState === "hidden" && receivedSnapshot && !awayWork) awayWork = store.work;
-          if (doc.visibilityState === "visible" && store.connection === "connected") showReturnSummary();
+          if (doc.visibilityState === "hidden" && receivedSnapshot && !awayWork)
+            awayWork = store.work;
+          if (doc.visibilityState === "visible" && store.connection === "connected")
+            showReturnSummary();
           if (doc.visibilityState === "visible" && !signedOut && store.connection !== "connected") {
             authProbeAttempt = 0;
             probeAuthAndReconnect();
@@ -18164,8 +21419,12 @@
       closeReviewSheet: closeReviewSheet,
       selectReviewTab: selectReviewTab,
       router: router,
-      getCurrentRoute: function () { return currentRoute; },
-      getCurrentUrl: function () { return router.getUrl(); },
+      getCurrentRoute: function () {
+        return currentRoute;
+      },
+      getCurrentUrl: function () {
+        return router.getUrl();
+      },
       probeAuthAndReconnect: probeAuthAndReconnect,
       showToast: showToast,
       openActivityDrawer: openActivityDrawer,
@@ -18173,7 +21432,9 @@
       toggleInlineWorkSteps: toggleInlineWorkSteps,
       clearAwayChanges: clearAwayChanges,
       threadScrollState: threadScrollState,
-      getAde: function () { return ade; },
+      getAde: function () {
+        return ade;
+      },
       registerRightDockLens: registerRightDockLens,
       unregisterRightDockLens: unregisterRightDockLens,
       getRightDockLenses: getRightDockLenses,
@@ -18184,7 +21445,9 @@
       openDockFile: openDockFile,
       setRightDockLensBadge: setRightDockLensBadge,
       getRightDockState: getRightDockState,
-      getRailWidth: function () { return railWidth; },
+      getRailWidth: function () {
+        return railWidth;
+      },
       applyRailWidth: applyRailWidth,
       applyDockWidth: applyDockWidth,
       resetDockWidthToDefault: resetDockWidthToDefault,
@@ -18199,22 +21462,24 @@
           activeSession: browserState.activeSession,
           activeUrl: browserState.activeUrl,
           picking: browserState.picking,
-          humanControl: browserState.humanControl
+          humanControl: browserState.humanControl,
         };
       },
       openSideChatDrawer: openSideChatDrawer,
       toggleSideChatDrawer: toggleSideChatDrawer,
       setSideChatDrawerOpen: setSideChatDrawerOpen,
-      _setSocketForTest: function (sock) { ws = sock; },
+      _setSocketForTest: function (sock) {
+        ws = sock;
+      },
       _getReviewStateForTest: function () {
         return {
           open: isReviewSheetOpen(),
           loading: isReviewSheetLoading(),
           delegationId: getReviewSheetDelegationId(),
           activeTabId: getActiveReviewTabId(),
-          tabs: reviewTabs.slice()
+          tabs: reviewTabs.slice(),
         };
-      }
+      },
     };
   }
 
@@ -18312,7 +21577,7 @@
       normalizeSideChat: normalizeSideChat,
       getActiveSideChat: getActiveSideChat,
       Router: Router,
-      createApp: createApp
+      createApp: createApp,
     };
   } else if (typeof window !== "undefined" && typeof document !== "undefined") {
     const app = createApp(window, document);

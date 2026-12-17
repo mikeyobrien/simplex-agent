@@ -19,7 +19,8 @@
 
   function detectAtTrigger(text, cursor) {
     const str = String(text || "");
-    const pos = typeof cursor === "number" && cursor >= 0 ? Math.min(cursor, str.length) : str.length;
+    const pos =
+      typeof cursor === "number" && cursor >= 0 ? Math.min(cursor, str.length) : str.length;
     let i = pos - 1;
     while (i >= 0) {
       const ch = str[i];
@@ -53,7 +54,8 @@
     if (m.includes("claude")) return 200000;
     if (m.includes("gpt-5") || m.includes("o3") || m.includes("o4")) return 200000;
     if (m.includes("gpt-4.1")) return 1000000;
-    if (m.includes("gpt-4") || m.includes("o1") || m.includes("deepseek") || m.includes("qwen")) return 128000;
+    if (m.includes("gpt-4") || m.includes("o1") || m.includes("deepseek") || m.includes("qwen"))
+      return 128000;
     return 200000;
   }
 
@@ -105,7 +107,7 @@
     const totalTokens = draftTokens + contextTokens + conversationTokens;
     const limitTokens = getModelContextLimit(o.model);
     const ratio = limitTokens > 0 ? Math.min(1, totalTokens / limitTokens) : 0;
-    const level = ratio >= 0.88 ? "high" : (ratio >= 0.68 ? "warn" : "ok");
+    const level = ratio >= 0.88 ? "high" : ratio >= 0.68 ? "warn" : "ok";
     return {
       draftTokens: draftTokens,
       contextTokens: contextTokens,
@@ -113,7 +115,7 @@
       totalTokens: totalTokens,
       limitTokens: limitTokens,
       pct: Math.round(ratio * 100),
-      level: level
+      level: level,
     };
   }
 
@@ -140,17 +142,21 @@
 
   function kindMeta(kind) {
     switch (kind) {
-      case "git_diff": return { glyph: "±", tag: "diff" };
-      case "delegation": return { glyph: "⋔", tag: "worker" };
-      case "dir": return { glyph: "▤", tag: "dir" };
-      case "image": return { glyph: "▣", tag: "image" };
-      default: return { glyph: "◇", tag: "file" };
+      case "git_diff":
+        return { glyph: "±", tag: "diff" };
+      case "delegation":
+        return { glyph: "⋔", tag: "worker" };
+      case "dir":
+        return { glyph: "▤", tag: "dir" };
+      case "image":
+        return { glyph: "▣", tag: "image" };
+      default:
+        return { glyph: "◇", tag: "file" };
     }
   }
 
   function createContextController(host) {
     const doc = host.doc;
-    const win = host.win;
     const chips = [];
     let activeTrigger = null;
     let pickerItems = [];
@@ -159,9 +165,15 @@
     let fetchSeq = 0;
     let lastWorkspaceMeta = { is_git_repo: false, branch: null, head_sha: null };
 
-    function getMenuEl() { return doc.getElementById("atContextMenu"); }
-    function getBarEl() { return doc.getElementById("adeWorkingSetBar"); }
-    function getInputEl() { return host.getComposerInput(); }
+    function getMenuEl() {
+      return doc.getElementById("atContextMenu");
+    }
+    function getBarEl() {
+      return doc.getElementById("adeWorkingSetBar");
+    }
+    function getInputEl() {
+      return host.getComposerInput();
+    }
 
     function chipKey(item) {
       return String(item.kind || "file") + "::" + String(item.id || item.path || item.label || "");
@@ -170,7 +182,12 @@
     function addChip(item) {
       if (!item) return false;
       const key = chipKey(item);
-      if (chips.some(function (c) { return chipKey(c) === key; })) return false;
+      if (
+        chips.some(function (c) {
+          return chipKey(c) === key;
+        })
+      )
+        return false;
       chips.push({
         kind: item.kind || "file",
         path: item.path || item.id || item.label || "",
@@ -179,7 +196,10 @@
         status: item.status || null,
         state: item.state || null,
         bytes: Number(item.bytes) || 0,
-        est_tokens: item.est_tokens != null ? Number(item.est_tokens) : estimateTokens(Number(item.bytes) || 0)
+        est_tokens:
+          item.est_tokens != null
+            ? Number(item.est_tokens)
+            : estimateTokens(Number(item.bytes) || 0),
       });
       renderWorkingSetBar();
       if (host.onContextChanged) host.onContextChanged();
@@ -187,7 +207,9 @@
     }
 
     function removeChipByKey(key) {
-      const idx = chips.findIndex(function (c) { return chipKey(c) === key; });
+      const idx = chips.findIndex(function (c) {
+        return chipKey(c) === key;
+      });
       if (idx < 0) return false;
       chips.splice(idx, 1);
       renderWorkingSetBar();
@@ -222,7 +244,7 @@
           store.work.needs_you || [],
           store.work.active || [],
           store.work.waiting || [],
-          store.work.recent || []
+          store.work.recent || [],
         ];
         const seen = new Set();
         for (let l = 0; l < lists.length; l++) {
@@ -238,7 +260,7 @@
                 path: job.id,
                 label: lbl,
                 state: job.state || "active",
-                est_tokens: 250
+                est_tokens: 250,
               });
             }
           }
@@ -258,8 +280,8 @@
       if (pickerItems.length === 0) {
         menu.innerHTML =
           '<div class="ade-at-header">' +
-            '<span>Attach context</span>' +
-            '<span class="ade-at-hint">↑↓ · Enter/Tab · Esc</span>' +
+          "<span>Attach context</span>" +
+          '<span class="ade-at-hint">↑↓ · Enter/Tab · Esc</span>' +
           "</div>" +
           '<div class="ade-at-empty">No matching files, diffs, or workers</div>';
         menu.classList.remove("hidden");
@@ -271,27 +293,48 @@
       const rows = pickerItems.slice(0, 10).map(function (item, idx) {
         const meta = kindMeta(item.kind);
         const isSel = idx === selectedIdx;
-        const tok = item.est_tokens > 0 ? ("~" + formatTokenCount(item.est_tokens) + "t") : "";
-        const badge = item.kind === "git_diff" && item.status
-          ? item.status
-          : (item.kind === "delegation" && item.state ? item.state : meta.tag);
+        const tok = item.est_tokens > 0 ? "~" + formatTokenCount(item.est_tokens) + "t" : "";
+        const badge =
+          item.kind === "git_diff" && item.status
+            ? item.status
+            : item.kind === "delegation" && item.state
+              ? item.state
+              : meta.tag;
         return (
-          '<button type="button" class="ade-at-item' + (isSel ? " selected" : "") + '" role="option" aria-selected="' + (isSel ? "true" : "false") + '" data-ade-at-idx="' + idx + '">' +
-            '<span class="ade-at-glyph kind-' + escapeHtml(item.kind) + '" aria-hidden="true">' + escapeHtml(meta.glyph) + "</span>" +
-            '<span class="ade-at-label">' + escapeHtml(item.label || item.path) + "</span>" +
-            '<span class="ade-at-meta">' +
-              (tok ? '<span class="ade-at-tok">' + escapeHtml(tok) + "</span>" : "") +
-              '<span class="ade-at-badge">' + escapeHtml(badge) + "</span>" +
-            "</span>" +
+          '<button type="button" class="ade-at-item' +
+          (isSel ? " selected" : "") +
+          '" role="option" aria-selected="' +
+          (isSel ? "true" : "false") +
+          '" data-ade-at-idx="' +
+          idx +
+          '">' +
+          '<span class="ade-at-glyph kind-' +
+          escapeHtml(item.kind) +
+          '" aria-hidden="true">' +
+          escapeHtml(meta.glyph) +
+          "</span>" +
+          '<span class="ade-at-label">' +
+          escapeHtml(item.label || item.path) +
+          "</span>" +
+          '<span class="ade-at-meta">' +
+          (tok ? '<span class="ade-at-tok">' + escapeHtml(tok) + "</span>" : "") +
+          '<span class="ade-at-badge">' +
+          escapeHtml(badge) +
+          "</span>" +
+          "</span>" +
           "</button>"
         );
       });
       menu.innerHTML =
         '<div class="ade-at-header">' +
-          '<span>Attach context' + (activeTrigger.query ? " · @" + escapeHtml(activeTrigger.query) : "") + "</span>" +
-          '<span class="ade-at-hint">↑↓ · Enter · Esc</span>' +
+        "<span>Attach context" +
+        (activeTrigger.query ? " · @" + escapeHtml(activeTrigger.query) : "") +
+        "</span>" +
+        '<span class="ade-at-hint">↑↓ · Enter · Esc</span>' +
         "</div>" +
-        '<div class="ade-at-list">' + rows.join("") + "</div>";
+        '<div class="ade-at-list">' +
+        rows.join("") +
+        "</div>";
       menu.classList.remove("hidden");
     }
 
@@ -318,7 +361,7 @@
         lastWorkspaceMeta = {
           is_git_repo: Boolean(data && data.is_git_repo),
           branch: data && data.branch ? String(data.branch) : null,
-          head_sha: data && data.head_sha ? String(data.head_sha) : null
+          head_sha: data && data.head_sha ? String(data.head_sha) : null,
         };
         const items = Array.isArray(data && data.items) ? data.items : [];
         pickerItems = items.length > 0 ? items : localItems;
@@ -342,7 +385,9 @@
         const nextVal = (before + after.replace(/^\s+/, "")).replace(/\s{2,}/g, " ");
         input.value = nextVal;
         const nextPos = Math.min(before.length, nextVal.length);
-        try { input.setSelectionRange(nextPos, nextPos); } catch (_) {}
+        try {
+          input.setSelectionRange(nextPos, nextPos);
+        } catch (_) {}
       }
       addChip(item);
       hidePicker();
@@ -356,7 +401,7 @@
       const val = input.value;
       const pos = typeof input.selectionStart === "number" ? input.selectionStart : val.length;
       const needSpace = pos > 0 && !/\s/.test(val[pos - 1]);
-      const ins = (needSpace ? " @" : "@");
+      const ins = needSpace ? " @" : "@";
       input.value = val.slice(0, pos) + ins + val.slice(pos);
       const nextPos = pos + ins.length;
       try {
@@ -439,46 +484,84 @@
         chips: chips,
         attachments: store ? store.pendingAttachments : [],
         entries: store ? store.entries : [],
-        model: store ? store.model : ""
+        model: store ? store.model : "",
       });
 
       const hasChips = chips.length > 0;
       const hasContextUsage = budget.totalTokens > 0;
       bar.classList.remove("hidden");
 
-      const chipsHtml = chips.map(function (c) {
-        const key = chipKey(c);
-        const meta = kindMeta(c.kind);
-        const shortLabel = c.kind === "git_diff"
-          ? ("diff:" + c.path.split("/").pop())
-          : (c.kind === "delegation" ? (c.id || c.path) : c.path);
-        const tokStr = c.est_tokens > 0 ? (" " + formatTokenCount(c.est_tokens) + "t") : "";
-        return (
-          '<span class="ade-ctx-chip kind-' + escapeHtml(c.kind) + '" title="' + escapeHtml(c.label || c.path) + '">' +
-            '<span class="ade-ctx-chip-glyph" aria-hidden="true">' + escapeHtml(meta.glyph) + "</span>" +
-            '<span class="ade-ctx-chip-label">@' + escapeHtml(shortLabel) + "</span>" +
+      const chipsHtml = chips
+        .map(function (c) {
+          const key = chipKey(c);
+          const meta = kindMeta(c.kind);
+          const shortLabel =
+            c.kind === "git_diff"
+              ? "diff:" + c.path.split("/").pop()
+              : c.kind === "delegation"
+                ? c.id || c.path
+                : c.path;
+          const tokStr = c.est_tokens > 0 ? " " + formatTokenCount(c.est_tokens) + "t" : "";
+          return (
+            '<span class="ade-ctx-chip kind-' +
+            escapeHtml(c.kind) +
+            '" title="' +
+            escapeHtml(c.label || c.path) +
+            '">' +
+            '<span class="ade-ctx-chip-glyph" aria-hidden="true">' +
+            escapeHtml(meta.glyph) +
+            "</span>" +
+            '<span class="ade-ctx-chip-label">@' +
+            escapeHtml(shortLabel) +
+            "</span>" +
             (tokStr ? '<span class="ade-ctx-chip-tok">' + escapeHtml(tokStr) + "</span>" : "") +
-            '<button type="button" class="ade-ctx-chip-rm" data-ade-remove-chip="' + escapeHtml(key) + '" aria-label="Remove ' + escapeHtml(shortLabel) + '">×</button>' +
-          "</span>"
-        );
-      }).join("");
+            '<button type="button" class="ade-ctx-chip-rm" data-ade-remove-chip="' +
+            escapeHtml(key) +
+            '" aria-label="Remove ' +
+            escapeHtml(shortLabel) +
+            '">×</button>' +
+            "</span>"
+          );
+        })
+        .join("");
 
       const budgetTitle =
-        "Estimated context: " + formatTokenCount(budget.totalTokens) + " / " + formatTokenCount(budget.limitTokens) +
-        " tokens (conversation " + formatTokenCount(budget.conversationTokens) +
-        ", attached " + formatTokenCount(budget.contextTokens) +
-        ", draft " + formatTokenCount(budget.draftTokens) + ")";
+        "Estimated context: " +
+        formatTokenCount(budget.totalTokens) +
+        " / " +
+        formatTokenCount(budget.limitTokens) +
+        " tokens (conversation " +
+        formatTokenCount(budget.conversationTokens) +
+        ", attached " +
+        formatTokenCount(budget.contextTokens) +
+        ", draft " +
+        formatTokenCount(budget.draftTokens) +
+        ")";
 
       bar.innerHTML =
         '<div class="ade-ws-left">' +
-          '<button type="button" class="ade-at-trigger-btn" data-ade-action="open-at-picker" title="Attach workspace file, diff, or worker (@)">@ Context</button>' +
-          (hasChips ? '<div class="ade-ctx-chips" role="list" aria-label="Attached context chips">' + chipsHtml + "</div>" : "") +
+        '<button type="button" class="ade-at-trigger-btn" data-ade-action="open-at-picker" title="Attach workspace file, diff, or worker (@)">@ Context</button>' +
+        (hasChips
+          ? '<div class="ade-ctx-chips" role="list" aria-label="Attached context chips">' +
+            chipsHtml +
+            "</div>"
+          : "") +
         "</div>" +
-        '<div class="ade-ws-budget level-' + escapeHtml(budget.level) + '" title="' + escapeHtml(budgetTitle) + '">' +
-          '<span class="ade-budget-text">' +
-            escapeHtml(hasContextUsage ? (formatTokenCount(budget.totalTokens) + " / " + formatTokenCount(budget.limitTokens)) : ("0 / " + formatTokenCount(budget.limitTokens))) +
-          "</span>" +
-          '<progress class="ade-budget-meter" aria-hidden="true" max="100" value="' + Math.max(2, Math.min(100, budget.pct)) + '"></progress>' +
+        '<div class="ade-ws-budget level-' +
+        escapeHtml(budget.level) +
+        '" title="' +
+        escapeHtml(budgetTitle) +
+        '">' +
+        '<span class="ade-budget-text">' +
+        escapeHtml(
+          hasContextUsage
+            ? formatTokenCount(budget.totalTokens) + " / " + formatTokenCount(budget.limitTokens)
+            : "0 / " + formatTokenCount(budget.limitTokens)
+        ) +
+        "</span>" +
+        '<progress class="ade-budget-meter" aria-hidden="true" max="100" value="' +
+        Math.max(2, Math.min(100, budget.pct)) +
+        '"></progress>' +
         "</div>";
     }
 
@@ -495,12 +578,16 @@
       const bar = getBarEl();
       if (bar) {
         bar.addEventListener("click", function (e) {
-          const rmBtn = e.target && e.target.closest ? e.target.closest("[data-ade-remove-chip]") : null;
+          const rmBtn =
+            e.target && e.target.closest ? e.target.closest("[data-ade-remove-chip]") : null;
           if (rmBtn) {
             removeChipByKey(rmBtn.getAttribute("data-ade-remove-chip"));
             return;
           }
-          const openBtn = e.target && e.target.closest ? e.target.closest('[data-ade-action="open-at-picker"]') : null;
+          const openBtn =
+            e.target && e.target.closest
+              ? e.target.closest('[data-ade-action="open-at-picker"]')
+              : null;
           if (openBtn) {
             openPickerManual();
           }
@@ -523,18 +610,26 @@
     bindEvents();
 
     return {
-      getChips: function () { return chips.slice(); },
+      getChips: function () {
+        return chips.slice();
+      },
       addChip: addChip,
       removeChipByKey: removeChipByKey,
       clearChips: clearChips,
-      formatContextBlock: function () { return formatContextInjectionBlock(chips); },
-      isPickerOpen: function () { return Boolean(activeTrigger); },
+      formatContextBlock: function () {
+        return formatContextInjectionBlock(chips);
+      },
+      isPickerOpen: function () {
+        return Boolean(activeTrigger);
+      },
       openPickerManual: openPickerManual,
       hidePicker: hidePicker,
       onInput: onInput,
       onKeydown: onKeydown,
       render: renderWorkingSetBar,
-      getWorkspaceMeta: function () { return lastWorkspaceMeta; }
+      getWorkspaceMeta: function () {
+        return lastWorkspaceMeta;
+      },
     };
   }
 
@@ -545,6 +640,6 @@
     formatTokenCount: formatTokenCount,
     calculateTokenBudget: calculateTokenBudget,
     formatContextInjectionBlock: formatContextInjectionBlock,
-    createContextController: createContextController
+    createContextController: createContextController,
   };
 });

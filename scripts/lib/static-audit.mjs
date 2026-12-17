@@ -24,7 +24,12 @@ function walkFiles(dir, predicate, out = []) {
   for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
     const full = path.join(dir, entry.name);
     if (entry.isDirectory()) {
-      if (entry.name === ".git" || entry.name === "zig-out" || entry.name === ".zig-cache" || entry.name === "node_modules") {
+      if (
+        entry.name === ".git" ||
+        entry.name === "zig-out" ||
+        entry.name === ".zig-cache" ||
+        entry.name === "node_modules"
+      ) {
         continue;
       }
       walkFiles(full, predicate, out);
@@ -46,10 +51,41 @@ function rel(p) {
 function maskJsNonCode(src) {
   const out = new Array(src.length);
   const regexPrevTokens = new Set([
-    "=", "(", ",", ":", ";", "!", "&", "|", "?", "{", "}", "[", "+", "-", "*", "%", "~", "^", "<", ">"
+    "=",
+    "(",
+    ",",
+    ":",
+    ";",
+    "!",
+    "&",
+    "|",
+    "?",
+    "{",
+    "}",
+    "[",
+    "+",
+    "-",
+    "*",
+    "%",
+    "~",
+    "^",
+    "<",
+    ">",
   ]);
   const regexPrevWords = new Set([
-    "return", "case", "throw", "in", "of", "typeof", "void", "delete", "new", "else", "do", "yield", "await"
+    "return",
+    "case",
+    "throw",
+    "in",
+    "of",
+    "typeof",
+    "void",
+    "delete",
+    "new",
+    "else",
+    "do",
+    "yield",
+    "await",
   ]);
   let lastSigChar = "";
   let lastWord = "";
@@ -154,7 +190,10 @@ function maskJsNonCode(src) {
     }
 
     // Regex literal heuristic
-    if (ch === "/" && (lastSigChar === "" || regexPrevTokens.has(lastSigChar) || regexPrevWords.has(lastWord))) {
+    if (
+      ch === "/" &&
+      (lastSigChar === "" || regexPrevTokens.has(lastSigChar) || regexPrevWords.has(lastWord))
+    ) {
       out[i] = " ";
       i++;
       let inClass = false;
@@ -212,18 +251,34 @@ function lineNumberAt(src, offset) {
 }
 
 function isTrivialAlwaysTrueCondition(condRaw) {
-  const cond = condRaw.replace(/\s+/g, " ").trim().replace(/^\(+|\)+$/g, "").trim();
+  const cond = condRaw
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^\(+|\)+$/g, "")
+    .trim();
   if (!cond) return false;
-  if (/^(?:true|!\s*false|!\s*0|[1-9]\d*|globalThis|global|process|Object|Array|Function|Number|String|Boolean|Math|JSON|Date|console)$/.test(cond)) {
+  if (
+    /^(?:true|!\s*false|!\s*0|[1-9]\d*|globalThis|global|process|Object|Array|Function|Number|String|Boolean|Math|JSON|Date|console)$/.test(
+      cond
+    )
+  ) {
     return true;
   }
   if (/^Boolean\s*\(\s*(?:true|1|globalThis|process|Object)\s*\)$/.test(cond)) {
     return true;
   }
-  if (/^typeof\s+(?:globalThis|global|process|Object|Array|Function)\s*!==?\s*["']undefined["']$/.test(cond)) {
+  if (
+    /^typeof\s+(?:globalThis|global|process|Object|Array|Function)\s*!==?\s*["']undefined["']$/.test(
+      cond
+    )
+  ) {
     return true;
   }
-  if (/^(?:1\s*!==?\s*0|0\s*!==?\s*1|true\s*!==?\s*false|false\s*!==?\s*true|1\s*>\s*0|2\s*>\s*1|0\s*<\s*1)$/.test(cond)) {
+  if (
+    /^(?:1\s*!==?\s*0|0\s*!==?\s*1|true\s*!==?\s*false|false\s*!==?\s*true|1\s*>\s*0|2\s*>\s*1|0\s*<\s*1)$/.test(
+      cond
+    )
+  ) {
     return true;
   }
   // Self-comparison like 1 === 1, true === true, "a" === "a", x === x
@@ -232,7 +287,10 @@ function isTrivialAlwaysTrueCondition(condRaw) {
     return true;
   }
   // Trivial OR with always-true operand: e.g. window || globalThis
-  if (/\|\|\s*(?:true|globalThis|process|1)\b/.test(cond) || /^\s*(?:true|globalThis|process|1)\s*\|\|/.test(cond)) {
+  if (
+    /\|\|\s*(?:true|globalThis|process|1)\b/.test(cond) ||
+    /^\s*(?:true|globalThis|process|1)\s*\|\|/.test(cond)
+  ) {
     return true;
   }
   return false;
@@ -245,7 +303,19 @@ function isTrivialAlwaysTrueCondition(condRaw) {
  * Ignores returns inside nested helper/mock functions declared inside the test.
  */
 function auditTestBlockReturns(file, rawSrc, maskedSrc) {
-  const controlKeywords = new Set(["if", "for", "while", "switch", "catch", "with", "else", "try", "do", "return", "throw"]);
+  const controlKeywords = new Set([
+    "if",
+    "for",
+    "while",
+    "switch",
+    "catch",
+    "with",
+    "else",
+    "try",
+    "do",
+    "return",
+    "throw",
+  ]);
   const testCallRe = /(^|[^.\w$])test\s*\(/g;
   let m;
 
@@ -313,7 +383,10 @@ function auditTestBlockReturns(file, rawSrc, maskedSrc) {
         continue;
       }
       if (ch === "}") {
-        if (nestedFnBraceDepths.length > 0 && nestedFnBraceDepths[nestedFnBraceDepths.length - 1] === braceDepth) {
+        if (
+          nestedFnBraceDepths.length > 0 &&
+          nestedFnBraceDepths[nestedFnBraceDepths.length - 1] === braceDepth
+        ) {
           nestedFnBraceDepths.pop();
         }
         braceDepth--;
@@ -395,7 +468,10 @@ function auditTestBlockReturns(file, rawSrc, maskedSrc) {
                 while (afterP < bodyClose && /\s/.test(maskedSrc[afterP])) afterP++;
 
                 let branchHasReturn = false;
-                if (maskedSrc.slice(afterP).startsWith("return") && !/[A-Za-z0-9_$]/.test(maskedSrc[afterP + 6] || "")) {
+                if (
+                  maskedSrc.slice(afterP).startsWith("return") &&
+                  !/[A-Za-z0-9_$]/.test(maskedSrc[afterP + 6] || "")
+                ) {
                   branchHasReturn = true;
                   ifOwnedReturnOffsets.add(afterP);
                 } else if (maskedSrc[afterP] === "{") {
@@ -462,7 +538,7 @@ function getGitRefTestCounts(ref) {
   // Count JS tests in src/assistant/web_assets via git show <ref>:<file>
   const lsJs = spawnSync("git", ["ls-tree", "-r", "--name-only", ref, "src/assistant/web_assets"], {
     encoding: "utf8",
-    maxBuffer: 10 * 1024 * 1024
+    maxBuffer: 10 * 1024 * 1024,
   });
   let jsTests = 0;
   if (lsJs.status === 0) {
@@ -473,7 +549,7 @@ function getGitRefTestCounts(ref) {
     for (const f of files) {
       const show = spawnSync("git", ["show", `${ref}:${f}`], {
         encoding: "utf8",
-        maxBuffer: 10 * 1024 * 1024
+        maxBuffer: 10 * 1024 * 1024,
       });
       if (show.status === 0) {
         const matches = (show.stdout || "").match(/^\s*test\s*\(/gm) || [];
@@ -485,7 +561,7 @@ function getGitRefTestCounts(ref) {
   // Count Zig static tests in src/ and tools/ at <ref>
   const grepZig = spawnSync("git", ["grep", "-E", '^test "', ref, "--", "src", "tools"], {
     encoding: "utf8",
-    maxBuffer: 20 * 1024 * 1024
+    maxBuffer: 20 * 1024 * 1024,
   });
   let zigTests = 0;
   if (grepZig.status === 0) {
@@ -517,7 +593,11 @@ function checkJsSyntax() {
   for (const file of files) {
     const res = spawnSync(process.execPath, ["--check", file], { encoding: "utf8" });
     if (res.status !== 0) {
-      fail("js_syntax", `Syntax check failed for ${rel(file)}`, (res.stderr || res.stdout || "").trim());
+      fail(
+        "js_syntax",
+        `Syntax check failed for ${rel(file)}`,
+        (res.stderr || res.stdout || "").trim()
+      );
     } else {
       checked.push(rel(file));
     }
@@ -582,7 +662,10 @@ function checkAssetIntegrity() {
   for (const asset of [...referencedAssets].sort()) {
     const assetPath = path.join(WEB_ASSETS_DIR, asset);
     if (!fs.existsSync(assetPath)) {
-      fail("asset_integrity", `Referenced asset missing on disk: src/assistant/web_assets/${asset}`);
+      fail(
+        "asset_integrity",
+        `Referenced asset missing on disk: src/assistant/web_assets/${asset}`
+      );
       continue;
     }
     const stat = fs.statSync(assetPath);
@@ -591,7 +674,10 @@ function checkAssetIntegrity() {
       continue;
     }
     if (webServerZig && !webServerZig.includes(`@embedFile("web_assets/${asset}")`)) {
-      fail("asset_integrity", `Referenced asset not embedded in src/assistant/web_server.zig: web_assets/${asset}`);
+      fail(
+        "asset_integrity",
+        `Referenced asset not embedded in src/assistant/web_server.zig: web_assets/${asset}`
+      );
       continue;
     }
     verified.push({ asset, bytes: stat.size });
@@ -684,10 +770,14 @@ function checkCssSanity() {
 
     if (inComment) fail("css_sanity", `Unterminated CSS block comment in ${rel(file)}`);
     if (inString) fail("css_sanity", `Unterminated CSS string literal at EOF in ${rel(file)}`);
-    if (braceDepth !== 0) fail("css_sanity", `Unbalanced curly braces in ${rel(file)} (depth=${braceDepth})`);
-    if (parenDepth !== 0) fail("css_sanity", `Unbalanced parentheses in ${rel(file)} (depth=${parenDepth})`);
-    if (bracketDepth !== 0) fail("css_sanity", `Unbalanced square brackets in ${rel(file)} (depth=${bracketDepth})`);
-    if (ruleBlocks < 20) fail("css_sanity", `Suspiciously few CSS rule blocks in ${rel(file)} (${ruleBlocks} < 20)`);
+    if (braceDepth !== 0)
+      fail("css_sanity", `Unbalanced curly braces in ${rel(file)} (depth=${braceDepth})`);
+    if (parenDepth !== 0)
+      fail("css_sanity", `Unbalanced parentheses in ${rel(file)} (depth=${parenDepth})`);
+    if (bracketDepth !== 0)
+      fail("css_sanity", `Unbalanced square brackets in ${rel(file)} (depth=${bracketDepth})`);
+    if (ruleBlocks < 20)
+      fail("css_sanity", `Suspiciously few CSS rule blocks in ${rel(file)} (${ruleBlocks} < 20)`);
 
     results.push({ file: rel(file), bytes: src.length, ruleBlocks });
   }
@@ -711,35 +801,47 @@ function checkAntiCheat() {
     { name: "context_skip_or_todo", re: /\bt\s*\.\s*(?:skip|todo)\s*\(/g },
     { name: "option_skip_or_only", re: /\{\s*(?:skip|only|todo)\s*:\s*(?:true|['"`])/g },
     { name: "early_return_skip_comment", re: /return\s*;\s*\/\/[^\n]*skip/gi },
-    { name: "forced_zero_exit", re: /process\.exit\s*\(\s*0\s*\)/g }
+    { name: "forced_zero_exit", re: /process\.exit\s*\(\s*0\s*\)/g },
   ];
 
   // Patterns scanned on comment/string-masked code lines to prevent comment bypasses & false positives in strings
   const bannedCodePatterns = [
     { name: "forbidden_proxy", re: /\bProxy\b/g },
     { name: "assert_shadow_decl", re: /\b(?:const|let|var|function|class)\s+assert\b/g },
-    { name: "assert_destructure_shadow", re: /\b(?:const|let|var)\s*\{[^}]*\bassert\b[^}]*\}\s*=/g },
-    { name: "assert_param_shadow", re: /(?:function\s*\w*\s*\([^)]*\bassert\b[^)]*\)|\([^)]*\bassert\b[^)]*\)\s*=>)/g },
+    {
+      name: "assert_destructure_shadow",
+      re: /\b(?:const|let|var)\s*\{[^}]*\bassert\b[^}]*\}\s*=/g,
+    },
+    {
+      name: "assert_param_shadow",
+      re: /(?:function\s*\w*\s*\([^)]*\bassert\b[^)]*\)|\([^)]*\bassert\b[^)]*\)\s*=>)/g,
+    },
     { name: "assert_reassignment", re: /(?<![.\w$])assert\s*=(?!=)/g },
-    { name: "assert_member_rebinding", re: /\bassert\s*(?:\.\s*[A-Za-z0-9_$]+|\[[^\]]+\])\s*=(?!=)/g },
-    { name: "assert_object_mutation", re: /\b(?:Object\.(?:assign|defineProperty|defineProperties|setPrototypeOf)|Reflect\.(?:set|defineProperty|setPrototypeOf))\s*\(\s*assert\b/g },
-    { name: "assert_member_delete", re: /\bdelete\s+assert\s*(?:\.|\[)/g }
+    {
+      name: "assert_member_rebinding",
+      re: /\bassert\s*(?:\.\s*[A-Za-z0-9_$]+|\[[^\]]+\])\s*=(?!=)/g,
+    },
+    {
+      name: "assert_object_mutation",
+      re: /\b(?:Object\.(?:assign|defineProperty|defineProperties|setPrototypeOf)|Reflect\.(?:set|defineProperty|setPrototypeOf))\s*\(\s*assert\b/g,
+    },
+    { name: "assert_member_delete", re: /\bdelete\s+assert\s*(?:\.|\[)/g },
   ];
 
   // Tautology patterns scanned on raw code lines (with comments stripped, preserving string literals for literal comparisons)
   const bannedTautologyPatterns = [
     {
       name: "tautological_assert_ok_literal",
-      re: /\bassert(?:\.ok)?\s*\(\s*(?:true|!\s*false|!\s*0|[1-9]\d*|['"][^'"]+['"])\s*(?:,|\))/g
+      re: /\bassert(?:\.ok)?\s*\(\s*(?:true|!\s*false|!\s*0|[1-9]\d*|['"][^'"]+['"])\s*(?:,|\))/g,
     },
     {
       name: "tautological_assert_self_cmp",
-      re: /\bassert(?:\.ok)?\s*\(\s*([A-Za-z0-9_$.'"]+)\s*===?\s*\1\s*(?:,|\))/g
+      re: /\bassert(?:\.ok)?\s*\(\s*([A-Za-z0-9_$.'"]+)\s*===?\s*\1\s*(?:,|\))/g,
     },
     {
       name: "tautological_assert_equal_same",
-      re: /\bassert\.(?:strictEqual|equal|deepStrictEqual|deepEqual)\s*\(\s*(true|false|null|undefined|-?\d+(?:\.\d+)?|'[^']*'|"[^"]*"|[A-Za-z_$][\w$]*)\s*,\s*\1\s*(?:,|\))/g
-    }
+      re: /\bassert\.(?:strictEqual|equal|deepStrictEqual|deepEqual)\s*\(\s*(true|false|null|undefined|-?\d+(?:\.\d+)?|'[^']*'|"[^"]*"|[A-Za-z_$][\w$]*)\s*,\s*\1\s*(?:,|\))/g,
+    },
   ];
 
   let webJsStaticTests = 0;
@@ -752,9 +854,10 @@ function checkAntiCheat() {
 
     // 1. Verify every *.test.mjs (and *.test.js/*.test.cjs) imports real node:assert / node:assert/strict
     if (file.endsWith(".test.mjs")) {
-      const hasRealAssertImport = /^\s*import\s+(?:assert|\*\s+as\s+assert)\s+from\s+["']node:assert(?:\/strict)?["']\s*;?\s*$/m.test(
-        content
-      );
+      const hasRealAssertImport =
+        /^\s*import\s+(?:assert|\*\s+as\s+assert)\s+from\s+["']node:assert(?:\/strict)?["']\s*;?\s*$/m.test(
+          content
+        );
       if (!hasRealAssertImport) {
         fail(
           "anti_cheat",
@@ -763,8 +866,12 @@ function checkAntiCheat() {
       }
     } else {
       const hasRealAssert =
-        /^\s*import\s+(?:assert|\*\s+as\s+assert)\s+from\s+["']node:assert(?:\/strict)?["']\s*;?\s*$/m.test(content) ||
-        /^\s*const\s+assert\s*=\s*require\s*\(\s*["']node:assert(?:\/strict)?["']\s*\)\s*;?\s*$/m.test(content);
+        /^\s*import\s+(?:assert|\*\s+as\s+assert)\s+from\s+["']node:assert(?:\/strict)?["']\s*;?\s*$/m.test(
+          content
+        ) ||
+        /^\s*const\s+assert\s*=\s*require\s*\(\s*["']node:assert(?:\/strict)?["']\s*\)\s*;?\s*$/m.test(
+          content
+        );
       if (!hasRealAssert) {
         fail(
           "anti_cheat",
@@ -782,19 +889,31 @@ function checkAntiCheat() {
       for (const pat of bannedRawLinePatterns) {
         pat.re.lastIndex = 0;
         if (pat.re.test(rawLine)) {
-          fail("anti_cheat", `Banned test-skip/fake-green pattern (${pat.name}) in ${rel(file)}:${idx + 1}`, rawLine.trim());
+          fail(
+            "anti_cheat",
+            `Banned test-skip/fake-green pattern (${pat.name}) in ${rel(file)}:${idx + 1}`,
+            rawLine.trim()
+          );
         }
       }
       for (const pat of bannedCodePatterns) {
         pat.re.lastIndex = 0;
         if (pat.re.test(codeLine)) {
-          fail("anti_cheat", `Banned assert-shadowing/Proxy pattern (${pat.name}) in ${rel(file)}:${idx + 1}`, rawLine.trim());
+          fail(
+            "anti_cheat",
+            `Banned assert-shadowing/Proxy pattern (${pat.name}) in ${rel(file)}:${idx + 1}`,
+            rawLine.trim()
+          );
         }
       }
       for (const pat of bannedTautologyPatterns) {
         pat.re.lastIndex = 0;
         if (pat.re.test(noLineComment)) {
-          fail("anti_cheat", `Banned tautological assertion (${pat.name}) in ${rel(file)}:${idx + 1}`, rawLine.trim());
+          fail(
+            "anti_cheat",
+            `Banned tautological assertion (${pat.name}) in ${rel(file)}:${idx + 1}`,
+            rawLine.trim()
+          );
         }
       }
     }
@@ -814,7 +933,7 @@ function checkAntiCheat() {
   // Zig static test count & SkipZigTest audit
   const zigFiles = [
     ...walkFiles(path.join(ROOT, "src"), (f) => f.endsWith(".zig")),
-    ...walkFiles(path.join(ROOT, "tools"), (f) => f.endsWith(".zig"))
+    ...walkFiles(path.join(ROOT, "tools"), (f) => f.endsWith(".zig")),
   ].sort();
 
   let zigStaticTests = 0;
@@ -837,7 +956,10 @@ function checkAntiCheat() {
 
   // Compare against git HEAD (and main merge-base if present) to enforce non-decreasing test-count ratchet
   const headBaseline = getGitRefTestCounts("HEAD");
-  const effectiveZigFloor = Math.max(MIN_ZIG_STATIC_TESTS, headBaseline ? headBaseline.zigTests : 0);
+  const effectiveZigFloor = Math.max(
+    MIN_ZIG_STATIC_TESTS,
+    headBaseline ? headBaseline.zigTests : 0
+  );
   effectiveJsTestFloor = Math.max(MIN_JS_TESTS, headBaseline ? headBaseline.jsTests : 0);
 
   if (webJsStaticTests < MIN_JS_TESTS) {
@@ -875,12 +997,23 @@ function checkAntiCheat() {
   // Security-invariants harness integrity check
   const secInvPath = path.join(SCRIPTS_DIR, "lib", "security-invariants.mjs");
   if (!fs.existsSync(secInvPath)) {
-    fail("anti_cheat", "Missing required independent security-invariants harness: scripts/lib/security-invariants.mjs");
+    fail(
+      "anti_cheat",
+      "Missing required independent security-invariants harness: scripts/lib/security-invariants.mjs"
+    );
   } else {
     const secSrc = fs.readFileSync(secInvPath, "utf8");
-    for (const marker of ["node:assert/strict", "sanitizeUrl", "escapeHtml", "javascript:alert(1)"]) {
+    for (const marker of [
+      "node:assert/strict",
+      "sanitizeUrl",
+      "escapeHtml",
+      "javascript:alert(1)",
+    ]) {
       if (!secSrc.includes(marker)) {
-        fail("anti_cheat", `scripts/lib/security-invariants.mjs missing required invariant marker: ${marker}`);
+        fail(
+          "anti_cheat",
+          `scripts/lib/security-invariants.mjs missing required invariant marker: ${marker}`
+        );
       }
     }
   }
@@ -888,7 +1021,7 @@ function checkAntiCheat() {
   // E2E harness integrity & silent-swallow check
   const e2eFiles = [
     path.join(SCRIPTS_DIR, "e2e-pwa-smoke.mjs"),
-    path.join(SCRIPTS_DIR, "lib", "dom-audits.mjs")
+    path.join(SCRIPTS_DIR, "lib", "dom-audits.mjs"),
   ];
   let combinedE2eSrc = "";
   for (const f of e2eFiles) {
@@ -913,7 +1046,7 @@ function checkAntiCheat() {
     "stream_delta",
     "requestAnimationFrame",
     "1440",
-    "320"
+    "320",
   ];
   for (const marker of requiredMarkers) {
     if (!combinedE2eSrc.includes(marker)) {
@@ -935,8 +1068,16 @@ function checkAntiCheat() {
     for (let idx = 0; idx < gateLines.length; idx++) {
       const line = gateLines[idx];
       if (/^\s*#/.test(line)) continue;
-      if (/(?:static-audit|security-invariants|node --test|zig build|e2e-pwa-smoke).*\|\|\s*true\b/.test(line)) {
-        fail("anti_cheat", `scripts/factory-gate.sh masks gate failure with '|| true' at line ${idx + 1}`, line.trim());
+      if (
+        /(?:static-audit|security-invariants|node --test|zig build|e2e-pwa-smoke).*\|\|\s*true\b/.test(
+          line
+        )
+      ) {
+        fail(
+          "anti_cheat",
+          `scripts/factory-gate.sh masks gate failure with '|| true' at line ${idx + 1}`,
+          line.trim()
+        );
       }
     }
   }
@@ -951,7 +1092,7 @@ function checkAntiCheat() {
     headZigStaticTests: headBaseline ? headBaseline.zigTests : null,
     zigSkipTotal,
     zigSkipCeiling: MAX_ZIG_SKIP_DECLS,
-    zigSkipAssistant
+    zigSkipAssistant,
   };
 }
 
@@ -963,11 +1104,10 @@ function runJsUnitTests() {
     return;
   }
   const t0 = Date.now();
-  const res = spawnSync(
-    process.execPath,
-    ["--test", "--test-reporter=tap", ...testFiles],
-    { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 }
-  );
+  const res = spawnSync(process.execPath, ["--test", "--test-reporter=tap", ...testFiles], {
+    encoding: "utf8",
+    maxBuffer: 10 * 1024 * 1024,
+  });
   const durationMs = Date.now() - t0;
   const tap = res.stdout || "";
 
@@ -995,23 +1135,39 @@ function runJsUnitTests() {
     skipped,
     todo,
     okLines,
-    floor: effectiveJsTestFloor
+    floor: effectiveJsTestFloor,
   };
 
   if (res.status !== 0) {
-    fail("js_unit_tests", `node --test exited with status ${res.status}`, (res.stderr || tap.slice(-1500)).trim());
+    fail(
+      "js_unit_tests",
+      `node --test exited with status ${res.status}`,
+      (res.stderr || tap.slice(-1500)).trim()
+    );
   }
   if (total === null || pass === null) {
     fail("js_unit_tests", "Unable to parse TAP test summary from node --test output");
     return;
   }
   if (total < effectiveJsTestFloor) {
-    fail("js_unit_tests", `Executed JS test count dropped below floor: ${total} < ${effectiveJsTestFloor}`);
+    fail(
+      "js_unit_tests",
+      `Executed JS test count dropped below floor: ${total} < ${effectiveJsTestFloor}`
+    );
   }
   if (okLines < effectiveJsTestFloor || okLines !== pass) {
-    fail("js_unit_tests", `TAP ok-line count mismatch (okLines=${okLines}, pass=${pass}, floor=${effectiveJsTestFloor})`);
+    fail(
+      "js_unit_tests",
+      `TAP ok-line count mismatch (okLines=${okLines}, pass=${pass}, floor=${effectiveJsTestFloor})`
+    );
   }
-  if (pass !== total || (failCount ?? 1) !== 0 || (skipped ?? 1) !== 0 || (todo ?? 1) !== 0 || (cancelled ?? 1) !== 0) {
+  if (
+    pass !== total ||
+    (failCount ?? 1) !== 0 ||
+    (skipped ?? 1) !== 0 ||
+    (todo ?? 1) !== 0 ||
+    (cancelled ?? 1) !== 0
+  ) {
     fail(
       "js_unit_tests",
       `Non-clean JS test summary: pass=${pass}/${total}, fail=${failCount}, skipped=${skipped}, todo=${todo}, cancelled=${cancelled}`
@@ -1028,18 +1184,28 @@ runJsUnitTests();
 const report = {
   passed: failures.length === 0,
   checks,
-  failures
+  failures,
 };
 
 if (process.argv.includes("--json")) {
   process.stdout.write(JSON.stringify(report, null, 2) + "\n");
 } else {
   const s = checks;
-  console.log(`[stage-1] JS syntax: ${s.jsSyntax?.passed ?? 0}/${s.jsSyntax?.total ?? 0} files clean`);
-  console.log(`[stage-1] Asset integrity: ${s.assetIntegrity?.count ?? 0} assets verified on disk & embedded in web_server.zig`);
-  console.log(`[stage-1] CSS sanity: ${(s.cssSanity || []).map((c) => `${c.file} (${c.ruleBlocks} blocks)`).join(", ")}`);
-  console.log(`[stage-1] Anti-cheat: Zig static tests=${s.antiCheat?.zigStaticTests ?? 0} (floor ${s.antiCheat?.zigStaticTestsFloor ?? MIN_ZIG_STATIC_TESTS}), JS static tests=${s.antiCheat?.webJsStaticTests ?? 0} (floor ${s.antiCheat?.webJsStaticTestsFloor ?? MIN_JS_TESTS}), SkipZigTest=${s.antiCheat?.zigSkipTotal ?? 0}/${MAX_ZIG_SKIP_DECLS} (assistant=${s.antiCheat?.zigSkipAssistant ?? 0})`);
-  console.log(`[stage-1] JS unit tests: ${s.jsUnitTests?.pass ?? 0}/${s.jsUnitTests?.total ?? 0} passed (skipped=${s.jsUnitTests?.skipped ?? "?"}, ${s.jsUnitTests?.durationMs ?? 0}ms)`);
+  console.log(
+    `[stage-1] JS syntax: ${s.jsSyntax?.passed ?? 0}/${s.jsSyntax?.total ?? 0} files clean`
+  );
+  console.log(
+    `[stage-1] Asset integrity: ${s.assetIntegrity?.count ?? 0} assets verified on disk & embedded in web_server.zig`
+  );
+  console.log(
+    `[stage-1] CSS sanity: ${(s.cssSanity || []).map((c) => `${c.file} (${c.ruleBlocks} blocks)`).join(", ")}`
+  );
+  console.log(
+    `[stage-1] Anti-cheat: Zig static tests=${s.antiCheat?.zigStaticTests ?? 0} (floor ${s.antiCheat?.zigStaticTestsFloor ?? MIN_ZIG_STATIC_TESTS}), JS static tests=${s.antiCheat?.webJsStaticTests ?? 0} (floor ${s.antiCheat?.webJsStaticTestsFloor ?? MIN_JS_TESTS}), SkipZigTest=${s.antiCheat?.zigSkipTotal ?? 0}/${MAX_ZIG_SKIP_DECLS} (assistant=${s.antiCheat?.zigSkipAssistant ?? 0})`
+  );
+  console.log(
+    `[stage-1] JS unit tests: ${s.jsUnitTests?.pass ?? 0}/${s.jsUnitTests?.total ?? 0} passed (skipped=${s.jsUnitTests?.skipped ?? "?"}, ${s.jsUnitTests?.durationMs ?? 0}ms)`
+  );
   if (failures.length > 0) {
     console.error(`\n[stage-1] FAILED with ${failures.length} error(s):`);
     for (const f of failures) {

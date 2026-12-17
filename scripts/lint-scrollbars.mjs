@@ -61,9 +61,14 @@ if (!fs.existsSync(appCssPath)) {
   const clean = stripComments(raw);
   const requiredTokens = ["--scroll-thumb:", "--scroll-thumb-hover:", "--scroll-track:"];
   for (const tok of requiredTokens) {
-    const count = (clean.match(new RegExp(tok.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&"), "g")) || []).length;
+    const count = (clean.match(new RegExp(tok.replace(/[-/\\^$*+?.()|[\]{}]/g, "\\$&"), "g")) || [])
+      .length;
     if (count < 2) {
-      fail(appCssPath, "scroll_theme_tokens", `Expected ${tok} defined for both dark and light themes (found ${count})`);
+      fail(
+        appCssPath,
+        "scroll_theme_tokens",
+        `Expected ${tok} defined for both dark and light themes (found ${count})`
+      );
     }
   }
   const requiredRules = [
@@ -73,11 +78,15 @@ if (!fs.existsSync(appCssPath)) {
     { name: "::-webkit-scrollbar-track", re: /::-webkit-scrollbar-track\s*\{/ },
     { name: "::-webkit-scrollbar-thumb", re: /::-webkit-scrollbar-thumb\s*\{/ },
     { name: "::-webkit-scrollbar-thumb:hover", re: /::-webkit-scrollbar-thumb:hover\s*\{/ },
-    { name: "::-webkit-scrollbar-corner", re: /::-webkit-scrollbar-corner\s*\{/ }
+    { name: "::-webkit-scrollbar-corner", re: /::-webkit-scrollbar-corner\s*\{/ },
   ];
   for (const r of requiredRules) {
     if (!r.re.test(clean)) {
-      fail(appCssPath, "universal_scrollbar_rule", `Missing required universal scrollbar rule: ${r.name}`);
+      fail(
+        appCssPath,
+        "universal_scrollbar_rule",
+        `Missing required universal scrollbar rule: ${r.name}`
+      );
     }
   }
 }
@@ -97,32 +106,54 @@ for (const file of allCssFiles) {
   const autoRe = /\bscrollbar-(?:color|width)\s*:\s*auto\b/gi;
   let m;
   while ((m = autoRe.exec(clean)) !== null) {
-    fail(file, "no_native_scrollbar_reset", `Disallowed '${m[0]}' at line ${lineOfIndex(clean, m.index)} (breaks universal custom scrollbars)`);
+    fail(
+      file,
+      "no_native_scrollbar_reset",
+      `Disallowed '${m[0]}' at line ${lineOfIndex(clean, m.index)} (breaks universal custom scrollbars)`
+    );
   }
 
   // Disallow bright opaque white fills inside webkit scrollbar blocks
   const webkitBlockRe = /::-webkit-scrollbar[^{]*\{([^}]*)\}/gi;
   while ((m = webkitBlockRe.exec(clean)) !== null) {
     const body = m[1];
-    if (/background(?:-color)?\s*:\s*(?:#fff(?:fff)?\b|white\b|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))/i.test(body)) {
-      fail(file, "no_white_scrollbar", `Bright white scrollbar background at line ${lineOfIndex(clean, m.index)}`);
+    if (
+      /background(?:-color)?\s*:\s*(?:#fff(?:fff)?\b|white\b|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))/i.test(
+        body
+      )
+    ) {
+      fail(
+        file,
+        "no_white_scrollbar",
+        `Bright white scrollbar background at line ${lineOfIndex(clean, m.index)}`
+      );
     }
   }
 }
 
 // 3. Verify every prototype directory with CSS includes custom thin scrollbars
 if (fs.existsSync(protoRoot)) {
-  for (const entry of fs.readdirSync(protoRoot, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+  for (const entry of fs
+    .readdirSync(protoRoot, { withFileTypes: true })
+    .sort((a, b) => a.name.localeCompare(b.name))) {
     if (!entry.isDirectory() || entry.name.startsWith(".")) continue;
     const dir = path.join(protoRoot, entry.name);
     const cssInProto = walkCss(dir);
     if (cssInProto.length === 0) continue;
     const combined = cssInProto.map((f) => stripComments(fs.readFileSync(f, "utf8"))).join("\n");
     if (!/scrollbar-width\s*:\s*thin\b/.test(combined)) {
-      fail(cssInProto[0], "prototype_scrollbar_thin", `Prototype '${entry.name}' CSS missing 'scrollbar-width: thin'`);
+      fail(
+        cssInProto[0],
+        "prototype_scrollbar_thin",
+        `Prototype '${entry.name}' CSS missing 'scrollbar-width: thin'`
+      );
     }
     if (!/::-webkit-scrollbar-thumb\s*\{/.test(combined)) {
-      fail(cssInProto[0], "prototype_scrollbar_webkit", `Prototype '${entry.name}' CSS missing '::-webkit-scrollbar-thumb'`);
+      fail(
+        cssInProto[0],
+        "prototype_scrollbar_webkit",
+        `Prototype '${entry.name}' CSS missing '::-webkit-scrollbar-thumb'`
+      );
     }
   }
 }
@@ -130,15 +161,19 @@ if (fs.existsSync(protoRoot)) {
 const report = {
   passed: failures.length === 0,
   checkedFiles,
-  failures
+  failures,
 };
 
 if (JSON_MODE) {
   process.stdout.write(JSON.stringify(report, null, 2) + "\n");
 } else if (report.passed) {
-  process.stdout.write(`[lint-scrollbars] OK — ${checkedFiles.length} stylesheets verified (universal custom scrollbars intact)\n`);
+  process.stdout.write(
+    `[lint-scrollbars] OK — ${checkedFiles.length} stylesheets verified (universal custom scrollbars intact)\n`
+  );
 } else {
-  process.stderr.write(`[lint-scrollbars] FAILED (${failures.length} issue${failures.length === 1 ? "" : "s"}):\n`);
+  process.stderr.write(
+    `[lint-scrollbars] FAILED (${failures.length} issue${failures.length === 1 ? "" : "s"}):\n`
+  );
   for (const f of failures) {
     process.stderr.write(`  - ${f.file} [${f.rule}]: ${f.message}\n`);
   }

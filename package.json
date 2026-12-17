@@ -1,0 +1,17 @@
+{
+  "name": "simplex-agent-frontend",
+  "private": true,
+  "description": "Frontend lint and format tooling for simplex-agent",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "format:check": "node scripts/frontend-biome.mjs format:check",
+    "lint": "node scripts/frontend-biome.mjs lint",
+    "format": "node scripts/frontend-biome.mjs format",
+    "lint:fix": "node scripts/frontend-biome.mjs lint:fix"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "2.6.11"
+  }
+}

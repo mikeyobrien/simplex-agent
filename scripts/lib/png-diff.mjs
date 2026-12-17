@@ -15,7 +15,11 @@ function paethPredictor(a, b, c) {
 }
 
 export function decodePng(buffer) {
-  if (!Buffer.isBuffer(buffer) || buffer.length < 24 || !buffer.subarray(0, 8).equals(PNG_SIGNATURE)) {
+  if (
+    !Buffer.isBuffer(buffer) ||
+    buffer.length < 24 ||
+    !buffer.subarray(0, 8).equals(PNG_SIGNATURE)
+  ) {
     throw new Error("Invalid PNG signature");
   }
 
@@ -170,7 +174,7 @@ export function diffPngFiles(baselinePath, candidatePath, opts = {}) {
       maxChannelDelta: 255,
       maxDiffRatio,
       passed: false,
-      reason: `Dimension mismatch: baseline ${base.width}x${base.height} vs candidate ${cand.width}x${cand.height}`
+      reason: `Dimension mismatch: baseline ${base.width}x${base.height} vs candidate ${cand.width}x${cand.height}`,
     };
   }
 
@@ -202,7 +206,9 @@ export function diffPngFiles(baselinePath, candidatePath, opts = {}) {
     maxChannelDelta,
     maxDiffRatio,
     passed,
-    reason: passed ? null : `Pixel diff ratio ${(diffRatio * 100).toFixed(3)}% exceeds max ${(maxDiffRatio * 100).toFixed(3)}%`
+    reason: passed
+      ? null
+      : `Pixel diff ratio ${(diffRatio * 100).toFixed(3)}% exceeds max ${(maxDiffRatio * 100).toFixed(3)}%`,
   };
 }
 
@@ -221,7 +227,7 @@ export function diffLayoutBounds(baselineBounds, candidateBounds, maxShiftPx = 8
           issue: "missing_in_candidate",
           baseline: baseRect,
           candidate: null,
-          shiftPx: Infinity
+          shiftPx: Infinity,
         });
         maxShiftObserved = Infinity;
         continue;
@@ -240,7 +246,7 @@ export function diffLayoutBounds(baselineBounds, candidateBounds, maxShiftPx = 8
           shiftPx,
           maxShiftPx,
           baseline: baseRect,
-          candidate: candRect
+          candidate: candRect,
         });
       }
     }
@@ -250,6 +256,6 @@ export function diffLayoutBounds(baselineBounds, candidateBounds, maxShiftPx = 8
     maxShiftPx,
     maxShiftObserved: Number.isFinite(maxShiftObserved) ? maxShiftObserved : -1,
     regressions: diffs,
-    passed: diffs.length === 0
+    passed: diffs.length === 0,
   };
 }

@@ -65,7 +65,9 @@ function currentThemePalette() {
 }
 
 function getDockBridge() {
-  return typeof window !== "undefined" && window.SimplexDockBridge ? window.SimplexDockBridge : null;
+  return typeof window !== "undefined" && window.SimplexDockBridge
+    ? window.SimplexDockBridge
+    : null;
 }
 
 function showLocalToast(message) {
@@ -195,7 +197,10 @@ function initGhosttyTerminal() {
         termStatusMeta.textContent = "Starting · Ghostty";
       } else {
         const stateText = !sess.alive
-          ? "Exited" + (sess.exitCode !== null && sess.exitCode !== undefined ? " (" + sess.exitCode + ")" : "")
+          ? "Exited" +
+            (sess.exitCode !== null && sess.exitCode !== undefined
+              ? " (" + sess.exitCode + ")"
+              : "")
           : sess.controller === "agent"
             ? "Agent"
             : connected

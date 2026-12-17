@@ -13,7 +13,7 @@ function factoryInitFn() {
       kind: "error",
       message: String(ev && ev.message ? ev.message : "window error"),
       filename: ev && ev.filename ? String(ev.filename) : "",
-      lineno: ev && ev.lineno ? Number(ev.lineno) : 0
+      lineno: ev && ev.lineno ? Number(ev.lineno) : 0,
     });
   });
 
@@ -21,22 +21,22 @@ function factoryInitFn() {
     const reason = ev && ev.reason;
     window.__factoryErrors.push({
       kind: "unhandledrejection",
-      message: String(reason && reason.message ? reason.message : reason || "unhandled rejection")
+      message: String(reason && reason.message ? reason.message : reason || "unhandled rejection"),
     });
   });
 
   const origConsoleError = console.error.bind(console);
-  console.error = function () {
+  console.error = function (...args) {
     const parts = [];
-    for (let i = 0; i < arguments.length; i++) {
+    for (let i = 0; i < args.length; i++) {
       try {
-        parts.push(typeof arguments[i] === "string" ? arguments[i] : JSON.stringify(arguments[i]));
+        parts.push(typeof args[i] === "string" ? args[i] : JSON.stringify(args[i]));
       } catch (_err) {
-        parts.push(String(arguments[i]));
+        parts.push(String(args[i]));
       }
     }
     window.__factoryConsoleErrors.push(parts.join(" "));
-    return origConsoleError.apply(console, arguments);
+    return origConsoleError.apply(console, args);
   };
 
   const NativeWS = window.WebSocket;
@@ -87,15 +87,16 @@ function viewportAuditFn(viewportName, expectRailVisible) {
       right: Number(r.right.toFixed(2)),
       bottom: Number(r.bottom.toFixed(2)),
       width: Number(r.width.toFixed(2)),
-      height: Number(r.height.toFixed(2))
+      height: Number(r.height.toFixed(2)),
     };
   }
 
   function describeEl(el) {
     const id = el.id ? "#" + el.id : "";
-    const cls = typeof el.className === "string" && el.className.trim()
-      ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".")
-      : "";
+    const cls =
+      typeof el.className === "string" && el.className.trim()
+        ? "." + el.className.trim().split(/\s+/).slice(0, 2).join(".")
+        : "";
     return el.tagName.toLowerCase() + id + cls;
   }
 
@@ -105,7 +106,7 @@ function viewportAuditFn(viewportName, expectRailVisible) {
     stream: "#stream",
     composerDock: "#composerDock",
     composerInput: "#composerInput",
-    sendBtn: "#sendBtn"
+    sendBtn: "#sendBtn",
   };
   if (expectRailVisible) {
     coreSelectors.rail = "#rail";
@@ -129,29 +130,43 @@ function viewportAuditFn(viewportName, expectRailVisible) {
   const railEl = document.querySelector("#rail");
   const railStatusText = (document.querySelector("#railStatusLabel")?.textContent || "").trim();
   const rightDockWidth = rightDockEl ? Math.round(rightDockEl.getBoundingClientRect().width) : -1;
-  const railVisibleText = railEl ? (railEl.innerText || railEl.textContent || "") : "";
-  const rawIdsInRail = (railVisibleText.match(/\bdlg_\d+\b|(?:^|[\s(·])#\d+\b/g) || []).map((s) => s.trim()).slice(0, 10);
+  // biome-ignore lint/performance/useDomNodeTextContent: intentionally inspects visible rendered text
+  const railVisibleText = railEl ? railEl.innerText || railEl.textContent || "" : "";
+  const rawIdsInRail = (railVisibleText.match(/\bdlg_\d+\b|(?:^|[\s(·])#\d+\b/g) || [])
+    .map((s) => s.trim())
+    .slice(0, 10);
   const calmUxInvariants = {
     ambientPillExists: Boolean(ambientPillEl),
     returnBarDeleted: !returnBarEl,
-    rightDockCollapsedByDefault: Boolean(rightDockEl && rightDockEl.getAttribute("aria-hidden") === "true" && rightDockWidth <= 1),
+    rightDockCollapsedByDefault: Boolean(
+      rightDockEl && rightDockEl.getAttribute("aria-hidden") === "true" && rightDockWidth <= 1
+    ),
     rightDockWidth,
     rawIdsInRail,
-    passed: Boolean(ambientPillEl) && !returnBarEl && rawIdsInRail.length === 0 && Boolean(rightDockEl && rightDockWidth <= 1)
+    passed:
+      Boolean(ambientPillEl) &&
+      !returnBarEl &&
+      rawIdsInRail.length === 0 &&
+      Boolean(rightDockEl && rightDockWidth <= 1),
   };
   coreElements.connectionState = {
     ambientPillExists: Boolean(ambientPillEl),
-    railStatusText
+    railStatusText,
   };
   if (!ambientPillEl || railStatusText !== "Connected") {
-    missingCoreElements.push({ key: "connectionState", selector: "#ambientPill/#railStatusLabel", railStatusText });
+    missingCoreElements.push({
+      key: "connectionState",
+      selector: "#ambientPill/#railStatusLabel",
+      railStatusText,
+    });
   }
 
   const containers = [
     { name: "header", el: document.querySelector(".header") },
-    { name: "composerDock", el: document.querySelector("#composerDock") }
+    { name: "composerDock", el: document.querySelector("#composerDock") },
   ];
-  const interactiveSel = "button, input:not([type=hidden]), textarea, select, a[href], [role=button], [tabindex='0']";
+  const interactiveSel =
+    "button, input:not([type=hidden]), textarea, select, a[href], [role=button], [tabindex='0']";
 
   const clippedControls = [];
   const overlappingPairs = [];
@@ -162,7 +177,11 @@ function viewportAuditFn(viewportName, expectRailVisible) {
     const items = [];
     for (const el of c.el.querySelectorAll(interactiveSel)) {
       if (!isTrulyVisible(el)) continue;
-      if (el.closest(".menu-popover:not(.open), .model-picker-popover.hidden, .slash-menu.hidden, .attached-notes-tray:not(.has-notes)")) {
+      if (
+        el.closest(
+          ".menu-popover:not(.open), .model-picker-popover.hidden, .slash-menu.hidden, .attached-notes-tray:not(.has-notes)"
+        )
+      ) {
         continue;
       }
       const st = getComputedStyle(el);
@@ -180,7 +199,7 @@ function viewportAuditFn(viewportName, expectRailVisible) {
           container: c.name,
           element: describeEl(el),
           rect: roundRect(rect),
-          viewport: { innerWidth, innerHeight }
+          viewport: { innerWidth, innerHeight },
         });
       }
 
@@ -212,7 +231,7 @@ function viewportAuditFn(viewportName, expectRailVisible) {
             b: b.desc,
             overlapPx: { width: Number(ow.toFixed(2)), height: Number(oh.toFixed(2)) },
             rectA: roundRect(a.rect),
-            rectB: roundRect(b.rect)
+            rectB: roundRect(b.rect),
           });
         }
       }
@@ -228,7 +247,7 @@ function viewportAuditFn(viewportName, expectRailVisible) {
       headingSkips.push({
         from: headingLevels[headingLevels.length - 1],
         to: lvl,
-        text: (h.textContent || "").trim().slice(0, 40)
+        text: (h.textContent || "").trim().slice(0, 40),
       });
     }
     headingLevels.push(lvl);
@@ -236,7 +255,9 @@ function viewportAuditFn(viewportName, expectRailVisible) {
 
   function parseRgba(cssColor) {
     if (!cssColor || cssColor === "transparent") return [0, 0, 0, 0];
-    const m = cssColor.match(/rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)/i);
+    const m = cssColor.match(
+      /rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)(?:\s*[,/]\s*([\d.]+))?\s*\)/i
+    );
     if (!m) return null;
     return [Number(m[1]), Number(m[2]), Number(m[3]), m[4] !== undefined ? Number(m[4]) : 1];
   }
@@ -249,7 +270,7 @@ function viewportAuditFn(viewportName, expectRailVisible) {
       (fg[0] * a + bg[0] * bg[3] * (1 - a)) / outA,
       (fg[1] * a + bg[1] * bg[3] * (1 - a)) / outA,
       (fg[2] * a + bg[2] * bg[3] * (1 - a)) / outA,
-      outA
+      outA,
     ];
   }
 
@@ -292,7 +313,12 @@ function viewportAuditFn(viewportName, expectRailVisible) {
   for (const el of textEls) {
     if (!isTrulyVisible(el)) continue;
     if (el.getAttribute("aria-hidden") === "true" || el.classList.contains("sr-only")) continue;
-    if (el.closest(".menu-popover:not(.open), .model-picker-popover.hidden, .attached-notes-tray:not(.has-notes), .hidden")) continue;
+    if (
+      el.closest(
+        ".menu-popover:not(.open), .model-picker-popover.hidden, .attached-notes-tray:not(.has-notes), .hidden"
+      )
+    )
+      continue;
     const directText = (el.textContent || "").trim();
     if (!directText || !/[A-Za-z0-9]/.test(directText)) continue;
     const st = getComputedStyle(el);
@@ -304,20 +330,30 @@ function viewportAuditFn(viewportName, expectRailVisible) {
     const fontSize = parseFloat(st.fontSize) || 14;
     const isLarge = fontSize >= 18 || (fontSize >= 14 && Number(st.fontWeight) >= 700);
     const minRequired = isLarge ? 3.0 : 4.5;
-    contrastSamples.push({ element: describeEl(el), text: directText.slice(0, 28), ratio, minRequired });
+    contrastSamples.push({
+      element: describeEl(el),
+      text: directText.slice(0, 28),
+      ratio,
+      minRequired,
+    });
     if (ratio < 3.0) {
       seriousContrastFailures.push({
         element: describeEl(el),
         text: directText.slice(0, 40),
         ratio,
         minRequired,
-        color: st.color
+        color: st.color,
       });
     }
   }
 
   const minContrastRatio = contrastSamples.length
-    ? Math.min.apply(null, contrastSamples.map(function (s) { return s.ratio; }))
+    ? Math.min.apply(
+        null,
+        contrastSamples.map(function (s) {
+          return s.ratio;
+        })
+      )
     : null;
 
   return JSON.stringify({
@@ -327,7 +363,7 @@ function viewportAuditFn(viewportName, expectRailVisible) {
       docScrollWidth,
       bodyScrollWidth,
       overflowPx,
-      passed: overflowPx <= 1
+      passed: overflowPx <= 1,
     },
     coreElements,
     calmUxInvariants,
@@ -339,19 +375,30 @@ function viewportAuditFn(viewportName, expectRailVisible) {
       headingSkips,
       contrastCheckedCount: contrastSamples.length,
       minContrastRatio,
-      seriousContrastFailures
-    }
+      seriousContrastFailures,
+    },
   });
 }
 
 export function buildViewportAuditExpression(viewportName, expectRailVisible) {
-  return "(" + viewportAuditFn.toString() + ")(" + JSON.stringify(viewportName) + ", " + JSON.stringify(Boolean(expectRailVisible)) + ")";
+  return (
+    "(" +
+    viewportAuditFn.toString() +
+    ")(" +
+    JSON.stringify(viewportName) +
+    ", " +
+    JSON.stringify(Boolean(expectRailVisible)) +
+    ")"
+  );
 }
 
 function populateScrollStreamFn() {
   const ws = window.__factoryLatestWs;
   if (!ws || typeof ws.onmessage !== "function") {
-    return JSON.stringify({ ok: false, reason: "No active wrapped WebSocket with onmessage handler" });
+    return JSON.stringify({
+      ok: false,
+      reason: "No active wrapped WebSocket with onmessage handler",
+    });
   }
   const entries = [];
   const now = Date.now() - 60000;
@@ -359,14 +406,25 @@ function populateScrollStreamFn() {
     entries.push({
       id: "factory_u_" + i,
       role: "user",
-      text: "Factory scroll-anchor verification prompt #" + i + ": verifying long transcript rendering and reading position stability.",
-      ts_ms: now + i * 1000
+      text:
+        "Factory scroll-anchor verification prompt #" +
+        i +
+        ": verifying long transcript rendering and reading position stability.",
+      ts_ms: now + i * 1000,
     });
     entries.push({
       id: "factory_a_" + i,
       role: "assistant",
-      text: "Factory response #" + i + "\n\nThis paragraph ensures the conversation stream exceeds viewport height so scrolling up produces a meaningful reading anchor.\n\n- Verified item A" + i + "\n- Verified item B" + i + "\n- Verified item C" + i,
-      ts_ms: now + i * 1000 + 500
+      text:
+        "Factory response #" +
+        i +
+        "\n\nThis paragraph ensures the conversation stream exceeds viewport height so scrolling up produces a meaningful reading anchor.\n\n- Verified item A" +
+        i +
+        "\n- Verified item B" +
+        i +
+        "\n- Verified item C" +
+        i,
+      ts_ms: now + i * 1000 + 500,
     });
   }
   const snap = {
@@ -376,7 +434,7 @@ function populateScrollStreamFn() {
     effort: "medium",
     turn: { busy: false, phase: "idle", streaming_text: "", streaming_reasoning: "" },
     entries: entries,
-    work: { needs_you: [], active: [], waiting: [], scheduled: [], recent: [], jobs: [] }
+    work: { needs_you: [], active: [], waiting: [], scheduled: [], recent: [], jobs: [] },
   };
   ws.onmessage({ data: JSON.stringify(snap) });
   const stream = document.getElementById("stream");
@@ -386,7 +444,7 @@ function populateScrollStreamFn() {
     entryCount: entries.length,
     scrollHeight: stream ? stream.scrollHeight : 0,
     clientHeight: stream ? stream.clientHeight : 0,
-    scrollTop: stream ? stream.scrollTop : 0
+    scrollTop: stream ? stream.scrollTop : 0,
   });
 }
 
@@ -403,7 +461,7 @@ function scrollUpFn() {
     scrollTop: stream.scrollTop,
     scrollHeight: stream.scrollHeight,
     clientHeight: stream.clientHeight,
-    maxScroll
+    maxScroll,
   });
 }
 
@@ -429,7 +487,7 @@ async function injectMalformedAndStreamFn() {
     '{"type":"entry_append","entry":null}',
     '{"type":"entry_update","entry":{"id":null,"text":123}}',
     '{"type":"unknown_future_event_xyz","seq":"NaN","payload":[1,2,3]}',
-    JSON.stringify({ type: "stream_delta", channel: "text", delta: "corrupt-ctrl\u0000\uFFFD" })
+    JSON.stringify({ type: "stream_delta", channel: "text", delta: "corrupt-ctrl\u0000\uFFFD" }),
   ];
 
   for (const payload of malformedPayloads) {
@@ -442,8 +500,11 @@ async function injectMalformedAndStreamFn() {
         type: "stream_delta",
         seq: 200 + c,
         channel: "text",
-        delta: "\nStreaming resilience chunk #" + c + " verifying that reading position stays anchored while new tokens arrive.\n"
-      })
+        delta:
+          "\nStreaming resilience chunk #" +
+          c +
+          " verifying that reading position stays anchored while new tokens arrive.\n",
+      }),
     });
   }
 
@@ -452,7 +513,7 @@ async function injectMalformedAndStreamFn() {
   await new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
 
   const liveHost = document.getElementById("liveStreamHost");
-  const liveHostText = liveHost ? (liveHost.textContent || "") : "";
+  const liveHostText = liveHost ? liveHost.textContent || "" : "";
   const liveStreamHostRendered = Boolean(
     liveHost && liveHostText.includes("Streaming resilience chunk #10")
   );
@@ -472,9 +533,9 @@ async function injectMalformedAndStreamFn() {
         id: "factory_streamed_final_1",
         role: "assistant",
         text: "Finalized streamed message after malformed payloads.\n\nLine 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7\nLine 8",
-        ts_ms: Date.now()
-      }
-    })
+        ts_ms: Date.now(),
+      },
+    }),
   });
 
   // Await 2 rAF ticks after entry_append so finalized rendering settles before reading final anchor.
@@ -489,7 +550,7 @@ async function injectMalformedAndStreamFn() {
     scrollTopDuringLiveStream,
     maxScrollDuringLiveStream,
     liveStreamScrollDelta,
-    liveStreamStayedAnchored
+    liveStreamStayedAnchored,
   });
 }
 
@@ -503,8 +564,10 @@ function readScrollAnchorFn() {
     clientHeight: stream ? stream.clientHeight : 0,
     maxScroll: stream ? Math.max(0, stream.scrollHeight - stream.clientHeight) : 0,
     jumpLatestVisible: Boolean(jumpBtn && jumpBtn.classList.contains("visible")),
-    streamRenderedFinalEntry: innerText.includes("Finalized streamed message after malformed payloads"),
-    innerTextLen: innerText.length
+    streamRenderedFinalEntry: innerText.includes(
+      "Finalized streamed message after malformed payloads"
+    ),
+    innerTextLen: innerText.length,
   });
 }
 
@@ -513,7 +576,9 @@ function injectCorruptSnapshotFn() {
   if (!ws || typeof ws.onmessage !== "function") {
     return JSON.stringify({ ok: false, reason: "Missing WebSocket" });
   }
-  ws.onmessage({ data: '{"type":"snapshot","entries":"corrupt-not-array","turn":123,"work":"bad"}' });
+  ws.onmessage({
+    data: '{"type":"snapshot","entries":"corrupt-not-array","turn":123,"work":"bad"}',
+  });
   return JSON.stringify({ ok: true });
 }
 

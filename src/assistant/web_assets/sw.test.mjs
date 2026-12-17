@@ -64,15 +64,19 @@ function loadWorker(source, { fetchImpl, cacheKeys = [] } = {}) {
     },
   };
 
-  vm.runInNewContext(source, {
-    self,
-    caches,
-    fetch: fetchImpl ?? (async (req) => basicResponse(typeof req === "string" ? req : req.url)),
-    Request,
-    Response,
-    URL,
-    Promise,
-  }, { filename: "sw.js" });
+  vm.runInNewContext(
+    source,
+    {
+      self,
+      caches,
+      fetch: fetchImpl ?? (async (req) => basicResponse(typeof req === "string" ? req : req.url)),
+      Request,
+      Response,
+      URL,
+      Promise,
+    },
+    { filename: "sw.js" }
+  );
 
   return { listeners, puts, deleted, buckets };
 }
