@@ -607,6 +607,32 @@ const PromptHistoryWriter = struct {
     }
 };
 
+const SkillRestoreState = union(enum) {
+    none,
+    active_turn: commands_mod.SkillInvocationRestore,
+    pending_after_cancel: commands_mod.SkillInvocationRestore,
+
+    fn deinit(self: *SkillRestoreState, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .none => {},
+            .active_turn, .pending_after_cancel => |restore| restore.deinit(allocator),
+        }
+        self.* = .none;
+    }
+};
+
+const PendingSubmit = struct {
+    display_text: []u8,
+    model_text: []u8,
+    images: []const image.Attachment,
+
+    fn deinit(self: PendingSubmit, allocator: std.mem.Allocator) void {
+        allocator.free(self.display_text);
+        allocator.free(self.model_text);
+        image.free(allocator, self.images);
+    }
+};
+
 const Runtime = struct {
     allocator: std.mem.Allocator,
     io: std.Io,
@@ -648,7 +674,8 @@ const Runtime = struct {
     overlay_paste: bool = false,
     shown_attention: std.AutoHashMapUnmanaged(u64, struct { rev: u64, seq: usize }) = .empty,
     attention_snapshot_version: ?u64 = null,
-    pending_skill_restore: ?commands_mod.SkillInvocationRestore = null,
+    skill_restore: SkillRestoreState = .none,
+    pending_submits: std.ArrayList(PendingSubmit) = .empty,
 
     fn persistPromptHistory(self: *const Runtime, text: []const u8) void {
         const path = self.prompt_history_path orelse return;
@@ -971,6 +998,7 @@ const Runtime = struct {
     fn handleEscape(self: *Runtime, outcome: *LoopOutcome) !void {
         if (try self.cancelDeepen(outcome)) return;
         if (try self.worker.cancel(self.session, self.app)) {
+            try self.handleCancelledTurnCleanup();
             _ = self.disarmExit();
             outcome.dirty = true;
         } else if (self.disarmExit() or self.clearFocusedLink() or self.app.clearSelection() or self.app.discardPendingAnnotations()) {
@@ -1005,10 +1033,40 @@ const Runtime = struct {
     }
 
     fn deinitSkillRestore(self: *Runtime) void {
-        if (self.pending_skill_restore) |restore| {
-            restore.deinit(self.allocator);
-            self.pending_skill_restore = null;
+        self.skill_restore.deinit(self.allocator);
+    }
+
+    fn clearPendingSubmits(self: *Runtime) void {
+        for (self.pending_submits.items) |item| item.deinit(self.allocator);
+        self.pending_submits.clearRetainingCapacity();
+    }
+
+    fn deinitPendingSubmits(self: *Runtime) void {
+        self.clearPendingSubmits();
+        self.pending_submits.deinit(self.allocator);
+    }
+
+    fn flushPendingCancelledSkillRestore(self: *Runtime) error{OutOfMemory}!bool {
+        const restore = switch (self.skill_restore) {
+            .pending_after_cancel => |r| r,
+            .none, .active_turn => return false,
+        };
+        if (self.worker.hasInFlightThreads()) return false;
+        self.skill_restore = .none;
+        var slot: ?commands_mod.SkillInvocationRestore = restore;
+        try self.restoreSkillSelection(&slot);
+        return true;
+    }
+
+    fn handleCancelledTurnCleanup(self: *Runtime) error{OutOfMemory}!void {
+        self.clearPendingSubmits();
+        switch (self.skill_restore) {
+            .active_turn => |restore| {
+                self.skill_restore = .{ .pending_after_cancel = restore };
+            },
+            .none, .pending_after_cancel => {},
         }
+        _ = try self.flushPendingCancelledSkillRestore();
     }
 
     fn restoreSkillSelection(self: *Runtime, slot: *?commands_mod.SkillInvocationRestore) error{OutOfMemory}!void {
@@ -1055,12 +1113,28 @@ const Runtime = struct {
         }
     }
 
-    fn pollWorkerCompletion(self: *Runtime) !bool {
-        const finished = try self.worker.pollCompletion(self.session, self.app);
-        if (finished) {
-            try self.restoreSkillSelection(&self.pending_skill_restore);
+    fn pollWorkerCompletion(self: *Runtime) !turn_worker_mod.TurnPoll {
+        const polled = try self.worker.poll(self.session, self.app);
+        if (polled == .completed) {
+            switch (self.skill_restore) {
+                .none => {},
+                .active_turn => |restore| {
+                    if (!self.worker.hasInFlightThreads()) {
+                        self.skill_restore = .none;
+                        var slot: ?commands_mod.SkillInvocationRestore = restore;
+                        try self.restoreSkillSelection(&slot);
+                    } else {
+                        self.skill_restore = .{ .pending_after_cancel = restore };
+                    }
+                },
+                .pending_after_cancel => {
+                    _ = try self.flushPendingCancelledSkillRestore();
+                },
+            }
+        } else {
+            _ = try self.flushPendingCancelledSkillRestore();
         }
-        return finished;
+        return polled;
     }
 
     fn pollSkillRefresher(self: *Runtime, outcome: *LoopOutcome) void {
@@ -1076,17 +1150,27 @@ const Runtime = struct {
             runner.drainWake();
             if (self.app.refreshDelegations(self.nowMs())) outcome.dirty = true;
         }
-        if (try self.pollWorkerCompletion()) {
-            if (self.skill_refresher) |refresher| refresher.requestRefresh();
-            try self.refreshPlacesFromDisk();
-            const model_label = self.currentModelName();
-            self.session.model_name = model_label;
-            try self.app.setModelLabel(model_label);
-            if (self.session.use_acp) {
-                if (self.session.acp) |acp| self.app.setEffortLabel(acp.effortName());
-            }
-            outcome.dirty = true;
+        const had_cancelled_restore = self.skill_restore == .pending_after_cancel;
+        switch (try self.pollWorkerCompletion()) {
+            .idle => {
+                if (had_cancelled_restore and self.skill_restore == .none) {
+                    outcome.dirty = true;
+                }
+            },
+            .ui_updated => outcome.dirty = true,
+            .completed => {
+                if (self.skill_refresher) |refresher| refresher.requestRefresh();
+                try self.refreshPlacesFromDisk();
+                const model_label = self.currentModelName();
+                self.session.model_name = model_label;
+                try self.app.setModelLabel(model_label);
+                if (self.session.use_acp) {
+                    if (self.session.acp) |acp| self.app.setEffortLabel(acp.effortName());
+                }
+                outcome.dirty = true;
+            },
         }
+        try self.drainPendingSubmits(outcome);
         self.pollSkillRefresher(outcome);
         try self.pollDeepen(outcome);
         try self.pollRexLinks(outcome);
@@ -1161,6 +1245,7 @@ const Runtime = struct {
     fn handleCtrlC(self: *Runtime, outcome: *LoopOutcome) !void {
         if (try self.cancelDeepen(outcome)) return;
         if (try self.worker.cancel(self.session, self.app)) {
+            try self.handleCancelledTurnCleanup();
             _ = self.disarmExit();
             outcome.dirty = true;
             return;
@@ -1195,6 +1280,9 @@ const Runtime = struct {
     fn handleTick(self: *Runtime, outcome: *LoopOutcome) void {
         const now_ms = self.nowMs();
         self.pollSkillRefresher(outcome);
+        if (self.flushPendingCancelledSkillRestore() catch false) {
+            outcome.dirty = true;
+        }
         if (self.mcp_manager) |mgr| _ = mgr.reapIdle();
         if (self.expireArmedExitIfDue(now_ms)) {
             outcome.dirty = true;
@@ -1306,7 +1394,7 @@ const Runtime = struct {
             }
         }
         if (self.worker.isAdvisoryTurn()) {
-            if (try self.pollWorkerCompletion()) outcome.dirty = true;
+            if ((try self.pollWorkerCompletion()).changed()) outcome.dirty = true;
             if (self.worker.isBusy()) {
                 if (pending.len != 0 and pending[0] == '/') {
                     try self.appendBusyCommandNotice(pending, outcome);
@@ -1344,15 +1432,30 @@ const Runtime = struct {
             else => |other| return other,
         };
         if (enqueued) {
-            self.session.reasoning_entry_index = null;
-            self.session.streaming_entry_index = null;
+            self.session.clearActiveStreamEntries();
             try self.app.sendQueued();
             self.persistPromptHistory(raw_expanded);
             outcome.dirty = true;
             return;
         }
 
-        _ = try self.pollWorkerCompletion();
+        if ((try self.pollWorkerCompletion()).changed()) outcome.dirty = true;
+        if (self.worker.isBusy()) {
+            const display_copy = try self.allocator.dupe(u8, raw_expanded);
+            errdefer self.allocator.free(display_copy);
+            const model_copy = try self.allocator.dupe(u8, model_payload);
+            errdefer self.allocator.free(model_copy);
+            const images_copy = try image.clone(self.allocator, self.app.pendingImages());
+            errdefer image.free(self.allocator, images_copy);
+            try self.pending_submits.append(self.allocator, .{
+                .display_text = display_copy,
+                .model_text = model_copy,
+                .images = images_copy,
+            });
+            self.app.clearPending();
+            outcome.dirty = true;
+            return;
+        }
         try self.refreshUserProfile();
         const started = if (skill_expanded) |model_text|
             try self.worker.startWithPrompt(self.io, self.session, self.app, self.provider, raw_expanded, model_text)
@@ -1364,7 +1467,30 @@ const Runtime = struct {
         }
     }
 
+    fn drainPendingSubmits(self: *Runtime, outcome: *LoopOutcome) !void {
+        while (self.pending_submits.items.len > 0 and !self.worker.isBusy()) {
+            const next = self.pending_submits.items[0];
+            try self.refreshUserProfile();
+            if (!try self.worker.startWithPromptAndImages(
+                self.io,
+                self.session,
+                self.app,
+                self.provider,
+                next.display_text,
+                next.model_text,
+                next.images,
+            )) break;
+            _ = self.pending_submits.orderedRemove(0);
+            defer next.deinit(self.allocator);
+            self.persistPromptHistory(next.display_text);
+            self.markTurnStarted(outcome);
+        }
+    }
+
     fn handleSubmitWithCommands(self: *Runtime, outcome: *LoopOutcome) !void {
+        if (try self.flushPendingCancelledSkillRestore()) {
+            outcome.dirty = true;
+        }
         const submitted_snapshot = try self.app.expandPendingText(self.allocator);
         defer self.allocator.free(submitted_snapshot);
         switch (try commands_mod.tryExecute(self.buildCommandContext(), submitted_snapshot)) {
@@ -1398,7 +1524,9 @@ const Runtime = struct {
                     expanded.model_text,
                 )) {
                     self.deinitSkillRestore();
-                    self.pending_skill_restore = skill_restore;
+                    if (skill_restore) |restore| {
+                        self.skill_restore = .{ .active_turn = restore };
+                    }
                     skill_restore = null;
                     self.persistPromptHistory(expanded.display_text);
                     self.markTurnStarted(outcome);
@@ -5729,6 +5857,7 @@ pub fn main(init: std.process.Init) !u8 {
         defer runtime.shown_attention.deinit(allocator);
         defer runtime.deepen.deinit(allocator);
         defer runtime.deinitSkillRestore();
+        defer runtime.deinitPendingSubmits();
 
         try runInteractiveLoop(&runtime, &terminal);
     }
@@ -13082,4 +13211,286 @@ test "TUI /models codex and /model codex/... discover and switch Codex app-serve
         defer completed.deinit(allocator);
         try std.testing.expect(std.mem.indexOf(u8, completed.outcome, tc.expected_sandbox) != null);
     }
+}
+
+test "Runtime.pollWorkerCompletion does not run restoreSkillSelection on mid-turn ui_updated and restores only on completed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.simplex/skills/deep-audit");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/skills/deep-audit/SKILL.md",
+        .data = "---\nname: deep-audit\ndescription: High effort audit\neffort: xhigh\n---\nVerify every boundary condition.\n",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+
+    const StreamingEffortProvider = struct {
+        streamed: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            call_io: std.Io,
+            req: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (req.stream_sink) |sink| {
+                _ = sink.emit("Mid-turn paragraph.\n\n");
+            }
+            self.streamed.set(call_io);
+            self.release.waitUncancelable(call_io);
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "Mid-turn paragraph.\n\nAll done."),
+            };
+        }
+
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var provider_impl: StreamingEffortProvider = .{};
+    defer provider_impl.release.set(io);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.reasoning_effort = .low;
+    app.setEffortLabel("low");
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = provider_impl.chatProvider(),
+        .skills_override = .{ .cwd = repo_dir },
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 12, .cols = 60 },
+        .last_spinner_ms = 0,
+    };
+    defer runtime.deinitSkillRestore();
+    defer runtime.deinitPendingSubmits();
+
+    _ = app.addPendingSlice("/skill:deep-audit inspect main.zig");
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .max), session.reasoning_effort);
+    try std.testing.expect(runtime.skill_restore == .active_turn);
+
+    try provider_impl.streamed.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    const mid_poll = try runtime.pollWorkerCompletion();
+    try std.testing.expectEqual(turn_worker_mod.TurnPoll.ui_updated, mid_poll);
+    try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .max), session.reasoning_effort);
+    try std.testing.expect(runtime.skill_restore == .active_turn);
+    try std.testing.expect(worker.isBusy());
+
+    provider_impl.release.set(io);
+    while (worker.isBusy()) {
+        _ = try runtime.handleEvent(.wake);
+        std.Thread.yield() catch {};
+    }
+
+    try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .low), session.reasoning_effort);
+    try std.testing.expect(runtime.skill_restore == .none);
+    try std.testing.expectEqualStrings("Mid-turn paragraph.\n\nAll done.", app.copyLatest().?);
+}
+
+test "Runtime cancel via Escape and Ctrl+C restores pending skill override instead of leaking to next turn" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "repo/.git");
+    try tmp.dir.createDirPath(io, "repo/.simplex/skills/deep-audit");
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "repo/.simplex/skills/deep-audit/SKILL.md",
+        .data = "---\nname: deep-audit\ndescription: High effort audit\neffort: xhigh\n---\nVerify every boundary condition.\n",
+    });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const repo_dir = try std.fs.path.join(allocator, &.{ root_buf[0..root_len], "repo" });
+    defer allocator.free(repo_dir);
+
+    const CancelGateProvider = struct {
+        block_next: std.atomic.Value(bool) = std.atomic.Value(bool).init(true),
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+        last_effort: ?provider_mod.ReasoningEffort = null,
+
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            call_io: std.Io,
+            req: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.last_effort = req.reasoning_effort;
+            if (self.block_next.load(.acquire)) {
+                self.entered.set(call_io);
+                self.release.waitUncancelable(call_io);
+                return error.Cancelled;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "ordinary reply"),
+            };
+        }
+
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    for ([_]terminal_mod.Event{ .escape, .ctrl_c }) |cancel_event| {
+        var provider_impl: CancelGateProvider = .{};
+        defer provider_impl.release.set(io);
+
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        session.reasoning_effort = .low;
+        app.setEffortLabel("low");
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+        var screen = Screen.init(allocator);
+        defer screen.deinit();
+
+        var runtime = Runtime{
+            .allocator = allocator,
+            .io = io,
+            .provider = provider_impl.chatProvider(),
+            .skills_override = .{ .cwd = repo_dir },
+            .app = &app,
+            .session = &session,
+            .worker = &worker,
+            .screen = &screen,
+            .window = .{ .rows = 12, .cols = 60 },
+            .last_spinner_ms = 0,
+        };
+        defer runtime.deinitSkillRestore();
+        defer runtime.deinitPendingSubmits();
+
+        _ = app.addPendingSlice("/skill:deep-audit inspect main.zig");
+        _ = try runtime.handleEvent(.submit);
+        try provider_impl.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+        try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .max), session.reasoning_effort);
+
+        _ = try runtime.handleEvent(cancel_event);
+        provider_impl.release.set(io);
+
+        for (0..500) |_| {
+            _ = try runtime.handleEvent(.wake);
+            if (!worker.hasInFlightThreads()) break;
+            try io.sleep(.fromMilliseconds(5), .awake);
+        }
+        try std.testing.expect(!worker.hasInFlightThreads());
+        try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .low), session.reasoning_effort);
+        try std.testing.expect(runtime.skill_restore == .none);
+
+        provider_impl.block_next.store(false, .release);
+        _ = app.addPendingSlice("unrelated follow-up");
+        _ = try runtime.handleEvent(.submit);
+        while (worker.isBusy()) {
+            _ = try runtime.handleEvent(.wake);
+            std.Thread.yield() catch {};
+        }
+        try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .low), provider_impl.last_effort);
+        try std.testing.expectEqualStrings("ordinary reply", app.copyLatest().?);
+    }
+}
+
+test "Runtime.handleSubmitWhileBusy preserves user submission submitted during closing window" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ClosingGate = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn onClosing(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (self.entered.isSet()) return;
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+        }
+    };
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "first answer" },
+        .{ .reply = "second answer" },
+    };
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "fake", &steps);
+    defer fake.deinit();
+
+    var closing_gate: ClosingGate = .{};
+    defer closing_gate.release.set(io);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    worker.test_closing_gate = .{ .ctx = &closing_gate, .on_closing = ClosingGate.onClosing };
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    var runtime = Runtime{
+        .allocator = allocator,
+        .io = io,
+        .provider = fake.chatProvider(),
+        .app = &app,
+        .session = &session,
+        .worker = &worker,
+        .screen = &screen,
+        .window = .{ .rows = 12, .cols = 60 },
+        .last_spinner_ms = 0,
+    };
+    defer runtime.deinitSkillRestore();
+    defer runtime.deinitPendingSubmits();
+
+    _ = app.addPendingSlice("first prompt");
+    _ = try runtime.handleEvent(.submit);
+    try closing_gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try std.testing.expectEqual(turn_worker_mod.TurnPhase.closing, worker.phase());
+
+    _ = app.addPendingSlice("queued during closing");
+    _ = try runtime.handleEvent(.submit);
+    try std.testing.expectEqual(@as(usize, 1), runtime.pending_submits.items.len);
+    try std.testing.expectEqual(@as(usize, 0), app.pendingText().len);
+
+    closing_gate.release.set(io);
+    for (0..500) |_| {
+        _ = try runtime.handleEvent(.wake);
+        if (!worker.isBusy() and runtime.pending_submits.items.len == 0 and fake.recordedCount() == 2) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), runtime.pending_submits.items.len);
+    try std.testing.expectEqual(@as(usize, 2), fake.recordedCount());
+    const second_req = fake.recordedMessages(1);
+    try std.testing.expectEqualStrings("queued during closing", second_req[second_req.len - 1].content);
+    try std.testing.expectEqualStrings("second answer", app.copyLatest().?);
 }

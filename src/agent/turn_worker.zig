@@ -25,6 +25,8 @@ const ChatProvider = provider_mod.ChatProvider;
 const ChatResponse = provider_mod.ChatResponse;
 const GuardAction = turn_policy.GuardAction;
 const LoopGuard = turn_policy.LoopGuard;
+const RetryCounters = turn_policy.RetryCounters;
+const TurnStepState = turn_policy.TurnStepState;
 const Message = provider_mod.Message;
 const NativeReplyKind = turn_policy.NativeReplyKind;
 const OwnedMessage = chat_mod.OwnedMessage;
@@ -45,15 +47,82 @@ const codemodeValidationError = chat_mod.codemodeValidationError;
 const formatCodemodeToolOutput = chat_mod.formatCodemodeToolOutput;
 const freeOwnedMessages = chat_mod.freeOwnedMessages;
 
+pub const TurnPoll = enum {
+    idle,
+    ui_updated,
+    completed,
+
+    pub fn changed(self: TurnPoll) bool {
+        return self != .idle;
+    }
+};
+
+pub const TurnPhase = enum {
+    idle,
+    active,
+    closing,
+    completed,
+};
+
+const ActiveTurnPhase = enum(u8) {
+    active,
+    closing,
+    completed,
+};
+
+pub const HandoffPhase = union(enum) {
+    claimed: []u8,
+    notice_sent,
+    submitted: struct { retried: bool = false },
+    committed: struct { transcript_committed: bool = false },
+    reported_queued,
+    finalized,
+
+    pub fn deinit(self: *HandoffPhase, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .claimed => |title| allocator.free(title),
+            else => {},
+        }
+        self.* = .finalized;
+    }
+};
+
 const ReadyInput = struct { store: *delegation_store.Store, event: delegation_store.ReadyHandoff };
 const ClaimedHandoff = struct {
     input: ReadyInput,
-    pending_title: ?[]u8,
-    reported: bool = false,
-    report_queued: bool = false,
-    transcript_committed: bool = false,
-    submitted: bool = false,
-    retry_used: bool = false,
+    phase: HandoffPhase,
+
+    fn deinit(self: *ClaimedHandoff, allocator: std.mem.Allocator) void {
+        self.phase.deinit(allocator);
+    }
+
+    fn isUnsubmitted(self: ClaimedHandoff) bool {
+        return switch (self.phase) {
+            .claimed, .notice_sent => true,
+            .submitted, .committed, .reported_queued, .finalized => false,
+        };
+    }
+
+    fn canMatchReport(self: ClaimedHandoff) bool {
+        return switch (self.phase) {
+            .submitted => true,
+            .claimed, .notice_sent, .committed, .reported_queued, .finalized => false,
+        };
+    }
+
+    fn canQueueInterimReport(self: ClaimedHandoff) bool {
+        return switch (self.phase) {
+            .submitted, .committed => true,
+            .claimed, .notice_sent, .reported_queued, .finalized => false,
+        };
+    }
+
+    fn transcriptCommitted(self: ClaimedHandoff) bool {
+        return switch (self.phase) {
+            .committed => |c| c.transcript_committed,
+            else => false,
+        };
+    }
 };
 const UserInput = struct {
     text: []u8,
@@ -119,12 +188,11 @@ const ActiveTurn = struct {
     collect_acp_prose: bool = false,
     owned_system_prompt: ?[]u8 = null,
     model_parked_count: usize = 0,
-    native_reply_started: bool = false,
+    native_reply_started: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     acp_report_segment_committed: bool = false,
     notify_write_fd: std.posix.fd_t,
     cancelled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    completed: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
-    closing: bool = false,
+    phase: std.atomic.Value(ActiveTurnPhase) = std.atomic.Value(ActiveTurnPhase).init(.active),
     test_closing_gate: if (builtin.is_test) ?TurnWorker.TestClosingGate else void = if (builtin.is_test) null else {},
     mutex: std.Io.Mutex = .init,
     reasoning_stream: BlockStreamBuffer = .{},
@@ -210,7 +278,7 @@ const ActiveTurn = struct {
         const self: *ActiveTurn = @ptrCast(@alignCast(ctx));
         if (self.cancelled.load(.acquire)) return false;
 
-        self.native_reply_started = self.native_reply_started or chunk.len != 0;
+        if (chunk.len != 0) self.native_reply_started.store(true, .release);
         self.publishTextDelta(chunk) catch return false;
         return !self.cancelled.load(.acquire);
     }
@@ -310,6 +378,8 @@ const ActiveTurn = struct {
             drained.deinit(self.allocator);
         }
         if (drained.items.len == 0) return false;
+        try working.ensureUnusedCapacity(self.allocator, drained.items.len * 2);
+        try self.produced_messages.ensureUnusedCapacity(self.allocator, drained.items.len * 2);
 
         var injected = false;
         for (drained.items) |input| {
@@ -333,14 +403,10 @@ const ActiveTurn = struct {
     fn drainInboxAndReset(
         self: *ActiveTurn,
         working: *std.ArrayList(OwnedMessage),
-        loop_guard: *LoopGuard,
-        empty_reply_retries: *usize,
-        leaked_tool_call_retries: *usize,
+        counters: *RetryCounters,
     ) TurnError!bool {
         if (!try self.drainInboxInto(working)) return false;
-        loop_guard.reset();
-        empty_reply_retries.* = 0;
-        leaked_tool_call_retries.* = 0;
+        counters.onEvent(.inbox_drained);
         return true;
     }
 
@@ -371,22 +437,29 @@ const ActiveTurn = struct {
         }
         self.claimed_handoffs.appendAssumeCapacity(.{
             .input = ready,
-            .pending_title = message.title,
+            .phase = .{ .claimed = message.title },
         });
         return message.evidence;
     }
 
     pub fn publishHandoffNotices(self: *ActiveTurn) void {
         for (self.claimed_handoffs.items) |*claimed| {
-            const title = claimed.pending_title orelse continue;
+            const title = switch (claimed.phase) {
+                .claimed => |t| t,
+                else => continue,
+            };
             const id = self.allocator.dupe(u8, claimed.input.event.id) catch continue;
-            claimed.pending_title = null;
+            claimed.phase = .notice_sent;
             _ = self.pushUiUpdate(.{ .handoff_sent = .{ .id = id, .title = title } });
         }
     }
 
-    fn matchesReadyReport(claimed: ClaimedHandoff, text: []const u8, prose: delegation_ui.PreprocessedProse) bool {
-        if (!claimed.submitted or claimed.reported) return false;
+    fn matchesReadyReport(claimed: ClaimedHandoff, text: []const u8, prose: delegation_ui.PreprocessedProse, allow_committed: bool) bool {
+        if (allow_committed) {
+            if (!claimed.canQueueInterimReport()) return false;
+        } else {
+            if (!claimed.canMatchReport()) return false;
+        }
         const id = claimed.input.event.id;
         if (text.len <= "[[delegation:]]".len + id.len) return false;
         for (prose.occurrences) |occurrence| {
@@ -403,7 +476,7 @@ const ActiveTurn = struct {
         var keys: std.ArrayList(event_log.HandbackKey) = .empty;
         defer keys.deinit(self.allocator);
         for (self.claimed_handoffs.items) |claimed| {
-            if (!matchesReadyReport(claimed, trimmed, prose)) continue;
+            if (!matchesReadyReport(claimed, trimmed, prose, false)) continue;
             const event = claimed.input.event;
             try keys.append(self.allocator, .{ .id = event.id, .rev = event.rev });
         }
@@ -416,7 +489,9 @@ const ActiveTurn = struct {
         const prose = try delegation_ui.preprocessAssistantProse(self.allocator, trimmed, self.claimed_handoffs.items[0].input.store, 80);
         defer prose.deinit(self.allocator);
         for (self.claimed_handoffs.items) |*claimed| {
-            if (matchesReadyReport(claimed.*, trimmed, prose)) claimed.reported = true;
+            if (matchesReadyReport(claimed.*, trimmed, prose, false)) {
+                claimed.phase = .{ .committed = .{ .transcript_committed = false } };
+            }
         }
     }
 
@@ -437,11 +512,11 @@ const ActiveTurn = struct {
             const prose = try delegation_ui.preprocessAssistantProse(self.allocator, trimmed, self.claimed_handoffs.items[0].input.store, 80);
             defer prose.deinit(self.allocator);
             for (self.claimed_handoffs.items) |claimed| {
-                if (!matchesReadyReport(claimed, trimmed, prose)) continue;
+                if (!matchesReadyReport(claimed, trimmed, prose, true)) continue;
                 const ready = claimed.input;
                 var event = ready.event;
                 event.id = try self.allocator.dupe(u8, event.id);
-                try self.appendUiUpdateLocked(.{ .handoff_reported = .{ .store = ready.store, .event = event, .transcript_committed = claimed.transcript_committed } });
+                try self.appendUiUpdateLocked(.{ .handoff_reported = .{ .store = ready.store, .event = event, .transcript_committed = claimed.transcriptCommitted() } });
             }
             if (journal_acp_segment and self.ui_updates.items.len > before + 1) {
                 if (self.journal) |journal| {
@@ -453,9 +528,8 @@ const ActiveTurn = struct {
                 }
             }
             for (self.claimed_handoffs.items) |*claimed| {
-                if (!matchesReadyReport(claimed.*, trimmed, prose)) continue;
-                claimed.reported = true;
-                claimed.report_queued = true;
+                if (!matchesReadyReport(claimed.*, trimmed, prose, true)) continue;
+                claimed.phase = .reported_queued;
             }
         }
         WakePipe.notifyFd(self.notify_write_fd);
@@ -538,7 +612,7 @@ const ActiveTurn = struct {
             self.mutex.lockUncancelable(self.io);
             defer self.mutex.unlock(self.io);
             if (self.inbox.items.len > 0) return false;
-            self.closing = true;
+            self.phase.store(.closing, .release);
         }
         if (builtin.is_test) {
             if (self.test_closing_gate) |gate| {
@@ -639,7 +713,7 @@ const ActiveTurn = struct {
     fn run(self: *ActiveTurn) void {
         const turn_started = std.Io.Clock.awake.now(self.io);
         defer {
-            self.completed.store(true, .release);
+            self.phase.store(.completed, .release);
             WakePipe.notifyFd(self.notify_write_fd);
         }
         var model_calls: usize = 0;
@@ -773,7 +847,7 @@ const ActiveTurn = struct {
         user_prompt: []const u8,
         response: ChatResponse,
         model_calls: usize,
-        turn_end_continuations: *u32,
+        counters: *RetryCounters,
     ) TurnError!?[]u8 {
         const decision = try hooks_runner.checkBeforeTurnEnd(self.allocator, .{
             .prompt = user_prompt,
@@ -781,7 +855,7 @@ const ActiveTurn = struct {
             .provider = self.provider_name orelse "",
             .model = if (response.model.len > 0) response.model else (self.model_name orelse ""),
             .model_calls = model_calls,
-            .continuation_count = turn_end_continuations.*,
+            .continuation_count = counters.turn_end_continuations,
             .session_id = if (self.journal) |j| j.currentSessionId() else "",
             .request_offset = self.request_offset,
             .journal = self.journal,
@@ -790,11 +864,11 @@ const ActiveTurn = struct {
 
         if (decision.allowed) return null;
 
-        turn_end_continuations.* += 1;
+        counters.onEvent(.before_turn_end_continued);
         const max_retries = hooks_runner.maxTurnEndRetries();
         return try formatBeforeTurnEndContinuationPrompt(
             self.allocator,
-            turn_end_continuations.*,
+            counters.turn_end_continuations,
             max_retries,
             decision.reason,
             decision.additional_context,
@@ -890,7 +964,9 @@ const ActiveTurn = struct {
         for (self.claimed_handoffs.items) |*claimed| {
             for (keys) |key| {
                 const event = claimed.input.event;
-                if (event.rev == key.rev and std.mem.eql(u8, event.id, key.id)) claimed.transcript_committed = true;
+                if (event.rev == key.rev and std.mem.eql(u8, event.id, key.id)) {
+                    claimed.phase = .{ .committed = .{ .transcript_committed = true } };
+                }
             }
         }
         return offset;
@@ -1045,18 +1121,28 @@ const ActiveTurn = struct {
     pub fn hasFreshOrdinaryHandoffSubmission(self: *ActiveTurn) bool {
         if (self.scheduled_wake) return false;
         for (self.claimed_handoffs.items) |claimed| {
-            if (!claimed.submitted and claimed.input.store.canRetryReadyReport(claimed.input.event)) return true;
+            if (claimed.isUnsubmitted() and claimed.input.store.canRetryReadyReport(claimed.input.event)) return true;
         }
         return false;
     }
 
     pub fn markHandoffsSubmitted(self: *ActiveTurn) void {
-        for (self.claimed_handoffs.items) |*claimed| claimed.submitted = true;
+        self.publishHandoffNotices();
+        for (self.claimed_handoffs.items) |*claimed| {
+            switch (claimed.phase) {
+                .claimed => |title| {
+                    self.allocator.free(title);
+                    claimed.phase = .{ .submitted = .{} };
+                },
+                .notice_sent => claimed.phase = .{ .submitted = .{} },
+                .submitted, .committed, .reported_queued, .finalized => {},
+            }
+        }
     }
 
     pub fn setAcpPromptFence(self: *ActiveTurn, fenced: bool) !void {
         for (self.claimed_handoffs.items) |claimed| {
-            if (claimed.submitted) continue;
+            if (!claimed.isUnsubmitted()) continue;
             try claimed.input.store.setAcpPromptFence(claimed.input.event, fenced);
         }
     }
@@ -1065,10 +1151,26 @@ const ActiveTurn = struct {
         if (self.scheduled_wake) return false;
         var retry = false;
         for (self.claimed_handoffs.items) |*claimed| {
-            if (!claimed.submitted or claimed.reported or claimed.retry_used) continue;
-            if (!claimed.input.store.canRetryReadyReport(claimed.input.event)) continue;
-            claimed.retry_used = true;
-            retry = true;
+            switch (claimed.phase) {
+                .claimed => |title| {
+                    if (!claimed.input.store.canRetryReadyReport(claimed.input.event)) continue;
+                    self.allocator.free(title);
+                    claimed.phase = .{ .submitted = .{ .retried = true } };
+                    retry = true;
+                },
+                .notice_sent => {
+                    if (!claimed.input.store.canRetryReadyReport(claimed.input.event)) continue;
+                    claimed.phase = .{ .submitted = .{ .retried = true } };
+                    retry = true;
+                },
+                .submitted => |*state| {
+                    if (state.retried) continue;
+                    if (!claimed.input.store.canRetryReadyReport(claimed.input.event)) continue;
+                    state.retried = true;
+                    retry = true;
+                },
+                .committed, .reported_queued, .finalized => {},
+            }
         }
         return retry;
     }
@@ -1076,7 +1178,7 @@ const ActiveTurn = struct {
     fn requestNativeReply(self: *ActiveTurn, wire: []const Message) ChatProvider.Error!ChatResponse {
         if (self.cancelled.load(.acquire)) return error.Cancelled;
         self.last_error_detail.clear();
-        self.native_reply_started = false;
+        self.native_reply_started.store(false, .release);
         self.publishHandoffNotices();
         return self.provider.complete(self.allocator, self.io, .{
             .messages = wire,
@@ -1112,34 +1214,33 @@ const ActiveTurn = struct {
         has_parked_items: bool,
         inbox_waiting: bool,
         parking_lot: *tools_mod.ParkingLot,
-        loop_guard: *LoopGuard,
-        empty_reply_retries: *usize,
-        leaked_tool_call_retries: *usize,
-        parking_nudges: *usize,
+        counters: *RetryCounters,
     ) TurnError!bool {
-        if (kind == .retry_empty) empty_reply_retries.* += 1;
-        if (kind == .retry_leaked_tool_call) leaked_tool_call_retries.* += 1;
+        if (kind == .retry_empty) counters.onEvent(.empty_reply_retried);
+        if (kind == .retry_leaked_tool_call) counters.onEvent(.leaked_tool_call_retried);
+        var drained_inbox = false;
         if (inbox_waiting) {
-            _ = try self.drainInboxAndReset(working, loop_guard, empty_reply_retries, leaked_tool_call_retries);
+            drained_inbox = try self.drainInboxAndReset(working, counters);
         }
         if (kind == .fail_leaked_tool_call) return true;
         if (kind == .retry_empty) {
-            if (!inbox_waiting and empty_reply_retries.* == 2) {
+            if (!drained_inbox and counters.empty_reply_retries == 2) {
                 const nudge = try self.allocator.dupe(u8, turn_policy.empty_reply_nudge_text);
                 try self.appendWorkingPrompt(working, nudge);
             }
             return true;
         }
         if (kind == .retry_leaked_tool_call) {
-            if (!inbox_waiting and leaked_tool_call_retries.* == 1) {
+            if (!drained_inbox and counters.leaked_tool_call_retries == 1) {
                 const nudge = try self.allocator.dupe(u8, turn_policy.leaked_tool_call_nudge_text);
                 try self.appendWorkingPrompt(working, nudge);
             }
             return true;
         }
         if (has_parked_items) {
-            parking_nudges.* += 1;
-            if (parking_nudges.* > max_parking_nudges) return false;
+            if (drained_inbox) return true;
+            counters.onEvent(.parking_nudged);
+            if (counters.parking_nudges > max_parking_nudges) return false;
             const reminder = try parking_lot.formatUnfinishedPrompt(self.allocator);
             try self.appendWorkingPrompt(working, reminder);
         }
@@ -1179,21 +1280,17 @@ const ActiveTurn = struct {
             }
         }
 
-        var loop_guard: LoopGuard = .{};
-        var overflow_compactions: usize = 0;
-        var empty_reply_retries: usize = 0;
-        var leaked_tool_call_retries: usize = 0;
-        var parking_nudges: usize = 0;
-        var turn_end_continuations: u32 = 0;
+        var step: TurnStepState = .{};
         var compact_threshold_bytes = self.proactive_compact_bytes;
         var has_known_compact_budget = self.has_explicit_compact_budget;
         var used_call_ids: std.StringHashMapUnmanaged(void) = .empty;
         defer freeUsedCallIds(self.allocator, &used_call_ids);
 
         while (true) {
+            step.phase = .call;
             if (self.cancelled.load(.acquire)) return error.Cancelled;
 
-            _ = try self.drainInboxAndReset(&working, &loop_guard, &empty_reply_retries, &leaked_tool_call_retries);
+            _ = try self.drainInboxAndReset(&working, &step.counters);
             if (self.scheduled_wake and self.claimed_handoffs.items.len == 0) return error.Cancelled;
 
             if (self.max_steps) |limit| {
@@ -1208,22 +1305,23 @@ const ActiveTurn = struct {
             defer self.allocator.free(wire);
             const call_started = self.beginModelCall(model_calls);
 
-            self.markHandoffsSubmitted();
             const response = self.requestNativeReply(wire) catch |err| {
                 if (try turn_policy.tryRecoverContextOverflow(
                     self.allocator,
                     &working,
                     err,
                     self.last_error_detail.slice(),
-                    &overflow_compactions,
+                    &step.counters.overflow_compactions,
                 )) continue;
-                if (!self.native_reply_started and (err == error.Unavailable or err == error.RateLimited) and
+                if (!self.native_reply_started.load(.acquire) and (err == error.Unavailable or err == error.RateLimited) and
                     self.takeNativeHandoffRetry())
                 {
                     continue;
                 }
+                self.markHandoffsSubmitted();
                 return err;
             };
+            self.markHandoffsSubmitted();
             const reply_elapsed_ms = provider_mod.elapsedMsSince(self.io, call_started);
             const reply_ttft_ms = self.takeFirstTokenMs();
 
@@ -1244,8 +1342,8 @@ const ActiveTurn = struct {
                 response,
                 has_parked_items,
                 has_tools,
-                empty_reply_retries,
-                leaked_tool_call_retries,
+                step.counters.empty_reply_retries,
+                step.counters.leaked_tool_call_retries,
             );
             if (kind == .tool_calls and self.scheduled_wake) {
                 return self.makeNoticeResponse(response.model, "Scheduled wake requested tool use. Review the handoff and approve any follow-up in a direct prompt.");
@@ -1262,8 +1360,9 @@ const ActiveTurn = struct {
                             initial_user_prompt orelse "",
                             response,
                             model_calls.*,
-                            &turn_end_continuations,
+                            &step.counters,
                         )) |continuation_prompt| {
+                            step.phase = .hook_continue;
                             var pending_prompt: ?[]u8 = continuation_prompt;
                             errdefer if (pending_prompt) |p| self.allocator.free(p);
                             _ = try self.recordReply(response, reply_elapsed_ms, reply_ttft_ms, false);
@@ -1275,9 +1374,6 @@ const ActiveTurn = struct {
                             const prompt_to_append = pending_prompt.?;
                             pending_prompt = null;
                             try self.appendWorkingPrompt(&working, prompt_to_append);
-                            parking_nudges = 0;
-                            empty_reply_retries = 0;
-                            leaked_tool_call_retries = 0;
                             continue;
                         }
                     }
@@ -1289,6 +1385,7 @@ const ActiveTurn = struct {
                 .fail_leaked_tool_call => self.tryBeginCloseIfInboxEmpty(),
                 .tool_calls, .retry_empty, .retry_leaked_tool_call => false,
             };
+            if (is_final) step.phase = .closing;
             const inbox_waiting = !is_final and self.hasPendingInbox();
             const shown_as_prose = kind == .prose or kind == .tool_calls;
             const reply = try self.recordReplyWithDisplay(response, if (shown_as_prose) response.text else "", null, reply_elapsed_ms, reply_ttft_ms, is_final and kind != .fail_leaked_tool_call);
@@ -1301,9 +1398,8 @@ const ActiveTurn = struct {
             }
 
             if (kind == .tool_calls) {
-                parking_nudges = 0;
-                empty_reply_retries = 0;
-                leaked_tool_call_retries = 0;
+                step.phase = .tool_exec;
+                step.counters.onEvent(.tool_calls_received);
             }
             try self.flushInterimReasoning(response.reasoning);
             if (kind == .tool_calls or kind == .prose) {
@@ -1311,7 +1407,7 @@ const ActiveTurn = struct {
                 try self.appendAssistantReply(&working, response);
             }
             if (kind == .tool_calls and response.hasTruncatedToolCalls()) {
-                if (try self.rejectTruncatedToolCalls(&working, response, &loop_guard) == .stop) {
+                if (try self.rejectTruncatedToolCalls(&working, response, &step.counters.loop_guard) == .stop) {
                     const message = try turn_policy.formatTruncationStopMessage(self.allocator, response.usage);
                     defer self.allocator.free(message);
                     return self.makeNoticeResponse(response.model, message);
@@ -1319,21 +1415,19 @@ const ActiveTurn = struct {
                 continue;
             }
             if (kind == .tool_calls) {
-                const action = try self.dispatchToolReply(&working, response.tool_calls, reply, &parking_lot, &loop_guard);
+                const action = try self.dispatchToolReply(&working, response.tool_calls, reply, &parking_lot, &step.counters.loop_guard);
                 if (action.abortMessage()) |message| return self.makeNoticeResponse(response.model, message);
                 continue;
             }
 
+            step.phase = .non_tool_retry;
             const should_continue = try self.applyNonToolContinuation(
                 &working,
                 kind,
                 has_parked_items,
                 inbox_waiting,
                 &parking_lot,
-                &loop_guard,
-                &empty_reply_retries,
-                &leaked_tool_call_retries,
-                &parking_nudges,
+                &step.counters,
             );
             if (!should_continue) break;
         }
@@ -1359,8 +1453,8 @@ const ActiveTurn = struct {
         self.produced_messages.deinit(self.allocator);
         for (self.inbox.items) |input| input.deinit(self.allocator);
         self.inbox.deinit(self.allocator);
-        for (self.claimed_handoffs.items) |claimed| {
-            if (claimed.pending_title) |title| self.allocator.free(title);
+        for (self.claimed_handoffs.items) |*claimed| {
+            claimed.deinit(self.allocator);
         }
         self.claimed_handoffs.deinit(self.allocator);
         self.freeAcceptedHandoffs();
@@ -1456,12 +1550,14 @@ pub const TurnWorker = struct {
         if (self.active) |turn| {
             turn.cancelled.store(true, .release);
             turn.thread.join();
+            self.drainRetiredTurnHandoffs(turn, null, null);
             turn.deinit();
             self.active = null;
         }
         for (self.retired.items) |turn| {
             turn.cancelled.store(true, .release);
             turn.thread.join();
+            self.drainRetiredTurnHandoffs(turn, null, null);
             turn.deinit();
         }
         self.retired.deinit(self.allocator);
@@ -1476,7 +1572,7 @@ pub const TurnWorker = struct {
         if (!builtin.is_test) @compileError("test only");
         const turn = self.active orelse return error.NoActiveTurn;
         for (0..500) |_| {
-            if (turn.completed.load(.acquire)) return;
+            if (turn.phase.load(.acquire) == .completed) return;
             try io.sleep(.fromMilliseconds(10), .awake);
         }
         return error.TimedOut;
@@ -1486,8 +1582,17 @@ pub const TurnWorker = struct {
         return if (self.active) |turn| turn.scheduled_wake else false;
     }
 
+    pub fn phase(self: *const TurnWorker) TurnPhase {
+        const turn = self.active orelse return .idle;
+        return switch (turn.phase.load(.acquire)) {
+            .active => .active,
+            .closing => .closing,
+            .completed => .completed,
+        };
+    }
+
     pub fn isBusy(self: *const TurnWorker) bool {
-        return self.active != null;
+        return self.phase() != .idle;
     }
 
     pub fn hasInFlightThreads(self: *TurnWorker) bool {
@@ -1633,11 +1738,11 @@ pub const TurnWorker = struct {
     pub fn enqueueUserMessageWithImages(self: *TurnWorker, text: []const u8, attachments: []const image.Attachment) (error{OutOfMemory} || event_log.WriteError)!bool {
         const turn = self.active orelse return false;
         if (turn.scheduled_wake) return false;
-        if (turn.completed.load(.acquire)) return false;
+        if (turn.phase.load(.acquire) != .active) return false;
 
         turn.mutex.lockUncancelable(turn.io);
         defer turn.mutex.unlock(turn.io);
-        if (turn.completed.load(.acquire) or turn.closing) return false;
+        if (turn.phase.load(.acquire) != .active) return false;
         try turn.inbox.ensureUnusedCapacity(self.allocator, 1);
         const duped = try self.allocator.dupe(u8, text);
         errdefer self.allocator.free(duped);
@@ -1653,7 +1758,7 @@ pub const TurnWorker = struct {
         const turn = self.active orelse return false;
         turn.mutex.lockUncancelable(turn.io);
         defer turn.mutex.unlock(turn.io);
-        if (event.scheduled_wake or turn.scheduled_wake or turn.completed.load(.acquire) or turn.closing or !store.isPendingReadyHandoff(event)) return false;
+        if (event.scheduled_wake or turn.scheduled_wake or turn.phase.load(.acquire) != .active or !store.isPendingReadyHandoff(event)) return false;
         for (turn.accepted_handoffs.items) |ready| {
             if (event.rev == ready.event.rev and std.mem.eql(u8, event.id, ready.event.id)) return false;
         }
@@ -1692,21 +1797,68 @@ pub const TurnWorker = struct {
         return updates.len > 0;
     }
 
-    fn finishClaimedHandoffs(turn: *ActiveTurn, app: *App) error{OutOfMemory}!void {
-        for (turn.claimed_handoffs.items) |claimed| {
-            if (claimed.report_queued or (!claimed.reported and !turn.scheduled_wake)) continue;
+    fn finishClaimedHandoffs(turn: *ActiveTurn, app: ?*App, only_committed_transcript: bool) error{OutOfMemory}!void {
+        for (turn.claimed_handoffs.items) |*claimed| {
             const ready = claimed.input;
-            try Session.applyHandoffReport(app, ready.store, ready.event, claimed.transcript_committed);
+            switch (claimed.phase) {
+                .committed => |c| {
+                    if (only_committed_transcript and !c.transcript_committed) continue;
+                    if (app) |target_app| {
+                        try Session.applyHandoffReport(target_app, ready.store, ready.event, c.transcript_committed);
+                    } else {
+                        _ = ready.store.finishReadyReport(ready.event, c.transcript_committed) catch {};
+                    }
+                    claimed.phase = .finalized;
+                },
+                .claimed => |title| {
+                    if (only_committed_transcript or !turn.scheduled_wake) continue;
+                    turn.allocator.free(title);
+                    if (app) |target_app| {
+                        try Session.applyHandoffReport(target_app, ready.store, ready.event, false);
+                    } else {
+                        _ = ready.store.finishReadyReport(ready.event, false) catch {};
+                    }
+                    claimed.phase = .finalized;
+                },
+                .notice_sent, .submitted => {
+                    if (only_committed_transcript or !turn.scheduled_wake) continue;
+                    if (app) |target_app| {
+                        try Session.applyHandoffReport(target_app, ready.store, ready.event, false);
+                    } else {
+                        _ = ready.store.finishReadyReport(ready.event, false) catch {};
+                    }
+                    claimed.phase = .finalized;
+                },
+                .reported_queued, .finalized => {},
+            }
         }
     }
 
-    pub fn pollCompletion(self: *TurnWorker, session: *Session, app: *App) error{OutOfMemory}!bool {
-        self.wake_pipe.drain();
-        self.reapRetired();
+    fn drainRetiredTurnHandoffs(self: *TurnWorker, turn: *ActiveTurn, session: ?*Session, app: ?*App) void {
+        if (session != null and app != null) {
+            _ = self.applyPendingUiUpdates(turn, session.?, app.?, true) catch {};
+        } else {
+            for (turn.ui_updates.items) |update| {
+                if (update == .handoff_reported) {
+                    const handoff = update.handoff_reported;
+                    _ = handoff.store.finishReadyReport(handoff.event, handoff.transcript_committed) catch {};
+                }
+            }
+            for (turn.ui_updates.items) |update| update.deinit(turn.allocator);
+            turn.ui_updates.clearRetainingCapacity();
+        }
+        finishClaimedHandoffs(turn, app, true) catch {};
+    }
 
-        const turn = self.active orelse return false;
+    pub fn poll(self: *TurnWorker, session: *Session, app: *App) error{OutOfMemory}!TurnPoll {
+        self.wake_pipe.drain();
+        self.reapRetiredWithUi(session, app);
+
+        const turn = self.active orelse return .idle;
         const changed = try self.applyPendingUiUpdates(turn, session, app, false);
-        if (!turn.completed.load(.acquire)) return changed;
+        if (turn.phase.load(.acquire) != .completed) {
+            return if (changed) .ui_updated else .idle;
+        }
 
         turn.thread.join();
         self.active = null;
@@ -1725,27 +1877,35 @@ pub const TurnWorker = struct {
         }
         const detail_slice = turn.last_error_detail.slice();
         turn.result = null;
-        try session.applyResultWithDetail(app, result, if (detail_slice.len > 0) detail_slice else null, turn.has_initial_user);
-        if (succeeded and turn.scheduled_wake) session.discardLastHistoryMessage();
+        try session.applyResultWithDetail(app, result, if (detail_slice.len > 0) detail_slice else null, turn.has_initial_user, !turn.scheduled_wake);
         if (succeeded) {
-            try finishClaimedHandoffs(turn, app);
+            try finishClaimedHandoffs(turn, app, false);
             try app.appendTurnSummary(turn.turn_elapsed_ms);
         }
-        return true;
+        return .completed;
     }
 
-    fn reapRetired(self: *TurnWorker) void {
+    pub fn pollCompletion(self: *TurnWorker, session: *Session, app: *App) error{OutOfMemory}!bool {
+        return (try self.poll(session, app)).changed();
+    }
+
+    fn reapRetiredWithUi(self: *TurnWorker, session: ?*Session, app: ?*App) void {
         var index: usize = 0;
         while (index < self.retired.items.len) {
             const turn = self.retired.items[index];
-            if (turn.completed.load(.acquire)) {
+            if (turn.phase.load(.acquire) == .completed) {
                 turn.thread.join();
+                self.drainRetiredTurnHandoffs(turn, session, app);
                 turn.deinit();
                 _ = self.retired.swapRemove(index);
             } else {
                 index += 1;
             }
         }
+    }
+
+    fn reapRetired(self: *TurnWorker) void {
+        self.reapRetiredWithUi(null, null);
     }
 };
 
@@ -1782,11 +1942,10 @@ fn testInterimHandbackAllocation(allocator: std.mem.Allocator) !void {
         turn.ui_updates.deinit(allocator);
         turn.claimed_handoffs.deinit(allocator);
     }
-    try turn.claimed_handoffs.append(allocator, .{ .input = .{ .store = &store, .event = event }, .pending_title = null, .submitted = true });
+    try turn.claimed_handoffs.append(allocator, .{ .input = .{ .store = &store, .event = event }, .phase = .{ .submitted = .{} } });
     turn.flushCompletedInterimProse("Done [[delegation:dlg_1]].", false) catch |err| {
         try std.testing.expectEqual(@as(usize, 0), turn.ui_updates.items.len);
-        try std.testing.expect(!turn.claimed_handoffs.items[0].reported);
-        try std.testing.expect(!turn.claimed_handoffs.items[0].report_queued);
+        try std.testing.expect(turn.claimed_handoffs.items[0].phase == .submitted);
         return err;
     };
     try std.testing.expectEqual(@as(usize, 2), turn.ui_updates.items.len);
@@ -5930,4 +6089,331 @@ test "codex app-server turn mirrors MCP recall calls, token usage, and replies i
     }
     try std.testing.expect(saw_reply);
     try std.testing.expect(saw_mcp_result);
+}
+
+test "TurnWorker.poll distinguishes ui_updated from completed and tracks TurnPhase transitions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const StreamingGateProvider = struct {
+        streamed: std.Io.Event = .unset,
+        release_stream: std.Io.Event = .unset,
+
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            call_io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (request.stream_sink) |sink| {
+                _ = sink.emit("Streaming block one.\n\n");
+            }
+            self.streamed.set(call_io);
+            self.release_stream.waitUncancelable(call_io);
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "Streaming block one.\n\nDone."),
+            };
+        }
+
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    const ClosingGate = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn onClosing(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+        }
+    };
+
+    var provider_impl: StreamingGateProvider = .{};
+    defer provider_impl.release_stream.set(io);
+    var closing_gate: ClosingGate = .{};
+    defer closing_gate.release.set(io);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    worker.test_closing_gate = .{ .ctx = &closing_gate, .on_closing = ClosingGate.onClosing };
+
+    try std.testing.expectEqual(TurnPhase.idle, worker.phase());
+    try std.testing.expectEqual(TurnPoll.idle, try worker.poll(&session, &app));
+
+    typeText(&app, "stream please");
+    try std.testing.expect(try worker.start(io, &session, &app, provider_impl.chatProvider()));
+    try std.testing.expectEqual(TurnPhase.active, worker.phase());
+
+    try provider_impl.streamed.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try std.testing.expectEqual(TurnPoll.ui_updated, try worker.poll(&session, &app));
+    try std.testing.expectEqual(TurnPhase.active, worker.phase());
+    try std.testing.expectEqual(TurnPoll.idle, try worker.poll(&session, &app));
+
+    provider_impl.release_stream.set(io);
+    try closing_gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try std.testing.expectEqual(TurnPhase.closing, worker.phase());
+    try std.testing.expect(!try worker.enqueueUserMessage("too late"));
+
+    closing_gate.release.set(io);
+    var saw_completed = false;
+    for (0..500) |_| {
+        if (try worker.poll(&session, &app) == .completed) {
+            saw_completed = true;
+            break;
+        }
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(saw_completed);
+    try std.testing.expectEqual(TurnPhase.idle, worker.phase());
+    try std.testing.expectEqualStrings("Streaming block one.\n\nDone.", app.copyLatest().?);
+}
+
+test "reapRetired drains late committed handoffs after cancel instead of stranding store claims" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+
+    var store = delegation_store.Store.initInMemory(allocator, io);
+    defer store.deinit();
+    const ref = try store.createJob(.{ .goal = "Finish report", .workflow = .{ .attention = .interrupting } });
+    defer ref.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = "Worker finished cleanly." }));
+    const event: delegation_store.ReadyHandoff = .{ .id = ref.id, .rev = claimed.rev };
+
+    const ClosingGate = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn onClosing(ctx: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.entered.set(io);
+            self.release.waitUncancelable(io);
+        }
+    };
+
+    const report_text = try std.fmt.allocPrint(allocator, "Summary for [[delegation:{s}]].", .{ref.id});
+    defer allocator.free(report_text);
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{.{ .reply = report_text }};
+    var fake = provider_mod.ScriptedChatProvider.init(allocator, "fake", &steps);
+    defer fake.deinit();
+
+    var closing_gate: ClosingGate = .{};
+    defer closing_gate.release.set(io);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.journal = &journal;
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    worker.test_closing_gate = .{ .ctx = &closing_gate, .on_closing = ClosingGate.onClosing };
+
+    try std.testing.expect(try worker.startHandoff(io, &session, &app, fake.chatProvider(), &store, event));
+    try closing_gate.entered.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+
+    try std.testing.expect(try worker.cancel(&session, &app));
+    const mid_snap = (try store.snapshotTranscript(ref.id)).?;
+    defer mid_snap.deinit(allocator);
+    try std.testing.expectEqual(.ready, mid_snap.state);
+
+    closing_gate.release.set(io);
+    for (0..500) |_| {
+        _ = try worker.poll(&session, &app);
+        if (!worker.hasInFlightThreads()) break;
+        try io.sleep(.fromMilliseconds(5), .awake);
+    }
+    try std.testing.expect(!worker.hasInFlightThreads());
+
+    const final_snap = (try store.snapshotTranscript(ref.id)).?;
+    defer final_snap.deinit(allocator);
+    try std.testing.expectEqual(.handled, final_snap.state);
+}
+
+test "context overflow recovery preserves unsubmitted HandoffPhase and transient retry budget" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = delegation_store.Store.initInMemory(allocator, io);
+    defer store.deinit();
+    const ref = try store.createJob(.{ .goal = "Audit overflow", .workflow = .{ .attention = .interrupting } });
+    defer ref.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = "Done." }));
+    const event: delegation_store.ReadyHandoff = .{ .id = ref.id, .rev = claimed.rev };
+
+    const OverflowThenTransientProvider = struct {
+        calls: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        report_text: []const u8,
+
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.calls.fetchAdd(1, .acq_rel);
+            if (idx == 0) {
+                if (request.error_detail) |detail| detail.set("context_length_exceeded: maximum context length reached");
+                return error.InvalidResponse;
+            }
+            if (idx == 1) {
+                return error.Unavailable;
+            }
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, self.report_text),
+            };
+        }
+
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    const report_text = try std.fmt.allocPrint(allocator, "Completed [[delegation:{s}]].", .{ref.id});
+    defer allocator.free(report_text);
+
+    var provider_impl: OverflowThenTransientProvider = .{ .report_text = report_text };
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    const big_payload = try allocator.alloc(u8, 6000);
+    defer allocator.free(big_payload);
+    @memset(big_payload, 'x');
+    try session.appendHistory(.user, "earlier question");
+    try session.appendHistory(.assistant, big_payload);
+    try session.appendHistory(.user, "second question");
+    try session.appendHistory(.assistant, big_payload);
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    try std.testing.expect(try worker.startHandoff(io, &session, &app, provider_impl.chatProvider(), &store, event));
+    try waitForTestTurn(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 3), provider_impl.calls.load(.acquire));
+    const snap = (try store.snapshotTranscript(ref.id)).?;
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(.handled, snap.state);
+}
+
+test "draining fresh user steering while items are parked resets parking_nudges instead of aborting" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ParkSteerProvider = struct {
+        step: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        entered_third_nudge: std.Io.Event = .unset,
+        release_third_nudge: std.Io.Event = .unset,
+        saw_steer: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+
+        const vtable = provider_mod.ChatProvider.VTable{ .complete = complete };
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            call_io: std.Io,
+            request: provider_mod.ChatRequest,
+        ) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            const idx = self.step.fetchAdd(1, .acq_rel);
+            if (idx == 0) {
+                const calls = try alloc.alloc(provider_mod.ToolCall, 1);
+                calls[0] = .{
+                    .id = try alloc.dupe(u8, "park_add"),
+                    .name = try alloc.dupe(u8, "park"),
+                    .arguments = try alloc.dupe(u8, "{\"reasoning\":\"hold\",\"action\":\"add\",\"message\":\"follow-up check\"}"),
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "fake"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            }
+            if (idx >= 1 and idx <= max_parking_nudges) {
+                return .{
+                    .model = try alloc.dupe(u8, "fake"),
+                    .text = try alloc.dupe(u8, "Still working on main task."),
+                };
+            }
+            if (idx == max_parking_nudges + 1) {
+                self.entered_third_nudge.set(call_io);
+                self.release_third_nudge.waitUncancelable(call_io);
+                return .{
+                    .model = try alloc.dupe(u8, "fake"),
+                    .text = try alloc.dupe(u8, "Finished partial update before steer."),
+                };
+            }
+            if (idx == max_parking_nudges + 2) {
+                for (request.messages) |msg| {
+                    if (msg.role == .user and std.mem.indexOf(u8, msg.content, "fresh user steer") != null) {
+                        self.saw_steer.store(true, .release);
+                    }
+                }
+                const calls = try alloc.alloc(provider_mod.ToolCall, 1);
+                calls[0] = .{
+                    .id = try alloc.dupe(u8, "park_clear"),
+                    .name = try alloc.dupe(u8, "park"),
+                    .arguments = try alloc.dupe(u8, "{\"reasoning\":\"addressed\",\"action\":\"clear\",\"id\":1}"),
+                };
+                return .{
+                    .model = try alloc.dupe(u8, "fake"),
+                    .text = try alloc.dupe(u8, ""),
+                    .tool_calls = calls,
+                };
+            }
+            return .{
+                .model = try alloc.dupe(u8, "fake"),
+                .text = try alloc.dupe(u8, "Steered and cleared cleanly."),
+            };
+        }
+
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+    };
+
+    var provider_impl: ParkSteerProvider = .{};
+    defer provider_impl.release_third_nudge.set(io);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "start parked task");
+    try std.testing.expect(try worker.start(io, &session, &app, provider_impl.chatProvider()));
+    try provider_impl.entered_third_nudge.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(2), .clock = .awake } });
+    try std.testing.expect(try worker.enqueueUserMessage("fresh user steer"));
+    provider_impl.release_third_nudge.set(io);
+
+    try waitForTestTurn(&worker, &session, &app);
+
+    try std.testing.expect(provider_impl.saw_steer.load(.acquire));
+    try std.testing.expectEqualStrings("Steered and cleared cleanly.", app.copyLatest().?);
 }
