@@ -254,6 +254,50 @@ pub const UiUpdate = union(enum) {
     }
 };
 
+pub const ActiveNestedToolCard = struct {
+    tool_name: []u8,
+    command: []u8,
+    depth: u8,
+    entry_index: usize,
+
+    pub fn deinit(self: ActiveNestedToolCard, allocator: std.mem.Allocator) void {
+        allocator.free(self.tool_name);
+        allocator.free(self.command);
+    }
+
+    pub fn matches(self: ActiveNestedToolCard, card: tools_mod.ToolCard) bool {
+        return self.depth == card.depth and
+            std.mem.eql(u8, self.tool_name, card.tool_name) and
+            std.mem.eql(u8, self.command, card.command);
+    }
+};
+
+pub const ActiveToolUi = struct {
+    card: ?usize = null,
+    nested: std.ArrayList(ActiveNestedToolCard) = .empty,
+
+    pub fn deinit(self: *ActiveToolUi, allocator: std.mem.Allocator) void {
+        for (self.nested.items) |slot| slot.deinit(allocator);
+        self.nested.deinit(allocator);
+        self.card = null;
+    }
+};
+
+pub const ActiveUiPhase = union(enum) {
+    idle,
+    thinking: usize,
+    streaming: usize,
+    tool: ActiveToolUi,
+
+    pub fn deinit(self: *ActiveUiPhase, allocator: std.mem.Allocator) void {
+        switch (self.*) {
+            .tool => |*tool| tool.deinit(allocator),
+            else => {},
+        }
+        self.* = .idle;
+    }
+};
+
 pub const Session = struct {
     allocator: std.mem.Allocator,
     history: std.ArrayList(OwnedMessage) = .empty,
@@ -274,8 +318,7 @@ pub const Session = struct {
     environ_map: ?*const std.process.Environ.Map = null,
     reasoning_entry_index: ?usize = null,
     streaming_entry_index: ?usize = null,
-    active_tool_entry_index: ?usize = null,
-    active_nested_tool_entry_index: ?usize = null,
+    active_ui_phase: ActiveUiPhase = .idle,
 
     pub fn init(allocator: std.mem.Allocator) Session {
         return .{ .allocator = allocator };
@@ -365,6 +408,7 @@ pub const Session = struct {
     }
 
     pub fn deinit(self: *Session) void {
+        self.active_ui_phase.deinit(self.allocator);
         for (self.history.items) |message| {
             message.deinit(self.allocator);
         }
@@ -455,20 +499,35 @@ pub const Session = struct {
     fn resetTurnEntries(self: *Session) void {
         self.reasoning_entry_index = null;
         self.streaming_entry_index = null;
-        self.active_tool_entry_index = null;
-        self.active_nested_tool_entry_index = null;
+        self.active_ui_phase.deinit(self.allocator);
+    }
+
+    pub fn clearActiveStreamEntries(self: *Session) void {
+        self.reasoning_entry_index = null;
+        self.streaming_entry_index = null;
+        if (self.active_ui_phase != .tool) {
+            self.active_ui_phase = .idle;
+        }
     }
 
     pub fn applyReasoningPrefix(self: *Session, app: *App, text: []const u8) error{OutOfMemory}!void {
         const trimmed = std.mem.trimEnd(u8, text, "\r\n");
         if (trimmed.len == 0) return;
-        self.reasoning_entry_index = try app.upsertStreamingReasoning(self.reasoning_entry_index, trimmed);
+        const idx = try app.upsertStreamingReasoning(self.reasoning_entry_index, trimmed);
+        self.reasoning_entry_index = idx;
+        if (self.active_ui_phase != .tool) {
+            self.active_ui_phase = .{ .thinking = idx };
+        }
     }
 
     pub fn applyStreamingPrefix(self: *Session, app: *App, text: []const u8) error{OutOfMemory}!void {
         const trimmed = std.mem.trimEnd(u8, text, "\r\n");
         if (trimmed.len == 0) return;
-        self.streaming_entry_index = try app.upsertStreamingAssistant(self.streaming_entry_index, trimmed);
+        const idx = try app.upsertStreamingAssistant(self.streaming_entry_index, trimmed);
+        self.streaming_entry_index = idx;
+        if (self.active_ui_phase != .tool) {
+            self.active_ui_phase = .{ .streaming = idx };
+        }
     }
 
     pub fn applyUiUpdate(self: *Session, app: *App, update: UiUpdate) error{OutOfMemory}!void {
@@ -493,33 +552,56 @@ pub const Session = struct {
                 if (std.mem.trim(u8, text, " \t\r\n").len > 0) {
                     try self.applyStreamingPrefix(app, text);
                 }
-                self.reasoning_entry_index = null;
-                self.streaming_entry_index = null;
+                self.clearActiveStreamEntries();
             },
             .tool_started => |card| {
                 app.setBusyPhase(.working);
                 self.reasoning_entry_index = null;
                 self.streaming_entry_index = null;
-                self.active_nested_tool_entry_index = null;
-                self.active_tool_entry_index = try app.upsertToolCard(null, try card.clone(app.allocator));
+                self.active_ui_phase.deinit(self.allocator);
+                const card_idx = try app.upsertToolCard(null, try card.clone(app.allocator));
+                self.active_ui_phase = .{ .tool = .{ .card = card_idx } };
             },
             .tool_finished => |card| {
-                const target_idx = self.active_tool_entry_index orelse app.findRunningToolCard(card.tool_name, card.depth);
-                self.active_tool_entry_index = try app.upsertToolCard(target_idx, try card.clone(app.allocator));
-                self.active_tool_entry_index = null;
-                self.active_nested_tool_entry_index = null;
+                const tracked_idx = if (self.active_ui_phase == .tool) self.active_ui_phase.tool.card else null;
+                const target_idx = tracked_idx orelse app.findRunningToolCard(card.tool_name, card.depth);
+                _ = try app.upsertToolCard(target_idx, try card.clone(app.allocator));
+                self.active_ui_phase.deinit(self.allocator);
             },
             .nested_tool_started => |card| {
                 app.setBusyPhase(.working);
-                self.active_nested_tool_entry_index = try app.upsertToolCard(null, try card.clone(app.allocator));
+                if (self.active_ui_phase != .tool) {
+                    self.active_ui_phase = .{ .tool = .{} };
+                }
+                const tool_name_copy = try self.allocator.dupe(u8, card.tool_name);
+                errdefer self.allocator.free(tool_name_copy);
+                const command_copy = try self.allocator.dupe(u8, card.command);
+                errdefer self.allocator.free(command_copy);
+                try self.active_ui_phase.tool.nested.ensureUnusedCapacity(self.allocator, 1);
+                const entry_idx = try app.upsertToolCard(null, try card.clone(app.allocator));
+                self.active_ui_phase.tool.nested.appendAssumeCapacity(.{
+                    .tool_name = tool_name_copy,
+                    .command = command_copy,
+                    .depth = card.depth,
+                    .entry_index = entry_idx,
+                });
             },
             .nested_tool_finished => |card| {
                 if (std.mem.startsWith(u8, card.tool_name, codemode_mod.job_card_prefix)) {
                     _ = try app.upsertToolCard(null, try card.clone(app.allocator));
                     return;
                 }
-                _ = try app.upsertToolCard(self.active_nested_tool_entry_index, try card.clone(app.allocator));
-                self.active_nested_tool_entry_index = null;
+                if (self.active_ui_phase == .tool) {
+                    const nested = &self.active_ui_phase.tool.nested;
+                    for (nested.items, 0..) |slot, i| {
+                        if (!slot.matches(card)) continue;
+                        _ = try app.upsertToolCard(slot.entry_index, try card.clone(app.allocator));
+                        const removed = nested.orderedRemove(i);
+                        removed.deinit(self.allocator);
+                        return;
+                    }
+                }
+                _ = try app.upsertToolCard(null, try card.clone(app.allocator));
             },
             .delegation_queued => |queued| try app.appendDelegationQueued(queued),
             .handoff_sent => |handoff| try app.appendHandoffSent(handoff.id, handoff.title),
@@ -540,7 +622,7 @@ pub const Session = struct {
         app: *App,
         result: TurnError!ChatResponse,
     ) error{OutOfMemory}!void {
-        return self.applyResultWithDetail(app, result, null, true);
+        return self.applyResultWithDetail(app, result, null, true, true);
     }
 
     pub fn applyResultWithDetail(
@@ -549,6 +631,7 @@ pub const Session = struct {
         result: TurnError!ChatResponse,
         error_detail: ?[]const u8,
         has_initial_user: bool,
+        record_assistant_history: bool,
     ) error{OutOfMemory}!void {
         defer app.setBusy(false);
         const reasoning_index = self.reasoning_entry_index;
@@ -608,7 +691,7 @@ pub const Session = struct {
             }
         }
 
-        try self.appendHistory(.assistant, response.text);
+        if (record_assistant_history) try self.appendHistory(.assistant, response.text);
         if (stream_index) |index| {
             try app.setEntryText(index, response.text);
         } else {
@@ -894,4 +977,118 @@ test "turn cannot end until parked items in the parking lot are cleared" {
     try std.testing.expectEqualStrings("Zig version is 0.17.1.", app.copyLatest().?);
     try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.held);
     try std.testing.expectEqual(@as(usize, 0), app.pending_inputs.parked);
+}
+
+fn makeTestToolCard(
+    allocator: std.mem.Allocator,
+    tool_name: []const u8,
+    command: []const u8,
+    output: []const u8,
+    state: @import("../tui/tool_card.zig").ToolState,
+    depth: u8,
+) !tools_mod.ToolCard {
+    const name_copy = try allocator.dupe(u8, tool_name);
+    errdefer allocator.free(name_copy);
+    const reasoning_copy = try allocator.dupe(u8, "");
+    errdefer allocator.free(reasoning_copy);
+    const cmd_copy = try allocator.dupe(u8, command);
+    errdefer allocator.free(cmd_copy);
+    const out_copy = try allocator.dupe(u8, output);
+    return .{
+        .tool_name = name_copy,
+        .reasoning = reasoning_copy,
+        .command = cmd_copy,
+        .output = out_copy,
+        .state = state,
+        .depth = depth,
+    };
+}
+
+test "concurrent nested tool cards finish out of order without clobbering or stranding running cards" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    const parent_start = try makeTestToolCard(allocator, "codemode", "Promise.all([bash(), mcp()])", "", .running, 0);
+    defer parent_start.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .tool_started = parent_start });
+
+    const bash_a_start = try makeTestToolCard(allocator, "bash", "echo a", "", .running, 1);
+    defer bash_a_start.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .nested_tool_started = bash_a_start });
+
+    const mcp_start = try makeTestToolCard(allocator, "mcp", "srv.lookup {}", "", .running, 1);
+    defer mcp_start.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .nested_tool_started = mcp_start });
+
+    const bash_b_start = try makeTestToolCard(allocator, "bash", "echo b", "", .running, 1);
+    defer bash_b_start.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .nested_tool_started = bash_b_start });
+
+    const recall_done = try makeTestToolCard(allocator, "recall", "", "1 match", .success, 1);
+    defer recall_done.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .nested_tool_finished = recall_done });
+
+    const mcp_done = try makeTestToolCard(allocator, "mcp", "srv.lookup {}", "mcp-ok", .success, 1);
+    defer mcp_done.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .nested_tool_finished = mcp_done });
+
+    const bash_a_done = try makeTestToolCard(allocator, "bash", "echo a", "a", .success, 1);
+    defer bash_a_done.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .nested_tool_finished = bash_a_done });
+
+    const bash_b_done = try makeTestToolCard(allocator, "bash", "echo b", "b", .failed, 1);
+    defer bash_b_done.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .nested_tool_finished = bash_b_done });
+
+    const parent_done = try makeTestToolCard(allocator, "codemode", "Promise.all([bash(), mcp()])", "done", .success, 0);
+    defer parent_done.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .tool_finished = parent_done });
+
+    try std.testing.expectEqual(@as(usize, 5), app.entries.items.len);
+    try std.testing.expectEqual(.success, app.entries.items[0].tool_card.?.state);
+    try std.testing.expectEqualStrings("echo a", app.entries.items[1].tool_card.?.command);
+    try std.testing.expectEqual(.success, app.entries.items[1].tool_card.?.state);
+    try std.testing.expectEqualStrings("a", app.entries.items[1].tool_card.?.output);
+    try std.testing.expectEqualStrings("srv.lookup {}", app.entries.items[2].tool_card.?.command);
+    try std.testing.expectEqual(.success, app.entries.items[2].tool_card.?.state);
+    try std.testing.expectEqualStrings("mcp-ok", app.entries.items[2].tool_card.?.output);
+    try std.testing.expectEqualStrings("echo b", app.entries.items[3].tool_card.?.command);
+    try std.testing.expectEqual(.failed, app.entries.items[3].tool_card.?.state);
+    try std.testing.expectEqualStrings("b", app.entries.items[3].tool_card.?.output);
+    try std.testing.expectEqualStrings("recall", app.entries.items[4].tool_card.?.tool_name);
+    try std.testing.expectEqual(.success, app.entries.items[4].tool_card.?.state);
+    try std.testing.expectEqual(ActiveUiPhase.idle, session.active_ui_phase);
+}
+
+test "concurrent identical nested tool commands update both cards in FIFO order" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    const start1 = try makeTestToolCard(allocator, "bash", "sleep 1", "", .running, 1);
+    defer start1.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .nested_tool_started = start1 });
+
+    const start2 = try makeTestToolCard(allocator, "bash", "sleep 1", "", .running, 1);
+    defer start2.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .nested_tool_started = start2 });
+
+    const done1 = try makeTestToolCard(allocator, "bash", "sleep 1", "first", .success, 1);
+    defer done1.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .nested_tool_finished = done1 });
+
+    const done2 = try makeTestToolCard(allocator, "bash", "sleep 1", "second", .success, 1);
+    defer done2.deinit(allocator);
+    try session.applyUiUpdate(&app, .{ .nested_tool_finished = done2 });
+
+    try std.testing.expectEqual(@as(usize, 2), app.entries.items.len);
+    try std.testing.expectEqual(.success, app.entries.items[0].tool_card.?.state);
+    try std.testing.expectEqualStrings("first", app.entries.items[0].tool_card.?.output);
+    try std.testing.expectEqual(.success, app.entries.items[1].tool_card.?.state);
+    try std.testing.expectEqualStrings("second", app.entries.items[1].tool_card.?.output);
 }

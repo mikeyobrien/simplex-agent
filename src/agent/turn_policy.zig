@@ -330,6 +330,68 @@ pub const LoopGuard = struct {
     }
 };
 
+pub const RetryEvent = enum {
+    inbox_drained,
+    tool_calls_received,
+    before_turn_end_continued,
+    empty_reply_retried,
+    leaked_tool_call_retried,
+    parking_nudged,
+};
+
+pub const RetryCounters = struct {
+    loop_guard: LoopGuard = .{},
+    overflow_compactions: usize = 0,
+    empty_reply_retries: usize = 0,
+    leaked_tool_call_retries: usize = 0,
+    parking_nudges: usize = 0,
+    turn_end_continuations: u32 = 0,
+
+    pub fn onEvent(self: *RetryCounters, event: RetryEvent) void {
+        switch (event) {
+            .inbox_drained => {
+                self.loop_guard.reset();
+                self.empty_reply_retries = 0;
+                self.leaked_tool_call_retries = 0;
+                self.parking_nudges = 0;
+            },
+            .tool_calls_received => {
+                self.parking_nudges = 0;
+                self.empty_reply_retries = 0;
+                self.leaked_tool_call_retries = 0;
+            },
+            .before_turn_end_continued => {
+                self.parking_nudges = 0;
+                self.empty_reply_retries = 0;
+                self.leaked_tool_call_retries = 0;
+                self.turn_end_continuations += 1;
+            },
+            .empty_reply_retried => {
+                self.empty_reply_retries += 1;
+            },
+            .leaked_tool_call_retried => {
+                self.leaked_tool_call_retries += 1;
+            },
+            .parking_nudged => {
+                self.parking_nudges += 1;
+            },
+        }
+    }
+};
+
+pub const TurnStepPhase = enum {
+    call,
+    tool_exec,
+    non_tool_retry,
+    hook_continue,
+    closing,
+};
+
+pub const TurnStepState = struct {
+    phase: TurnStepPhase = .call,
+    counters: RetryCounters = .{},
+};
+
 test "LoopGuard ignores identical calls when outcomes change (polling)" {
     var guard: LoopGuard = .{};
     var i: usize = 0;
@@ -1138,4 +1200,41 @@ test "makeToolResultMessage strips chat-template control tokens from tool output
     const parsed = try std.json.parseFromSlice(std.json.Value, allocator, msg.contentSlice(), .{});
     defer parsed.deinit();
     try std.testing.expect(parsed.value == .object);
+}
+
+test "RetryCounters onEvent applies unified reset table across inbox drain, tool calls, and hooks" {
+    var state: TurnStepState = .{};
+    _ = state.counters.loop_guard.recordToolStep("codemode", "a()", "err", true);
+    state.counters.onEvent(.empty_reply_retried);
+    state.counters.onEvent(.leaked_tool_call_retried);
+    state.counters.onEvent(.parking_nudged);
+    state.counters.onEvent(.parking_nudged);
+    state.counters.overflow_compactions = 1;
+
+    state.counters.onEvent(.inbox_drained);
+    try std.testing.expectEqual(@as(usize, 0), state.counters.loop_guard.len);
+    try std.testing.expectEqual(@as(usize, 0), state.counters.loop_guard.consecutive_js_errors);
+    try std.testing.expectEqual(@as(usize, 0), state.counters.empty_reply_retries);
+    try std.testing.expectEqual(@as(usize, 0), state.counters.leaked_tool_call_retries);
+    try std.testing.expectEqual(@as(usize, 0), state.counters.parking_nudges);
+    try std.testing.expectEqual(@as(usize, 1), state.counters.overflow_compactions);
+
+    _ = state.counters.loop_guard.recordToolStep("codemode", "b()", "err", true);
+    state.counters.onEvent(.empty_reply_retried);
+    state.counters.onEvent(.leaked_tool_call_retried);
+    state.counters.onEvent(.parking_nudged);
+    state.counters.onEvent(.tool_calls_received);
+    try std.testing.expectEqual(@as(usize, 1), state.counters.loop_guard.len);
+    try std.testing.expectEqual(@as(usize, 0), state.counters.empty_reply_retries);
+    try std.testing.expectEqual(@as(usize, 0), state.counters.leaked_tool_call_retries);
+    try std.testing.expectEqual(@as(usize, 0), state.counters.parking_nudges);
+
+    state.counters.onEvent(.empty_reply_retried);
+    state.counters.onEvent(.leaked_tool_call_retried);
+    state.counters.onEvent(.parking_nudged);
+    state.counters.onEvent(.before_turn_end_continued);
+    try std.testing.expectEqual(@as(u32, 1), state.counters.turn_end_continuations);
+    try std.testing.expectEqual(@as(usize, 0), state.counters.empty_reply_retries);
+    try std.testing.expectEqual(@as(usize, 0), state.counters.leaked_tool_call_retries);
+    try std.testing.expectEqual(@as(usize, 0), state.counters.parking_nudges);
 }
