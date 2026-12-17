@@ -238,6 +238,31 @@ const PendingFileLinkPress = struct {
     in_thread: bool = false,
 };
 
+pub const ToolDisplayMode = enum {
+    compact,
+    expanded,
+    folded,
+
+    pub fn isExpanded(self: ToolDisplayMode) bool {
+        return self == .expanded;
+    }
+
+    pub fn isFolded(self: ToolDisplayMode) bool {
+        return self == .folded;
+    }
+};
+
+pub const FocusSurface = union(enum) {
+    chat,
+    inline_answer: struct {
+        editing: bool,
+    },
+    thread: struct {
+        accepts_text: bool,
+    },
+    work_overlay: delegation_ui.WorkModal,
+};
+
 pub const FrameStateKey = struct {
     version: u64,
     meta_revision: u64,
@@ -263,8 +288,11 @@ pub const FrameStateKey = struct {
     active_thread_revision: u64 = 0,
     active_thread_scroll: ?ScrollState = null,
     active_thread_selection: ?DragSelection = null,
-    tools_expanded: bool = false,
-    tools_folded: bool = false,
+    tool_display_mode: ToolDisplayMode = .compact,
+    answer_focused: bool = false,
+    answer_editing: bool = false,
+    slash_menu_active: bool = false,
+    deepen_busy: bool = false,
 };
 
 pub const FrameGeometry = struct {
@@ -412,8 +440,7 @@ pub const DelegationThread = struct {
     rendered_width: usize = 0,
     rendered_prose_measure: ?usize = null,
     rendered_color: bool = true,
-    rendered_tools_expanded: bool = false,
-    rendered_tools_folded: bool = false,
+    rendered_tool_display_mode: ToolDisplayMode = .compact,
     rendered_rex_file_links: bool = false,
     rendered_store_version: u64 = 0,
     rendered_wall_ms: i64 = 0,
@@ -609,8 +636,7 @@ pub const App = struct {
     tool_reasoning_lines: ?usize = null,
     show_reasoning: bool = false,
     show_tools: bool = false,
-    tools_expanded: bool = false,
-    tools_folded: bool = false,
+    tool_display_mode: ToolDisplayMode = .compact,
     tool_clock_ms: i64 = 0,
     last_tool_tick_sec: ?u64 = null,
     pending_inputs: PendingInputs = .{},
@@ -1289,8 +1315,11 @@ pub const App = struct {
             .active_thread_revision = if (self.active_thread) |t| t.revision else 0,
             .active_thread_scroll = if (self.active_thread) |t| t.scroll else null,
             .active_thread_selection = if (self.active_thread) |t| t.selection else null,
-            .tools_expanded = self.tools_expanded,
-            .tools_folded = self.tools_folded,
+            .tool_display_mode = self.tool_display_mode,
+            .answer_focused = self.answer_panel.focused,
+            .answer_editing = self.answer_panel.editing,
+            .slash_menu_active = self.hasCurrentSlashMenu(),
+            .deepen_busy = self.deepen.running,
         };
     }
 
@@ -1306,8 +1335,26 @@ pub const App = struct {
         return if (self.active_thread) |thread| thread.input_mode != .none else false;
     }
 
+    pub fn focusSurface(self: *const App) FocusSurface {
+        switch (self.overlay) {
+            .work_list => |wl| return .{ .work_overlay = wl.activeModal() },
+            .none => {},
+        }
+        if (self.active_thread) |thread| {
+            return .{ .thread = .{ .accepts_text = thread.input_mode != .none } };
+        }
+        if (self.answer_panel.focused) {
+            return .{ .inline_answer = .{ .editing = self.answer_panel.editing } };
+        }
+        return .chat;
+    }
+
     pub fn shouldHideCursor(self: *const App) bool {
-        return !self.overlay.isActive() and (self.answer_panel.focused or (self.active_thread != null and !self.activeThreadAcceptsText()));
+        return switch (self.focusSurface()) {
+            .chat, .work_overlay => false,
+            .inline_answer => true,
+            .thread => |t| !t.accepts_text,
+        };
     }
 
     pub fn activeThreadId(self: *const App) ?[]const u8 {
@@ -1323,8 +1370,7 @@ pub const App = struct {
             thread.rendered_width != safe_width or
             thread.rendered_prose_measure != prose_measure or
             thread.rendered_color != self.color or
-            thread.rendered_tools_expanded != self.tools_expanded or
-            thread.rendered_tools_folded != self.tools_folded or
+            thread.rendered_tool_display_mode != self.tool_display_mode or
             thread.rendered_rex_file_links != self.rex_file_links_active or
             thread.rendered_store_version != store_version or
             thread.header_width != safe_width;
@@ -2139,7 +2185,7 @@ pub const App = struct {
         const full_rebuild = self.needs_full_layout or measure_changed or
             self.rendered_width != safe_width or
             self.rendered_entry_count > self.entries.items.len or
-            (self.tools_folded and self.rendered_entry_count < self.entries.items.len);
+            (self.tool_display_mode.isFolded() and self.rendered_entry_count < self.entries.items.len);
 
         self.invalidatePendingFilePress();
         if (full_rebuild) {
@@ -2166,7 +2212,7 @@ pub const App = struct {
             const entry = &self.entries.items[entry_index];
             if (!self.entryVisible(entry)) continue;
 
-            if (self.tools_folded) {
+            if (self.tool_display_mode.isFolded()) {
                 if (self.findFoldableToolRun(self.entries.items, entry_index)) |run| {
                     const prev_is_tool = self.rendered_rows.items.len > 0 and blk: {
                         const last_entry_idx = self.rendered_rows.items[self.rendered_rows.items.len - 1].entry_index orelse break :blk false;
@@ -2674,7 +2720,7 @@ pub const App = struct {
                 &entry.tool_card.?,
                 width,
                 self.color,
-                self.tools_expanded,
+                self.tool_display_mode.isExpanded(),
                 self.tool_clock_ms,
                 self.tool_reasoning_mode,
                 self.tool_reasoning_lines,
@@ -4415,15 +4461,11 @@ pub const App = struct {
         else
             self.hasFoldableToolRun(self.entries.items);
 
-        if (!self.tools_expanded and !self.tools_folded) {
-            self.tools_expanded = true;
-        } else if (self.tools_expanded) {
-            self.tools_expanded = false;
-            if (has_foldable) self.tools_folded = true;
-        } else {
-            self.tools_folded = false;
-            self.tools_expanded = false;
-        }
+        self.tool_display_mode = switch (self.tool_display_mode) {
+            .compact => .expanded,
+            .expanded => if (has_foldable) .folded else .compact,
+            .folded => .compact,
+        };
 
         var has_main_tool = false;
         for (self.entries.items) |*entry| {
@@ -5722,6 +5764,8 @@ pub const App = struct {
 
     pub fn openWorkList(self: *App, window: Window) error{OutOfMemory}!void {
         _ = self.dismissSlashMenu();
+        self.composer.abortPaste();
+        self.answer_panel.abortPaste();
         if (self.overlay.isActive()) {
             if (self.overlayAcceptsText()) return;
             if (self.overlay == .work_list) {
@@ -5999,6 +6043,7 @@ pub const App = struct {
             .select_place => |maybe_slug| {
                 switch (self.overlay) {
                     .work_list => |*wl| {
+                        if (wl.activeModal() != .place_picker) return false;
                         wl.setPlaceScope(self.allocator, maybe_slug) catch return false;
                         wl.closePlacePicker();
                         wl.focus = .list;
@@ -6064,20 +6109,24 @@ pub const App = struct {
                 }
             },
             .open_job => |id| {
+                if (self.overlay == .work_list and self.overlay.work_list.hasModalPrompt()) return false;
                 const id_copy = self.allocator.dupe(u8, id) catch return false;
                 defer self.allocator.free(id_copy);
                 _ = self.openDelegationThread(window, id_copy, null) catch return false;
                 return true;
             },
             .start_steer => {
+                if (self.overlay == .work_list and self.overlay.work_list.hasModalPrompt()) return false;
                 const res = self.handleOverlayKey(window, .{ .char = 's' }) catch return false;
                 return res.dirty;
             },
             .start_answer => {
+                if (self.overlay == .work_list and self.overlay.work_list.hasModalPrompt()) return false;
                 const res = self.handleOverlayKey(window, .{ .char = 'a' }) catch return false;
                 return res.dirty;
             },
             .mark_handled => {
+                if (self.overlay == .work_list and self.overlay.work_list.hasModalPrompt()) return false;
                 const res = self.handleOverlayKey(window, .{ .char = 'd' }) catch return false;
                 return res.dirty;
             },
@@ -7014,6 +7063,8 @@ pub const App = struct {
         _ = self.dismissSlashMenu();
         _ = self.clearSelection();
         self.invalidatePendingFilePress();
+        if (self.answer_panel.focused or self.answer_panel.pasting) self.leaveAnswer();
+        self.composer.abortPaste();
 
         const canonical_id = if (maybe_tr) |tr| blk: {
             _ = store.markSeen(tr.id) catch {};
@@ -7121,8 +7172,7 @@ pub const App = struct {
             thread.rendered_width != safe_width or
             thread.rendered_prose_measure != prose_measure or
             thread.rendered_color != self.color or
-            thread.rendered_tools_expanded != self.tools_expanded or
-            thread.rendered_tools_folded != self.tools_folded or
+            thread.rendered_tool_display_mode != self.tool_display_mode or
             thread.rendered_rex_file_links != self.rex_file_links_active;
         const needs_header = needs_entries or thread.header_width != safe_width or thread.rendered_color != self.color;
 
@@ -7158,8 +7208,7 @@ pub const App = struct {
             if (needs_entries or
                 thread.rendered_width != safe_width or
                 thread.rendered_prose_measure != prose_measure or
-                thread.rendered_tools_expanded != self.tools_expanded or
-                thread.rendered_tools_folded != self.tools_folded)
+                thread.rendered_tool_display_mode != self.tool_display_mode)
             {
                 thread.selection = null;
             }
@@ -7167,8 +7216,7 @@ pub const App = struct {
             thread.rendered_width = safe_width;
             thread.rendered_prose_measure = prose_measure;
             thread.rendered_color = self.color;
-            thread.rendered_tools_expanded = self.tools_expanded;
-            thread.rendered_tools_folded = self.tools_folded;
+            thread.rendered_tool_display_mode = self.tool_display_mode;
             thread.rendered_rex_file_links = self.rex_file_links_active;
         }
         thread.needs_rebuild = false;
@@ -7554,7 +7602,7 @@ pub const App = struct {
         var entry_index: usize = 0;
         while (entry_index < thread.entries.items.len) : (entry_index += 1) {
             const entry = &thread.entries.items[entry_index];
-            if (self.tools_folded) {
+            if (self.tool_display_mode.isFolded()) {
                 if (self.findFoldableToolRun(thread.entries.items, entry_index)) |run| {
                     const prev_is_tool = thread.rendered_rows.items.len > 0 and blk: {
                         const last_entry_idx = thread.rendered_rows.items[thread.rendered_rows.items.len - 1].entry_index orelse break :blk false;
@@ -7635,7 +7683,7 @@ pub const App = struct {
                     &entry.tool_card.?,
                     safe_width,
                     self.color,
-                    self.tools_expanded,
+                    self.tool_display_mode.isExpanded(),
                     self.tool_clock_ms,
                     self.tool_reasoning_mode,
                     self.tool_reasoning_lines,
@@ -9207,8 +9255,8 @@ test "viewport invariant holds so no rendered row ever exceeds window width acro
     const widths = [_]usize{ 1, 2, 3, 4, 8, 20, 40, 56, 80, 108 };
     for ([_]bool{ true, false }) |color| {
         app.setColor(color);
-        for ([_]bool{ false, true }) |expanded| {
-            app.tools_expanded = expanded;
+        for ([_]ToolDisplayMode{ .compact, .expanded }) |display_mode| {
+            app.tool_display_mode = display_mode;
             app.needs_full_layout = true;
             for (widths) |cols| {
                 const window = Window{ .rows = 18, .cols = cols };
@@ -9455,8 +9503,8 @@ test "consecutive tool cards render without blank linebreaks between them in cod
 
     for ([_]ToolReasoningMode{ .compact, .codeshape }) |mode| {
         app.setToolReasoningMode(mode);
-        for ([_]bool{ false, true }) |expanded| {
-            app.tools_expanded = expanded;
+        for ([_]ToolDisplayMode{ .compact, .expanded }) |display_mode| {
+            app.tool_display_mode = display_mode;
             app.needs_full_layout = true;
             try app.prepareLayout(60);
             for (app.rendered_rows.items) |row| {
@@ -12292,13 +12340,13 @@ test "swapped thread tool card expand preserves manual viewport anchor, clears s
     try std.testing.expect(std.mem.indexOf(u8, app.active_thread.?.rendered_rows.items[top_after_expand].plain, "ANCHOR_SENTINEL_ROW") != null);
 
     try std.testing.expect(app.toggleToolsExpandedInWindow(window));
-    try std.testing.expect(app.tools_folded);
+    try std.testing.expectEqual(ToolDisplayMode.folded, app.tool_display_mode);
     const top_after_fold = app.firstVisibleRow(app.layoutFor(window).history_rows);
     try std.testing.expect(top_after_fold < anchor_row_idx.?);
     try std.testing.expect(std.mem.indexOf(u8, app.active_thread.?.rendered_rows.items[top_after_fold].plain, "ANCHOR_SENTINEL_ROW") != null);
 
     try std.testing.expect(app.toggleToolsExpandedInWindow(window));
-    try std.testing.expect(!app.tools_folded);
+    try std.testing.expectEqual(ToolDisplayMode.compact, app.tool_display_mode);
     const top_after_collapse = app.firstVisibleRow(app.layoutFor(window).history_rows);
     try std.testing.expectEqual(anchor_row_idx.?, top_after_collapse);
     try std.testing.expect(std.mem.indexOf(u8, app.active_thread.?.rendered_rows.items[top_after_collapse].plain, "ANCHOR_SENTINEL_ROW") != null);
@@ -12359,7 +12407,7 @@ test "opt-in Ctrl+O tool step folding collapses >=3 completed tool cards while k
     const window = Window{ .rows = 24, .cols = 80 };
     try app.prepareLayout(window.cols);
 
-    try std.testing.expect(!app.tools_folded);
+    try std.testing.expectEqual(ToolDisplayMode.compact, app.tool_display_mode);
     var saw_step1_default = false;
     var saw_fold_default = false;
     for (app.rendered_rows.items) |row| {
@@ -12370,12 +12418,10 @@ test "opt-in Ctrl+O tool step folding collapses >=3 completed tool cards while k
     try std.testing.expect(!saw_fold_default);
 
     try std.testing.expect(app.toggleToolsExpandedInWindow(window));
-    try std.testing.expect(app.tools_expanded);
-    try std.testing.expect(!app.tools_folded);
+    try std.testing.expectEqual(ToolDisplayMode.expanded, app.tool_display_mode);
 
     try std.testing.expect(app.toggleToolsExpandedInWindow(window));
-    try std.testing.expect(!app.tools_expanded);
-    try std.testing.expect(app.tools_folded);
+    try std.testing.expectEqual(ToolDisplayMode.folded, app.tool_display_mode);
     try app.prepareLayout(window.cols);
 
     var saw_fold_row = false;
@@ -12394,8 +12440,7 @@ test "opt-in Ctrl+O tool step folding collapses >=3 completed tool cards while k
     try std.testing.expect(saw_live_folded);
 
     try std.testing.expect(app.toggleToolsExpandedInWindow(window));
-    try std.testing.expect(!app.tools_expanded);
-    try std.testing.expect(!app.tools_folded);
+    try std.testing.expectEqual(ToolDisplayMode.compact, app.tool_display_mode);
 }
 
 test "clicking a choice beside the rail never answers a replacement question, even after resizing" {
@@ -12447,4 +12492,86 @@ test "clicking a choice beside the rail never answers a replacement question, ev
     try std.testing.expectEqualStrings("London", done.events[done.events.len - 1].text);
     try std.testing.expectEqualStrings("draft", app.pendingText());
     try std.testing.expectEqual(@as(usize, 2), app.composer.cursor);
+}
+
+test "openDelegationThreadWithNumericId leaves answer panel, aborts composer paste, and keeps thread cursor visible when editing" {
+    const allocator = std.testing.allocator;
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+
+    const job = try store.createJob(.{ .goal = "Audit state machines" });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(job.id, claimed.rev, .{ .question_with_choices = .{ .text = "Proceed?", .choices = &.{ "Yes", "No" } } });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+
+    const window = Window{ .rows = 24, .cols = 100 };
+    _ = app.refreshDelegations(1000);
+    try std.testing.expect(try app.focusAnswer(window));
+    try std.testing.expect(app.answer_panel.focused);
+    try std.testing.expect(app.shouldHideCursor());
+
+    app.composer.beginPaste();
+    app.composer.addByte(allocator, 'x');
+    try std.testing.expect(app.composer.paste_active);
+    app.answer_panel.pasting = true;
+
+    try std.testing.expect(try app.openDelegationThread(window, job.id, null));
+    try std.testing.expect(!app.answer_panel.focused);
+    try std.testing.expect(!app.answer_panel.pasting);
+    try std.testing.expect(!app.composer.paste_active);
+    try std.testing.expect(app.active_thread != null);
+    try std.testing.expect(app.shouldHideCursor());
+
+    app.active_thread.?.input_mode = .steer;
+    try std.testing.expect(!app.shouldHideCursor());
+    try std.testing.expectEqual(FocusSurface{ .thread = .{ .accepts_text = true } }, app.focusSurface());
+}
+
+test "handleOverlayClick enforces WorkListState.hasModalPrompt before opening job or mutating steer/answer" {
+    const allocator = std.testing.allocator;
+    var store = assistant_store_mod.Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+
+    const job = try store.createJob(.{ .goal = "Background check" });
+    defer job.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    _ = try store.applyStepOutcome(job.id, claimed.rev, .{ .question_with_choices = .{ .text = "Choose?", .choices = &.{ "A", "B" } } });
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    app.setAssistantMode(true);
+    app.attachDelegationStore(&store);
+
+    const window = Window{ .rows = 28, .cols = 100 };
+    _ = app.refreshDelegations(1000);
+    try app.openWorkList(window);
+    try std.testing.expect(app.overlay == .work_list);
+
+    const wl = &app.overlay.work_list;
+    const projection = app.work_projection.?;
+    try wl.startCancelConfirm(allocator, projection.entries[0]);
+    try std.testing.expect(wl.hasModalPrompt());
+    try std.testing.expectEqual(delegation_ui.WorkModal.confirm_cancel, wl.activeModal());
+    try std.testing.expectEqual(FocusSurface{ .work_overlay = .confirm_cancel }, app.focusSurface());
+
+    try app.prepareOverlay(window);
+    const ro = app.rendered_overlay.?;
+    for (ro.hits) |h| {
+        switch (h.action) {
+            .open_job, .start_steer, .start_answer, .mark_handled, .select_work_index, .select_tab => {
+                try std.testing.expect(!app.handleOverlayClick(window, h.row, h.start_col));
+            },
+            else => {},
+        }
+    }
+    try std.testing.expect(app.active_thread == null);
+    try std.testing.expect(app.overlay == .work_list);
+    try std.testing.expect(app.overlay.work_list.confirm_cancel_id != null);
 }

@@ -56,6 +56,81 @@ pub const Config = struct {
     worker: ?Worker = null,
 };
 
+const SessionState = enum {
+    disconnected,
+    configuring,
+    ready,
+    detached_resumable,
+    worker_dead,
+};
+
+const PromptExchange = union(enum) {
+    streaming: u64,
+    steered: struct {
+        prior_id: u64,
+        active_id: u64,
+    },
+    cancelling: struct {
+        active_id: u64,
+        prior_id: ?u64,
+        cancel_sent_ms: i64,
+    },
+
+    fn activeId(self: PromptExchange) u64 {
+        return switch (self) {
+            .streaming => |id| id,
+            .steered => |s| s.active_id,
+            .cancelling => |c| c.active_id,
+        };
+    }
+
+    fn priorId(self: PromptExchange) ?u64 {
+        return switch (self) {
+            .streaming => null,
+            .steered => |s| s.prior_id,
+            .cancelling => |c| c.prior_id,
+        };
+    }
+
+    fn isCancelling(self: PromptExchange) bool {
+        return self == .cancelling;
+    }
+
+    fn isSteered(self: PromptExchange) bool {
+        return self == .steered;
+    }
+
+    fn cancelSentMs(self: PromptExchange) ?i64 {
+        return switch (self) {
+            .cancelling => |c| c.cancel_sent_ms,
+            else => null,
+        };
+    }
+
+    fn steerTo(self: *PromptExchange, next_id: u64) void {
+        self.* = .{ .steered = .{
+            .prior_id = self.activeId(),
+            .active_id = next_id,
+        } };
+    }
+
+    fn settlePrior(self: *PromptExchange) void {
+        switch (self.*) {
+            .steered => |s| self.* = .{ .streaming = s.active_id },
+            .cancelling => |*c| c.prior_id = null,
+            .streaming => {},
+        }
+    }
+
+    fn beginCancel(self: *PromptExchange, now_ms: i64) void {
+        self.* = .{ .cancelling = .{
+            .active_id = self.activeId(),
+            .prior_id = self.priorId(),
+            .cancel_sent_ms = now_ms,
+        } };
+    }
+};
+
 pub const AcpClient = struct {
     allocator: Allocator,
     io: Io,
@@ -75,6 +150,7 @@ pub const AcpClient = struct {
     config_observer: ?ConfigObserver = null,
     worker: ?Worker = null,
     next_id: u64 = 1,
+    session_state: SessionState = .disconnected,
     session_id: ?[]u8 = null,
     prompt_images_supported: bool = false,
     current_model: []u8,
@@ -193,6 +269,18 @@ pub const AcpClient = struct {
         return self.session_id;
     }
 
+    pub fn syncedHistoryLen(self: *const AcpClient) usize {
+        if (self.codex_appserver) |codex| return codex.last_synced_history_len;
+        return self.last_synced_history_len;
+    }
+
+    pub fn setSyncedHistoryLen(self: *AcpClient, count: usize) void {
+        if (self.codex_appserver) |codex| {
+            codex.last_synced_history_len = count;
+        }
+        self.last_synced_history_len = count;
+    }
+
     pub fn stderrTail(self: *const AcpClient) []const u8 {
         return self.stdio.stderrTail();
     }
@@ -267,7 +355,7 @@ pub const AcpClient = struct {
         const adapter_default = self.backend == .codex_acp and std.mem.eql(u8, new_model, "default");
         const desired: ?[]u8 = if (adapter_default) null else try self.allocator.dupe(u8, new_model);
         errdefer if (desired) |value| self.allocator.free(value);
-        if (self.stdio.isOpen() and self.session_id != null) {
+        if (self.session_state == .ready and self.stdio.isOpen() and self.session_id != null) {
             const target = if (adapter_default) self.session_default_model orelse new_model else new_model;
             if (!self.isAdvertisedModelLocked(target)) {
                 self.setLastErrorLocked("Model is not advertised by the selected ACP agent. Run /models after selecting the backend.");
@@ -311,7 +399,7 @@ pub const AcpClient = struct {
 
         if (self.backend == .claude_sdk) return;
         const desired = try self.allocator.dupe(u8, effort_name);
-        if (self.stdio.isOpen() and self.session_id != null) {
+        if (self.session_state == .ready and self.stdio.isOpen() and self.session_id != null) {
             const wire_effort = self.resolveAdvertisedEffortLocked(effort_name) orelse {
                 self.allocator.free(desired);
                 return;
@@ -544,16 +632,28 @@ pub const AcpClient = struct {
         defer parsed.deinit(allocator);
 
         if (self.backend != .agy and std.mem.eql(u8, parsed.stop_reason, "cancelled")) {
-            if (cancelled.load(.acquire) or !acc.permission_cancel_fallback) return error.Cancelled;
+            if (cancelled.load(.acquire) or !acc.permission_cancel_pending) return error.Cancelled;
             return acc.toOutcome(self.io, self.modelName(), "end_turn", parsed.usage);
         }
         return acc.toOutcome(self.io, self.modelName(), parsed.stop_reason, parsed.usage);
     }
 
     fn ensureSessionLocked(self: *AcpClient, cancelled: *const std.atomic.Value(bool)) ClientError!void {
-        if (self.stdio.isOpen() and self.session_id != null) return;
-        if (self.worker != null and self.session_id != null) return error.ServerExited;
-        errdefer if (self.backend != .agy) self.closeProcessLocked();
+        if (self.session_state == .ready and self.stdio.isOpen() and self.session_id != null) return;
+        if (self.session_state == .worker_dead or (self.worker != null and self.session_id != null and !self.stdio.isOpen())) return error.ServerExited;
+        self.session_state = .configuring;
+        errdefer {
+            if (self.backend != .agy) {
+                self.closeProcessLocked();
+            } else if (self.session_state == .configuring) {
+                self.session_state = if (self.worker != null and self.session_id != null)
+                    .worker_dead
+                else if (self.session_id != null)
+                    .detached_resumable
+                else
+                    .disconnected;
+            }
+        }
 
         if (!self.stdio.isOpen()) {
             try self.spawnAndInitializeLocked(cancelled);
@@ -575,7 +675,10 @@ pub const AcpClient = struct {
             );
             defer self.allocator.free(load_req);
             if (self.exchangeSimpleLocked(load_req, load_id, handshake_timeout_ms, cancelled)) |res_json| {
-                self.allocator.free(res_json);
+                defer self.allocator.free(res_json);
+                try self.applyDesiredOptionsReconcileLocked(cancelled, true);
+                try self.publishAppliedConfigLocked();
+                self.session_state = .ready;
                 return;
             } else |_| {
                 self.clearSessionIdLocked();
@@ -610,6 +713,7 @@ pub const AcpClient = struct {
         if (self.backend == .codex_acp) try self.applyConfigOptionLocked("mode", "read-only", cancelled);
         try self.applyDesiredOptionsLocked(cancelled);
         try self.publishAppliedConfigLocked();
+        self.session_state = .ready;
     }
 
     fn buildMcpServerSpecsLocked(
@@ -652,8 +756,12 @@ pub const AcpClient = struct {
     }
 
     fn applyDesiredOptionsLocked(self: *AcpClient, cancelled: *const std.atomic.Value(bool)) ClientError!void {
+        return self.applyDesiredOptionsReconcileLocked(cancelled, false);
+    }
+
+    fn applyDesiredOptionsReconcileLocked(self: *AcpClient, cancelled: *const std.atomic.Value(bool), force_model: bool) ClientError!void {
         if (self.desired_model) |dm| {
-            if (!std.mem.eql(u8, dm, self.current_model)) {
+            if (force_model or !std.mem.eql(u8, dm, self.current_model)) {
                 if (!self.isAdvertisedModelLocked(dm)) {
                     self.setLastErrorLocked("Requested model is not advertised by the selected ACP agent.");
                     return error.InvalidModel;
@@ -933,6 +1041,11 @@ pub const AcpClient = struct {
         if (self.backend != .agy) {
             self.clearSessionIdLocked();
             self.last_synced_history_len = 0;
+            self.session_state = .disconnected;
+        } else if (self.session_id != null) {
+            self.session_state = if (self.worker != null) .worker_dead else .detached_resumable;
+        } else {
+            self.session_state = .disconnected;
         }
         if (self.private_home) |path| {
             Io.Dir.cwd().deleteTree(self.io, path) catch {};
@@ -959,6 +1072,9 @@ pub const AcpClient = struct {
         if (self.session_id) |old| {
             self.allocator.free(old);
             self.session_id = null;
+        }
+        if (self.session_state == .ready or self.session_state == .detached_resumable) {
+            self.session_state = .disconnected;
         }
     }
 
@@ -1164,32 +1280,32 @@ pub const AcpClient = struct {
             if (obs.onPromptSent) |on_sent| on_sent(obs.ctx);
         }
 
-        var cancel_sent_ms: ?i64 = null;
-        var active_id: u64 = expected_id;
+        var exchange: PromptExchange = .{ .streaming = expected_id };
 
         while (true) {
-            if (self.backend != .agy and self.worker == null and cancelled.load(.acquire)) try self.handleForegroundCancelLocked(session_id, &cancel_sent_ms);
+            if (self.backend != .agy and self.worker == null and cancelled.load(.acquire)) try self.handleForegroundCancelLocked(session_id, &exchange);
             if (self.worker) |worker| try self.checkWorkerPromptAbortLocked(worker, session_id, cancelled);
             if (try self.popIncomingMessageLocked()) |msg| {
-                if (try self.handlePromptMessageLocked(msg, active_id, cancel_sent_ms != null, cancelled, acc)) |result_json| {
+                if (try self.handlePromptMessageLocked(msg, &exchange, cancelled, acc)) |result_json| {
                     return result_json;
                 }
                 continue;
             }
 
             if (self.backend == .agy and self.worker == null and cancelled.load(.acquire)) {
-                try self.handleForegroundCancelLocked(session_id, &cancel_sent_ms);
+                try self.handleForegroundCancelLocked(session_id, &exchange);
             }
 
-            if (self.backend == .agy and cancel_sent_ms == null and !cancelled.load(.acquire)) {
+            if (self.backend == .agy and !exchange.isCancelling() and !cancelled.load(.acquire)) {
                 if (try self.pollSteerPromptLocked(session_id, cancelled, acc.observer)) |next_id| {
-                    active_id = next_id;
+                    exchange.steerTo(next_id);
+                    acc.permission_cancel_pending = false;
                     continue;
                 }
             }
 
             try self.pollOnceLocked(25);
-            if (cancel_sent_ms == null and !cancelled.load(.acquire) and !self.stdio.hasBufferedLine()) {
+            if (!exchange.isCancelling() and !cancelled.load(.acquire) and !self.stdio.hasBufferedLine()) {
                 self.bridges.drainNestedEvents(acc.observer);
             }
         }
@@ -1218,11 +1334,12 @@ pub const AcpClient = struct {
     fn handlePromptMessageLocked(
         self: *AcpClient,
         msg: protocol.IncomingMessage,
-        active_id: u64,
-        cancelling: bool,
+        exchange: *PromptExchange,
         cancelled: *const std.atomic.Value(bool),
         acc: *PromptAccumulator,
     ) ClientError!?[]u8 {
+        const active_id = exchange.activeId();
+        const cancelling = exchange.isCancelling();
         switch (msg) {
             .response => |r| {
                 if (r.id == active_id) {
@@ -1237,11 +1354,22 @@ pub const AcpClient = struct {
                     self.bridges.drainNestedEvents(acc.observer);
                     return r.result_json;
                 }
+                if (exchange.priorId()) |prior_id| {
+                    if (r.id == prior_id) exchange.settlePrior();
+                }
                 self.allocator.free(r.result_json);
             },
             .rpc_error => |e| {
                 defer e.err.deinit(self.allocator);
-                if (e.id == null or e.id.? == active_id) {
+                if (e.id) |err_id| {
+                    if (err_id == active_id) {
+                        self.setRpcErrorLocked(e.err);
+                        return if (cancelling) error.Cancelled else error.RpcError;
+                    }
+                    if (exchange.priorId()) |prior_id| {
+                        if (err_id == prior_id) exchange.settlePrior();
+                    }
+                } else if (!exchange.isSteered()) {
                     self.setRpcErrorLocked(e.err);
                     return if (cancelling) error.Cancelled else error.RpcError;
                 }
@@ -1253,7 +1381,7 @@ pub const AcpClient = struct {
                     self.allocator.free(sr.params_json);
                 }
                 const cancelled_permission = self.handleServerRequestLocked(sr.id_json, sr.method, sr.params_json, cancelling, cancelled);
-                if (cancelled_permission) acc.permission_cancel_fallback = true;
+                acc.permission_cancel_pending = cancelled_permission;
                 if (!cancelling and self.backend != .agy and std.mem.eql(u8, sr.method, "session/request_permission")) {
                     if (acc.observer) |observer| if (observer.onToolUpdate) |cb| {
                         const denied = try protocol.parsePermissionDenied(self.allocator, sr.params_json, self.session_id orelse "");
@@ -1268,6 +1396,10 @@ pub const AcpClient = struct {
                 defer u.deinit(self.allocator);
                 if (cancelling) return null;
                 if (self.worker != null and self.backend == .agy and u == .config_options_update) return null;
+                switch (u) {
+                    .agent_message_chunk, .agent_thought_chunk, .tool_call, .tool_call_update => acc.permission_cancel_pending = false,
+                    else => {},
+                }
                 try acc.applyUpdate(self, u);
             },
             .other_notification => {},
@@ -1275,18 +1407,20 @@ pub const AcpClient = struct {
         return null;
     }
 
-    fn handleForegroundCancelLocked(self: *AcpClient, session_id: []const u8, cancel_sent_ms: *?i64) ClientError!void {
+    fn handleForegroundCancelLocked(self: *AcpClient, session_id: []const u8, exchange: *PromptExchange) ClientError!void {
         const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        if (cancel_sent_ms.* == null) {
-            cancel_sent_ms.* = now_ms;
-            if (protocol.buildSessionCancelNotification(self.allocator, session_id)) |cancel_msg| {
-                defer self.allocator.free(cancel_msg);
-                if (self.backend == .agy) self.stdio.writeAll(self.io, cancel_msg) catch {} else self.stdio.writeBefore(self.io, cancel_msg, now_ms + 50, null) catch {};
-            } else |_| {}
-        } else if (now_ms - cancel_sent_ms.*.? >= cancel_grace_ms) {
-            self.closeProcessLocked();
-            return error.Cancelled;
+        if (exchange.cancelSentMs()) |sent_ms| {
+            if (now_ms - sent_ms >= cancel_grace_ms) {
+                self.closeProcessLocked();
+                return error.Cancelled;
+            }
+            return;
         }
+        exchange.beginCancel(now_ms);
+        if (protocol.buildSessionCancelNotification(self.allocator, session_id)) |cancel_msg| {
+            defer self.allocator.free(cancel_msg);
+            if (self.backend == .agy) self.stdio.writeAll(self.io, cancel_msg) catch {} else self.stdio.writeBefore(self.io, cancel_msg, now_ms + 50, null) catch {};
+        } else |_| {}
     }
 
     fn pollSteerPromptLocked(
@@ -1325,7 +1459,7 @@ const PromptAccumulator = struct {
     text: std.ArrayList(u8) = .empty,
     thought: std.ArrayList(u8) = .empty,
     ttft_ms: ?u64 = null,
-    permission_cancel_fallback: bool = false,
+    permission_cancel_pending: bool = false,
     session_survived_cancel: bool = false,
 
     fn deinit(self: *PromptAccumulator) void {
@@ -2690,4 +2824,234 @@ test "optional adapters reject missing path, auth, protocol and unsafe Codex mod
             try std.testing.expect(!client.stdio.isOpen() and client.sessionId() == null and client.private_home == null);
         }
     }
+}
+
+test "agy session/load resume reconciles queued model and effort overrides" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake_agy_resume.py",
+        .data =
+        \\#!/usr/bin/env python3
+        \\import json, sys
+        \\model = "model-a"
+        \\effort = "medium"
+        \\loaded = False
+        \\def send(obj):
+        \\    print(json.dumps(obj), flush=True)
+        \\def cfg():
+        \\    return [
+        \\        {"id": "model", "currentValue": model, "options": [{"value": "model-a"}, {"value": "model-b"}]},
+        \\        {"id": "thought_level", "currentValue": effort, "options": [{"value": "medium"}, {"value": "high"}]},
+        \\    ]
+        \\for line in sys.stdin:
+        \\    msg = json.loads(line)
+        \\    mid = msg.get("id")
+        \\    method = msg.get("method")
+        \\    p = msg.get("params") or {}
+        \\    if method == "initialize":
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentCapabilities": {"loadSession": True}}})
+        \\    elif method == "session/new":
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sid-resume-1", "configOptions": cfg()}})
+        \\    elif method == "session/load":
+        \\        loaded = True
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": p["sessionId"]}})
+        \\    elif method == "session/set_config_option":
+        \\        if p["configId"] == "model":
+        \\            model = p["value"]
+        \\        elif p["configId"] == "thought_level":
+        \\            effort = p["value"]
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": cfg()}})
+        \\    elif method == "session/prompt":
+        \\        txt = f"loaded={loaded} model={model} effort={effort}"
+        \\        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": p["sessionId"], "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": txt}}}})
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        \\
+        ,
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = cwd_buf[0..try tmp.dir.realPath(io, &cwd_buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "fake_agy_resume.py" });
+    defer allocator.free(script);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin");
+
+    var client = try AcpClient.init(allocator, io, .{
+        .backend = .agy,
+        .binary = script,
+        .extra_args = &.{},
+        .cwd = cwd,
+        .host_environ = &env,
+    });
+    defer client.deinit();
+
+    try client.connect();
+    try std.testing.expectEqualStrings("sid-resume-1", client.sessionId().?);
+    try std.testing.expectEqualStrings("model-a", client.modelName());
+    try std.testing.expectEqual(SessionState.ready, client.session_state);
+
+    client.closeProcessLocked();
+    try std.testing.expectEqual(SessionState.detached_resumable, client.session_state);
+
+    try client.setModel("model-b");
+    try client.setEffort("high");
+
+    var never_cancel = std.atomic.Value(bool).init(false);
+    const reply = try client.prompt(allocator, "hello", &never_cancel, null);
+    defer reply.deinit(allocator);
+
+    try std.testing.expectEqualStrings("loaded=True model=model-b effort=high", reply.text);
+    try std.testing.expectEqualStrings("model-b", client.modelName());
+    try std.testing.expectEqualStrings("high", client.effortName().?);
+    try std.testing.expectEqual(SessionState.ready, client.session_state);
+}
+
+test "PromptExchange steered turn ignores untagged rpc errors and completes steered request" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake_agy_steer.py",
+        .data =
+        \\#!/usr/bin/env python3
+        \\import json, sys
+        \\first_id = None
+        \\def send(obj):
+        \\    print(json.dumps(obj), flush=True)
+        \\for line in sys.stdin:
+        \\    msg = json.loads(line)
+        \\    mid = msg.get("id")
+        \\    method = msg.get("method")
+        \\    p = msg.get("params") or {}
+        \\    if method == "initialize":
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1}})
+        \\    elif method == "session/new":
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": "sid-steer-1", "configOptions": [{"id": "model", "currentValue": "m1", "options": [{"value": "m1"}]}]}})
+        \\    elif method == "session/prompt":
+        \\        if first_id is None:
+        \\            first_id = mid
+        \\            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": p["sessionId"], "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "part1-"}}}})
+        \\        else:
+        \\            send({"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "untagged stale error"}})
+        \\            send({"jsonrpc": "2.0", "id": first_id, "result": {"stopReason": "cancelled"}})
+        \\            send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": p["sessionId"], "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "steered-ok"}}}})
+        \\            send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "end_turn"}})
+        \\
+        ,
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = cwd_buf[0..try tmp.dir.realPath(io, &cwd_buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "fake_agy_steer.py" });
+    defer allocator.free(script);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin");
+
+    var client = try AcpClient.init(allocator, io, .{
+        .backend = .agy,
+        .binary = script,
+        .extra_args = &.{},
+        .cwd = cwd,
+        .host_environ = &env,
+    });
+    defer client.deinit();
+
+    const SteerObs = struct {
+        saw_part1: bool = false,
+        sent_steer: bool = false,
+
+        fn onMsg(raw: *anyopaque, chunk: []const u8) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, chunk, "part1-")) self.saw_part1 = true;
+        }
+
+        fn pollSteer(raw: *anyopaque, alloc: Allocator) error{OutOfMemory}!?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.saw_part1 and !self.sent_steer) {
+                self.sent_steer = true;
+                return try alloc.dupe(u8, "steer now");
+            }
+            return null;
+        }
+    };
+
+    var obs = SteerObs{};
+    var never_cancel = std.atomic.Value(bool).init(false);
+    const reply = try client.prompt(allocator, "initial", &never_cancel, .{
+        .ctx = &obs,
+        .onMessageDelta = SteerObs.onMsg,
+        .pollSteerMessage = SteerObs.pollSteer,
+    });
+    defer reply.deinit(allocator);
+
+    try std.testing.expect(obs.sent_steer);
+    try std.testing.expectEqualStrings("part1-steered-ok", reply.text);
+    try std.testing.expectEqualStrings("end_turn", reply.stop_reason);
+}
+
+test "earlier permission_cancel_fallback cleared by subsequent progress does not mask real cancelled stop_reason" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "adapter_perm_cancel.py",
+        .data =
+        \\#!/usr/bin/env python3
+        \\import json, sys
+        \\sid = "sid-perm-1"
+        \\def send(obj):
+        \\    print(json.dumps(obj), flush=True)
+        \\def opts():
+        \\    return [
+        \\        {"id": "model", "currentValue": "m1", "options": [{"value": "m1"}]},
+        \\        {"id": "mode", "currentValue": "read-only", "options": [{"value": "read-only"}]},
+        \\    ]
+        \\for line in sys.stdin:
+        \\    msg = json.loads(line)
+        \\    mid = msg.get("id")
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": 1, "agentInfo": {"name": "codex-acp", "version": "0.16.0"}, "agentCapabilities": {"loadSession": True}}})
+        \\    elif method == "session/new":
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"sessionId": sid, "configOptions": opts()}})
+        \\    elif method == "session/set_config_option":
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"configOptions": opts()}})
+        \\    elif method == "session/prompt":
+        \\        send({"jsonrpc": "2.0", "id": "perm-1", "method": "session/request_permission", "params": {"sessionId": sid, "toolCall": {"toolCallId": "t1", "title": "Write", "kind": "edit"}, "options": [{"optionId": "abort", "kind": "reject_once"}]}})
+        \\        _ = next(sys.stdin)
+        \\        send({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": sid, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "continued after denial"}}}})
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"stopReason": "cancelled"}})
+        \\
+        ,
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = cwd_buf[0..try tmp.dir.realPath(io, &cwd_buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "adapter_perm_cancel.py" });
+    defer allocator.free(script);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try configureFakeOptional(&env, .codex_acp, script, "good");
+
+    var client = try AcpClient.initOptional(allocator, io, .codex_acp, cwd, &env, null);
+    defer client.deinit();
+
+    var never_cancel = std.atomic.Value(bool).init(false);
+    try std.testing.expectError(error.Cancelled, client.prompt(allocator, "test", &never_cancel, null));
 }

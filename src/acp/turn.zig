@@ -57,7 +57,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
         const prior = turn.messages[0 .. turn.messages.len - 1];
         const text = turn.messages[prior.len].contentSlice();
         current_images = turn.messages[prior.len].images();
-        break :blk try buildAcpPromptText(turn.allocator, prior, if (replay_history) acp.last_synced_history_len else prior.len, text, true);
+        break :blk try buildAcpPromptText(turn.allocator, prior, if (replay_history) acp.syncedHistoryLen() else prior.len, text, true);
     } else blk: {
         const initial = (try turn.nextAcpInput()) orelse return error.Cancelled;
         defer initial.deinit(turn.allocator);
@@ -65,7 +65,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
             current_images = try turn.recordAcpUserMessage(initial.text, initial.images);
             synced_history_count += 1;
         }
-        break :blk try buildAcpPromptText(turn.allocator, turn.messages, if (replay_history) acp.last_synced_history_len else turn.messages.len, initial.text, initial.is_user);
+        break :blk try buildAcpPromptText(turn.allocator, turn.messages, if (replay_history) acp.syncedHistoryLen() else turn.messages.len, initial.text, initial.is_user);
     };
     defer turn.allocator.free(current_prompt);
 
@@ -154,7 +154,7 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
 
         if (is_final) {
             try turn.noteReadyReports(display_text);
-            acp.last_synced_history_len = synced_history_count + 1;
+            acp.setSyncedHistoryLen(synced_history_count + 1);
             if (tracker.collect_prose and tracker.flushed_any_prose) {
                 try tracker.collectSegment();
                 return buildFinalAcpResponse(turn.allocator, outcome, tracker.collected_prose.items, tracker.had_tool_calls);
@@ -186,13 +186,13 @@ pub fn run(turn: anytype, acp: *acp_client.AcpClient, model_calls: *usize) TurnE
             if (parking_nudges > max_parking_nudges) break;
             break :blk try parking_lot.formatUnfinishedPrompt(turn.allocator);
         };
-        acp.last_synced_history_len = synced_history_count;
+        acp.setSyncedHistoryLen(synced_history_count);
         turn.allocator.free(current_prompt);
         current_prompt = next_prompt;
         retried_unsent = false;
     }
 
-    acp.last_synced_history_len = synced_history_count + 1;
+    acp.setSyncedHistoryLen(synced_history_count + 1);
     return turn.makeParkingLimitResponse(acp.modelName());
 }
 

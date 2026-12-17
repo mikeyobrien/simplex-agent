@@ -45,8 +45,13 @@ pub const Panel = struct {
         return null;
     }
 
+    pub fn abortPaste(self: *Panel) void {
+        self.pasting = false;
+    }
+
     pub fn focus(self: *Panel, entry: store.WorkEntry) void {
         self.focused = true;
+        self.pasting = false;
         self.target = Target.from(entry);
         self.editing = entry.question_choices.len == 0;
     }

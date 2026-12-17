@@ -197,14 +197,56 @@ const InputBuffer = struct {
     }
 };
 
+pub const max_paste_bytes: usize = 256 * 1024;
+const max_paste_idle_ticks: u8 = 4;
+
+pub const CsiBuf = struct {
+    params: [max_csi_bytes]u8 = undefined,
+    len: usize = 0,
+
+    fn append(self: *CsiBuf, byte: u8) void {
+        if (self.len < self.params.len) {
+            self.params[self.len] = byte;
+            self.len += 1;
+        }
+    }
+
+    fn slice(self: *const CsiBuf) []const u8 {
+        return self.params[0..self.len];
+    }
+};
+
+pub const PasteState = struct {
+    saw_cr: bool = false,
+    bytes_received: usize = 0,
+    idle_ticks: u8 = 0,
+};
+
+pub const ParserState = union(enum) {
+    ground,
+    paste: PasteState,
+    paste_csi: struct {
+        paste: PasteState,
+        csi: CsiBuf = .{},
+    },
+
+    pub fn isPasting(self: ParserState) bool {
+        return self != .ground;
+    }
+};
+
 pub const Terminal = struct {
     stdin_fd: std.posix.fd_t,
     saved_termios: ?std.posix.termios,
     resize_watcher: ResizeWatcher,
     last_window: Window,
     input: InputBuffer = .{},
-    in_paste: bool = false,
-    paste_saw_cr: bool = false,
+    parser_state: ParserState = .ground,
+    pending_event: ?Event = null,
+
+    pub fn isInPaste(self: *const Terminal) bool {
+        return self.parser_state.isPasting();
+    }
 
     pub fn init() !Terminal {
         const stdin_fd = std.posix.STDIN_FILENO;
@@ -237,8 +279,8 @@ pub const Terminal = struct {
         }
         self.input.start = 0;
         self.input.end = 0;
-        self.in_paste = false;
-        self.paste_saw_cr = false;
+        self.parser_state = .ground;
+        self.pending_event = null;
         self.resize_watcher.drain();
         self.last_window = detectWindow();
     }
@@ -260,7 +302,19 @@ pub const Terminal = struct {
         return term;
     }
 
+    pub fn feedTestBytes(self: *Terminal, bytes: []const u8) void {
+        self.input.compact();
+        const avail = self.input.data.len - self.input.end;
+        const len = @min(bytes.len, avail);
+        @memcpy(self.input.data[self.input.end .. self.input.end + len], bytes[0..len]);
+        self.input.end += len;
+    }
+
     pub fn tryNextBufferedEvent(self: *Terminal) ?Event {
+        if (self.pending_event) |ev| {
+            self.pending_event = null;
+            return ev;
+        }
         if (self.input.isEmpty()) return null;
         return self.decodeBufferedEvent();
     }
@@ -286,6 +340,10 @@ pub const Terminal = struct {
         extra_wake_fds: []const ?std.posix.fd_t,
         timeout_ms: i32,
     ) !?Event {
+        if (self.pending_event) |ev| {
+            self.pending_event = null;
+            return ev;
+        }
         if (!self.input.isEmpty()) {
             return self.decodeBufferedEvent();
         }
@@ -300,7 +358,10 @@ pub const Terminal = struct {
             extra_slots[i] = poll_set.add(fd);
         }
 
-        if (try poll_set.wait(timeout_ms) == 0) return .tick;
+        if (try poll_set.wait(timeout_ms) == 0) {
+            if (self.onPasteIdleTick()) |ev| return ev;
+            return .tick;
+        }
 
         if (poll_set.isReadable(resize_slot)) {
             self.resize_watcher.drain();
@@ -321,34 +382,130 @@ pub const Terminal = struct {
         return .ignored;
     }
 
-    fn decodeBufferedEvent(self: *Terminal) Event {
-        const byte = self.input.popByte() orelse return .ignored;
-
-        if (self.in_paste) {
-            if (byte == key.escape) {
-                self.paste_saw_cr = false;
-                if (decodePasteEscape(&self.input, self.stdin_fd)) {
-                    self.in_paste = false;
+    fn onPasteIdleTick(self: *Terminal) ?Event {
+        switch (self.parser_state) {
+            .ground => return null,
+            .paste => |*p| {
+                p.idle_ticks +|= 1;
+                if (p.idle_ticks >= max_paste_idle_ticks) {
+                    self.parser_state = .ground;
                     return .paste_end;
                 }
+                return null;
+            },
+            .paste_csi => |*pc| {
+                pc.paste.idle_ticks +|= 1;
+                if (pc.paste.idle_ticks >= max_paste_idle_ticks) {
+                    self.parser_state = .ground;
+                    return .paste_end;
+                }
+                return null;
+            },
+        }
+    }
+
+    fn abortPasteWithFollowup(self: *Terminal, followup: ?Event) Event {
+        self.parser_state = .ground;
+        if (followup) |ev| self.pending_event = ev;
+        return .paste_end;
+    }
+
+    fn finishPasteCsi(self: *Terminal, paste: PasteState, params: []const u8, final_byte: u8) Event {
+        if (final_byte == '~' and std.mem.eql(u8, params, "201")) {
+            return self.abortPasteWithFollowup(null);
+        }
+        if (params.len == 0 and final_byte == 'O') {
+            return self.abortPasteWithFollowup(.focus_out);
+        }
+        if (params.len == 0 and final_byte == 'I') {
+            return self.abortPasteWithFollowup(.focus_in);
+        }
+        self.parser_state = .{ .paste = paste };
+        return .ignored;
+    }
+
+    fn consumePasteCsi(self: *Terminal, paste: PasteState, initial_csi: CsiBuf) Event {
+        var csi = initial_csi;
+        while (csi.len < max_csi_bytes) {
+            const next = self.input.nextByteWithTimeout(self.stdin_fd, csi_byte_timeout_ms) orelse {
+                self.parser_state = .{ .paste_csi = .{ .paste = paste, .csi = csi } };
                 return .ignored;
+            };
+            if (next >= key.csi_final_min and next <= key.csi_final_max) {
+                return self.finishPasteCsi(paste, csi.slice(), next);
             }
-            if (byte == '\r') {
-                self.paste_saw_cr = true;
-                return .{ .char = '\n' };
+            if (next == key.escape) {
+                return self.abortPasteWithFollowup(.escape);
             }
-            if (byte == '\n') {
-                if (self.paste_saw_cr) {
-                    self.paste_saw_cr = false;
+            if (next == key.ctrl_c and self.input.isEmpty()) {
+                return self.abortPasteWithFollowup(.ctrl_c);
+            }
+            csi.append(next);
+        }
+        self.parser_state = .{ .paste = paste };
+        return .ignored;
+    }
+
+    fn decodeBufferedEvent(self: *Terminal) Event {
+        if (self.pending_event) |ev| {
+            self.pending_event = null;
+            return ev;
+        }
+        const byte = self.input.popByte() orelse return .ignored;
+
+        switch (self.parser_state) {
+            .paste_csi => |pc| {
+                var paste = pc.paste;
+                paste.idle_ticks = 0;
+                if (byte >= key.csi_final_min and byte <= key.csi_final_max) {
+                    return self.finishPasteCsi(paste, pc.csi.slice(), byte);
+                }
+                if (byte == key.escape) {
+                    return self.abortPasteWithFollowup(.escape);
+                }
+                if (byte == key.ctrl_c and self.input.isEmpty()) {
+                    return self.abortPasteWithFollowup(.ctrl_c);
+                }
+                var csi = pc.csi;
+                csi.append(byte);
+                return self.consumePasteCsi(paste, csi);
+            },
+            .paste => |*paste| {
+                paste.idle_ticks = 0;
+                if (byte == key.escape) {
+                    paste.saw_cr = false;
+                    const lead = self.input.nextByteWithTimeout(self.stdin_fd, csi_byte_timeout_ms) orelse {
+                        return self.abortPasteWithFollowup(.escape);
+                    };
+                    if (lead == '[') {
+                        return self.consumePasteCsi(paste.*, .{});
+                    }
+                    if (lead == key.escape) {
+                        return self.abortPasteWithFollowup(.escape);
+                    }
                     return .ignored;
                 }
-                return .{ .char = '\n' };
-            }
-            self.paste_saw_cr = false;
-            if (byte == '\t' or (byte >= key.first_printable and byte <= key.last_printable) or byte >= 0x80) {
-                return .{ .char = byte };
-            }
-            return .ignored;
+                if (byte == key.ctrl_c and self.input.isEmpty()) {
+                    return self.abortPasteWithFollowup(.ctrl_c);
+                }
+                if (byte == '\r') {
+                    paste.saw_cr = true;
+                    return self.emitPasteByte(paste, '\n');
+                }
+                if (byte == '\n') {
+                    if (paste.saw_cr) {
+                        paste.saw_cr = false;
+                        return .ignored;
+                    }
+                    return self.emitPasteByte(paste, '\n');
+                }
+                paste.saw_cr = false;
+                if (byte == '\t' or (byte >= key.first_printable and byte <= key.last_printable) or byte >= 0x80) {
+                    return self.emitPasteByte(paste, byte);
+                }
+                return .ignored;
+            },
+            .ground => {},
         }
 
         return switch (byte) {
@@ -366,7 +523,7 @@ pub const Terminal = struct {
             0x16 => .paste_clipboard,
             key.ctrl_w => .delete_word,
             key.ctrl_z => .undo_deepen,
-            key.escape => decodeEscapeEvent(&self.input, self.stdin_fd, &self.in_paste),
+            key.escape => decodeEscapeEvent(&self.input, self.stdin_fd, &self.parser_state),
             '\r' => .submit,
             '\n' => if (self.saved_termios != null) .{ .char = '\n' } else .submit,
             '\t' => .tab,
@@ -374,6 +531,15 @@ pub const Terminal = struct {
             key.first_printable...key.last_printable, 0x80...0xFF => .{ .char = byte },
             else => .ignored,
         };
+    }
+
+    fn emitPasteByte(self: *Terminal, paste: *PasteState, ch: u8) Event {
+        paste.bytes_received += 1;
+        if (paste.bytes_received >= max_paste_bytes) {
+            self.parser_state = .ground;
+            self.pending_event = .paste_end;
+        }
+        return .{ .char = ch };
     }
 };
 
@@ -419,30 +585,7 @@ fn applyRawMode(fd: std.posix.fd_t, original: std.posix.termios) !void {
     try std.posix.tcsetattr(fd, .FLUSH, raw);
 }
 
-fn decodePasteEscape(input: *InputBuffer, stdin_fd: std.posix.fd_t) bool {
-    const lead = input.nextByteWithTimeout(stdin_fd, csi_byte_timeout_ms) orelse return false;
-    if (lead != '[') return false;
-
-    var params: [max_csi_bytes]u8 = undefined;
-    var param_len: usize = 0;
-    var final_byte: u8 = 0;
-
-    for (0..max_csi_bytes) |_| {
-        const byte = input.nextByteWithTimeout(stdin_fd, csi_byte_timeout_ms) orelse break;
-        if (byte >= key.csi_final_min and byte <= key.csi_final_max) {
-            final_byte = byte;
-            break;
-        }
-        if (param_len < params.len) {
-            params[param_len] = byte;
-            param_len += 1;
-        }
-    }
-
-    return final_byte == '~' and std.mem.eql(u8, params[0..param_len], "201");
-}
-
-fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *bool) Event {
+fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, parser_state: *ParserState) Event {
     const lead = input.nextByteWithTimeout(stdin_fd, escape_followup_timeout_ms) orelse return .escape;
 
     if (lead == '\r' or lead == '\n') return .{ .char = '\n' };
@@ -472,11 +615,11 @@ fn decodeEscapeEvent(input: *InputBuffer, stdin_fd: std.posix.fd_t, in_paste: *b
 
         if (final_byte == '~') {
             if (std.mem.eql(u8, params[0..param_len], "200")) {
-                in_paste.* = true;
+                parser_state.* = .{ .paste = .{} };
                 return .paste_start;
             }
             if (std.mem.eql(u8, params[0..param_len], "201")) {
-                in_paste.* = false;
+                parser_state.* = .ground;
                 return .paste_end;
             }
         }
@@ -908,7 +1051,7 @@ test "decodes bracketed paste with multiline CRLF, UTF-8, and embedded Ctrl-C wi
     try std.testing.expect(saw_paste_end);
     try std.testing.expect(!saw_quit);
     try std.testing.expect(saw_submit);
-    try std.testing.expect(!terminal.in_paste);
+    try std.testing.expect(!terminal.isInPaste());
     try std.testing.expectEqualStrings("hello\n“café”\nend", collected.items);
     try std.testing.expectEqual(Event.paste_clipboard, parseCsiEvent("118;9", 'u').?);
     try std.testing.expectEqual(Event{ .char = '\n' }, parseCsiEvent("13;2", 'u').?);
@@ -1049,4 +1192,62 @@ test "Alt+A focuses the answer across terminal protocols and focus reports stay 
     try std.testing.expectEqual(Event.focus_answer, parseCsiEvent("97;3", 'u').?);
     try std.testing.expectEqual(Event.focus_answer, parseCsiEvent("27;3;97", '~').?);
     try std.testing.expect(parseCsiEvent("97;3:2", 'u') == null);
+}
+
+test "ParserState recovers from lost paste end on bare Escape, standalone Ctrl+C, focus change, split terminator, and idle ticks" {
+    {
+        var t = Terminal.initTestBuffered("\x1b[200~stuck\x1b");
+        try std.testing.expectEqual(Event.paste_start, t.tryNextBufferedEvent().?);
+        try std.testing.expect(t.isInPaste());
+        for ("stuck") |ch| try std.testing.expectEqual(Event{ .char = ch }, t.tryNextBufferedEvent().?);
+        try std.testing.expectEqual(Event.paste_end, t.tryNextBufferedEvent().?);
+        try std.testing.expect(!t.isInPaste());
+        try std.testing.expectEqual(Event.escape, t.tryNextBufferedEvent().?);
+        try std.testing.expect(t.tryNextBufferedEvent() == null);
+    }
+    {
+        var t = Terminal.initTestBuffered("\x1b[200~ab\x03");
+        try std.testing.expectEqual(Event.paste_start, t.tryNextBufferedEvent().?);
+        try std.testing.expectEqual(Event{ .char = 'a' }, t.tryNextBufferedEvent().?);
+        try std.testing.expectEqual(Event{ .char = 'b' }, t.tryNextBufferedEvent().?);
+        try std.testing.expectEqual(Event.paste_end, t.tryNextBufferedEvent().?);
+        try std.testing.expect(!t.isInPaste());
+        try std.testing.expectEqual(Event.ctrl_c, t.tryNextBufferedEvent().?);
+    }
+    {
+        var t = Terminal.initTestBuffered("\x1b[200~hi\x1b[O");
+        try std.testing.expectEqual(Event.paste_start, t.tryNextBufferedEvent().?);
+        try std.testing.expectEqual(Event{ .char = 'h' }, t.tryNextBufferedEvent().?);
+        try std.testing.expectEqual(Event{ .char = 'i' }, t.tryNextBufferedEvent().?);
+        try std.testing.expectEqual(Event.paste_end, t.tryNextBufferedEvent().?);
+        try std.testing.expect(!t.isInPaste());
+        try std.testing.expectEqual(Event.focus_out, t.tryNextBufferedEvent().?);
+    }
+    {
+        var t = Terminal.initTestBuffered("\x1b[200~ok\x1b[20");
+        try std.testing.expectEqual(Event.paste_start, t.tryNextBufferedEvent().?);
+        try std.testing.expectEqual(Event{ .char = 'o' }, t.tryNextBufferedEvent().?);
+        try std.testing.expectEqual(Event{ .char = 'k' }, t.tryNextBufferedEvent().?);
+        try std.testing.expectEqual(Event.ignored, t.tryNextBufferedEvent().?);
+        try std.testing.expect(t.isInPaste());
+        t.feedTestBytes("1~x");
+        try std.testing.expectEqual(Event.paste_end, t.tryNextBufferedEvent().?);
+        try std.testing.expect(!t.isInPaste());
+        try std.testing.expectEqual(Event{ .char = 'x' }, t.tryNextBufferedEvent().?);
+    }
+    {
+        var t = Terminal.initTestBuffered("\x1b[200~unterminated");
+        try std.testing.expectEqual(Event.paste_start, t.tryNextBufferedEvent().?);
+        while (t.tryNextBufferedEvent()) |_| {}
+        try std.testing.expect(t.isInPaste());
+        var ended = false;
+        for (0..max_paste_idle_ticks) |_| {
+            if (t.onPasteIdleTick()) |ev| {
+                try std.testing.expectEqual(Event.paste_end, ev);
+                ended = true;
+            }
+        }
+        try std.testing.expect(ended);
+        try std.testing.expect(!t.isInPaste());
+    }
 }

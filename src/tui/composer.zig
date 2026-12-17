@@ -177,12 +177,21 @@ pub const Composer = struct {
         }
     }
 
+    pub const max_paste_bytes: usize = 256 * 1024;
+
     pub fn addByte(self: *Composer, allocator: std.mem.Allocator, byte: u8) void {
         if (self.paste_active) {
-            self.paste_buffer.append(allocator, byte) catch {};
+            if (self.paste_buffer.items.len < max_paste_bytes) {
+                self.paste_buffer.append(allocator, byte) catch {};
+            }
             return;
         }
         _ = self.insertSliceAtCursor(&.{byte});
+    }
+
+    pub fn abortPaste(self: *Composer) void {
+        self.paste_active = false;
+        self.paste_buffer.clearRetainingCapacity();
     }
 
     pub fn addSlice(self: *Composer, allocator: std.mem.Allocator, input: []const u8) bool {

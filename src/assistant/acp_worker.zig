@@ -92,6 +92,7 @@ pub const Attempt = struct {
     prompt: []const u8,
     deadline_ms: ?i64 = null,
     heartbeat_interval_ms: i64 = 30_000,
+    outcome_drain_grace_ms: i64 = 500,
     job_cancel: *const Flag,
     observer: codemode.HostObserver,
     delegation: codemode.DelegationBridge,
@@ -126,7 +127,7 @@ pub const Attempt = struct {
         var bridge = Bridge{ .attempt = self };
         const watchdog = try std.Thread.spawn(.{}, Bridge.watch, .{&bridge});
         defer {
-            bridge.done.store(true, .release);
+            bridge.finish();
             watchdog.join();
         }
         const worker: acp.Worker = .{
@@ -163,19 +164,19 @@ pub const Attempt = struct {
             .worker = worker,
         });
         defer client.deinit();
-        defer bridge.cancelled.store(true, .release);
+        defer bridge.finish();
         if (!worker.allow_default_model) {
             try client.pinWorkerSelection(self.model, self.effort);
         } else if (self.effort) |effort| {
             try client.setEffort(effort);
         }
         if (!bridge.isActive()) return if (bridge.expired()) error.Timeout else error.Cancelled;
-        const outcome = client.prompt(allocator, self.prompt, &bridge.cancelled, .{
+        const outcome = client.prompt(allocator, self.prompt, &bridge.client_cancel, .{
             .ctx = &bridge,
             .onPromptSent = if (self.optional_backend == null or is_codex) Bridge.openTools else null,
             .onToolUpdate = if (self.optional_backend != null) Bridge.reportExternalTool else null,
         }) catch |err| {
-            if (bridge.expired()) return error.Timeout;
+            if (classifyPromptError(err, bridge.expired())) |mapped| return mapped;
             if (self.optional_backend != null) if (client.lastErrorMessage()) |message| {
                 detail.* = try allocator.dupe(u8, message);
             };
@@ -185,14 +186,35 @@ pub const Attempt = struct {
     }
 };
 
+const WorkerPhase = enum(u8) {
+    starting,
+    prompted,
+    in_tool_call,
+    outcome_recorded,
+    cancelled,
+    finished,
+
+    fn isLive(self: WorkerPhase) bool {
+        return switch (self) {
+            .starting, .prompted, .in_tool_call => true,
+            .outcome_recorded, .cancelled, .finished => false,
+        };
+    }
+};
+
+fn classifyPromptError(err: acp.ClientError, is_expired: bool) ?acp.ClientError {
+    if (is_expired and (err == error.Cancelled or err == error.Timeout)) {
+        return error.Timeout;
+    }
+    return null;
+}
+
 const Bridge = struct {
     attempt: Attempt,
-    cancelled: Flag = .init(false),
-    done: Flag = .init(false),
-    outcome_ready: Flag = .init(false),
-    prompted: Flag = .init(false),
-    accepting_actions: bool = false,
-    calls: usize = 0,
+    phase: std.atomic.Value(WorkerPhase) = .init(.starting),
+    client_cancel: Flag = .init(false),
+    outcome_recorded_ms: std.atomic.Value(i64) = .init(0),
+    calls: std.atomic.Value(usize) = .init(0),
 
     fn reportExternalTool(raw: *anyopaque, _: bool, event: @import("../acp/protocol.zig").ToolEvent) void {
         const self: *Bridge = @ptrCast(@alignCast(raw));
@@ -201,7 +223,34 @@ const Bridge = struct {
 
     fn openTools(raw: *anyopaque) void {
         const self: *Bridge = @ptrCast(@alignCast(raw));
-        self.prompted.store(true, .release);
+        _ = self.phase.cmpxchgStrong(.starting, .prompted, .acq_rel, .acquire);
+    }
+
+    fn finish(self: *Bridge) void {
+        self.client_cancel.store(true, .release);
+        var cur = self.phase.load(.acquire);
+        while (cur != .finished) {
+            if (self.phase.cmpxchgWeak(cur, .finished, .acq_rel, .acquire)) |observed| {
+                cur = observed;
+            } else break;
+        }
+    }
+
+    fn tryCancel(self: *Bridge) bool {
+        var cur = self.phase.load(.acquire);
+        while (cur.isLive()) {
+            if (self.phase.cmpxchgWeak(cur, .cancelled, .acq_rel, .acquire)) |observed| {
+                cur = observed;
+            } else {
+                self.client_cancel.store(true, .release);
+                return true;
+            }
+        }
+        if (cur == .cancelled) {
+            self.client_cancel.store(true, .release);
+            return true;
+        }
+        return false;
     }
 
     fn expired(self: *const Bridge) bool {
@@ -209,17 +258,39 @@ const Bridge = struct {
         return Io.Clock.awake.now(self.attempt.io).toMilliseconds() >= deadline_ms;
     }
 
-    fn isActive(self: *const Bridge) bool {
+    fn isExternallyActive(self: *const Bridge) bool {
         const attempt = self.attempt;
-        return !self.cancelled.load(.acquire) and !attempt.job_cancel.load(.acquire) and
-            !self.expired() and attempt.hooks.is_current(attempt.hooks.ctx);
+        return !attempt.job_cancel.load(.acquire) and
+            !self.expired() and
+            attempt.hooks.is_current(attempt.hooks.ctx);
+    }
+
+    fn isActive(self: *const Bridge) bool {
+        const cur = self.phase.load(.acquire);
+        return cur.isLive() and self.isExternallyActive();
     }
 
     fn watch(self: *Bridge) void {
         var last_heartbeat_ms = Io.Clock.awake.now(self.attempt.io).toMilliseconds();
-        while (!self.done.load(.acquire)) {
-            if (!self.isActive() or self.outcome_ready.load(.acquire)) {
-                self.cancelled.store(true, .release);
+        while (true) {
+            const cur = self.phase.load(.acquire);
+            if (cur == .finished or cur == .cancelled) {
+                if (cur == .cancelled) self.client_cancel.store(true, .release);
+                return;
+            }
+            if (cur == .outcome_recorded) {
+                const now_ms = Io.Clock.awake.now(self.attempt.io).toMilliseconds();
+                const recorded_ms = self.outcome_recorded_ms.load(.acquire);
+                const grace = @max(self.attempt.outcome_drain_grace_ms, 0);
+                if (!self.isExternallyActive() or (recorded_ms > 0 and now_ms - recorded_ms >= grace)) {
+                    self.client_cancel.store(true, .release);
+                    return;
+                }
+                self.attempt.io.sleep(.fromMilliseconds(25), .awake) catch {};
+                continue;
+            }
+            if (!self.isExternallyActive()) {
+                _ = self.tryCancel();
                 return;
             }
             if (self.attempt.hooks.heartbeat) |send_heartbeat| {
@@ -239,26 +310,37 @@ const Bridge = struct {
 
     fn call(raw: *anyopaque, allocator: Allocator, method: []const u8, args: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
         const self: *Bridge = @ptrCast(@alignCast(raw));
-        if (!self.isActive()) return failure(allocator, "The delegation attempt ended or its revision changed");
-        if (!self.prompted.load(.acquire)) return failure(allocator, "The delegation prompt has not been sent");
+        if (!self.isExternallyActive()) return failure(allocator, "The delegation attempt ended or its revision changed");
+        const initial_phase = self.phase.load(.acquire);
+        if (initial_phase == .starting) return failure(allocator, "The delegation prompt has not been sent");
+        if (initial_phase == .outcome_recorded) return failure(allocator, "The delegation already has an outcome");
+        if (!initial_phase.isLive()) return failure(allocator, "The delegation attempt ended or its revision changed");
         if (!std.mem.eql(u8, method, "codemode") or args.len != 2 or args[0] != .string or args[1] != .string) {
             return failure(allocator, "Expected the job-scoped codemode tool");
         }
         const attempt = self.attempt;
         if (attempt.hooks.has_outcome(attempt.hooks.ctx)) return failure(allocator, "The delegation already has an outcome");
 
-        self.calls += 1;
+        if (self.phase.cmpxchgStrong(.prompted, .in_tool_call, .acq_rel, .acquire)) |observed| {
+            if (observed == .outcome_recorded) return failure(allocator, "The delegation already has an outcome");
+            return failure(allocator, "The delegation attempt ended or its revision changed");
+        }
+
+        const call_num = self.calls.fetchAdd(1, .acq_rel) + 1;
         var call_buf: [64]u8 = undefined;
-        const call_id = std.fmt.bufPrint(&call_buf, "acp-worker-{d}", .{self.calls}) catch unreachable;
+        const call_id = std.fmt.bufPrint(&call_buf, "acp-worker-{d}", .{call_num}) catch unreachable;
         attempt.hooks.report_tool(attempt.hooks.ctx, args[1].string);
-        self.accepting_actions = true;
         defer {
-            self.accepting_actions = false;
-            if (attempt.hooks.has_outcome(attempt.hooks.ctx)) self.outcome_ready.store(true, .release);
+            if (attempt.hooks.has_outcome(attempt.hooks.ctx)) {
+                self.outcome_recorded_ms.store(Io.Clock.awake.now(attempt.io).toMilliseconds(), .release);
+                _ = self.phase.cmpxchgStrong(.in_tool_call, .outcome_recorded, .acq_rel, .acquire);
+            } else {
+                _ = self.phase.cmpxchgStrong(.in_tool_call, .prompted, .acq_rel, .acquire);
+            }
         }
         const result = attempt.tools.execute(args[0].string, .{
             .call_id = call_id,
-            .cancelled = &self.cancelled,
+            .cancelled = &self.client_cancel,
             .observer = attempt.observer,
             .delegation = .{ .ctx = self, .onCall = delegate },
         }) catch |err| switch (err) {
@@ -266,7 +348,9 @@ const Bridge = struct {
             else => return failure(allocator, @errorName(err)),
         };
         defer result.deinit(attempt.tools.backend.allocator);
-        if (!self.isActive()) return failure(allocator, "The delegation attempt ended or its revision changed");
+        if (self.phase.load(.acquire) != .in_tool_call or !self.isExternallyActive()) {
+            return failure(allocator, "The delegation attempt ended or its revision changed");
+        }
         const clean_value = try turn_policy.stripChatTemplateTokens(allocator, result.value);
         if (result.failed) {
             defer allocator.free(clean_value);
@@ -278,7 +362,9 @@ const Bridge = struct {
     fn delegate(raw: *anyopaque, allocator: Allocator, method: []const u8, args: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
         const self: *Bridge = @ptrCast(@alignCast(raw));
         const attempt = self.attempt;
-        if (!self.accepting_actions or !self.isActive()) return failure(allocator, "The delegation attempt ended or its revision changed");
+        if (self.phase.load(.acquire) != .in_tool_call or !self.isExternallyActive()) {
+            return failure(allocator, "The delegation attempt ended or its revision changed");
+        }
         if (attempt.hooks.has_outcome(attempt.hooks.ctx)) return failure(allocator, "The delegation already has an outcome");
         for ([_][]const u8{ "progress", "question", "split", "finish", "emit", "wake", "handoff", "wakeNow", "snooze" }) |allowed| {
             if (std.mem.eql(u8, method, allowed)) return attempt.delegation.onCall(attempt.delegation.ctx, allocator, method, args);
@@ -438,4 +524,116 @@ test "optional worker checks separate a missing adapter path from a missing API 
     try std.testing.expectError(error.OptionalAcpAuthUnavailable, checkOptional(.codex_acp, .readonly, &env, false));
     try env.put("SIMPLEX_CODEX_ACP_API_KEY", "fixture-key");
     try checkOptional(.codex_acp, .readonly, &env, true);
+}
+
+test "WorkerPhase CAS state machine prevents Bridge.watch from cancelling within 25ms after delegate.finish and preserves non-timeout errors" {
+    try std.testing.expectEqual(@as(?acp.ClientError, error.Timeout), classifyPromptError(error.Cancelled, true));
+    try std.testing.expectEqual(@as(?acp.ClientError, error.Timeout), classifyPromptError(error.Timeout, true));
+    try std.testing.expectEqual(@as(?acp.ClientError, null), classifyPromptError(error.OutOfMemory, true));
+    try std.testing.expectEqual(@as(?acp.ClientError, null), classifyPromptError(error.WorkerCapabilityUnavailable, true));
+    try std.testing.expectEqual(@as(?acp.ClientError, null), classifyPromptError(error.InvalidModel, true));
+    try std.testing.expectEqual(@as(?acp.ClientError, null), classifyPromptError(error.Cancelled, false));
+
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const backend: ToolContext.Backend = .{
+        .allocator = allocator,
+        .io = io,
+        .state_dir = tmp.dir,
+        .workspace = tmp.dir,
+        .environ_map = null,
+        .mcp = null,
+    };
+    var prepared = try backend.prepare(null, .{ .kind = .shared }, null);
+    defer prepared.deinit(allocator);
+    var tools = try backend.attach(null, prepared);
+    defer _ = tools.teardown();
+
+    const HookState = struct {
+        current: bool = true,
+        outcome: std.atomic.Value(bool) = .init(false),
+        fn isCurrent(raw: *anyopaque) bool {
+            return @as(*@This(), @ptrCast(@alignCast(raw))).current;
+        }
+        fn reportTool(_: *anyopaque, _: []const u8) void {}
+        fn hasOutcome(raw: *anyopaque) bool {
+            return @as(*@This(), @ptrCast(@alignCast(raw))).outcome.load(.acquire);
+        }
+        fn onDlg(raw: *anyopaque, a: Allocator, method: []const u8, _: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
+            const st: *@This() = @ptrCast(@alignCast(raw));
+            if (std.mem.eql(u8, method, "finish")) st.outcome.store(true, .release);
+            return .{ .json = try a.dupe(u8, "{\"ok\":true}") };
+        }
+        fn onTool(_: *anyopaque, card: @import("../agent/tools.zig").ToolCard) void {
+            card.deinit(std.testing.allocator);
+        }
+    };
+
+    var hooks_state = HookState{};
+    var job_cancel = Flag.init(false);
+    var bridge = Bridge{
+        .attempt = .{
+            .backend = .{ .executable = "" },
+            .io = io,
+            .tools = &tools,
+            .model = "m1",
+            .effort = null,
+            .system_prompt = "",
+            .prompt = "test",
+            .outcome_drain_grace_ms = 250,
+            .job_cancel = &job_cancel,
+            .observer = .{ .ctx = &hooks_state, .onToolStarted = HookState.onTool, .onToolFinished = HookState.onTool },
+            .delegation = .{ .ctx = &hooks_state, .onCall = HookState.onDlg },
+            .hooks = .{
+                .ctx = &hooks_state,
+                .is_current = HookState.isCurrent,
+                .report_tool = HookState.reportTool,
+                .has_outcome = HookState.hasOutcome,
+            },
+        },
+    };
+
+    const pre_prompt = try Bridge.call(&bridge, allocator, "codemode", &.{ .{ .string = "return 1;" }, .{ .string = "t" } });
+    defer switch (pre_prompt) {
+        .json => |j| allocator.free(j),
+        .err => |e| allocator.free(e.message),
+        .started => unreachable,
+    };
+    try std.testing.expect(pre_prompt == .err);
+
+    Bridge.openTools(&bridge);
+    try std.testing.expectEqual(WorkerPhase.prompted, bridge.phase.load(.acquire));
+
+    const watchdog = try std.Thread.spawn(.{}, Bridge.watch, .{&bridge});
+    defer {
+        bridge.finish();
+        watchdog.join();
+    }
+
+    const res = try Bridge.call(&bridge, allocator, "codemode", &.{
+        .{ .string = "delegate.finish('done'); return 'ok';" },
+        .{ .string = "finish-call" },
+    });
+    defer switch (res) {
+        .json => |j| allocator.free(j),
+        .err => |e| allocator.free(e.message),
+        .started => unreachable,
+    };
+    try std.testing.expect(res == .json);
+    try std.testing.expectEqual(WorkerPhase.outcome_recorded, bridge.phase.load(.acquire));
+
+    try io.sleep(.fromMilliseconds(60), .awake);
+    try std.testing.expect(!bridge.client_cancel.load(.acquire));
+    try std.testing.expectEqual(WorkerPhase.outcome_recorded, bridge.phase.load(.acquire));
+
+    const second = try Bridge.call(&bridge, allocator, "codemode", &.{ .{ .string = "return 2;" }, .{ .string = "t2" } });
+    defer switch (second) {
+        .json => |j| allocator.free(j),
+        .err => |e| allocator.free(e.message),
+        .started => unreachable,
+    };
+    try std.testing.expect(second == .err);
 }
