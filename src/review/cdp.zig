@@ -466,12 +466,22 @@ pub fn discoverTargetWsUrl(
     return (try extractWsUrlFromJson(allocator, ver_resp.body)) orelse error.InvalidResponse;
 }
 
+pub const WsOpenState = struct {
+    stream: std.Io.net.Stream,
+    frag: ?std.ArrayList(u8) = null,
+};
+
+pub const WsState = union(enum) {
+    open: WsOpenState,
+    peer_closed: std.Io.net.Stream,
+    closed,
+};
+
 pub const WsConnection = struct {
     allocator: Allocator,
     io: Io,
-    stream: std.Io.net.Stream,
+    state: WsState,
     read_buf: std.ArrayList(u8) = .empty,
-    closed: bool = false,
 
     pub fn connect(allocator: Allocator, io: Io, ws_url: []const u8, timeout_ms: i32) !WsConnection {
         const parsed = try parseEndpointUrl(ws_url);
@@ -530,19 +540,43 @@ pub const WsConnection = struct {
         return .{
             .allocator = allocator,
             .io = io,
-            .stream = stream,
+            .state = .{ .open = .{ .stream = stream } },
             .read_buf = buf,
         };
     }
 
     pub fn close(self: *WsConnection) void {
-        if (!self.closed) {
-            self.sendFrame(0x8, &.{}) catch {};
-            self.stream.close(self.io);
-            self.closed = true;
+        switch (self.state) {
+            .open => {
+                self.sendFrame(0x8, &.{}) catch {};
+                var open = self.state.open;
+                if (open.frag) |*frag| {
+                    frag.deinit(self.allocator);
+                }
+                open.stream.close(self.io);
+                self.state = .closed;
+            },
+            .peer_closed => |stream| {
+                stream.close(self.io);
+                self.state = .closed;
+            },
+            .closed => {},
         }
         self.read_buf.deinit(self.allocator);
         self.read_buf = .empty;
+    }
+
+    fn transitionToPeerClosed(self: *WsConnection) void {
+        switch (self.state) {
+            .open => {
+                var open = self.state.open;
+                if (open.frag) |*frag| {
+                    frag.deinit(self.allocator);
+                }
+                self.state = .{ .peer_closed = open.stream };
+            },
+            .peer_closed, .closed => {},
+        }
     }
 
     pub fn sendText(self: *WsConnection, payload: []const u8) !void {
@@ -550,7 +584,10 @@ pub const WsConnection = struct {
     }
 
     pub fn sendFrame(self: *WsConnection, opcode: u8, payload: []const u8) !void {
-        if (self.closed) return error.WriteFailed;
+        const handle = switch (self.state) {
+            .open => |open| open.stream.socket.handle,
+            .peer_closed, .closed => return error.WriteFailed,
+        };
         var frame: std.ArrayList(u8) = .empty;
         defer frame.deinit(self.allocator);
 
@@ -578,21 +615,30 @@ pub const WsConnection = struct {
         for (payload, 0..) |b, i| {
             frame.items[payload_start + i] = b ^ mask[i & 3];
         }
-        try writeAllFd(self.stream.socket.handle, frame.items);
+        try writeAllFd(handle, frame.items);
     }
 
     pub fn readTextMessage(self: *WsConnection, timeout_ms: i32) ![]u8 {
-        var assembled: std.ArrayList(u8) = .empty;
-        errdefer assembled.deinit(self.allocator);
-        var in_fragment = false;
+        if (self.state != .open) return error.UnexpectedEof;
+
+        const deadline_ms: ?i64 = if (timeout_ms > 0)
+            std.Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, timeout_ms)
+        else
+            null;
 
         while (true) {
-            const frame = try self.readSingleFrame(timeout_ms);
+            const wait_ms: i32 = if (deadline_ms) |dl| blk: {
+                const rem = dl - std.Io.Clock.awake.now(self.io).toMilliseconds();
+                if (rem <= 0) return error.TimedOut;
+                break :blk @intCast(@min(rem, @as(i64, std.math.maxInt(i32))));
+            } else timeout_ms;
+
+            const frame = try self.readSingleFrame(wait_ms);
             defer self.allocator.free(frame.payload);
 
             switch (frame.opcode) {
                 0x8 => {
-                    self.closed = true;
+                    self.transitionToPeerClosed();
                     return error.UnexpectedEof;
                 },
                 0x9 => {
@@ -601,20 +647,30 @@ pub const WsConnection = struct {
                 },
                 0xA => continue,
                 0x1 => {
-                    if (in_fragment) return error.ProtocolError;
+                    const open = &self.state.open;
+                    if (open.frag != null) return error.ProtocolError;
                     if (frame.fin) {
                         return try self.allocator.dupe(u8, frame.payload);
                     }
                     if (frame.payload.len > max_ws_message_bytes) return error.MessageTooLarge;
+                    var assembled: std.ArrayList(u8) = .empty;
+                    errdefer assembled.deinit(self.allocator);
                     try assembled.appendSlice(self.allocator, frame.payload);
-                    in_fragment = true;
+                    open.frag = assembled;
                 },
                 0x0 => {
-                    if (!in_fragment) return error.ProtocolError;
-                    if (assembled.items.len + frame.payload.len > max_ws_message_bytes) return error.MessageTooLarge;
-                    try assembled.appendSlice(self.allocator, frame.payload);
+                    const open = &self.state.open;
+                    const frag = if (open.frag) |*f| f else return error.ProtocolError;
+                    if (frag.items.len + frame.payload.len > max_ws_message_bytes) {
+                        frag.deinit(self.allocator);
+                        open.frag = null;
+                        return error.MessageTooLarge;
+                    }
+                    try frag.appendSlice(self.allocator, frame.payload);
                     if (frame.fin) {
-                        return assembled.toOwnedSlice(self.allocator);
+                        const out = try frag.toOwnedSlice(self.allocator);
+                        open.frag = null;
+                        return out;
                     }
                 },
                 else => continue,
@@ -689,8 +745,15 @@ pub const WsConnection = struct {
                 }
             }
 
-            const n = try readSomeFd(self.stream.socket.handle, &tmp, timeout_ms);
-            if (n == 0) return error.UnexpectedEof;
+            const handle = switch (self.state) {
+                .open => |open| open.stream.socket.handle,
+                .peer_closed, .closed => return error.UnexpectedEof,
+            };
+            const n = try readSomeFd(handle, &tmp, timeout_ms);
+            if (n == 0) {
+                self.transitionToPeerClosed();
+                return error.UnexpectedEof;
+            }
             if (self.read_buf.items.len + n > max_ws_message_bytes + 64) return error.MessageTooLarge;
             try self.read_buf.appendSlice(self.allocator, tmp[0..n]);
         }
@@ -898,6 +961,36 @@ fn resolveChromeExecutable(
     return error.ChromeNotFound;
 }
 
+pub const FrameTracker = struct {
+    latest_frame: ?ScreencastFrame = null,
+    last_rendered_seq: u64 = 0,
+    last_rendered_size: ?kitty.Size = null,
+    last_render_ms: i64 = 0,
+
+    pub fn deinit(self: *FrameTracker, allocator: Allocator) void {
+        if (self.latest_frame) |*frame| {
+            frame.deinit(allocator);
+            self.latest_frame = null;
+        }
+        self.last_rendered_seq = 0;
+        self.last_rendered_size = null;
+        self.last_render_ms = 0;
+    }
+};
+
+pub const ScreencastState = union(enum) {
+    stopped,
+    active: FrameTracker,
+
+    pub fn deinit(self: *ScreencastState, allocator: Allocator) void {
+        switch (self.*) {
+            .stopped => {},
+            .active => |*tracker| tracker.deinit(allocator),
+        }
+        self.* = .stopped;
+    }
+};
+
 pub const ReviewSession = struct {
     allocator: Allocator,
     io: Io,
@@ -907,11 +1000,8 @@ pub const ReviewSession = struct {
     command_timeout_ms: i32 = 10_000,
     kitty_image_id: u32 = default_kitty_image_id,
     min_screencast_interval_ms: i64 = 0,
-    last_render_ms: i64 = 0,
-    last_rendered_seq: u64 = 0,
     last_rendered_size: ?kitty.Size = null,
-    screencast_active: bool = false,
-    latest_frame: ?ScreencastFrame = null,
+    screencast: ScreencastState = .stopped,
     console_entries: std.ArrayList(ConsoleEntry) = .empty,
     max_console_entries: usize = default_console_capacity,
     session_stats: SessionStats = .{},
@@ -981,9 +1071,10 @@ pub const ReviewSession = struct {
     }
 
     pub fn close(self: *ReviewSession) void {
-        if (self.screencast_active) {
+        if (self.screencast == .active) {
             self.sendCommandDiscard("Page.stopScreencast", "{}") catch {};
-            self.screencast_active = false;
+            self.screencast.deinit(self.allocator);
+            self.last_rendered_size = null;
         }
         if (self.browser != null) {
             self.sendCommandDiscard("Browser.close", "{}") catch {};
@@ -993,10 +1084,8 @@ pub const ReviewSession = struct {
             b.deinit();
             self.browser = null;
         }
-        if (self.latest_frame) |*frame| {
-            frame.deinit(self.allocator);
-            self.latest_frame = null;
-        }
+        self.screencast.deinit(self.allocator);
+        self.last_rendered_size = null;
         for (self.console_entries.items) |entry| entry.deinit(self.allocator);
         self.console_entries.deinit(self.allocator);
         self.console_entries = .empty;
@@ -1016,13 +1105,17 @@ pub const ReviewSession = struct {
         }, .{});
         defer self.allocator.free(params);
         try self.sendCommandDiscard("Page.startScreencast", params);
-        self.screencast_active = true;
+        if (self.screencast == .stopped) {
+            self.screencast = .{ .active = .{} };
+            self.last_rendered_size = null;
+        }
     }
 
     pub fn stopScreencast(self: *ReviewSession) !void {
-        if (!self.screencast_active) return;
+        if (self.screencast == .stopped) return;
         try self.sendCommandDiscard("Page.stopScreencast", "{}");
-        self.screencast_active = false;
+        self.screencast.deinit(self.allocator);
+        self.last_rendered_size = null;
     }
 
     pub fn pollEvents(self: *ReviewSession, timeout_ms: i32) !usize {
@@ -1042,8 +1135,13 @@ pub const ReviewSession = struct {
     }
 
     pub fn latestScreencastFrame(self: *const ReviewSession) ?*const ScreencastFrame {
-        if (self.latest_frame) |*frame| return frame;
-        return null;
+        switch (self.screencast) {
+            .stopped => return null,
+            .active => |*tracker| {
+                if (tracker.latest_frame) |*frame| return frame;
+                return null;
+            },
+        }
     }
 
     pub fn renderScreencastToKitty(
@@ -1053,7 +1151,11 @@ pub const ReviewSession = struct {
         available_cols: usize,
         available_rows: usize,
     ) !bool {
-        const frame = self.latest_frame orelse return false;
+        const tracker = switch (self.screencast) {
+            .stopped => return false,
+            .active => |*t| t,
+        };
+        const frame = tracker.latest_frame orelse return false;
         if (frame.format != .png) return false;
 
         const width: u32 = if (frame.width > 0)
@@ -1070,32 +1172,37 @@ pub const ReviewSession = struct {
             600;
 
         const target_size = kitty.fitViewport(width, height, available_cols, available_rows) orelse return false;
-        const size_changed = if (self.last_rendered_size) |prev|
+        const size_changed = if (tracker.last_rendered_size) |prev|
             prev.cols != target_size.cols or prev.rows != target_size.rows
         else
             true;
-        if (frame.seq == self.last_rendered_seq and !size_changed) return false;
+        if (frame.seq == tracker.last_rendered_seq and !size_changed) return false;
 
         const now_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        if (self.last_rendered_seq != 0 and !size_changed and self.min_screencast_interval_ms > 0) {
-            if (now_ms - self.last_render_ms < self.min_screencast_interval_ms) {
+        if (tracker.last_rendered_seq != 0 and !size_changed and self.min_screencast_interval_ms > 0) {
+            if (now_ms - tracker.last_render_ms < self.min_screencast_interval_ms) {
                 self.session_stats.screencast_frames_throttled += 1;
                 return false;
             }
         }
 
-        const replace_existing = self.last_rendered_seq != 0;
+        const replace_existing = tracker.last_rendered_seq != 0;
         try kitty.appendScreencastFrame(out, allocator, self.kitty_image_id, target_size, frame.bytes, replace_existing);
-        self.last_rendered_seq = frame.seq;
+        tracker.last_rendered_seq = frame.seq;
+        tracker.last_rendered_size = target_size;
+        tracker.last_render_ms = now_ms;
         self.last_rendered_size = target_size;
-        self.last_render_ms = now_ms;
         self.session_stats.screencast_frames_rendered += 1;
         return true;
     }
 
     pub fn terminalCellToViewport(self: *const ReviewSession, rel_col: usize, rel_row: usize) ?ViewportPoint {
-        const size = self.last_rendered_size orelse return null;
-        const frame = self.latest_frame orelse return null;
+        const tracker = switch (self.screencast) {
+            .stopped => return null,
+            .active => |*t| t,
+        };
+        const size = tracker.last_rendered_size orelse return null;
+        const frame = tracker.latest_frame orelse return null;
         if (size.cols == 0 or size.rows == 0) return null;
 
         const vw: f64 = if (frame.metadata.device_width > 0)
@@ -1261,8 +1368,18 @@ pub const ReviewSession = struct {
         var result_out: ?[]u8 = null;
         errdefer if (result_out) |r| self.allocator.free(r);
 
+        const deadline_ms: ?i64 = if (self.command_timeout_ms > 0)
+            std.Io.Clock.awake.now(self.io).toMilliseconds() + @as(i64, self.command_timeout_ms)
+        else
+            null;
+
         while (result_out == null) {
-            const msg = try self.ws.readTextMessage(self.command_timeout_ms);
+            const wait_ms: i32 = if (deadline_ms) |dl| blk: {
+                const rem = dl - std.Io.Clock.awake.now(self.io).toMilliseconds();
+                if (rem <= 0) return error.TimedOut;
+                break :blk @intCast(@min(rem, @as(i64, std.math.maxInt(i32))));
+            } else self.command_timeout_ms;
+            const msg = try self.ws.readTextMessage(wait_ms);
             defer self.allocator.free(msg);
             result_out = try self.handleIncomingMessage(msg, id);
         }
@@ -1343,16 +1460,24 @@ pub const ReviewSession = struct {
         const width: u32 = if (dims) |d| d.width else if (meta.device_width > 0) @intFromFloat(meta.device_width) else 0;
         const height: u32 = if (dims) |d| d.height else if (meta.device_height > 0) @intFromFloat(meta.device_height) else 0;
 
-        if (self.latest_frame) |*old| old.deinit(self.allocator);
-        self.latest_frame = .{
-            .seq = self.session_stats.screencast_frames_received,
-            .session_id = session_id,
-            .format = format,
-            .bytes = bytes,
-            .width = width,
-            .height = height,
-            .metadata = meta,
-        };
+        switch (self.screencast) {
+            .stopped => {
+                self.allocator.free(bytes);
+                return;
+            },
+            .active => |*tracker| {
+                if (tracker.latest_frame) |*old| old.deinit(self.allocator);
+                tracker.latest_frame = .{
+                    .seq = self.session_stats.screencast_frames_received,
+                    .session_id = session_id,
+                    .format = format,
+                    .bytes = bytes,
+                    .width = width,
+                    .height = height,
+                    .metadata = meta,
+                };
+            },
+        }
     }
 
     fn sendScreencastFrameAck(self: *ReviewSession, session_id: i64) !void {
@@ -2352,4 +2477,284 @@ test "console ring buffer evicts oldest entries cleanly and screencast throttlin
 
     try std.testing.expect(try session.renderScreencastToKitty(&out, allocator, 80, 24));
     try std.testing.expect(std.mem.startsWith(u8, out.items, "\x1b_Ga=d,d=i,i=6060,q=2\x1b\\\x1b_Ga=T,t=d,f=100,q=2,i=6060"));
+}
+
+fn testAcceptAndUpgradeWs(listen_fd: posix.fd_t) ?posix.fd_t {
+    var storage: posix.sockaddr.storage = std.mem.zeroes(posix.sockaddr.storage);
+    var slen: posix.socklen_t = @sizeOf(posix.sockaddr.storage);
+    const rc = std.c.accept(listen_fd, @ptrCast(&storage), &slen);
+    if (rc < 0) return null;
+    const fd: posix.fd_t = @intCast(rc);
+
+    var req_buf: [2048]u8 = undefined;
+    var total: usize = 0;
+    while (total < req_buf.len) {
+        const n = readSomeFd(fd, req_buf[total..], 2_000) catch {
+            _ = std.c.close(fd);
+            return null;
+        };
+        if (n == 0) {
+            _ = std.c.close(fd);
+            return null;
+        }
+        total += n;
+        if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") != null) break;
+    }
+    const sep = std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") orelse {
+        _ = std.c.close(fd);
+        return null;
+    };
+    const key = findHeaderValue(req_buf[0..sep], "sec-websocket-key") orelse {
+        _ = std.c.close(fd);
+        return null;
+    };
+    var accept: [28]u8 = undefined;
+    web_server.computeWsAcceptKey(key, &accept);
+    var resp_buf: [256]u8 = undefined;
+    const resp = std.fmt.bufPrint(
+        &resp_buf,
+        "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+        .{accept[0..]},
+    ) catch {
+        _ = std.c.close(fd);
+        return null;
+    };
+    writeAllFd(fd, resp) catch {
+        _ = std.c.close(fd);
+        return null;
+    };
+    return fd;
+}
+
+test "WsConnection peer Close transitions to peer_closed and closes stream FD cleanly on close()" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    defer _ = std.c.close(listener.socket.handle);
+    const port = listener.socket.address.getPort();
+
+    var done = std.atomic.Value(bool).init(false);
+    const Ctx = struct {
+        listen_fd: posix.fd_t,
+        done: *std.atomic.Value(bool),
+    };
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: Ctx) void {
+            const fd = testAcceptAndUpgradeWs(ctx.listen_fd) orelse return;
+            defer _ = std.c.close(fd);
+            const close_frame = [_]u8{ 0x88, 0x02, 0x03, 0xe8 };
+            writeAllFd(fd, &close_frame) catch return;
+            while (!ctx.done.load(.acquire)) {
+                var ts = posix.timespec{ .sec = 0, .nsec = 5_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+        }
+    }.run, .{Ctx{ .listen_fd = listener.socket.handle, .done = &done }});
+    defer {
+        done.store(true, .release);
+        thread.join();
+    }
+
+    const ws_url = try std.fmt.allocPrint(allocator, "ws://127.0.0.1:{d}/devtools/page/close-test", .{port});
+    defer allocator.free(ws_url);
+
+    var ws = try WsConnection.connect(allocator, io, ws_url, 2_000);
+    const raw_fd = ws.state.open.stream.socket.handle;
+
+    try std.testing.expectError(error.UnexpectedEof, ws.readTextMessage(2_000));
+    try std.testing.expect(ws.state == .peer_closed);
+    try std.testing.expectError(error.WriteFailed, ws.sendText("after-close"));
+
+    ws.close();
+    try std.testing.expect(ws.state == .closed);
+
+    const fd_check = std.c.fcntl(raw_fd, posix.F.GETFD);
+    try std.testing.expect(fd_check < 0);
+    try std.testing.expectEqual(posix.E.BADF, std.c.errno(fd_check));
+
+    ws.close();
+    try std.testing.expect(ws.state == .closed);
+}
+
+test "WsConnection preserves fragmented text buffer across read timeout and reassembles continuation frame" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    defer _ = std.c.close(listener.socket.handle);
+    const port = listener.socket.address.getPort();
+
+    var send_second = std.atomic.Value(bool).init(false);
+    const Ctx = struct {
+        listen_fd: posix.fd_t,
+        send_second: *std.atomic.Value(bool),
+    };
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: Ctx) void {
+            const fd = testAcceptAndUpgradeWs(ctx.listen_fd) orelse return;
+            defer _ = std.c.close(fd);
+
+            const part1 = "hello ";
+            const f1_hdr = [_]u8{ 0x01, @intCast(part1.len) };
+            writeAllFd(fd, &f1_hdr) catch return;
+            writeAllFd(fd, part1) catch return;
+
+            while (!ctx.send_second.load(.acquire)) {
+                var ts = posix.timespec{ .sec = 0, .nsec = 5_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+            }
+
+            const part2 = "world";
+            const f2_hdr = [_]u8{ 0x80, @intCast(part2.len) };
+            writeAllFd(fd, &f2_hdr) catch return;
+            writeAllFd(fd, part2) catch return;
+        }
+    }.run, .{Ctx{ .listen_fd = listener.socket.handle, .send_second = &send_second }});
+    defer {
+        send_second.store(true, .release);
+        thread.join();
+    }
+
+    const ws_url = try std.fmt.allocPrint(allocator, "ws://127.0.0.1:{d}/devtools/page/frag-test", .{port});
+    defer allocator.free(ws_url);
+
+    var ws = try WsConnection.connect(allocator, io, ws_url, 2_000);
+    defer ws.close();
+
+    try std.testing.expectError(error.TimedOut, ws.readTextMessage(25));
+    try std.testing.expect(ws.state == .open);
+    try std.testing.expect(ws.state.open.frag != null);
+
+    send_second.store(true, .release);
+    const assembled = try ws.readTextMessage(2_000);
+    defer allocator.free(assembled);
+    try std.testing.expectEqualStrings("hello world", assembled);
+    try std.testing.expect(ws.state.open.frag == null);
+}
+
+test "ReviewSession sendCommand enforces monotonic total deadline despite screencast frames and stopScreencast clears stale state" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try addr.listen(io, .{ .reuse_address = true });
+    defer _ = std.c.close(listener.socket.handle);
+    const port = listener.socket.address.getPort();
+
+    var stop_server = std.atomic.Value(bool).init(false);
+    const Ctx = struct {
+        allocator: Allocator,
+        listen_fd: posix.fd_t,
+        stop_server: *std.atomic.Value(bool),
+    };
+    const thread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: Ctx) void {
+            const fd = testAcceptAndUpgradeWs(ctx.listen_fd) orelse return;
+            defer _ = std.c.close(fd);
+
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(ctx.allocator);
+            var tmp: [4096]u8 = undefined;
+            var flood_active = false;
+            var frame_seq: i64 = 1;
+
+            var b64_buf: [256]u8 = undefined;
+            const png_b64 = std.base64.standard.Encoder.encode(&b64_buf, &test_png_1x1);
+
+            while (!ctx.stop_server.load(.acquire)) {
+                const n = readSomeFd(fd, &tmp, 15) catch |err| switch (err) {
+                    error.TimedOut => blk: {
+                        if (flood_active) {
+                            const ev = std.fmt.allocPrint(
+                                ctx.allocator,
+                                "{{\"method\":\"Page.screencastFrame\",\"params\":{{\"sessionId\":{d},\"data\":\"{s}\",\"metadata\":{{\"deviceWidth\":800,\"deviceHeight\":600}}}}}}",
+                                .{ frame_seq, png_b64 },
+                            ) catch return;
+                            defer ctx.allocator.free(ev);
+                            frame_seq += 1;
+                            MockCdpServer.sendUnmaskedRaw(ctx.allocator, fd, ev) catch return;
+                        }
+                        break :blk 0;
+                    },
+                    else => return,
+                };
+                if (n > 0) {
+                    buf.appendSlice(ctx.allocator, tmp[0..n]) catch return;
+                    while (true) {
+                        const frame = (MockCdpServer.parseMaskedServerFrame(ctx.allocator, &buf) catch return) orelse break;
+                        defer ctx.allocator.free(frame.payload);
+                        if (frame.opcode == 0x8) return;
+                        if (frame.opcode != 0x1) continue;
+
+                        const parsed = std.json.parseFromSlice(std.json.Value, ctx.allocator, frame.payload, .{}) catch continue;
+                        defer parsed.deinit();
+                        if (parsed.value != .object) continue;
+                        const obj = parsed.value.object;
+                        const id_val = obj.get("id") orelse continue;
+                        const id = jsonU64(id_val) orelse continue;
+                        const method_val = obj.get("method") orelse continue;
+                        if (method_val != .string) continue;
+
+                        if (std.mem.eql(u8, method_val.string, "Page.startScreencast")) {
+                            MockCdpServer.sendUnmaskedText(ctx.allocator, fd, id, "{}") catch return;
+                            const ev = std.fmt.allocPrint(
+                                ctx.allocator,
+                                "{{\"method\":\"Page.screencastFrame\",\"params\":{{\"sessionId\":{d},\"data\":\"{s}\",\"metadata\":{{\"deviceWidth\":800,\"deviceHeight\":600}}}}}}",
+                                .{ frame_seq, png_b64 },
+                            ) catch return;
+                            defer ctx.allocator.free(ev);
+                            frame_seq += 1;
+                            MockCdpServer.sendUnmaskedRaw(ctx.allocator, fd, ev) catch return;
+                        } else if (std.mem.eql(u8, method_val.string, "Page.captureScreenshot")) {
+                            flood_active = true;
+                        } else if (std.mem.eql(u8, method_val.string, "Page.stopScreencast")) {
+                            flood_active = false;
+                            MockCdpServer.sendUnmaskedText(ctx.allocator, fd, id, "{}") catch return;
+                        } else if (!std.mem.eql(u8, method_val.string, "Page.screencastFrameAck")) {
+                            MockCdpServer.sendUnmaskedText(ctx.allocator, fd, id, "{}") catch return;
+                        }
+                    }
+                }
+            }
+        }
+    }.run, .{Ctx{ .allocator = allocator, .listen_fd = listener.socket.handle, .stop_server = &stop_server }});
+    defer {
+        stop_server.store(true, .release);
+        thread.join();
+    }
+
+    const ws_url = try std.fmt.allocPrint(allocator, "ws://127.0.0.1:{d}/devtools/page/deadline-test", .{port});
+    defer allocator.free(ws_url);
+
+    var session = try ReviewSession.open(allocator, io, .{
+        .enabled = true,
+        .endpoint = ws_url,
+        .command_timeout_ms = 120,
+    });
+    defer session.deinit();
+
+    try session.startScreencast(.{ .format = .png, .max_width = 800, .max_height = 600 });
+    _ = try session.pollEvents(500);
+    try std.testing.expect(session.latestScreencastFrame() != null);
+
+    var kitty_out: std.ArrayList(u8) = .empty;
+    defer kitty_out.deinit(allocator);
+    try std.testing.expect(try session.renderScreencastToKitty(&kitty_out, allocator, 60, 20));
+    try std.testing.expect(session.last_rendered_size != null);
+
+    const before_frames = session.stats().screencast_frames_received;
+    const t0 = std.Io.Clock.awake.now(io).toMilliseconds();
+    try std.testing.expectError(error.TimedOut, session.captureScreenshot(.{}));
+    const elapsed_ms = std.Io.Clock.awake.now(io).toMilliseconds() - t0;
+    try std.testing.expect(elapsed_ms >= 90 and elapsed_ms < 1500);
+    try std.testing.expect(session.stats().screencast_frames_received > before_frames);
+
+    try session.stopScreencast();
+    try std.testing.expect(session.screencast == .stopped);
+    try std.testing.expect(session.latestScreencastFrame() == null);
+    try std.testing.expect(session.last_rendered_size == null);
+    try std.testing.expect(session.terminalCellToViewport(0, 0) == null);
 }

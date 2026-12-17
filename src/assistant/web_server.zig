@@ -328,15 +328,180 @@ const IpRateLimit = struct {
     last_seen_ms: i64 = 0,
 };
 
-const ConnPhase = enum {
-    http_reading,
-    http_writing_close,
-    http_writing_keepalive,
-    browser_pending,
-    ws_open,
-    ws_proxy_open,
-    ws_terminal_open,
-    ws_closing,
+const max_browser_done_queue: usize = max_pending_browser_jobs + browser_worker_count + 4;
+
+const WsFragOpcode = enum {
+    text,
+    binary,
+};
+
+const WsFragBuffer = struct {
+    opcode: WsFragOpcode,
+    buf: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *WsFragBuffer, allocator: Allocator) void {
+        self.buf.deinit(allocator);
+    }
+};
+
+const HttpWriteMode = enum {
+    close_after,
+    keep_alive,
+};
+
+const HttpWriteState = struct {
+    mode: HttpWriteMode,
+    static_body: []const u8 = "",
+    static_offset: usize = 0,
+};
+
+const BrowserWaitKind = enum {
+    http_request,
+    ws_upgrade,
+};
+
+const WsHubState = struct {
+    hub_fd: std.posix.fd_t,
+    hub_sub_id: u64,
+    hub_read_buf: std.ArrayList(u8) = .empty,
+    hub_write_buf: std.ArrayList(u8) = .empty,
+    hub_write_offset: usize = 0,
+    last_ping_ms: i64,
+    frag: ?WsFragBuffer = null,
+
+    fn hasPendingHubWrite(self: *const WsHubState) bool {
+        return self.hub_write_offset < self.hub_write_buf.items.len;
+    }
+
+    fn compactHubWriteBuf(self: *WsHubState) void {
+        if (self.hub_write_offset == 0) return;
+        if (self.hub_write_offset >= self.hub_write_buf.items.len) {
+            self.hub_write_buf.clearRetainingCapacity();
+            self.hub_write_offset = 0;
+            return;
+        }
+        if (self.hub_write_offset >= 4096 and self.hub_write_offset * 2 >= self.hub_write_buf.items.len) {
+            const rem = self.hub_write_buf.items.len - self.hub_write_offset;
+            std.mem.copyForwards(u8, self.hub_write_buf.items[0..rem], self.hub_write_buf.items[self.hub_write_offset..]);
+            self.hub_write_buf.items.len = rem;
+            self.hub_write_offset = 0;
+        }
+    }
+
+    fn deinit(self: *WsHubState, allocator: Allocator, hub: *daemon_hub.SurfaceHub) void {
+        hub.evictSubscriber(self.hub_sub_id);
+        _ = std.c.close(self.hub_fd);
+        self.hub_read_buf.deinit(allocator);
+        self.hub_write_buf.deinit(allocator);
+        if (self.frag) |*f| f.deinit(allocator);
+    }
+};
+
+const WsProxyState = struct {
+    proxy_fd: std.posix.fd_t,
+    proxy_write_buf: std.ArrayList(u8) = .empty,
+    proxy_write_offset: usize = 0,
+    last_client_activity_ms: i64,
+
+    fn hasPendingProxyWrite(self: *const WsProxyState) bool {
+        return self.proxy_write_offset < self.proxy_write_buf.items.len;
+    }
+
+    fn compactProxyWriteBuf(self: *WsProxyState) void {
+        if (self.proxy_write_offset == 0) return;
+        if (self.proxy_write_offset >= self.proxy_write_buf.items.len) {
+            self.proxy_write_buf.clearRetainingCapacity();
+            self.proxy_write_offset = 0;
+            return;
+        }
+        if (self.proxy_write_offset >= 4096 and self.proxy_write_offset * 2 >= self.proxy_write_buf.items.len) {
+            const rem = self.proxy_write_buf.items.len - self.proxy_write_offset;
+            std.mem.copyForwards(u8, self.proxy_write_buf.items[0..rem], self.proxy_write_buf.items[self.proxy_write_offset..]);
+            self.proxy_write_buf.items.len = rem;
+            self.proxy_write_offset = 0;
+        }
+    }
+
+    fn deinit(self: *WsProxyState, allocator: Allocator) void {
+        _ = std.c.close(self.proxy_fd);
+        self.proxy_write_buf.deinit(allocator);
+    }
+};
+
+const WsTerminalState = struct {
+    session_id: [32]u8 = undefined,
+    session_id_len: u8 = 0,
+    last_ping_ms: i64,
+    frag: ?WsFragBuffer = null,
+
+    fn sessionId(self: *const WsTerminalState) []const u8 {
+        return self.session_id[0..self.session_id_len];
+    }
+
+    fn deinit(self: *WsTerminalState, allocator: Allocator) void {
+        if (self.frag) |*f| f.deinit(allocator);
+    }
+};
+
+const WsClosingState = struct {
+    deadline_ms: i64,
+};
+
+const ConnState = union(enum) {
+    http_read,
+    http_write: HttpWriteState,
+    browser_wait: BrowserWaitKind,
+    ws_hub: WsHubState,
+    ws_proxy: WsProxyState,
+    ws_terminal: WsTerminalState,
+    ws_closing: WsClosingState,
+    closed,
+};
+
+const ListWaiterBatch = struct {
+    ids: [max_coalesced_list_waiters]u64 = undefined,
+    len: usize = 0,
+
+    fn append(self: *ListWaiterBatch, conn_id: u64) bool {
+        if (self.len >= self.ids.len) return false;
+        self.ids[self.len] = conn_id;
+        self.len += 1;
+        return true;
+    }
+
+    fn slice(self: *const ListWaiterBatch) []const u64 {
+        return self.ids[0..self.len];
+    }
+};
+
+const ListCoalescer = union(enum) {
+    idle,
+    in_flight: ListWaiterBatch,
+
+    fn enqueueWaiter(self: *ListCoalescer, conn_id: u64) error{Busy}!bool {
+        switch (self.*) {
+            .idle => {
+                var batch = ListWaiterBatch{};
+                _ = batch.append(conn_id);
+                self.* = .{ .in_flight = batch };
+                return true;
+            },
+            .in_flight => |*batch| {
+                if (!batch.append(conn_id)) return error.Busy;
+                return false;
+            },
+        }
+    }
+
+    fn takeWaiters(self: *ListCoalescer) ListWaiterBatch {
+        switch (self.*) {
+            .idle => return .{},
+            .in_flight => |batch| {
+                self.* = .idle;
+                return batch;
+            },
+        }
+    }
 };
 
 const BrowserJob = union(enum) {
@@ -455,50 +620,85 @@ const BrowserCompletion = union(enum) {
     }
 };
 
+const BrowserDoneBatch = struct {
+    items: [max_browser_done_queue]BrowserCompletion = undefined,
+    len: usize = 0,
+
+    fn push(self: *BrowserDoneBatch, comp: BrowserCompletion) bool {
+        if (self.len >= self.items.len) return false;
+        self.items[self.len] = comp;
+        self.len += 1;
+        return true;
+    }
+
+    fn slice(self: *BrowserDoneBatch) []BrowserCompletion {
+        return self.items[0..self.len];
+    }
+
+    fn clear(self: *BrowserDoneBatch) void {
+        self.len = 0;
+    }
+
+    fn deinit(self: *BrowserDoneBatch, allocator: Allocator) void {
+        for (self.items[0..self.len]) |*item| item.deinit(allocator);
+        self.len = 0;
+    }
+};
+
 const ClientConn = struct {
     id: u64 = 0,
     fd: std.posix.fd_t,
     peer_ip: [16]u8,
-    phase: ConnPhase = .http_reading,
-    closed: bool = false,
+    state: ConnState = .http_read,
     read_buf: std.ArrayList(u8) = .empty,
     write_buf: std.ArrayList(u8) = .empty,
     write_offset: usize = 0,
-    static_body: []const u8 = "",
-    static_offset: usize = 0,
     keep_alive_requests: u16 = 0,
     current_keep_alive: bool = false,
-    hub_fd: std.posix.fd_t = -1,
-    hub_sub_id: ?u64 = null,
-    hub_read_buf: std.ArrayList(u8) = .empty,
-    hub_write_buf: std.ArrayList(u8) = .empty,
-    hub_write_offset: usize = 0,
-    proxy_fd: std.posix.fd_t = -1,
-    proxy_write_buf: std.ArrayList(u8) = .empty,
-    proxy_write_offset: usize = 0,
-    ws_frag_active: bool = false,
-    ws_frag_opcode: u8 = 0x1,
-    ws_frag_buf: std.ArrayList(u8) = .empty,
-    terminal_session_id: [32]u8 = undefined,
-    terminal_session_id_len: u8 = 0,
     last_activity_ms: i64,
-    last_ping_ms: i64,
-    close_deadline_ms: i64 = 0,
+
+    fn isClosed(self: *const ClientConn) bool {
+        return self.state == .closed;
+    }
 
     fn hasPendingWrite(self: *const ClientConn) bool {
-        return self.write_offset < self.write_buf.items.len or self.static_offset < self.static_body.len;
+        if (self.write_offset < self.write_buf.items.len) return true;
+        return switch (self.state) {
+            .http_write => |hw| hw.static_offset < hw.static_body.len,
+            else => false,
+        };
     }
 
     fn hasPendingHubWrite(self: *const ClientConn) bool {
-        return self.hub_fd >= 0 and self.hub_write_offset < self.hub_write_buf.items.len;
+        return switch (self.state) {
+            .ws_hub => |*ws_hub| ws_hub.hasPendingHubWrite(),
+            else => false,
+        };
     }
 
     fn hasPendingProxyWrite(self: *const ClientConn) bool {
-        return self.proxy_fd >= 0 and self.proxy_write_offset < self.proxy_write_buf.items.len;
+        return switch (self.state) {
+            .ws_proxy => |*ws_proxy| ws_proxy.hasPendingProxyWrite(),
+            else => false,
+        };
     }
 
-    fn terminalSessionId(self: *const ClientConn) []const u8 {
-        return self.terminal_session_id[0..self.terminal_session_id_len];
+    fn releaseState(self: *ClientConn, allocator: Allocator, hub: *daemon_hub.SurfaceHub) void {
+        switch (self.state) {
+            .ws_hub => |*ws_hub| ws_hub.deinit(allocator, hub),
+            .ws_proxy => |*ws_proxy| ws_proxy.deinit(allocator),
+            .ws_terminal => |*ws_term| ws_term.deinit(allocator),
+            .http_read, .http_write, .browser_wait, .ws_closing, .closed => {},
+        }
+    }
+
+    fn transitionState(self: *ClientConn, allocator: Allocator, hub: *daemon_hub.SurfaceHub, next: ConnState) void {
+        self.releaseState(allocator, hub);
+        self.state = next;
+    }
+
+    fn markClosed(self: *ClientConn, allocator: Allocator, hub: *daemon_hub.SurfaceHub) void {
+        self.transitionState(allocator, hub, .closed);
     }
 
     fn compactWriteBuf(self: *ClientConn) void {
@@ -516,59 +716,15 @@ const ClientConn = struct {
         }
     }
 
-    fn compactHubWriteBuf(self: *ClientConn) void {
-        if (self.hub_write_offset == 0) return;
-        if (self.hub_write_offset >= self.hub_write_buf.items.len) {
-            self.hub_write_buf.clearRetainingCapacity();
-            self.hub_write_offset = 0;
-            return;
-        }
-        if (self.hub_write_offset >= 4096 and self.hub_write_offset * 2 >= self.hub_write_buf.items.len) {
-            const rem = self.hub_write_buf.items.len - self.hub_write_offset;
-            std.mem.copyForwards(u8, self.hub_write_buf.items[0..rem], self.hub_write_buf.items[self.hub_write_offset..]);
-            self.hub_write_buf.items.len = rem;
-            self.hub_write_offset = 0;
-        }
-    }
-
-    fn compactProxyWriteBuf(self: *ClientConn) void {
-        if (self.proxy_write_offset == 0) return;
-        if (self.proxy_write_offset >= self.proxy_write_buf.items.len) {
-            self.proxy_write_buf.clearRetainingCapacity();
-            self.proxy_write_offset = 0;
-            return;
-        }
-        if (self.proxy_write_offset >= 4096 and self.proxy_write_offset * 2 >= self.proxy_write_buf.items.len) {
-            const rem = self.proxy_write_buf.items.len - self.proxy_write_offset;
-            std.mem.copyForwards(u8, self.proxy_write_buf.items[0..rem], self.proxy_write_buf.items[self.proxy_write_offset..]);
-            self.proxy_write_buf.items.len = rem;
-            self.proxy_write_offset = 0;
-        }
-    }
-
     fn deinit(self: *ClientConn, allocator: Allocator, hub: *daemon_hub.SurfaceHub) void {
-        if (self.hub_sub_id) |sub_id| {
-            hub.evictSubscriber(sub_id);
-            self.hub_sub_id = null;
-        }
-        if (self.hub_fd >= 0) {
-            _ = std.c.close(self.hub_fd);
-            self.hub_fd = -1;
-        }
-        if (self.proxy_fd >= 0) {
-            _ = std.c.close(self.proxy_fd);
-            self.proxy_fd = -1;
-        }
+        self.releaseState(allocator, hub);
+        self.state = .closed;
         if (self.fd >= 0) {
             _ = std.c.close(self.fd);
             self.fd = -1;
         }
         self.read_buf.deinit(allocator);
         self.write_buf.deinit(allocator);
-        self.hub_read_buf.deinit(allocator);
-        self.hub_write_buf.deinit(allocator);
-        self.proxy_write_buf.deinit(allocator);
-        self.ws_frag_buf.deinit(allocator);
         allocator.destroy(self);
     }
 };
@@ -581,8 +737,14 @@ const PollTrack = struct {
 };
 
 const PtyPollTrack = struct {
-    sess_idx: usize,
+    session_id: [32]u8 = undefined,
+    session_id_len: u8 = 0,
+    master_fd: std.posix.fd_t,
     pfd_idx: usize,
+
+    fn sessionId(self: *const PtyPollTrack) []const u8 {
+        return self.session_id[0..self.session_id_len];
+    }
 };
 
 pub const WebServer = struct {
@@ -619,9 +781,9 @@ pub const WebServer = struct {
     browser_work_mutex: Io.Mutex = .init,
     browser_work_wake: WakePipe = undefined,
     browser_jobs: std.ArrayList(BrowserJob) = .empty,
-    browser_done: std.ArrayList(BrowserCompletion) = .empty,
-    browser_list_waiters: std.ArrayList(u64) = .empty,
-    browser_list_in_flight: bool = false,
+    browser_done: BrowserDoneBatch = .{},
+    browser_jobs_executing: usize = 0,
+    browser_list_coalescer: ListCoalescer = .idle,
     browser_workers_started: bool = false,
     browser_workers: [browser_worker_count]?std.Thread = .{ null, null },
     pty: pty_bridge.PtyManager,
@@ -814,9 +976,8 @@ pub const WebServer = struct {
         const allocator = self.allocator;
         for (self.browser_jobs.items) |*job| job.deinit(allocator);
         self.browser_jobs.deinit(allocator);
-        for (self.browser_done.items) |*done| done.deinit(allocator);
         self.browser_done.deinit(allocator);
-        self.browser_list_waiters.deinit(allocator);
+        self.browser_list_coalescer = .idle;
         const hub = self.control.surfaceHub();
         for (self.conns.items) |conn| {
             conn.deinit(allocator, hub);
@@ -884,19 +1045,20 @@ pub const WebServer = struct {
             }
 
             for (self.conns.items, 0..) |conn, idx| {
-                if (conn.closed) continue;
+                if (conn.isClosed()) continue;
                 var fd_events: i16 = 0;
-                switch (conn.phase) {
-                    .http_reading => fd_events = std.posix.POLL.IN,
-                    .http_writing_close, .http_writing_keepalive => fd_events = std.posix.POLL.OUT,
-                    .browser_pending => fd_events = 0,
-                    .ws_open, .ws_proxy_open, .ws_terminal_open => {
+                switch (conn.state) {
+                    .http_read => fd_events = std.posix.POLL.IN,
+                    .http_write => fd_events = std.posix.POLL.OUT,
+                    .browser_wait => fd_events = 0,
+                    .ws_hub, .ws_proxy, .ws_terminal => {
                         fd_events = std.posix.POLL.IN;
                         if (conn.hasPendingWrite()) fd_events |= std.posix.POLL.OUT;
                     },
                     .ws_closing => {
                         if (conn.hasPendingWrite()) fd_events |= std.posix.POLL.OUT;
                     },
+                    .closed => continue,
                 }
                 const fd_pfd = pfds.items.len;
                 pfds.append(self.allocator, .{
@@ -906,27 +1068,29 @@ pub const WebServer = struct {
                 }) catch break;
 
                 var hub_pfd: ?usize = null;
-                if (conn.phase == .ws_open and conn.hub_fd >= 0) {
-                    var hub_events: i16 = std.posix.POLL.IN;
-                    if (conn.hasPendingHubWrite()) hub_events |= std.posix.POLL.OUT;
-                    hub_pfd = pfds.items.len;
-                    pfds.append(self.allocator, .{
-                        .fd = conn.hub_fd,
-                        .events = hub_events,
-                        .revents = 0,
-                    }) catch break;
-                }
-
                 var proxy_pfd: ?usize = null;
-                if (conn.phase == .ws_proxy_open and conn.proxy_fd >= 0) {
-                    var proxy_events: i16 = std.posix.POLL.IN;
-                    if (conn.hasPendingProxyWrite()) proxy_events |= std.posix.POLL.OUT;
-                    proxy_pfd = pfds.items.len;
-                    pfds.append(self.allocator, .{
-                        .fd = conn.proxy_fd,
-                        .events = proxy_events,
-                        .revents = 0,
-                    }) catch break;
+                switch (conn.state) {
+                    .ws_hub => |*ws_hub| {
+                        var hub_events: i16 = std.posix.POLL.IN;
+                        if (ws_hub.hasPendingHubWrite()) hub_events |= std.posix.POLL.OUT;
+                        hub_pfd = pfds.items.len;
+                        pfds.append(self.allocator, .{
+                            .fd = ws_hub.hub_fd,
+                            .events = hub_events,
+                            .revents = 0,
+                        }) catch break;
+                    },
+                    .ws_proxy => |*ws_proxy| {
+                        var proxy_events: i16 = std.posix.POLL.IN;
+                        if (ws_proxy.hasPendingProxyWrite()) proxy_events |= std.posix.POLL.OUT;
+                        proxy_pfd = pfds.items.len;
+                        pfds.append(self.allocator, .{
+                            .fd = ws_proxy.proxy_fd,
+                            .events = proxy_events,
+                            .revents = 0,
+                        }) catch break;
+                    },
+                    else => {},
                 }
 
                 tracks.append(self.allocator, .{
@@ -937,20 +1101,24 @@ pub const WebServer = struct {
                 }) catch break;
             }
 
-            for (self.pty.sessions.items, 0..) |sess, sidx| {
-                if (sess.master_fd < 0) continue;
+            for (self.pty.sessions.items) |sess| {
+                const master_fd = sess.masterFd() orelse continue;
+                if (sess.id.len > 32) continue;
                 var pty_events: i16 = std.posix.POLL.IN;
                 if (sess.hasPendingInputWrite()) pty_events |= std.posix.POLL.OUT;
                 const pfd_idx = pfds.items.len;
                 pfds.append(self.allocator, .{
-                    .fd = sess.master_fd,
+                    .fd = master_fd,
                     .events = pty_events,
                     .revents = 0,
                 }) catch break;
-                pty_tracks.append(self.allocator, .{
-                    .sess_idx = sidx,
+                var pt = PtyPollTrack{
+                    .master_fd = master_fd,
                     .pfd_idx = pfd_idx,
-                }) catch break;
+                };
+                @memcpy(pt.session_id[0..sess.id.len], sess.id);
+                pt.session_id_len = @intCast(sess.id.len);
+                pty_tracks.append(self.allocator, pt) catch break;
             }
 
             const ready = std.posix.poll(pfds.items, 50) catch 0;
@@ -971,27 +1139,27 @@ pub const WebServer = struct {
                 for (tracks.items) |track| {
                     if (track.conn_idx >= self.conns.items.len) continue;
                     const conn = self.conns.items[track.conn_idx];
-                    if (conn.closed) continue;
+                    if (conn.isClosed()) continue;
 
                     const revents = pfds.items[track.fd_pfd].revents;
                     if ((revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
-                        conn.closed = true;
+                        self.closeConn(conn);
                         continue;
                     }
-                    if (conn.phase == .browser_pending) {
+                    if (conn.state == .browser_wait) {
                         if ((revents & std.posix.POLL.HUP) != 0) {
-                            conn.closed = true;
+                            self.closeConn(conn);
                         }
                         continue;
                     }
                     if ((revents & std.posix.POLL.OUT) != 0) {
                         self.flushClientWrite(conn);
                     }
-                    if (!conn.closed and (revents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0) {
+                    if (!conn.isClosed() and (revents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0) {
                         self.handleClientReadable(conn, tick_now);
                     }
 
-                    if (!conn.closed) {
+                    if (conn.state == .ws_hub) {
                         if (track.hub_pfd) |hpfd| {
                             const hrevents = pfds.items[hpfd].revents;
                             if ((hrevents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
@@ -1000,22 +1168,22 @@ pub const WebServer = struct {
                                 if ((hrevents & std.posix.POLL.OUT) != 0) {
                                     self.flushHubWrite(conn);
                                 }
-                                if ((hrevents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0) {
+                                if (conn.state == .ws_hub and (hrevents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0) {
                                     self.handleHubReadable(conn, tick_now);
                                 }
                             }
                         }
                     }
-                    if (!conn.closed) {
+                    if (conn.state == .ws_proxy) {
                         if (track.proxy_pfd) |ppfd| {
                             const prevents = pfds.items[ppfd].revents;
                             if ((prevents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
-                                conn.closed = true;
+                                self.initiateWsClose(conn, 1001, tick_now);
                             } else {
                                 if ((prevents & std.posix.POLL.OUT) != 0) {
                                     self.flushProxyWrite(conn);
                                 }
-                                if (!conn.closed and (prevents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0) {
+                                if (conn.state == .ws_proxy and (prevents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0) {
                                     self.handleProxyReadable(conn, tick_now);
                                 }
                             }
@@ -1023,18 +1191,7 @@ pub const WebServer = struct {
                     }
                 }
 
-                for (pty_tracks.items) |pt| {
-                    if (pt.sess_idx >= self.pty.sessions.items.len) continue;
-                    const sess = self.pty.sessions.items[pt.sess_idx];
-                    if (sess.master_fd < 0) continue;
-                    const revents = pfds.items[pt.pfd_idx].revents;
-                    if ((revents & std.posix.POLL.OUT) != 0) {
-                        self.pty.flushInput(sess);
-                    }
-                    if ((revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
-                        self.handlePtyReadable(sess, tick_now);
-                    }
-                }
+                self.dispatchPtyPollTracks(pty_tracks.items, pfds.items, tick_now);
             }
 
             self.housekeepConnections(self.nowMs());
@@ -1043,25 +1200,68 @@ pub const WebServer = struct {
         self.gracefulCloseWebSockets(&pfds);
     }
 
+    fn dispatchPtyPollTracks(
+        self: *WebServer,
+        pty_tracks: []const PtyPollTrack,
+        pfds: []const std.posix.pollfd,
+        tick_now: i64,
+    ) void {
+        for (pty_tracks) |pt| {
+            const sess = self.pty.findById(pt.sessionId()) orelse continue;
+            const current_fd = sess.masterFd() orelse continue;
+            if (current_fd != pt.master_fd) continue;
+            const revents = pfds[pt.pfd_idx].revents;
+            if ((revents & std.posix.POLL.OUT) != 0) {
+                self.pty.flushInput(sess);
+            }
+            if (sess.masterFd() != null and (revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                self.handlePtyReadable(sess, tick_now);
+            }
+        }
+    }
+
+    fn closeConn(self: *WebServer, conn: *ClientConn) void {
+        conn.markClosed(self.allocator, self.control.surfaceHub());
+    }
+
+    fn closeOrphanedTerminalClients(self: *WebServer, now: i64) void {
+        for (self.conns.items) |conn| {
+            switch (conn.state) {
+                .ws_terminal => |*ws_term| {
+                    if (self.pty.findById(ws_term.sessionId()) == null) {
+                        self.initiateWsClose(conn, 1000, now);
+                    }
+                },
+                else => {},
+            }
+        }
+    }
+
     fn gracefulCloseWebSockets(self: *WebServer, pfds: *std.ArrayList(std.posix.pollfd)) void {
         const close_code = self.stop_ws_close_code.load(.acquire);
         const now = self.nowMs();
         var any_ws = false;
         for (self.conns.items) |conn| {
-            if (conn.closed) continue;
-            if (conn.phase == .ws_open) {
-                any_ws = true;
-                if (conn.hub_fd >= 0) {
+            switch (conn.state) {
+                .ws_hub => {
+                    any_ws = true;
                     self.handleHubReadable(conn, now);
-                }
-                if (!conn.closed and conn.phase == .ws_open) {
+                    if (conn.state == .ws_hub) {
+                        self.initiateWsClose(conn, close_code, now);
+                    }
+                },
+                .ws_terminal => {
+                    any_ws = true;
                     self.initiateWsClose(conn, close_code, now);
-                }
-            } else if (conn.phase == .ws_terminal_open) {
-                any_ws = true;
-                self.initiateWsClose(conn, close_code, now);
-            } else if (conn.phase == .ws_proxy_open) {
-                conn.closed = true;
+                },
+                .ws_proxy => {
+                    any_ws = true;
+                    self.initiateWsClose(conn, close_code, now);
+                },
+                .ws_closing => {
+                    if (conn.hasPendingWrite()) any_ws = true;
+                },
+                .http_read, .http_write, .browser_wait, .closed => {},
             }
         }
         if (!any_ws) return;
@@ -1070,7 +1270,7 @@ pub const WebServer = struct {
         while (true) {
             pfds.clearRetainingCapacity();
             for (self.conns.items) |conn| {
-                if (conn.closed or !conn.hasPendingWrite()) continue;
+                if (conn.isClosed() or !conn.hasPendingWrite()) continue;
                 pfds.append(self.allocator, .{
                     .fd = conn.fd,
                     .events = std.posix.POLL.OUT,
@@ -1083,7 +1283,7 @@ pub const WebServer = struct {
             const ready = std.posix.poll(pfds.items, @intCast(@min(remaining, 10))) catch return;
             if (ready <= 0) continue;
             for (self.conns.items) |conn| {
-                if (!conn.closed and conn.hasPendingWrite()) {
+                if (!conn.isClosed() and conn.hasPendingWrite()) {
                     self.flushClientWrite(conn);
                 }
             }
@@ -1119,7 +1319,6 @@ pub const WebServer = struct {
                 .fd = client_fd,
                 .peer_ip = extractPeerIp(&storage),
                 .last_activity_ms = now,
-                .last_ping_ms = now,
             };
             self.conns.append(self.allocator, conn) catch {
                 conn.deinit(self.allocator, self.control.surfaceHub());
@@ -1131,42 +1330,60 @@ pub const WebServer = struct {
     fn housekeepConnections(self: *WebServer, now: i64) void {
         self.pty.housekeep(now);
         self.notifyExitedPtySessions();
+        self.closeOrphanedTerminalClients(now);
         for (self.conns.items) |conn| {
-            if (conn.closed) continue;
-            switch (conn.phase) {
-                .http_reading, .http_writing_close, .http_writing_keepalive => {
+            switch (conn.state) {
+                .http_read, .http_write => {
                     if (now - conn.last_activity_ms >= http_idle_timeout_ms) {
-                        conn.closed = true;
+                        self.closeConn(conn);
                     }
                 },
-                .browser_pending => {
+                .browser_wait => {
                     if (now - conn.last_activity_ms >= browser_pending_timeout_ms) {
-                        conn.closed = true;
+                        self.closeConn(conn);
                     }
                 },
-                .ws_open, .ws_terminal_open => {
+                .ws_hub => |*ws_hub| {
                     if (now - conn.last_activity_ms >= ws_pong_timeout_ms) {
-                        conn.closed = true;
+                        self.closeConn(conn);
                         continue;
                     }
-                    if (now - conn.last_ping_ms >= ws_ping_interval_ms) {
-                        conn.last_ping_ms = now;
+                    if (now - ws_hub.last_ping_ms >= ws_ping_interval_ms) {
+                        ws_hub.last_ping_ms = now;
                         self.enqueueWsFrame(conn, 0x9, "") catch {
-                            conn.closed = true;
+                            self.closeConn(conn);
+                            continue;
                         };
                         self.flushClientWrite(conn);
                     }
                 },
-                .ws_proxy_open => {
-                    if (now - conn.last_activity_ms >= ws_proxy_idle_timeout_ms) {
-                        conn.closed = true;
+                .ws_terminal => |*ws_term| {
+                    if (now - conn.last_activity_ms >= ws_pong_timeout_ms) {
+                        self.closeConn(conn);
+                        continue;
+                    }
+                    if (now - ws_term.last_ping_ms >= ws_ping_interval_ms) {
+                        ws_term.last_ping_ms = now;
+                        self.enqueueWsFrame(conn, 0x9, "") catch {
+                            self.closeConn(conn);
+                            continue;
+                        };
+                        self.flushClientWrite(conn);
                     }
                 },
-                .ws_closing => {
-                    if (!conn.hasPendingWrite() or now >= conn.close_deadline_ms) {
-                        conn.closed = true;
+                .ws_proxy => |*ws_proxy| {
+                    if (now - ws_proxy.last_client_activity_ms >= ws_proxy_idle_timeout_ms or
+                        now - conn.last_activity_ms >= ws_proxy_idle_timeout_ms)
+                    {
+                        self.initiateWsClose(conn, 1001, now);
                     }
                 },
+                .ws_closing => |closing| {
+                    if (!conn.hasPendingWrite() or now >= closing.deadline_ms) {
+                        self.closeConn(conn);
+                    }
+                },
+                .closed => {},
             }
         }
     }
@@ -1175,7 +1392,7 @@ pub const WebServer = struct {
         const hub = self.control.surfaceHub();
         var i: usize = 0;
         while (i < self.conns.items.len) {
-            if (self.conns.items[i].closed) {
+            if (self.conns.items[i].isClosed()) {
                 const removed = self.conns.swapRemove(i);
                 removed.deinit(self.allocator, hub);
             } else {
@@ -1185,13 +1402,18 @@ pub const WebServer = struct {
     }
 
     fn flushClientWrite(self: *WebServer, conn: *ClientConn) void {
-        while (!conn.closed and conn.hasPendingWrite()) {
+        while (!conn.isClosed() and conn.hasPendingWrite()) {
             const has_buf = conn.write_offset < conn.write_buf.items.len;
-            const has_static = conn.static_offset < conn.static_body.len;
+            const has_static = switch (conn.state) {
+                .http_write => |hw| hw.static_offset < hw.static_body.len,
+                else => false,
+            };
             const remaining = if (has_buf)
                 conn.write_buf.items[conn.write_offset..]
-            else
-                conn.static_body[conn.static_offset..];
+            else switch (conn.state) {
+                .http_write => |hw| hw.static_body[hw.static_offset..],
+                else => break,
+            };
             var flags: u32 = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
             if (builtin.os.tag == .linux and has_buf and has_static) {
                 flags |= std.posix.MSG.MORE;
@@ -1203,47 +1425,58 @@ pub const WebServer = struct {
                     conn.write_offset += sent;
                     conn.compactWriteBuf();
                 } else {
-                    conn.static_offset += sent;
-                    if (conn.static_offset >= conn.static_body.len) {
-                        conn.static_body = "";
-                        conn.static_offset = 0;
+                    switch (conn.state) {
+                        .http_write => |*hw| {
+                            hw.static_offset += sent;
+                            if (hw.static_offset >= hw.static_body.len) {
+                                hw.static_body = "";
+                                hw.static_offset = 0;
+                            }
+                        },
+                        else => {},
                     }
                 }
                 continue;
             }
             if (rc == 0) {
-                conn.closed = true;
+                self.closeConn(conn);
                 return;
             }
             switch (std.c.errno(rc)) {
                 .INTR => continue,
                 .AGAIN => return,
                 else => {
-                    conn.closed = true;
+                    self.closeConn(conn);
                     return;
                 },
             }
         }
         if (!conn.hasPendingWrite()) {
-            conn.static_body = "";
-            conn.static_offset = 0;
-            if (conn.phase == .http_writing_close or conn.phase == .ws_closing) {
-                conn.closed = true;
-            } else if (conn.phase == .http_writing_keepalive) {
-                conn.phase = .http_reading;
+            switch (conn.state) {
+                .http_write => |*hw| {
+                    hw.static_body = "";
+                    hw.static_offset = 0;
+                    switch (hw.mode) {
+                        .close_after => self.closeConn(conn),
+                        .keep_alive => conn.state = .http_read,
+                    }
+                },
+                .ws_closing => self.closeConn(conn),
+                else => {},
             }
         }
-        _ = self;
     }
 
     fn flushHubWrite(self: *WebServer, conn: *ClientConn) void {
-        while (!conn.closed and conn.hasPendingHubWrite()) {
-            const remaining = conn.hub_write_buf.items[conn.hub_write_offset..];
+        while (conn.state == .ws_hub) {
+            const ws_hub = &conn.state.ws_hub;
+            if (!ws_hub.hasPendingHubWrite()) return;
+            const remaining = ws_hub.hub_write_buf.items[ws_hub.hub_write_offset..];
             const flags = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
-            const rc = std.c.send(conn.hub_fd, remaining.ptr, remaining.len, flags);
+            const rc = std.c.send(ws_hub.hub_fd, remaining.ptr, remaining.len, flags);
             if (rc > 0) {
-                conn.hub_write_offset += @intCast(rc);
-                conn.compactHubWriteBuf();
+                ws_hub.hub_write_offset += @intCast(rc);
+                ws_hub.compactHubWriteBuf();
                 continue;
             }
             if (rc == 0) {
@@ -1262,37 +1495,42 @@ pub const WebServer = struct {
     }
 
     fn flushProxyWrite(self: *WebServer, conn: *ClientConn) void {
-        while (!conn.closed and conn.hasPendingProxyWrite()) {
-            const remaining = conn.proxy_write_buf.items[conn.proxy_write_offset..];
+        while (conn.state == .ws_proxy) {
+            const ws_proxy = &conn.state.ws_proxy;
+            if (!ws_proxy.hasPendingProxyWrite()) return;
+            const remaining = ws_proxy.proxy_write_buf.items[ws_proxy.proxy_write_offset..];
             const flags = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
-            const rc = std.c.send(conn.proxy_fd, remaining.ptr, remaining.len, flags);
+            const rc = std.c.send(ws_proxy.proxy_fd, remaining.ptr, remaining.len, flags);
             if (rc > 0) {
-                conn.proxy_write_offset += @intCast(rc);
-                conn.compactProxyWriteBuf();
+                ws_proxy.proxy_write_offset += @intCast(rc);
+                ws_proxy.compactProxyWriteBuf();
                 continue;
             }
             if (rc == 0) {
-                conn.closed = true;
+                self.initiateWsClose(conn, 1001, self.nowMs());
                 return;
             }
             switch (std.c.errno(rc)) {
                 .INTR => continue,
                 .AGAIN => return,
                 else => {
-                    conn.closed = true;
+                    self.initiateWsClose(conn, 1001, self.nowMs());
                     return;
                 },
             }
         }
-        _ = self;
     }
 
     fn totalProxyBufferedBytes(self: *const WebServer) usize {
         var total: usize = 0;
         for (self.conns.items) |c| {
-            if (c.closed or c.phase != .ws_proxy_open) continue;
-            total += (c.write_buf.items.len - c.write_offset);
-            total += (c.proxy_write_buf.items.len - c.proxy_write_offset);
+            switch (c.state) {
+                .ws_proxy => |*ws_proxy| {
+                    total += (c.write_buf.items.len - c.write_offset);
+                    total += (ws_proxy.proxy_write_buf.items.len - ws_proxy.proxy_write_offset);
+                },
+                else => {},
+            }
         }
         return total;
     }
@@ -1300,7 +1538,21 @@ pub const WebServer = struct {
     fn countActiveBrowserProxies(self: *const WebServer) usize {
         var count: usize = 0;
         for (self.conns.items) |c| {
-            if (!c.closed and c.phase == .ws_proxy_open) count += 1;
+            if (c.state == .ws_proxy) count += 1;
+        }
+        return count;
+    }
+
+    fn countReservedBrowserProxies(self: *const WebServer) usize {
+        var count: usize = 0;
+        for (self.conns.items) |c| {
+            switch (c.state) {
+                .ws_proxy => count += 1,
+                .browser_wait => |kind| {
+                    if (kind == .ws_upgrade) count += 1;
+                },
+                else => {},
+            }
         }
         return count;
     }
@@ -1309,11 +1561,12 @@ pub const WebServer = struct {
         var tmp: [32768]u8 = undefined;
         var drained_bytes: usize = 0;
         var iters: usize = 0;
-        while (!conn.closed and conn.phase == .ws_proxy_open and conn.proxy_fd >= 0 and
+        while (conn.state == .ws_proxy and
             drained_bytes < max_proxy_drain_bytes_per_tick and iters < max_proxy_drain_iters_per_tick)
         {
             iters += 1;
-            const rc = std.c.recv(conn.proxy_fd, &tmp, tmp.len, std.posix.MSG.DONTWAIT);
+            const proxy_fd = conn.state.ws_proxy.proxy_fd;
+            const rc = std.c.recv(proxy_fd, &tmp, tmp.len, std.posix.MSG.DONTWAIT);
             if (rc > 0) {
                 conn.last_activity_ms = now;
                 const n: usize = @intCast(rc);
@@ -1322,32 +1575,25 @@ pub const WebServer = struct {
                 if (pending + n > max_proxy_client_write_bytes or
                     self.totalProxyBufferedBytes() + n > max_total_proxy_buffer_bytes)
                 {
-                    conn.closed = true;
+                    self.closeConn(conn);
                     return;
                 }
                 conn.write_buf.appendSlice(self.allocator, tmp[0..n]) catch {
-                    conn.closed = true;
+                    self.closeConn(conn);
                     return;
                 };
                 self.flushClientWrite(conn);
                 continue;
             }
             if (rc == 0) {
-                _ = std.c.close(conn.proxy_fd);
-                conn.proxy_fd = -1;
-                if (conn.hasPendingWrite()) {
-                    conn.phase = .http_writing_close;
-                    self.flushClientWrite(conn);
-                } else {
-                    conn.closed = true;
-                }
+                self.initiateWsClose(conn, 1001, now);
                 return;
             }
             switch (std.c.errno(rc)) {
                 .INTR => continue,
                 .AGAIN => return,
                 else => {
-                    conn.closed = true;
+                    self.initiateWsClose(conn, 1001, now);
                     return;
                 },
             }
@@ -1358,8 +1604,8 @@ pub const WebServer = struct {
         var tmp: [16384]u8 = undefined;
         var proxy_drained: usize = 0;
         var proxy_iters: usize = 0;
-        while (!conn.closed) {
-            if (conn.phase == .ws_proxy_open and
+        while (!conn.isClosed()) {
+            if (conn.state == .ws_proxy and
                 (proxy_drained >= max_proxy_client_drain_bytes_per_tick or proxy_iters >= max_proxy_drain_iters_per_tick))
             {
                 return;
@@ -1369,29 +1615,31 @@ pub const WebServer = struct {
             if (rc > 0) {
                 conn.last_activity_ms = now;
                 const n: usize = @intCast(rc);
-                if (conn.phase == .ws_proxy_open) {
+                if (conn.state == .ws_proxy) {
+                    const ws_proxy = &conn.state.ws_proxy;
+                    ws_proxy.last_client_activity_ms = now;
                     proxy_drained += n;
                     proxy_iters += 1;
-                    const pending = conn.proxy_write_buf.items.len - conn.proxy_write_offset;
+                    const pending = ws_proxy.proxy_write_buf.items.len - ws_proxy.proxy_write_offset;
                     if (pending + n > max_proxy_upstream_write_bytes or
                         self.totalProxyBufferedBytes() + n > max_total_proxy_buffer_bytes)
                     {
-                        conn.closed = true;
+                        self.closeConn(conn);
                         return;
                     }
-                    conn.proxy_write_buf.appendSlice(self.allocator, tmp[0..n]) catch {
-                        conn.closed = true;
+                    ws_proxy.proxy_write_buf.appendSlice(self.allocator, tmp[0..n]) catch {
+                        self.closeConn(conn);
                         return;
                     };
                     self.flushProxyWrite(conn);
                     continue;
                 }
-                const max_read = if (conn.phase == .http_reading) blk: {
+                const max_read = if (conn.state == .http_read) blk: {
                     const sample = if (conn.read_buf.items.len > 0) conn.read_buf.items else tmp[0..n];
                     break :blk httpReadLimit(sample);
                 } else max_ws_message_bytes + 4096;
                 if (conn.read_buf.items.len + n > max_read) {
-                    if (conn.phase == .http_reading) {
+                    if (conn.state == .http_read) {
                         self.sendSimpleJson(conn, 413, "Payload Too Large", "{\"error\":\"payload_too_large\"}", null);
                     } else {
                         self.initiateWsClose(conn, 1009, now);
@@ -1399,31 +1647,31 @@ pub const WebServer = struct {
                     return;
                 }
                 conn.read_buf.appendSlice(self.allocator, tmp[0..n]) catch {
-                    conn.closed = true;
+                    self.closeConn(conn);
                     return;
                 };
-                if (conn.phase == .http_reading) {
-                    while (conn.phase == .http_reading and !conn.closed and conn.read_buf.items.len > 0) {
+                if (conn.state == .http_read) {
+                    while (conn.state == .http_read and conn.read_buf.items.len > 0) {
                         if (!self.tryProcessHttp(conn, now)) break;
                     }
-                    if ((conn.phase == .ws_open or conn.phase == .ws_terminal_open) and conn.read_buf.items.len > 0) {
+                    if ((conn.state == .ws_hub or conn.state == .ws_terminal) and conn.read_buf.items.len > 0) {
                         self.processWsFrames(conn, now);
                     }
-                    if (conn.phase != .http_reading) break;
-                } else if (conn.phase == .ws_open or conn.phase == .ws_terminal_open) {
+                    if (conn.state != .http_read) break;
+                } else if (conn.state == .ws_hub or conn.state == .ws_terminal) {
                     self.processWsFrames(conn, now);
                 }
                 continue;
             }
             if (rc == 0) {
-                conn.closed = true;
+                self.closeConn(conn);
                 return;
             }
             switch (std.c.errno(rc)) {
                 .INTR => continue,
                 .AGAIN => return,
                 else => {
-                    conn.closed = true;
+                    self.closeConn(conn);
                     return;
                 },
             }
@@ -1433,16 +1681,17 @@ pub const WebServer = struct {
     fn handleHubReadable(self: *WebServer, conn: *ClientConn, now: i64) void {
         var tmp: [16384]u8 = undefined;
         var enqueued_any = false;
-        while (!conn.closed and conn.phase == .ws_open and conn.hub_fd >= 0) {
-            const rc = std.c.recv(conn.hub_fd, &tmp, tmp.len, std.posix.MSG.DONTWAIT);
+        while (conn.state == .ws_hub) {
+            const hub_fd = conn.state.ws_hub.hub_fd;
+            const rc = std.c.recv(hub_fd, &tmp, tmp.len, std.posix.MSG.DONTWAIT);
             if (rc > 0) {
                 const n: usize = @intCast(rc);
-                if (conn.hub_read_buf.items.len + n > max_ws_write_bytes) {
+                if (conn.state.ws_hub.hub_read_buf.items.len + n > max_ws_write_bytes) {
                     self.initiateWsClose(conn, 1009, now);
                     return;
                 }
-                conn.hub_read_buf.appendSlice(self.allocator, tmp[0..n]) catch {
-                    conn.closed = true;
+                conn.state.ws_hub.hub_read_buf.appendSlice(self.allocator, tmp[0..n]) catch {
+                    self.closeConn(conn);
                     return;
                 };
                 if (self.drainHubLinesToWs(conn, now)) {
@@ -1451,7 +1700,7 @@ pub const WebServer = struct {
                 continue;
             }
             if (rc == 0) {
-                if (enqueued_any and !conn.closed) self.flushClientWrite(conn);
+                if (enqueued_any and !conn.isClosed()) self.flushClientWrite(conn);
                 self.initiateWsClose(conn, 1001, now);
                 return;
             }
@@ -1459,19 +1708,20 @@ pub const WebServer = struct {
                 .INTR => continue,
                 .AGAIN => break,
                 else => {
-                    if (enqueued_any and !conn.closed) self.flushClientWrite(conn);
+                    if (enqueued_any and !conn.isClosed()) self.flushClientWrite(conn);
                     self.initiateWsClose(conn, 1001, now);
                     return;
                 },
             }
         }
-        if (enqueued_any and !conn.closed) {
+        if (enqueued_any and !conn.isClosed()) {
             self.flushClientWrite(conn);
         }
     }
 
     fn drainHubLinesToWs(self: *WebServer, conn: *ClientConn, now: i64) bool {
-        const items = conn.hub_read_buf.items;
+        if (conn.state != .ws_hub) return false;
+        const items = conn.state.ws_hub.hub_read_buf.items;
         var pos: usize = 0;
         var enqueued = false;
         while (pos < items.len) {
@@ -1481,15 +1731,15 @@ pub const WebServer = struct {
             pos = line_end + 1;
             if (trimmed.len > 0) {
                 self.enqueueWsFrame(conn, 0x1, trimmed) catch {
-                    compactSliceHead(&conn.hub_read_buf, pos);
+                    compactSliceHead(&conn.state.ws_hub.hub_read_buf, pos);
                     self.initiateWsClose(conn, 1011, now);
                     return enqueued;
                 };
                 enqueued = true;
             }
         }
-        if (pos > 0) {
-            compactSliceHead(&conn.hub_read_buf, pos);
+        if (pos > 0 and conn.state == .ws_hub) {
+            compactSliceHead(&conn.state.ws_hub.hub_read_buf, pos);
         }
         return enqueued;
     }
@@ -1536,11 +1786,19 @@ pub const WebServer = struct {
                 const consumed = req.total_consumed;
                 conn.current_keep_alive = shouldKeepAlive(conn, &req);
                 self.dispatchHttp(conn, &req, now);
-                if (!conn.closed and conn.phase != .ws_open and conn.phase != .ws_closing and conn.phase != .http_writing_close and conn.phase != .ws_proxy_open) {
-                    compactSliceHead(&conn.read_buf, consumed);
-                    return conn.phase == .http_reading;
+                switch (conn.state) {
+                    .http_read, .browser_wait, .ws_terminal => {
+                        compactSliceHead(&conn.read_buf, consumed);
+                        return conn.state == .http_read;
+                    },
+                    .http_write => |hw| {
+                        if (hw.mode == .keep_alive) {
+                            compactSliceHead(&conn.read_buf, consumed);
+                        }
+                        return false;
+                    },
+                    .ws_hub, .ws_proxy, .ws_closing, .closed => return false,
                 }
-                return false;
             },
         }
     }
@@ -2347,7 +2605,7 @@ pub const WebServer = struct {
             },
             .redirect_location => |loc| {
                 const extra = std.fmt.allocPrint(self.allocator, "Location: {s}\r\n", .{loc}) catch {
-                    conn.closed = true;
+                    self.closeConn(conn);
                     return;
                 };
                 defer self.allocator.free(extra);
@@ -2360,7 +2618,7 @@ pub const WebServer = struct {
                     if (etagMatchesIfNoneMatch(inm, &f.etag)) {
                         var extra_buf: [192]u8 = undefined;
                         const extra = std.fmt.bufPrint(&extra_buf, "ETag: {s}\r\nCache-Control: no-cache\r\n", .{f.etag[0..]}) catch {
-                            conn.closed = true;
+                            self.closeConn(conn);
                             return;
                         };
                         self.sendPrototypeHttpResponse(conn, 304, "Not Modified", f.content_type, "", 0, extra);
@@ -2369,7 +2627,7 @@ pub const WebServer = struct {
                 }
                 var extra_buf: [192]u8 = undefined;
                 const extra = std.fmt.bufPrint(&extra_buf, "ETag: {s}\r\nCache-Control: no-cache\r\n", .{f.etag[0..]}) catch {
-                    conn.closed = true;
+                    self.closeConn(conn);
                     return;
                 };
                 const body = if (is_head) "" else f.body;
@@ -2402,11 +2660,11 @@ pub const WebServer = struct {
                 "{s}\r\n",
             .{ status, reason, content_type, content_length, conn_hdr, extra },
         ) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
         conn.write_buf.ensureUnusedCapacity(self.allocator, header.len + body.len) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
         conn.write_buf.appendSliceAssumeCapacity(header);
@@ -2415,9 +2673,9 @@ pub const WebServer = struct {
         }
         if (keep_alive) {
             conn.keep_alive_requests += 1;
-            conn.phase = .http_writing_keepalive;
+            conn.transitionState(self.allocator, self.control.surfaceHub(), .{ .http_write = .{ .mode = .keep_alive } });
         } else {
-            conn.phase = .http_writing_close;
+            conn.transitionState(self.allocator, self.control.surfaceHub(), .{ .http_write = .{ .mode = .close_after } });
         }
         self.flushClientWrite(conn);
     }
@@ -3227,7 +3485,16 @@ pub const WebServer = struct {
         return false;
     }
 
+    fn browserPipelineFullLocked(self: *const WebServer) bool {
+        if (self.browser_jobs.items.len >= max_pending_browser_jobs) return true;
+        return self.browser_jobs.items.len + self.browser_jobs_executing + self.browser_done.len >= max_browser_done_queue;
+    }
+
     fn enqueueBrowserJob(self: *WebServer, conn: *ClientConn, job: BrowserJob) bool {
+        const wait_kind: BrowserWaitKind = switch (job) {
+            .ws_upgrade => .ws_upgrade,
+            else => .http_request,
+        };
         if (!self.ensureBrowserWorkersStarted()) {
             var owned = job;
             owned.deinit(self.allocator);
@@ -3235,7 +3502,7 @@ pub const WebServer = struct {
             return false;
         }
         self.browser_work_mutex.lockUncancelable(self.io);
-        if (self.browser_jobs.items.len >= max_pending_browser_jobs) {
+        if (self.browserPipelineFullLocked()) {
             self.browser_work_mutex.unlock(self.io);
             var owned = job;
             owned.deinit(self.allocator);
@@ -3249,9 +3516,9 @@ pub const WebServer = struct {
             self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
             return false;
         };
-        conn.phase = .browser_pending;
-        conn.last_activity_ms = self.nowMs();
         self.browser_work_mutex.unlock(self.io);
+        conn.transitionState(self.allocator, self.control.surfaceHub(), .{ .browser_wait = wait_kind });
+        conn.last_activity_ms = self.nowMs();
         self.browser_work_wake.notify();
         return true;
     }
@@ -3262,6 +3529,7 @@ pub const WebServer = struct {
             self.browser_work_mutex.lockUncancelable(self.io);
             if (self.browser_jobs.items.len > 0) {
                 job_opt = self.browser_jobs.orderedRemove(0);
+                self.browser_jobs_executing += 1;
                 if (self.browser_jobs.items.len == 0 and !self.stopping.load(.acquire)) {
                     self.browser_work_wake.drain();
                 }
@@ -3274,16 +3542,26 @@ pub const WebServer = struct {
                 defer job.deinit(self.allocator);
                 const completion = self.executeBrowserJob(job.*);
                 self.browser_work_mutex.lockUncancelable(self.io);
+                if (self.browser_jobs_executing > 0) self.browser_jobs_executing -= 1;
                 if (self.stopping.load(.acquire)) {
+                    if (completion == .list_http) {
+                        self.browser_list_coalescer = .idle;
+                    }
                     self.browser_work_mutex.unlock(self.io);
                     var owned = completion;
                     owned.deinit(self.allocator);
                     break;
                 }
-                self.browser_done.append(self.allocator, completion) catch {
+                if (!self.browser_done.push(completion)) {
+                    if (completion == .list_http) {
+                        self.browser_list_coalescer = .idle;
+                    }
+                    self.browser_work_mutex.unlock(self.io);
                     var owned = completion;
                     owned.deinit(self.allocator);
-                };
+                    self.wake.notify();
+                    continue;
+                }
                 self.browser_work_mutex.unlock(self.io);
                 self.wake.notify();
                 continue;
@@ -3402,51 +3680,42 @@ pub const WebServer = struct {
 
     fn findConnById(self: *WebServer, conn_id: u64) ?*ClientConn {
         for (self.conns.items) |c| {
-            if (!c.closed and c.id == conn_id) return c;
+            if (!c.isClosed() and c.id == conn_id) return c;
         }
         return null;
     }
 
     fn drainBrowserCompletions(self: *WebServer, now: i64) void {
-        var ready_batch: std.ArrayList(BrowserCompletion) = .empty;
-        defer {
-            for (ready_batch.items) |*item| item.deinit(self.allocator);
-            ready_batch.deinit(self.allocator);
-        }
+        var ready_batch: BrowserDoneBatch = .{};
+        defer ready_batch.deinit(self.allocator);
 
         self.browser_work_mutex.lockUncancelable(self.io);
-        if (self.browser_done.items.len > 0) {
-            ready_batch.appendSlice(self.allocator, self.browser_done.items) catch {};
-            self.browser_done.clearRetainingCapacity();
-        }
+        ready_batch = self.browser_done;
+        self.browser_done.clear();
         self.browser_work_mutex.unlock(self.io);
 
-        for (ready_batch.items) |*comp| {
+        for (ready_batch.slice()) |*comp| {
             switch (comp.*) {
                 .http => |c| {
                     if (self.findConnById(c.conn_id)) |conn| {
-                        if (conn.phase == .browser_pending) {
+                        if (conn.state == .browser_wait) {
                             self.sendSimpleJson(conn, c.status, c.reason, c.body, null);
-                            while (conn.phase == .http_reading and !conn.closed and conn.read_buf.items.len > 0) {
+                            while (conn.state == .http_read and conn.read_buf.items.len > 0) {
                                 if (!self.tryProcessHttp(conn, now)) break;
                             }
                         }
                     }
                 },
                 .list_http => |c| {
-                    var waiters: std.ArrayList(u64) = .empty;
-                    defer waiters.deinit(self.allocator);
                     self.browser_work_mutex.lockUncancelable(self.io);
-                    waiters.appendSlice(self.allocator, self.browser_list_waiters.items) catch {};
-                    self.browser_list_waiters.clearRetainingCapacity();
-                    self.browser_list_in_flight = false;
+                    const waiters = self.browser_list_coalescer.takeWaiters();
                     self.browser_work_mutex.unlock(self.io);
 
-                    for (waiters.items) |cid| {
+                    for (waiters.slice()) |cid| {
                         if (self.findConnById(cid)) |conn| {
-                            if (conn.phase == .browser_pending) {
+                            if (conn.state == .browser_wait) {
                                 self.sendSimpleJson(conn, c.status, c.reason, c.body, null);
-                                while (conn.phase == .http_reading and !conn.closed and conn.read_buf.items.len > 0) {
+                                while (conn.state == .http_read and conn.read_buf.items.len > 0) {
                                     if (!self.tryProcessHttp(conn, now)) break;
                                 }
                             }
@@ -3455,14 +3724,14 @@ pub const WebServer = struct {
                 },
                 .ws_err => |c| {
                     if (self.findConnById(c.conn_id)) |conn| {
-                        if (conn.phase == .browser_pending) {
+                        if (conn.state == .browser_wait) {
                             self.sendSimpleJson(conn, c.status, c.reason, c.body, null);
                         }
                     }
                 },
                 .ws_ready => |*c| {
                     const conn = self.findConnById(c.conn_id) orelse continue;
-                    if (conn.phase != .browser_pending) continue;
+                    if (conn.state != .browser_wait) continue;
                     if (self.countActiveBrowserProxies() >= max_browser_ws_proxies) {
                         self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"error\":\"too_many_browser_streams\"}", null);
                         continue;
@@ -3500,39 +3769,44 @@ pub const WebServer = struct {
                 "\r\n",
             .{accept_buf[0..]},
         ) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
 
         conn.write_buf.appendSlice(self.allocator, resp) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
         if (upstream.trailing.len > 0) {
             conn.write_buf.appendSlice(self.allocator, upstream.trailing) catch {
-                conn.closed = true;
+                self.closeConn(conn);
                 return;
             };
         }
 
+        var proxy_write_buf: std.ArrayList(u8) = .empty;
         if (consumed < conn.read_buf.items.len) {
-            conn.proxy_write_buf.appendSlice(self.allocator, conn.read_buf.items[consumed..]) catch {
-                conn.closed = true;
+            proxy_write_buf.appendSlice(self.allocator, conn.read_buf.items[consumed..]) catch {
+                proxy_write_buf.deinit(self.allocator);
+                self.closeConn(conn);
                 return;
             };
         }
         conn.read_buf.clearRetainingCapacity();
 
-        conn.proxy_fd = upstream.fd;
+        const proxy_fd = upstream.fd;
         upstream.fd = -1;
-        conn.phase = .ws_proxy_open;
+        conn.transitionState(self.allocator, self.control.surfaceHub(), .{ .ws_proxy = .{
+            .proxy_fd = proxy_fd,
+            .proxy_write_buf = proxy_write_buf,
+            .last_client_activity_ms = now,
+        } });
         conn.last_activity_ms = now;
-        conn.last_ping_ms = now;
         self.flushClientWrite(conn);
-        if (!conn.closed and conn.hasPendingProxyWrite()) {
+        if (conn.state == .ws_proxy and conn.hasPendingProxyWrite()) {
             self.flushProxyWrite(conn);
         }
-        if (!conn.closed) {
+        if (conn.state == .ws_proxy) {
             self.handleProxyReadable(conn, now);
         }
     }
@@ -3543,35 +3817,31 @@ pub const WebServer = struct {
             return;
         }
         self.browser_work_mutex.lockUncancelable(self.io);
-        if (self.browser_list_waiters.items.len >= max_coalesced_list_waiters) {
+        const need_spawn_job = self.browser_list_coalescer == .idle;
+        if (need_spawn_job and self.browserPipelineFullLocked()) {
             self.browser_work_mutex.unlock(self.io);
             self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"browser_busy\"}", null);
             return;
         }
-        const need_spawn_job = !self.browser_list_in_flight;
-        if (need_spawn_job and self.browser_jobs.items.len >= max_pending_browser_jobs) {
-            self.browser_work_mutex.unlock(self.io);
-            self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"browser_busy\"}", null);
-            return;
-        }
-        self.browser_list_waiters.append(self.allocator, conn.id) catch {
-            self.browser_work_mutex.unlock(self.io);
-            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
-            return;
-        };
         if (need_spawn_job) {
-            self.browser_jobs.append(self.allocator, .list_sessions) catch {
-                _ = self.browser_list_waiters.pop();
+            self.browser_jobs.ensureUnusedCapacity(self.allocator, 1) catch {
                 self.browser_work_mutex.unlock(self.io);
                 self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
                 return;
             };
-            self.browser_list_in_flight = true;
         }
-        conn.phase = .browser_pending;
-        conn.last_activity_ms = self.nowMs();
+        const spawned_waiter = self.browser_list_coalescer.enqueueWaiter(conn.id) catch {
+            self.browser_work_mutex.unlock(self.io);
+            self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"browser_busy\"}", null);
+            return;
+        };
+        if (spawned_waiter) {
+            self.browser_jobs.appendAssumeCapacity(.list_sessions);
+        }
         self.browser_work_mutex.unlock(self.io);
-        if (need_spawn_job) self.browser_work_wake.notify();
+        conn.transitionState(self.allocator, self.control.surfaceHub(), .{ .browser_wait = .http_request });
+        conn.last_activity_ms = self.nowMs();
+        if (spawned_waiter) self.browser_work_wake.notify();
     }
 
     fn handleBrowserLaunch(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
@@ -3821,7 +4091,7 @@ pub const WebServer = struct {
             return;
         }
 
-        if (self.countActiveBrowserProxies() >= max_browser_ws_proxies) {
+        if (self.countReservedBrowserProxies() >= max_browser_ws_proxies) {
             self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"error\":\"too_many_browser_streams\"}", null);
             return;
         }
@@ -3963,6 +4233,8 @@ pub const WebServer = struct {
                 return;
             },
         };
+
+        self.closeOrphanedTerminalClients(self.nowMs());
 
         const json = pty_bridge.PtyManager.encodeSessionResponseJson(self.allocator, sess) catch {
             self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
@@ -4107,8 +4379,13 @@ pub const WebServer = struct {
         }
         const now = self.nowMs();
         for (self.conns.items) |c| {
-            if (!c.closed and c.phase == .ws_terminal_open and std.mem.eql(u8, c.terminalSessionId(), id)) {
-                self.initiateWsClose(c, 1000, now);
+            switch (c.state) {
+                .ws_terminal => |*ws_term| {
+                    if (std.mem.eql(u8, ws_term.sessionId(), id)) {
+                        self.initiateWsClose(c, 1000, now);
+                    }
+                },
+                else => {},
             }
         }
         if (!self.pty.deleteSession(id, now)) {
@@ -4176,32 +4453,34 @@ pub const WebServer = struct {
                 "\r\n",
             .{accept_buf[0..]},
         ) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
 
         conn.write_buf.appendSlice(self.allocator, resp) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
-        conn.phase = .ws_terminal_open;
-        @memcpy(conn.terminal_session_id[0..sess.id.len], sess.id);
-        conn.terminal_session_id_len = @intCast(sess.id.len);
+        var term_state = WsTerminalState{
+            .last_ping_ms = now,
+        };
+        @memcpy(term_state.session_id[0..sess.id.len], sess.id);
+        term_state.session_id_len = @intCast(sess.id.len);
+        conn.transitionState(self.allocator, self.control.surfaceHub(), .{ .ws_terminal = term_state });
         conn.last_activity_ms = now;
-        conn.last_ping_ms = now;
 
         const hello_json = pty_bridge.PtyManager.encodeHelloEventJson(self.allocator, sess) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
         defer self.allocator.free(hello_json);
         self.enqueueWsFrame(conn, 0x1, hello_json) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
 
         const replay = sess.scrollback.copySnapshot(self.allocator) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
         defer self.allocator.free(replay);
@@ -4211,7 +4490,7 @@ pub const WebServer = struct {
         while (off < replay.len) {
             const end = @min(off + chunk_size, replay.len);
             self.enqueueWsFrame(conn, 0x2, replay[off..end]) catch {
-                conn.closed = true;
+                self.closeConn(conn);
                 return;
             };
             off = end;
@@ -4220,7 +4499,7 @@ pub const WebServer = struct {
         var done_buf: [96]u8 = undefined;
         const done_msg = std.fmt.bufPrint(&done_buf, "{{\"type\":\"replay_end\",\"bytes\":{d}}}", .{replay.len}) catch "{\"type\":\"replay_end\",\"bytes\":0}";
         self.enqueueWsFrame(conn, 0x1, done_msg) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
 
@@ -4231,7 +4510,7 @@ pub const WebServer = struct {
         var buf: [8192]u8 = undefined;
         var iters: usize = 0;
         var ports_changed = false;
-        while (iters < 8 and sess.master_fd >= 0) : (iters += 1) {
+        while (iters < 8 and sess.masterFd() != null) : (iters += 1) {
             const rr = self.pty.readOutput(sess, &buf, now);
             if (rr.len > 0) {
                 self.broadcastTerminalFrame(sess.id, 0x2, buf[0..rr.len]);
@@ -4245,23 +4524,23 @@ pub const WebServer = struct {
                 self.broadcastTerminalFrame(sess.id, 0x1, ev);
             } else |_| {}
         }
-        if (!sess.alive and !sess.exited_notified) {
+        if (sess.isExitedUnnotified()) {
             self.notifySessionExit(sess);
         }
     }
 
     fn notifyExitedPtySessions(self: *WebServer) void {
         for (self.pty.sessions.items) |sess| {
-            if (!sess.alive and !sess.exited_notified) {
+            if (sess.isExitedUnnotified()) {
                 self.notifySessionExit(sess);
             }
         }
     }
 
     fn notifySessionExit(self: *WebServer, sess: *pty_bridge.PtySession) void {
-        sess.exited_notified = true;
+        sess.markExitedNotified();
         var buf: [128]u8 = undefined;
-        const msg = if (sess.exit_code) |code|
+        const msg = if (sess.exitCode()) |code|
             std.fmt.bufPrint(&buf, "{{\"type\":\"exit\",\"sessionId\":\"{s}\",\"exitCode\":{d}}}", .{ sess.id, code }) catch return
         else
             std.fmt.bufPrint(&buf, "{{\"type\":\"exit\",\"sessionId\":\"{s}\",\"exitCode\":null}}", .{sess.id}) catch return;
@@ -4270,10 +4549,13 @@ pub const WebServer = struct {
 
     fn broadcastTerminalFrame(self: *WebServer, session_id: []const u8, opcode: u8, payload: []const u8) void {
         for (self.conns.items) |conn| {
-            if (conn.closed or conn.phase != .ws_terminal_open) continue;
-            if (!std.mem.eql(u8, conn.terminalSessionId(), session_id)) continue;
+            const attached_id = switch (conn.state) {
+                .ws_terminal => |*ws_term| ws_term.sessionId(),
+                else => continue,
+            };
+            if (!std.mem.eql(u8, attached_id, session_id)) continue;
             self.enqueueWsFrame(conn, opcode, payload) catch {
-                conn.closed = true;
+                self.closeConn(conn);
                 continue;
             };
             self.flushClientWrite(conn);
@@ -4281,13 +4563,17 @@ pub const WebServer = struct {
     }
 
     fn handleTerminalWsBinary(self: *WebServer, conn: *ClientConn, payload: []const u8, now: i64) bool {
-        const sess = self.pty.findById(conn.terminalSessionId()) orelse {
+        const term_id = switch (conn.state) {
+            .ws_terminal => |*ws_term| ws_term.sessionId(),
+            else => return false,
+        };
+        const sess = self.pty.findById(term_id) orelse {
             self.initiateWsClose(conn, 1000, now);
             return false;
         };
         if (sess.controller != .human) {
             self.enqueueWsFrame(conn, 0x1, "{\"type\":\"control_locked\",\"controller\":\"agent\"}") catch {
-                conn.closed = true;
+                self.closeConn(conn);
                 return false;
             };
             self.flushClientWrite(conn);
@@ -4325,14 +4611,18 @@ pub const WebServer = struct {
                 break :blk "{\"type\":\"pong\"}";
             } else "{\"type\":\"pong\"}";
             self.enqueueWsFrame(conn, 0x1, pong) catch {
-                conn.closed = true;
+                self.closeConn(conn);
                 return false;
             };
             self.flushClientWrite(conn);
             return true;
         }
 
-        const sess = self.pty.findById(conn.terminalSessionId()) orelse {
+        const term_id = switch (conn.state) {
+            .ws_terminal => |*ws_term| ws_term.sessionId(),
+            else => return false,
+        };
+        const sess = self.pty.findById(term_id) orelse {
             self.initiateWsClose(conn, 1000, now);
             return false;
         };
@@ -4377,7 +4667,7 @@ pub const WebServer = struct {
                 if (v == .string and v.string.len > 0) {
                     if (sess.controller != .human) {
                         self.enqueueWsFrame(conn, 0x1, "{\"type\":\"control_locked\",\"controller\":\"agent\"}") catch {
-                            conn.closed = true;
+                            self.closeConn(conn);
                             return false;
                         };
                         self.flushClientWrite(conn);
@@ -4472,8 +4762,11 @@ pub const WebServer = struct {
             return;
         };
 
-        conn.hub_fd = pair[1];
-        conn.hub_sub_id = sub_id;
+        conn.transitionState(self.allocator, self.control.surfaceHub(), .{ .ws_hub = .{
+            .hub_fd = pair[1],
+            .hub_sub_id = sub_id,
+            .last_ping_ms = now,
+        } });
 
         const consumed = req.total_consumed;
         const rem = conn.read_buf.items.len - consumed;
@@ -4493,26 +4786,32 @@ pub const WebServer = struct {
                 "\r\n",
             .{accept_buf[0..]},
         ) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
 
         conn.write_buf.appendSlice(self.allocator, resp) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
-        conn.phase = .ws_open;
         conn.last_activity_ms = now;
-        conn.last_ping_ms = now;
         self.flushClientWrite(conn);
         self.handleHubReadable(conn, now);
+    }
+
+    fn wsFragSlot(conn: *ClientConn) ?*?WsFragBuffer {
+        return switch (conn.state) {
+            .ws_hub => |*ws_hub| &ws_hub.frag,
+            .ws_terminal => |*ws_term| &ws_term.frag,
+            else => null,
+        };
     }
 
     fn processWsFrames(self: *WebServer, conn: *ClientConn, now: i64) void {
         var pos: usize = 0;
         var flushed_hub = false;
         defer if (pos > 0) compactSliceHead(&conn.read_buf, pos);
-        while (!conn.closed and (conn.phase == .ws_open or conn.phase == .ws_terminal_open)) {
+        while (conn.state == .ws_hub or conn.state == .ws_terminal) {
             const buf = conn.read_buf.items[pos..];
             if (buf.len < 2) break;
 
@@ -4572,7 +4871,7 @@ pub const WebServer = struct {
                 },
                 0x9 => {
                     self.enqueueWsFrame(conn, 0xA, payload) catch {
-                        conn.closed = true;
+                        self.closeConn(conn);
                         return;
                     };
                     self.flushClientWrite(conn);
@@ -4581,75 +4880,80 @@ pub const WebServer = struct {
                     conn.last_activity_ms = now;
                 },
                 0x1 => {
-                    if (conn.ws_frag_active) {
+                    const frag_slot = wsFragSlot(conn) orelse return;
+                    if (frag_slot.* != null) {
                         self.initiateWsClose(conn, 1002, now);
                         return;
                     }
                     if (fin) {
-                        if (conn.phase == .ws_terminal_open) {
+                        if (conn.state == .ws_terminal) {
                             if (!self.handleTerminalWsText(conn, payload, now)) return;
                         } else {
                             if (!self.handleCompleteWsText(conn, payload, now)) return;
                             flushed_hub = true;
                         }
                     } else {
-                        conn.ws_frag_buf.clearRetainingCapacity();
-                        conn.ws_frag_buf.appendSlice(self.allocator, payload) catch {
-                            conn.closed = true;
+                        var frag_buf: std.ArrayList(u8) = .empty;
+                        frag_buf.appendSlice(self.allocator, payload) catch {
+                            frag_buf.deinit(self.allocator);
+                            self.closeConn(conn);
                             return;
                         };
-                        conn.ws_frag_opcode = 0x1;
-                        conn.ws_frag_active = true;
+                        frag_slot.* = .{ .opcode = .text, .buf = frag_buf };
                     }
                 },
                 0x0 => {
-                    if (!conn.ws_frag_active) {
+                    const frag_slot = wsFragSlot(conn) orelse return;
+                    const frag = if (frag_slot.*) |*f| f else {
                         self.initiateWsClose(conn, 1002, now);
                         return;
-                    }
-                    if (conn.ws_frag_buf.items.len + payload.len > max_ws_message_bytes) {
+                    };
+                    if (frag.buf.items.len + payload.len > max_ws_message_bytes) {
                         self.initiateWsClose(conn, 1009, now);
                         return;
                     }
-                    conn.ws_frag_buf.appendSlice(self.allocator, payload) catch {
-                        conn.closed = true;
+                    frag.buf.appendSlice(self.allocator, payload) catch {
+                        self.closeConn(conn);
                         return;
                     };
                     if (fin) {
-                        conn.ws_frag_active = false;
-                        const frag_op = conn.ws_frag_opcode;
-                        const ok = if (conn.phase == .ws_terminal_open) blk: {
-                            if (frag_op == 0x2) {
-                                break :blk self.handleTerminalWsBinary(conn, conn.ws_frag_buf.items, now);
-                            }
-                            break :blk self.handleTerminalWsText(conn, conn.ws_frag_buf.items, now);
-                        } else blk: {
-                            flushed_hub = true;
-                            break :blk self.handleCompleteWsText(conn, conn.ws_frag_buf.items, now);
+                        var finished = frag_slot.*.?;
+                        frag_slot.* = null;
+                        defer finished.deinit(self.allocator);
+                        const ok = switch (conn.state) {
+                            .ws_terminal => switch (finished.opcode) {
+                                .binary => self.handleTerminalWsBinary(conn, finished.buf.items, now),
+                                .text => self.handleTerminalWsText(conn, finished.buf.items, now),
+                            },
+                            .ws_hub => blk: {
+                                flushed_hub = true;
+                                break :blk self.handleCompleteWsText(conn, finished.buf.items, now);
+                            },
+                            else => false,
                         };
-                        conn.ws_frag_buf.clearRetainingCapacity();
                         if (!ok) return;
                     }
                 },
                 0x2 => {
-                    if (conn.phase != .ws_terminal_open) {
+                    if (conn.state != .ws_terminal) {
                         self.initiateWsClose(conn, 1003, now);
                         return;
                     }
-                    if (conn.ws_frag_active) {
+                    const frag_slot = wsFragSlot(conn) orelse return;
+                    if (frag_slot.* != null) {
                         self.initiateWsClose(conn, 1002, now);
                         return;
                     }
                     if (fin) {
                         if (!self.handleTerminalWsBinary(conn, payload, now)) return;
                     } else {
-                        conn.ws_frag_buf.clearRetainingCapacity();
-                        conn.ws_frag_buf.appendSlice(self.allocator, payload) catch {
-                            conn.closed = true;
+                        var frag_buf: std.ArrayList(u8) = .empty;
+                        frag_buf.appendSlice(self.allocator, payload) catch {
+                            frag_buf.deinit(self.allocator);
+                            self.closeConn(conn);
                             return;
                         };
-                        conn.ws_frag_opcode = 0x2;
-                        conn.ws_frag_active = true;
+                        frag_slot.* = .{ .opcode = .binary, .buf = frag_buf };
                     }
                 },
                 else => {
@@ -4658,7 +4962,7 @@ pub const WebServer = struct {
                 },
             }
         }
-        if (flushed_hub and !conn.closed and conn.hasPendingHubWrite()) {
+        if (flushed_hub and conn.state == .ws_hub and conn.hasPendingHubWrite()) {
             self.flushHubWrite(conn);
         }
     }
@@ -4673,7 +4977,7 @@ pub const WebServer = struct {
 
         if (std.mem.eql(u8, trimmed, "{\"type\":\"ping\"}") or std.mem.eql(u8, trimmed, "{\"op\":\"ping\"}")) {
             self.enqueueWsFrame(conn, 0x1, "{\"type\":\"pong\"}") catch {
-                conn.closed = true;
+                self.closeConn(conn);
                 return false;
             };
             self.flushClientWrite(conn);
@@ -4689,7 +4993,7 @@ pub const WebServer = struct {
 
         if (isPingMessage(obj)) {
             self.enqueueWsFrame(conn, 0x1, "{\"type\":\"pong\"}") catch {
-                conn.closed = true;
+                self.closeConn(conn);
                 return false;
             };
             self.flushClientWrite(conn);
@@ -4700,7 +5004,7 @@ pub const WebServer = struct {
             trimmed
         else blk: {
             const compacted = stdio_rpc.encodeJson(self.allocator, parsed.value) catch {
-                conn.closed = true;
+                self.closeConn(conn);
                 return false;
             };
             break :blk compacted;
@@ -4708,24 +5012,27 @@ pub const WebServer = struct {
         const owns_compacted = line_to_send.ptr != trimmed.ptr;
         defer if (owns_compacted) self.allocator.free(line_to_send);
 
-        const pending = conn.hub_write_buf.items.len - conn.hub_write_offset;
+        if (conn.state != .ws_hub) return false;
+        const ws_hub = &conn.state.ws_hub;
+        const pending = ws_hub.hub_write_buf.items.len - ws_hub.hub_write_offset;
         if (pending + line_to_send.len + 1 > max_hub_write_bytes) {
             self.initiateWsClose(conn, 1008, now);
             return false;
         }
-        conn.hub_write_buf.ensureUnusedCapacity(self.allocator, line_to_send.len + 1) catch {
-            conn.closed = true;
+        ws_hub.hub_write_buf.ensureUnusedCapacity(self.allocator, line_to_send.len + 1) catch {
+            self.closeConn(conn);
             return false;
         };
-        conn.hub_write_buf.appendSliceAssumeCapacity(line_to_send);
-        conn.hub_write_buf.appendAssumeCapacity('\n');
+        ws_hub.hub_write_buf.appendSliceAssumeCapacity(line_to_send);
+        ws_hub.hub_write_buf.appendAssumeCapacity('\n');
         self.flushHubWrite(conn);
         return true;
     }
 
     fn enqueueWsFrame(self: *WebServer, conn: *ClientConn, opcode: u8, payload: []const u8) !void {
+        const max_write: usize = if (conn.state == .ws_proxy) max_proxy_client_write_bytes else max_ws_write_bytes;
         const pending = conn.write_buf.items.len - conn.write_offset;
-        if (pending + payload.len + 10 > max_ws_write_bytes) {
+        if (pending + payload.len + 10 > max_write) {
             return error.WriteBufferFull;
         }
         var hdr: [10]u8 = undefined;
@@ -4750,15 +5057,16 @@ pub const WebServer = struct {
     }
 
     fn initiateWsClose(self: *WebServer, conn: *ClientConn, code: u16, now: i64) void {
-        if (conn.phase == .ws_closing or conn.closed) return;
+        if (conn.state == .ws_closing or conn.isClosed()) return;
         var close_payload: [2]u8 = undefined;
         std.mem.writeInt(u16, &close_payload, code, .big);
         self.enqueueWsFrame(conn, 0x8, &close_payload) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
-        conn.phase = .ws_closing;
-        conn.close_deadline_ms = now + ws_close_drain_timeout_ms;
+        conn.transitionState(self.allocator, self.control.surfaceHub(), .{ .ws_closing = .{
+            .deadline_ms = now + ws_close_drain_timeout_ms,
+        } });
         self.flushClientWrite(conn);
     }
 
@@ -4784,7 +5092,7 @@ pub const WebServer = struct {
                     "ETag: {s}\r\nCache-Control: {s}\r\n{s}",
                     .{ asset.etag[0..], asset.cache_control, vary_hdr },
                 ) catch {
-                    conn.closed = true;
+                    self.closeConn(conn);
                     return;
                 };
                 self.sendStaticHttpResponse(conn, 304, "Not Modified", asset.content_type, "", 0, extra, false);
@@ -4800,7 +5108,7 @@ pub const WebServer = struct {
             "ETag: {s}\r\nCache-Control: {s}\r\n{s}{s}",
             .{ asset.etag[0..], asset.cache_control, enc_hdr, vary_hdr },
         ) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
         const body = if (is_head) "" else payload;
@@ -4833,21 +5141,22 @@ pub const WebServer = struct {
                 "{s}{s}\r\n",
             .{ status, reason, content_type, content_length, conn_hdr, cache_hdr, extra },
         ) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
         conn.write_buf.appendSlice(self.allocator, header) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
-        conn.static_body = static_body;
-        conn.static_offset = 0;
-        if (keep_alive) {
+        const mode: HttpWriteMode = if (keep_alive) blk: {
             conn.keep_alive_requests += 1;
-            conn.phase = .http_writing_keepalive;
-        } else {
-            conn.phase = .http_writing_close;
-        }
+            break :blk .keep_alive;
+        } else .close_after;
+        conn.transitionState(self.allocator, self.control.surfaceHub(), .{ .http_write = .{
+            .mode = mode,
+            .static_body = static_body,
+            .static_offset = 0,
+        } });
         self.flushClientWrite(conn);
     }
 
@@ -4877,23 +5186,24 @@ pub const WebServer = struct {
                 "{s}{s}\r\n",
             .{ status, reason, content_type, content_length, conn_hdr, cache_hdr, extra },
         ) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
         conn.write_buf.ensureUnusedCapacity(self.allocator, header.len + body.len) catch {
-            conn.closed = true;
+            self.closeConn(conn);
             return;
         };
         conn.write_buf.appendSliceAssumeCapacity(header);
         if (body.len > 0) {
             conn.write_buf.appendSliceAssumeCapacity(body);
         }
-        if (keep_alive) {
+        const mode: HttpWriteMode = if (keep_alive) blk: {
             conn.keep_alive_requests += 1;
-            conn.phase = .http_writing_keepalive;
-        } else {
-            conn.phase = .http_writing_close;
-        }
+            break :blk .keep_alive;
+        } else .close_after;
+        conn.transitionState(self.allocator, self.control.surfaceHub(), .{ .http_write = .{
+            .mode = mode,
+        } });
         self.flushClientWrite(conn);
     }
 
@@ -10248,4 +10558,443 @@ test "web server SPA deep-link fallback serves index.html with security headers 
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 404), resp.status);
     }
+}
+
+fn createTestServerStopped(allocator: Allocator, io: Io, control: *control_socket.Server) !*WebServer {
+    const address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    const listener = try address.listen(io, .{ .reuse_address = true });
+    errdefer _ = std.c.close(listener.socket.handle);
+    const actual_port = listener.socket.address.getPort();
+    setNonBlocking(listener.socket.handle);
+    setCloseOnExec(listener.socket.handle);
+
+    const bound_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}", .{actual_port});
+    errdefer allocator.free(bound_url);
+    const token_copy = try allocator.dupe(u8, "test-unit-token-0123456789abcdef");
+    errdefer allocator.free(token_copy);
+    var token_hash: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(token_copy, &token_hash, .{});
+
+    var static_assets = try StaticAssetCache.init(allocator);
+    errdefer static_assets.deinit(allocator);
+
+    const srv = try allocator.create(WebServer);
+    errdefer allocator.destroy(srv);
+    srv.* = .{
+        .allocator = allocator,
+        .io = io,
+        .control = control,
+        .listen_fd = listener.socket.handle,
+        .bound_port = actual_port,
+        .bound_url = bound_url,
+        .token = token_copy,
+        .token_hash = token_hash,
+        .wake = WakePipe.init(),
+        .browser_work_wake = WakePipe.init(),
+        .static_assets = static_assets,
+        .pty = pty_bridge.PtyManager.init(allocator),
+    };
+    return srv;
+}
+
+fn makeTestSocketPair() ![2]std.posix.fd_t {
+    var pair: [2]std.posix.fd_t = undefined;
+    if (std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair) != 0) {
+        return error.Unexpected;
+    }
+    setNonBlocking(pair[0]);
+    setNonBlocking(pair[1]);
+    setCloseOnExec(pair[0]);
+    setCloseOnExec(pair[1]);
+    disableSigpipe(pair[0]);
+    disableSigpipe(pair[1]);
+    return pair;
+}
+
+test "ID-keyed PtyPollTrack ignores deleted session after same-tick orderedRemove without dispatching to wrong PTY" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const srv = try createTestServerStopped(allocator, io, runner.controlServer().?);
+    defer srv.stop();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root = try allocator.dupe(u8, root_buf[0..root_len]);
+    const roots = try allocator.alloc([]u8, 1);
+    roots[0] = root;
+    const ctx = web_dock.WorkspaceContext{
+        .roots = roots,
+        .assistant_dir = null,
+        .home_dir = null,
+    };
+    defer ctx.deinit(allocator);
+
+    const s1 = try srv.pty.spawn(io, &ctx, .{ .title = "pty-one" }, 1000);
+    const s2 = try srv.pty.spawn(io, &ctx, .{ .title = "pty-two" }, 1001);
+    const id1 = try allocator.dupe(u8, s1.id);
+    defer allocator.free(id1);
+    const fd1 = s1.masterFd() orelse return error.TestUnexpectedResult;
+    const fd2 = s2.masterFd() orelse return error.TestUnexpectedResult;
+
+    try std.testing.expect(srv.pty.enqueueInput(s2, "echo STAY_ALIVE\n", 1002));
+    var wait_attempts: usize = 0;
+    while (wait_attempts < 40) : (wait_attempts += 1) {
+        var wpfd = [_]std.posix.pollfd{.{ .fd = fd2, .events = std.posix.POLL.IN, .revents = 0 }};
+        if ((std.posix.poll(&wpfd, 20) catch 0) > 0) break;
+    }
+
+    var pt1 = PtyPollTrack{ .master_fd = fd1, .pfd_idx = 0 };
+    @memcpy(pt1.session_id[0..s1.id.len], s1.id);
+    pt1.session_id_len = @intCast(s1.id.len);
+
+    var pt2 = PtyPollTrack{ .master_fd = fd2, .pfd_idx = 1 };
+    @memcpy(pt2.session_id[0..s2.id.len], s2.id);
+    pt2.session_id_len = @intCast(s2.id.len);
+
+    const tracks = [_]PtyPollTrack{ pt1, pt2 };
+    const pfds = [_]std.posix.pollfd{
+        .{ .fd = fd1, .events = std.posix.POLL.IN, .revents = std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR },
+        .{ .fd = fd2, .events = std.posix.POLL.IN, .revents = 0 },
+    };
+
+    try std.testing.expect(srv.pty.deleteSession(id1, 1005));
+    try std.testing.expectEqual(@as(usize, 1), srv.pty.sessions.items.len);
+    try std.testing.expectEqualStrings(s2.id, srv.pty.sessions.items[0].id);
+
+    const s2_bytes_before = s2.scrollback.len;
+    srv.dispatchPtyPollTracks(&tracks, &pfds, 1006);
+
+    try std.testing.expect(s2.isAlive());
+    try std.testing.expectEqual(@as(?std.posix.fd_t, fd2), s2.masterFd());
+    try std.testing.expectEqual(s2_bytes_before, s2.scrollback.len);
+
+    const client_pair = try makeTestSocketPair();
+    defer _ = std.c.close(client_pair[1]);
+    const term_conn = try allocator.create(ClientConn);
+    var term_state = WsTerminalState{ .last_ping_ms = 1000 };
+    @memcpy(term_state.session_id[0..id1.len], id1);
+    term_state.session_id_len = @intCast(id1.len);
+    term_conn.* = .{
+        .id = 77,
+        .fd = client_pair[0],
+        .peer_ip = std.mem.zeroes([16]u8),
+        .state = .{ .ws_terminal = term_state },
+        .last_activity_ms = 1000,
+    };
+    try srv.conns.append(allocator, term_conn);
+
+    srv.closeOrphanedTerminalClients(1010);
+    try std.testing.expect(term_conn.state == .ws_closing or term_conn.state == .closed);
+
+    var frame_buf: [16]u8 = undefined;
+    const got = try testReadSomeFd(client_pair[1], &frame_buf, 1_000);
+    try std.testing.expect(got >= 4);
+    try std.testing.expectEqual(@as(u8, 0x88), frame_buf[0]);
+    try std.testing.expectEqual(@as(u16, 1000), std.mem.readInt(u16, frame_buf[2..4], .big));
+}
+
+test "ws_proxy upstream EOF initiates ws_closing instead of http_writing_close, evicts half-open zombies, and participates in gracefulCloseWebSockets" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const srv = try createTestServerStopped(allocator, io, runner.controlServer().?);
+    defer srv.stop();
+
+    {
+        const client_pair = try makeTestSocketPair();
+        defer _ = std.c.close(client_pair[1]);
+        const proxy_pair = try makeTestSocketPair();
+        const raw_proxy_fd = proxy_pair[0];
+
+        const conn = try allocator.create(ClientConn);
+        conn.* = .{
+            .id = 1,
+            .fd = client_pair[0],
+            .peer_ip = std.mem.zeroes([16]u8),
+            .state = .{ .ws_proxy = .{
+                .proxy_fd = proxy_pair[0],
+                .last_client_activity_ms = 1000,
+            } },
+            .last_activity_ms = 1000,
+        };
+        try srv.conns.append(allocator, conn);
+
+        const data_frame = [_]u8{ 0x81, 0x02, 'o', 'k' };
+        try testWriteAllFd(proxy_pair[1], &data_frame);
+        _ = std.c.close(proxy_pair[1]);
+
+        srv.handleProxyReadable(conn, 1500);
+        try std.testing.expect(conn.state != .http_write);
+        try std.testing.expect(conn.state == .ws_closing or conn.state == .closed);
+
+        const fd_check = std.c.fcntl(raw_proxy_fd, std.posix.F.GETFD);
+        try std.testing.expect(fd_check < 0);
+
+        var out_buf: [64]u8 = undefined;
+        var total: usize = 0;
+        while (total < 8) {
+            const n = testReadSomeFd(client_pair[1], out_buf[total..], 1_000) catch break;
+            if (n == 0) break;
+            total += n;
+        }
+        try std.testing.expectEqual(@as(usize, 8), total);
+        try std.testing.expectEqualSlices(u8, &data_frame, out_buf[0..4]);
+        try std.testing.expectEqual(@as(u8, 0x88), out_buf[4]);
+        try std.testing.expectEqual(@as(u16, 1001), std.mem.readInt(u16, out_buf[6..8], .big));
+    }
+
+    {
+        const client_pair = try makeTestSocketPair();
+        defer _ = std.c.close(client_pair[1]);
+        const proxy_pair = try makeTestSocketPair();
+        defer _ = std.c.close(proxy_pair[1]);
+
+        const conn = try allocator.create(ClientConn);
+        conn.* = .{
+            .id = 2,
+            .fd = client_pair[0],
+            .peer_ip = std.mem.zeroes([16]u8),
+            .state = .{ .ws_proxy = .{
+                .proxy_fd = proxy_pair[0],
+                .last_client_activity_ms = 1000,
+            } },
+            .last_activity_ms = 1000,
+        };
+        try srv.conns.append(allocator, conn);
+
+        const upstream_frame = [_]u8{ 0x81, 0x01, 'z' };
+        try testWriteAllFd(proxy_pair[1], &upstream_frame);
+        srv.handleProxyReadable(conn, 120_500);
+        try std.testing.expect(conn.state == .ws_proxy);
+        try std.testing.expectEqual(@as(i64, 120_500), conn.last_activity_ms);
+        try std.testing.expectEqual(@as(i64, 1000), conn.state.ws_proxy.last_client_activity_ms);
+
+        srv.housekeepConnections(121_500);
+        try std.testing.expect(conn.state != .ws_proxy);
+        try std.testing.expect(conn.state == .ws_closing or conn.state == .closed);
+    }
+
+    {
+        const client_pair = try makeTestSocketPair();
+        defer _ = std.c.close(client_pair[1]);
+        const proxy_pair = try makeTestSocketPair();
+        defer _ = std.c.close(proxy_pair[1]);
+
+        const conn = try allocator.create(ClientConn);
+        conn.* = .{
+            .id = 3,
+            .fd = client_pair[0],
+            .peer_ip = std.mem.zeroes([16]u8),
+            .state = .{ .ws_proxy = .{
+                .proxy_fd = proxy_pair[0],
+                .last_client_activity_ms = 2000,
+            } },
+            .last_activity_ms = 2000,
+        };
+        try srv.conns.append(allocator, conn);
+
+        srv.stop_ws_close_code.store(1012, .release);
+        var pfds: std.ArrayList(std.posix.pollfd) = .empty;
+        defer pfds.deinit(allocator);
+        srv.gracefulCloseWebSockets(&pfds);
+
+        try std.testing.expect(conn.state == .ws_closing or conn.state == .closed);
+        var close_buf: [16]u8 = undefined;
+        const n = try testReadSomeFd(client_pair[1], &close_buf, 1_000);
+        try std.testing.expect(n >= 4);
+        try std.testing.expectEqual(@as(u8, 0x88), close_buf[0]);
+        try std.testing.expectEqual(@as(u16, 1012), std.mem.readInt(u16, close_buf[2..4], .big));
+    }
+}
+
+test "ws_hub initiateWsClose resets active ws_frag buffer and guards against same-tick hub_pfd dispatch" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const srv = try createTestServerStopped(allocator, io, runner.controlServer().?);
+    defer srv.stop();
+
+    const client_pair = try makeTestSocketPair();
+    defer _ = std.c.close(client_pair[1]);
+    const hub_pair = try makeTestSocketPair();
+    defer _ = std.c.close(hub_pair[1]);
+    const raw_hub_fd = hub_pair[0];
+
+    var frag_buf: std.ArrayList(u8) = .empty;
+    try frag_buf.appendSlice(allocator, "partial-fragment");
+
+    const conn = try allocator.create(ClientConn);
+    conn.* = .{
+        .id = 10,
+        .fd = client_pair[0],
+        .peer_ip = std.mem.zeroes([16]u8),
+        .state = .{ .ws_hub = .{
+            .hub_fd = hub_pair[0],
+            .hub_sub_id = 999_999,
+            .last_ping_ms = 1000,
+            .frag = .{ .opcode = .text, .buf = frag_buf },
+        } },
+        .last_activity_ms = 1000,
+    };
+    try srv.conns.append(allocator, conn);
+
+    try testWriteAllFd(hub_pair[1], "{\"type\":\"late\"}\n");
+    srv.initiateWsClose(conn, 1002, 2000);
+
+    try std.testing.expect(conn.state == .ws_closing or conn.state == .closed);
+    const fd_check = std.c.fcntl(raw_hub_fd, std.posix.F.GETFD);
+    try std.testing.expect(fd_check < 0);
+
+    srv.handleHubReadable(conn, 2000);
+
+    var out_buf: [64]u8 = undefined;
+    const n = try testReadSomeFd(client_pair[1], &out_buf, 1_000);
+    try std.testing.expectEqual(@as(usize, 4), n);
+    try std.testing.expectEqual(@as(u8, 0x88), out_buf[0]);
+    try std.testing.expectEqual(@as(u16, 1002), std.mem.readInt(u16, out_buf[2..4], .big));
+}
+
+test "browser ListCoalescer resets cleanly, BrowserDoneBatch closes orphaned upstream sockets, and pending upgrades reserve proxy slots" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var coalescer: ListCoalescer = .idle;
+    try std.testing.expect(try coalescer.enqueueWaiter(1));
+    try std.testing.expect(coalescer == .in_flight);
+    var i: u64 = 2;
+    while (i <= max_coalesced_list_waiters) : (i += 1) {
+        try std.testing.expect(!(try coalescer.enqueueWaiter(i)));
+    }
+    try std.testing.expectError(error.Busy, coalescer.enqueueWaiter(999));
+
+    const drained = coalescer.takeWaiters();
+    try std.testing.expect(coalescer == .idle);
+    try std.testing.expectEqual(max_coalesced_list_waiters, drained.slice().len);
+    try std.testing.expectEqual(@as(u64, 1), drained.slice()[0]);
+    try std.testing.expectEqual(@as(u64, max_coalesced_list_waiters), drained.slice()[max_coalesced_list_waiters - 1]);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const srv = try createTestServerStopped(allocator, io, runner.controlServer().?);
+    defer srv.stop();
+
+    const orphan_pair = try makeTestSocketPair();
+    defer _ = std.c.close(orphan_pair[1]);
+    const orphan_fd = orphan_pair[0];
+
+    const list_body = try allocator.dupe(u8, "{\"ok\":true,\"sessions\":[]}");
+    const ws_key_copy = try allocator.dupe(u8, "dGhlIHNhbXBsZSBub25jZQ==");
+
+    try std.testing.expect(try srv.browser_list_coalescer.enqueueWaiter(500));
+    try std.testing.expect(srv.browser_done.push(.{ .list_http = .{
+        .status = 200,
+        .reason = "OK",
+        .body = list_body,
+    } }));
+    try std.testing.expect(srv.browser_done.push(.{ .ws_ready = .{
+        .conn_id = 9999,
+        .ws_key = ws_key_copy,
+        .consumed = 0,
+        .upstream = .{ .fd = orphan_fd, .trailing = &.{} },
+    } }));
+
+    srv.drainBrowserCompletions(3000);
+    try std.testing.expect(srv.browser_list_coalescer == .idle);
+    try std.testing.expectEqual(@as(usize, 0), srv.browser_done.len);
+    const orphan_check = std.c.fcntl(orphan_fd, std.posix.F.GETFD);
+    try std.testing.expect(orphan_check < 0);
+
+    var peer_fds: [max_browser_ws_proxies]std.posix.fd_t = undefined;
+    var created_peers: usize = 0;
+    defer for (peer_fds[0..created_peers]) |fd| {
+        _ = std.c.close(fd);
+    };
+    while (created_peers < max_browser_ws_proxies) : (created_peers += 1) {
+        const pair = try makeTestSocketPair();
+        peer_fds[created_peers] = pair[1];
+        const pending = try allocator.create(ClientConn);
+        pending.* = .{
+            .id = 100 + created_peers,
+            .fd = pair[0],
+            .peer_ip = std.mem.zeroes([16]u8),
+            .state = .{ .browser_wait = .ws_upgrade },
+            .last_activity_ms = 3000,
+        };
+        try srv.conns.append(allocator, pending);
+    }
+
+    try std.testing.expectEqual(@as(usize, 0), srv.countActiveBrowserProxies());
+    try std.testing.expectEqual(max_browser_ws_proxies, srv.countReservedBrowserProxies());
+
+    const extra_pair = try makeTestSocketPair();
+    defer _ = std.c.close(extra_pair[1]);
+    const extra_conn = try allocator.create(ClientConn);
+    extra_conn.* = .{
+        .id = 999,
+        .fd = extra_pair[0],
+        .peer_ip = std.mem.zeroes([16]u8),
+        .state = .http_read,
+        .last_activity_ms = 3000,
+    };
+    try srv.conns.append(allocator, extra_conn);
+
+    var headers: [max_headers]Header = undefined;
+    for (&headers) |*h| h.* = .{ .name = "", .value = "" };
+    headers[0] = .{ .name = "Upgrade", .value = "websocket" };
+    headers[1] = .{ .name = "Connection", .value = "Upgrade" };
+    headers[2] = .{ .name = "Sec-WebSocket-Version", .value = "13" };
+    headers[3] = .{ .name = "Sec-WebSocket-Key", .value = "dGhlIHNhbXBsZSBub25jZQ==" };
+    const req = HttpRequest{
+        .method = "GET",
+        .target = "/ws/browser?session=demo",
+        .path = "/ws/browser",
+        .headers = headers,
+        .header_count = 4,
+        .body = "",
+        .total_consumed = 0,
+    };
+    srv.handleBrowserWsUpgrade(extra_conn, &req, 3000);
+
+    var resp_buf: [1024]u8 = undefined;
+    const rn = try testReadSomeFd(extra_pair[1], &resp_buf, 1_000);
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..rn], "503 Service Unavailable") != null);
+    try std.testing.expect(std.mem.indexOf(u8, resp_buf[0..rn], "too_many_browser_streams") != null);
+
+    srv.closeConn(srv.conns.items[0]);
+    try std.testing.expectEqual(max_browser_ws_proxies - 1, srv.countReservedBrowserProxies());
 }
