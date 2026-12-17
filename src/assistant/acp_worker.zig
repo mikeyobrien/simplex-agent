@@ -1,6 +1,8 @@
 const std = @import("std");
 const acp = @import("../acp/client.zig");
+const codex_appserver = @import("../codex_appserver/client.zig");
 const codemode = @import("../agent/codemode.zig");
+const turn_policy = @import("../agent/turn_policy.zig");
 const ToolContext = @import("tool_context.zig");
 const Boundary = @import("isolation.zig").Boundary;
 
@@ -32,6 +34,15 @@ pub fn checkOptional(backend: AcpBackend, kind: Boundary.Kind, env: ?*const std.
     const launch = acp.backend_mod.launch(backend, host, &args);
     if (!launch.configured()) return error.OptionalAcpNotConfigured;
     if (std.mem.trim(u8, host.get(backend.apiKeyName()) orelse "", " \t\r\n").len == 0) return error.OptionalAcpAuthUnavailable;
+}
+
+pub fn checkCodex(allocator: Allocator, io: Io, kind: Boundary.Kind, env: ?*const std.process.Environ.Map) !void {
+    try checkBoundary(kind);
+    const bin = codex_appserver.resolveBinaryAlloc(allocator, io, null, env) catch |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.NotFound => return error.CodexAppServerNotFound,
+    };
+    allocator.free(bin);
 }
 
 pub const PreflightOptions = struct {
@@ -102,7 +113,11 @@ pub const Attempt = struct {
 
     pub fn runWithDetail(self: Attempt, allocator: Allocator, detail: *?[]u8) !acp.PromptOutcome {
         if (self.optional_backend) |backend| {
-            try checkOptional(backend, self.tools.boundary.kind, self.tools.backend.environ_map, self.effort != null);
+            if (backend == .codex) {
+                try checkCodex(allocator, self.io, self.tools.boundary.kind, self.tools.backend.environ_map);
+            } else {
+                try checkOptional(backend, self.tools.boundary.kind, self.tools.backend.environ_map, self.effort != null);
+            }
         } else try checkBoundary(self.tools.boundary.kind);
         var directory_buf: [std.fs.max_path_bytes]u8 = undefined;
         const directory = self.tools.subdir orelse self.tools.checkout orelse self.tools.backend.workspace orelse Io.Dir.cwd();
@@ -118,9 +133,19 @@ pub const Attempt = struct {
             .bridge = .{ .ctx = &bridge, .onCall = Bridge.call },
             .deadline_ms = self.deadline_ms,
             .disable_recall = self.tools.disable_recall,
-            .allow_default_model = self.optional_backend == .codex_acp and std.mem.eql(u8, self.model, "default"),
+            .allow_default_model = (self.optional_backend == .codex_acp or self.optional_backend == .codex) and std.mem.eql(u8, self.model, "default"),
         };
-        var client = if (self.optional_backend) |backend| try acp.AcpClient.initOptional(
+        const is_codex = self.optional_backend == .codex;
+        const codex_mcp_exe: ?[]const u8 = if (self.backend.executable.len > 0) self.backend.executable else null;
+        var client = if (is_codex) try acp.AcpClient.initCodexAppServer(allocator, self.io, .{
+            .cwd = directory_buf[0..path_len],
+            .host_environ = self.tools.backend.environ_map,
+            .mcp_recall_exe = codex_mcp_exe,
+            .system_prompt_append = if (self.system_prompt.len > 0) self.system_prompt else null,
+            .sandbox = if (self.tools.boundary.kind == .readonly or self.tools.readonly_hat) .read_only else .workspace_write,
+            .approval_policy = .never,
+            .worker = if (codex_mcp_exe != null) worker else null,
+        }) else if (self.optional_backend) |backend| try acp.AcpClient.initOptional(
             allocator,
             self.io,
             backend,
@@ -147,7 +172,7 @@ pub const Attempt = struct {
         if (!bridge.isActive()) return if (bridge.expired()) error.Timeout else error.Cancelled;
         const outcome = client.prompt(allocator, self.prompt, &bridge.cancelled, .{
             .ctx = &bridge,
-            .onPromptSent = if (self.optional_backend == null) Bridge.openTools else null,
+            .onPromptSent = if (self.optional_backend == null or is_codex) Bridge.openTools else null,
             .onToolUpdate = if (self.optional_backend != null) Bridge.reportExternalTool else null,
         }) catch |err| {
             if (bridge.expired()) return error.Timeout;
@@ -242,8 +267,12 @@ const Bridge = struct {
         };
         defer result.deinit(attempt.tools.backend.allocator);
         if (!self.isActive()) return failure(allocator, "The delegation attempt ended or its revision changed");
-        if (result.failed) return failure(allocator, result.value);
-        return .{ .json = try allocator.dupe(u8, result.value) };
+        const clean_value = try turn_policy.stripChatTemplateTokens(allocator, result.value);
+        if (result.failed) {
+            defer allocator.free(clean_value);
+            return failure(allocator, clean_value);
+        }
+        return .{ .json = clean_value };
     }
 
     fn delegate(raw: *anyopaque, allocator: Allocator, method: []const u8, args: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {

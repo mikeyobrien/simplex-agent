@@ -3,6 +3,7 @@ const bash_mod = @import("../agent/bash.zig");
 const bridges_mod = @import("../external/bridges.zig");
 const std = @import("std");
 const codemode_mod = @import("../agent/codemode.zig");
+const codex_appserver_mod = @import("../codex_appserver/client.zig");
 const image = @import("../image.zig");
 const protocol = @import("protocol.zig");
 const provider_mod = @import("../providers/provider.zig");
@@ -59,6 +60,7 @@ pub const AcpClient = struct {
     allocator: Allocator,
     io: Io,
     backend: Backend,
+    codex_appserver: ?*codex_appserver_mod.Client = null,
     private_home: ?[]u8 = null,
     binary: []u8,
     extra_args: [][]u8,
@@ -147,6 +149,11 @@ pub const AcpClient = struct {
     }
 
     pub fn deinit(self: *AcpClient) void {
+        if (self.codex_appserver) |codex| {
+            codex.deinit();
+            self.allocator.destroy(codex);
+            self.codex_appserver = null;
+        }
         self.closeProcessLocked();
         self.allocator.free(self.binary);
         for (self.extra_args) |a| self.allocator.free(a);
@@ -170,12 +177,14 @@ pub const AcpClient = struct {
     }
 
     pub fn modelName(self: *const AcpClient) []const u8 {
+        if (self.codex_appserver) |codex| return codex.modelName();
         if (self.session_id != null) return self.current_model;
         if (self.desired_model) |m| return m;
         return self.current_model;
     }
 
     pub fn effortName(self: *const AcpClient) ?[]const u8 {
+        if (self.codex_appserver) |codex| return codex.effortName();
         if (self.session_id != null) return self.current_effort;
         return self.desired_effort;
     }
@@ -189,6 +198,7 @@ pub const AcpClient = struct {
     }
 
     pub fn lastErrorMessage(self: *const AcpClient) ?[]const u8 {
+        if (self.codex_appserver) |codex| return codex.lastErrorMessage();
         if (self.last_error_msg) |m| return m;
         if (self.backend != .agy) return null;
         const tail = self.stderrTail();
@@ -202,8 +212,29 @@ pub const AcpClient = struct {
         return init(allocator, io, .{ .backend = backend, .binary = launch.binary, .extra_args = launch.args, .cwd = cwd, .host_environ = env, .worker = worker });
     }
 
+    pub fn initCodexAppServer(allocator: Allocator, io: Io, cfg: codex_appserver_mod.Config) Allocator.Error!AcpClient {
+        var client = try init(allocator, io, .{
+            .backend = .codex,
+            .binary = cfg.binary orelse "",
+            .extra_args = &.{},
+            .cwd = cfg.cwd,
+            .host_environ = cfg.host_environ,
+            .mcp_recall_exe = cfg.mcp_recall_exe,
+            .system_prompt_append = cfg.system_prompt_append,
+            .delegation_bridge = cfg.delegation_bridge,
+            .config_observer = cfg.config_observer,
+            .worker = cfg.worker,
+        });
+        errdefer client.deinit();
+        const inner = try allocator.create(codex_appserver_mod.Client);
+        errdefer allocator.destroy(inner);
+        inner.* = try codex_appserver_mod.Client.init(allocator, io, cfg);
+        client.codex_appserver = inner;
+        return client;
+    }
+
     pub fn explicitlyConfigured(self: *const AcpClient) bool {
-        return self.backend == .agy or (backend_mod.Launch{ .backend = self.backend, .binary = self.binary, .args = self.extra_args }).configured();
+        return self.backend == .agy or self.backend == .codex or (backend_mod.Launch{ .backend = self.backend, .binary = self.binary, .args = self.extra_args }).configured();
     }
 
     fn failCapabilities(self: *AcpClient) ClientError {
@@ -212,6 +243,7 @@ pub const AcpClient = struct {
     }
 
     pub fn connect(self: *AcpClient) ClientError!void {
+        if (self.codex_appserver) |codex| return codex.connect();
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -226,6 +258,7 @@ pub const AcpClient = struct {
     }
 
     pub fn setModel(self: *AcpClient, new_model: []const u8) ClientError!void {
+        if (self.codex_appserver) |codex| return codex.setModel(new_model);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -256,10 +289,23 @@ pub const AcpClient = struct {
     }
 
     pub fn supportsEffort(self: *const AcpClient, effort: []const u8) bool {
+        if (self.codex_appserver) |codex| {
+            if (codex.available_efforts.len == 0) return true;
+            for (codex.available_efforts) |e| {
+                if (std.mem.eql(u8, e, effort)) return true;
+            }
+            return false;
+        }
         return self.backend != .claude_sdk and self.resolveAdvertisedEffortLocked(effort) != null;
     }
 
     pub fn setEffort(self: *AcpClient, effort_name: []const u8) error{OutOfMemory}!void {
+        if (self.codex_appserver) |codex| {
+            codex.setEffort(effort_name) catch |err| {
+                if (err == error.OutOfMemory) return error.OutOfMemory;
+            };
+            return;
+        }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -283,6 +329,7 @@ pub const AcpClient = struct {
     }
 
     pub fn listModels(self: *AcpClient, allocator: Allocator) error{OutOfMemory}!?[][]u8 {
+        if (self.codex_appserver) |codex| return codex.listModels(allocator);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -305,7 +352,26 @@ pub const AcpClient = struct {
         return try out.toOwnedSlice(allocator);
     }
 
+    pub fn discoverCodexModels(self: *AcpClient, allocator: Allocator) error{OutOfMemory}!?[][]u8 {
+        if (self.codex_appserver) |codex| return codex.discoverModels(allocator);
+        return self.listModels(allocator);
+    }
+
     pub fn initAdvisoryClient(self: *AcpClient) !AcpClient {
+        if (self.codex_appserver) |codex| {
+            var inner = try codex.initAdvisoryClient();
+            errdefer inner.deinit();
+            var wrapper = try init(self.allocator, self.io, .{
+                .backend = .codex,
+                .cwd = self.cwd,
+                .host_environ = self.host_environ,
+            });
+            errdefer wrapper.deinit();
+            const ptr = try self.allocator.create(codex_appserver_mod.Client);
+            ptr.* = inner;
+            wrapper.codex_appserver = ptr;
+            return wrapper;
+        }
         if (self.backend != .agy) return error.WorkerCapabilityUnavailable;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -363,6 +429,7 @@ pub const AcpClient = struct {
     }
 
     pub fn setSystemPromptAppend(self: *AcpClient, append_prompt: ?[]const u8) error{OutOfMemory}!void {
+        if (self.codex_appserver) |codex| return codex.setSystemPromptAppend(append_prompt);
         if (self.backend != .agy) return;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -373,6 +440,11 @@ pub const AcpClient = struct {
     }
 
     pub fn resetSession(self: *AcpClient) void {
+        if (self.codex_appserver) |codex| {
+            codex.resetSession();
+            self.last_synced_history_len = 0;
+            return;
+        }
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -386,14 +458,23 @@ pub const AcpClient = struct {
     }
 
     pub fn beginShellTurn(self: *AcpClient, scope: *bash_mod.JobScope) void {
+        if (self.codex_appserver) |codex| {
+            codex.beginShellTurn(scope);
+            return;
+        }
         self.bridges.beginShellTurn(scope);
     }
 
     pub fn endShellTurn(self: *AcpClient, scope: *bash_mod.JobScope) void {
+        if (self.codex_appserver) |codex| {
+            codex.endShellTurn(scope);
+            return;
+        }
         self.bridges.endShellTurn(scope);
     }
 
     pub fn pinWorkerSelection(self: *AcpClient, model: []const u8, effort: ?[]const u8) Allocator.Error!void {
+        if (self.codex_appserver) |codex| return codex.pinWorkerSelection(model, effort);
         std.debug.assert(self.worker != null and self.session_id == null and self.desired_model == null);
         const copy = try self.allocator.dupe(u8, model);
         errdefer self.allocator.free(copy);
@@ -419,6 +500,7 @@ pub const AcpClient = struct {
         cancelled: *const std.atomic.Value(bool),
         observer: ?PromptObserver,
     ) ClientError!PromptOutcome {
+        if (self.codex_appserver) |codex| return codex.promptWithImages(allocator, prompt_text, images, cancelled, observer);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -714,6 +796,7 @@ pub const AcpClient = struct {
             .agy => if (self.worker != null) .{ .path = self.cwd } else .inherit,
             .claude_sdk => .{ .path = self.cwd },
             .codex_acp => .{ .path = self.private_home.? },
+            .codex => unreachable,
         };
         self.stdio.spawn(self.io, .{
             .argv = argv.items,
@@ -2288,7 +2371,7 @@ pub fn configureFakeOptional(env: *std.process.Environ.Map, backend: Backend, sc
     const fixture_path = "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin";
     try env.put("PATH", fixture_path);
     switch (backend) {
-        .agy => unreachable,
+        .agy, .codex => unreachable,
         .claude_sdk => {
             var selected: ?[]const u8 = null;
             for ([_][]const u8{ "/usr/local/bin/python3", "/opt/homebrew/bin/python3", "/usr/bin/python3" }) |path| {
@@ -2432,7 +2515,7 @@ test "a clean user cancel keeps the optional adapter process and its context, bu
                 try std.testing.expectEqualStrings("fixture turn 3", after_early.text);
                 try std.testing.expectEqualStrings(session, client.sessionId() orelse "");
             },
-            .agy => unreachable,
+            .agy, .codex => unreachable,
         }
     }
 }
@@ -2555,7 +2638,7 @@ test "optional adapters reject missing path, auth, protocol and unsafe Codex mod
             defer missing.deinit();
             try missing.put("PATH", "/usr/bin:/bin");
             switch (backend) {
-                .agy => unreachable,
+                .agy, .codex => unreachable,
                 .claude_sdk => {
                     try missing.put("SIMPLEX_CLAUDE_SDK_NODE", "/nonexistent/simplex-node");
                     try missing.put("SIMPLEX_CLAUDE_SDK_BRIDGE", "/nonexistent/simplex-bridge.mjs");
@@ -2573,7 +2656,7 @@ test "optional adapters reject missing path, auth, protocol and unsafe Codex mod
             try std.testing.expect(absent.private_home == null);
 
             switch (backend) {
-                .agy => unreachable,
+                .agy, .codex => unreachable,
                 .claude_sdk => try missing.put("SIMPLEX_CLAUDE_SDK_NODE", "/usr/bin/false"),
                 .codex_acp => try missing.put("SIMPLEX_CODEX_ACP_BIN", "/usr/bin/false"),
             }

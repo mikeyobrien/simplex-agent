@@ -248,6 +248,7 @@ pub const Context = struct {
     set_provider: ?ProviderSetter = null,
     set_model: ?ModelSetter = null,
     list_models: ?ModelLister = null,
+    discover_codex_models: ?ModelLister = null,
     acp_clients: ?AcpClientLookup = null,
     set_config: ?ConfigSetter = null,
     run_login: ?LoginRunner = null,
@@ -874,7 +875,16 @@ fn executeModelsCommand(ctx: Context, maybe_filter: ?[]const u8) error{OutOfMemo
     defer resolved.deinit(ctx.allocator);
     const active_model = try formatActiveModel(ctx.allocator, ctx.provider_name, ctx.model_name, resolved.profiles);
     defer ctx.allocator.free(active_model);
-    const entries = if (ctx.list_models) |lister| try lister.call(ctx.allocator) else null;
+    const wants_codex_discover = if (maybe_filter) |f|
+        std.ascii.eqlIgnoreCase(std.mem.trim(u8, f, " \t\r\n"), "codex")
+    else
+        false;
+    const entries = if (wants_codex_discover and ctx.discover_codex_models != null)
+        try ctx.discover_codex_models.?.call(ctx.allocator)
+    else if (ctx.list_models) |lister|
+        try lister.call(ctx.allocator)
+    else
+        null;
     defer if (entries) |owned| {
         for (owned) |entry| ctx.allocator.free(entry);
         ctx.allocator.free(owned);
@@ -976,7 +986,7 @@ fn executeProviderCommand(ctx: Context, maybe_alias: ?[]const u8) error{OutOfMem
     const alias_raw = maybe_alias orelse {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(ctx.allocator);
-        try out.print(ctx.allocator, "Active provider: {s}\nBuilt-in providers: agy, claude-sdk, codex-acp, bedrock, chatgpt, openai", .{ctx.provider_name});
+        try out.print(ctx.allocator, "Active provider: {s}\nBuilt-in providers: agy, claude-sdk, codex-acp, codex, bedrock, chatgpt, openai", .{ctx.provider_name});
         if (resolved.profiles.len > 0) {
             try out.appendSlice(ctx.allocator, "\nConfigured profiles:");
             for (resolved.profiles) |profile| {
@@ -1003,7 +1013,7 @@ fn executeProviderCommand(ctx: Context, maybe_alias: ?[]const u8) error{OutOfMem
     if (builtin == null and profile == null) {
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(ctx.allocator);
-        try out.print(ctx.allocator, "Unknown provider \"{s}\". Use agy, claude-sdk, codex-acp, bedrock, chatgpt, openai", .{alias});
+        try out.print(ctx.allocator, "Unknown provider \"{s}\". Use agy, claude-sdk, codex-acp, codex, bedrock, chatgpt, openai", .{alias});
         for (resolved.profiles) |p| {
             try out.print(ctx.allocator, ", {s}", .{p.alias});
         }
@@ -1080,7 +1090,7 @@ fn executeModelCommand(ctx: Context, maybe_model: ?[]const u8) error{OutOfMemory
         return;
     };
     const model = parseModelSelection(new_model, ctx.provider_name, resolved.profiles) orelse {
-        try ctx.app.appendEntry(.literal, "Use /model <provider/model> with agy, claude-sdk, codex-acp, bedrock, chatgpt, openai, or a configured provider alias.");
+        try ctx.app.appendEntry(.literal, "Use /model <provider/model> with agy, claude-sdk, codex-acp, codex, bedrock, chatgpt, openai, or a configured provider alias.");
         return;
     };
     const setter = ctx.set_model orelse {

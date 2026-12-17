@@ -149,7 +149,9 @@ fn appendBoundaryContext(out: *std.ArrayList(u8), allocator: Allocator, snap: Wo
     try out.print(allocator, "\nNext action: {s}\n", .{snap.next_action});
     if (snap.cwd) |cwd| try out.print(allocator, "Target directory: {s}\n", .{cwd});
     try out.print(allocator, "Isolation: {s}\n", .{@tagName(boundary.kind)});
-    if (boundary.enforcement() == .advisory) {
+    if (boundary.kind == .readonly) {
+        try out.appendSlice(allocator, "Readonly isolation is enforced: bash, writeFile, jobs, and MCP calls are blocked; use readFile and recall only.\n");
+    } else if (boundary.enforcement() == .advisory) {
         try out.appendSlice(allocator, "Readonly isolation is advisory: do not modify repository files.\n");
     } else if (boundary.worktreePath().len > 0) {
         try out.print(allocator, "Managed worktree: {s} (branch {s}) — your cwd is already inside this isolated worktree.\n", .{ boundary.worktreePath(), boundary.branchName() });

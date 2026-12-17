@@ -236,7 +236,12 @@ pub const Backend = struct {
     pub fn attach(self: Backend, target: ?Target, prepared: Boundary) !ToolContext {
         if (!prepared.spec().valid()) return error.InvalidBoundarySpec;
         if (prepared.status != .prepared) return error.BoundaryNotPrepared;
-        var ctx: ToolContext = .{ .backend = self, .boundary = prepared, .base_commit = if (target) |t| t.baseCommit else null };
+        var ctx: ToolContext = .{
+            .backend = self,
+            .boundary = prepared,
+            .base_commit = if (target) |t| t.baseCommit else null,
+            .readonly_hat = prepared.kind == .readonly,
+        };
         errdefer _ = ctx.teardown();
         switch (prepared.kind) {
             .worktree => {
@@ -506,6 +511,8 @@ pub fn execute(self: *ToolContext, code: []const u8, execution: Execution) codem
     return codemode.execute(self.backend.allocator, self.backend.io, code, .{
         .readonly = self.readonly_hat,
         .disable_recall = self.disable_recall,
+        .protect_assistant_files = true,
+        .assistant_state_dir = self.backend.state_dir,
         .workspace = self.workspace(),
         .recall_workspace = if (self.disable_recall) null else self.recall_root orelse self.checkout orelse self.workspace(),
         .blob_workspace = self.backend.state_dir,
@@ -1125,4 +1132,92 @@ test "ToolContext with disable_recall blocks codemode recall() even when workspa
     try std.testing.expect(blocked.failed);
     try std.testing.expect(!blocked.invoked_recall);
     try std.testing.expect(std.mem.indexOf(u8, blocked.value, "disabled") != null);
+}
+
+test "ToolContext.attach wires readonly_hat for .readonly boundaries and blocks mutating host calls" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "existing.txt", .data = "read-only-fixture\n" });
+
+    const backend: Backend = .{
+        .allocator = allocator,
+        .io = io,
+        .state_dir = tmp.dir,
+        .workspace = tmp.dir,
+        .environ_map = null,
+        .mcp = null,
+    };
+    const prepared = try backend.prepare(null, .{ .kind = .readonly }, null);
+    defer prepared.deinit(allocator);
+    var ctx = try backend.attach(null, prepared);
+    defer _ = ctx.teardown();
+
+    try std.testing.expect(ctx.readonly_hat);
+    var cancelled = std.atomic.Value(bool).init(false);
+    try std.testing.expectError(error.ReadonlyHat, ctx.runCommand("printf nope", &cancelled, 5000));
+    const noop_observer: codemode.HostObserver = .{
+        .ctx = @constCast(&cancelled),
+        .onToolStarted = struct {
+            fn cb(_: *anyopaque, card: @import("../agent/tools.zig").ToolCard) void {
+                card.deinit(std.testing.allocator);
+            }
+        }.cb,
+        .onToolFinished = struct {
+            fn cb(_: *anyopaque, card: @import("../agent/tools.zig").ToolCard) void {
+                card.deinit(std.testing.allocator);
+            }
+        }.cb,
+    };
+    const noop_bridge: codemode.DelegationBridge = .{
+        .ctx = @constCast(&cancelled),
+        .onCall = struct {
+            fn cb(_: *anyopaque, alloc: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode.DelegationCallResult {
+                return .{ .json = try alloc.dupe(u8, "{}") };
+            }
+        }.cb,
+    };
+
+    const read_res = try ctx.execute("return await readFile('existing.txt');", .{
+        .call_id = "ro_read",
+        .cancelled = &cancelled,
+        .observer = noop_observer,
+        .delegation = noop_bridge,
+    });
+    defer read_res.deinit(allocator);
+    try std.testing.expect(!read_res.failed);
+    try std.testing.expect(std.mem.indexOf(u8, read_res.value, "read-only-fixture") != null);
+
+    const write_res = try ctx.execute("await writeFile('pwn.txt', 'bad'); return 'ok';", .{
+        .call_id = "ro_write",
+        .cancelled = &cancelled,
+        .observer = noop_observer,
+        .delegation = noop_bridge,
+    });
+    defer write_res.deinit(allocator);
+    try std.testing.expect(write_res.failed);
+    try std.testing.expect(std.mem.indexOf(u8, write_res.value, "Readonly hats cannot run shell commands or mutate the workspace") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "pwn.txt", .{}));
+
+    const bash_res = try ctx.execute("return await bash('touch pwn2.txt');", .{
+        .call_id = "ro_bash",
+        .cancelled = &cancelled,
+        .observer = noop_observer,
+        .delegation = noop_bridge,
+    });
+    defer bash_res.deinit(allocator);
+    try std.testing.expect(bash_res.failed);
+    try std.testing.expect(std.mem.indexOf(u8, bash_res.value, "Readonly hats cannot run shell commands or mutate the workspace") != null);
+    try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "pwn2.txt", .{}));
+
+    const jobs_res = try ctx.execute("return await jobs.list();", .{
+        .call_id = "ro_jobs",
+        .cancelled = &cancelled,
+        .observer = noop_observer,
+        .delegation = noop_bridge,
+    });
+    defer jobs_res.deinit(allocator);
+    try std.testing.expect(jobs_res.failed);
+    try std.testing.expect(std.mem.indexOf(u8, jobs_res.value, "Readonly hats cannot run shell commands or mutate the workspace") != null);
 }

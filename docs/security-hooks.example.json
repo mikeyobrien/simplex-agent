@@ -1,0 +1,26 @@
+{
+  "hooks": {
+    "before_bash": [
+      {
+        "name": "destructive-guard",
+        "argv": [
+          "node",
+          "/path/to/simplex-agent/scripts/hooks/destructive-guard.mjs"
+        ],
+        "timeout_ms": 5000,
+        "fail_mode": "closed"
+      }
+    ],
+    "before_write": [
+      {
+        "name": "destructive-guard",
+        "argv": [
+          "node",
+          "/path/to/simplex-agent/scripts/hooks/destructive-guard.mjs"
+        ],
+        "timeout_ms": 5000,
+        "fail_mode": "closed"
+      }
+    ]
+  }
+}

@@ -1171,7 +1171,8 @@ test "tryCleanupJobWorktree retains ignored local-only files, then removes the c
 
     const wt_list = try testRunGit(allocator, io, &.{ "git", "-C", env.repo_dir, "worktree", "list", "--porcelain" });
     defer allocator.free(wt_list);
-    try std.testing.expect(std.mem.indexOf(u8, wt_list, "dlg_1") == null);
+    try std.testing.expect(std.mem.indexOf(u8, wt_list, wt) == null);
+    try std.testing.expect(std.mem.indexOf(u8, wt_list, "refs/heads/simplex/dlg_1") == null);
 }
 
 test "tryCleanupJobWorktree retains worktree with uncommitted or untracked changes" {

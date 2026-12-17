@@ -295,6 +295,7 @@ pub const ModelRef = struct {
         agy,
         claude_sdk,
         codex_acp,
+        codex,
         bedrock,
         chatgpt,
         openai,
@@ -305,6 +306,7 @@ pub const ModelRef = struct {
                 .agy => .agy,
                 .claude_sdk => .claude_sdk,
                 .codex_acp => .codex_acp,
+                .codex => .codex,
                 else => null,
             };
         }
@@ -315,7 +317,7 @@ pub const ModelRef = struct {
         }
 
         pub fn parse(text: []const u8) ?Provider {
-            for ([_]Provider{ .agy, .claude_sdk, .codex_acp, .bedrock, .chatgpt, .openai }) |provider| {
+            for ([_]Provider{ .agy, .claude_sdk, .codex_acp, .codex, .bedrock, .chatgpt, .openai }) |provider| {
                 if (std.ascii.eqlIgnoreCase(text, provider.name())) return provider;
             }
             return null;

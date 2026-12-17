@@ -107,6 +107,7 @@ const ActiveTurn = struct {
     delegation: ?codemode_mod.DelegationBridge = null,
     hooks: ?*hooks_mod.Runner = null,
     acp: ?*acp_client.AcpClient = null,
+    readonly_hat: bool = false,
     jobs: bash_mod.JobScope = undefined,
     job_log_failed: std.atomic.Value(bool) = .init(false),
     request_offset: ?event_log.Offset = null,
@@ -936,6 +937,7 @@ const ActiveTurn = struct {
         const journal = try self.startToolExecution(call, reply);
 
         const exec_res = try codemode_mod.execute(self.allocator, self.io, code, .{
+            .readonly = self.readonly_hat,
             .workspace = if (self.journal) |writer| writer.execution_workspace else null,
             .environ_map = self.environ_map,
             .journal = self.journal,
@@ -1603,6 +1605,7 @@ pub const TurnWorker = struct {
             .delegation = session.delegation,
             .hooks = session.hooks,
             .acp = if (session.use_acp) session.acp else null,
+            .readonly_hat = session.readonly_hat,
             .request_offset = req_offset,
             .has_initial_user = handoff == null,
             .scheduled_wake = scheduled,
@@ -5857,4 +5860,74 @@ test "foreground turn dispatches localhost HTTP webhook off the UI thread with e
 
 test {
     std.testing.refAllDecls(turn_policy);
+}
+
+test "codex app-server turn mirrors MCP recall calls, token usage, and replies into the CRC32 journal" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const codex_mod = @import("../codex_appserver/client.zig");
+    const recall_mod = @import("../journal/recall.zig");
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try codex_mod.writeFakeAppServer(tmp.dir, io);
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ dir_path, "fake_codex_appserver.py" });
+    defer allocator.free(script_path);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin");
+    try env.put("HOME", dir_path);
+
+    var acp = try acp_client.AcpClient.initCodexAppServer(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &.{script_path},
+        .cwd = dir_path,
+        .host_environ = &env,
+    });
+    defer acp.deinit();
+
+    var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+    defer journal.close();
+
+    var unused_native = provider_mod.ScriptedChatProvider.init(allocator, "gpt-5", &.{});
+    defer unused_native.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.acp = &acp;
+    session.use_acp = true;
+    session.provider_name = "codex";
+    session.journal = &journal;
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    worker.collect_acp_prose = true;
+
+    typeText(&app, "Lookup canary via simplex recall");
+    try std.testing.expect(try worker.start(io, &session, &app, unused_native.chatProvider()));
+    try waitForTestTurn(&worker, &session, &app);
+
+    const last = session.history.items[session.history.items.len - 1];
+    try std.testing.expectEqual(.assistant, last.role);
+    try std.testing.expect(std.mem.indexOf(u8, last.contentSlice(), "CANARY_FAKE_1234") != null);
+
+    const hits = try recall_mod.search(allocator, io, tmp.dir, .{ .query = "CANARY_FAKE_1234", .limit = 10 });
+    defer {
+        for (hits) |h| h.deinit(allocator);
+        allocator.free(hits);
+    }
+    var saw_reply = false;
+    var saw_mcp_result = false;
+    for (hits) |h| {
+        if (h.kind == .model_reply) saw_reply = true;
+        if (h.kind == .mcp_result) saw_mcp_result = true;
+    }
+    try std.testing.expect(saw_reply);
+    try std.testing.expect(saw_mcp_result);
 }

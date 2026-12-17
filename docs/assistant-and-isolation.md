@@ -62,14 +62,14 @@ delegate.start({
 })
 ```
 
-When `isolation` is omitted, `delegate.start` defaults to `shared`. External `assistant trigger` jobs default to advisory `readonly` instead; use `--isolation worktree` for a triggered job that needs a separate Git checkout.
+When `isolation` is omitted, `delegate.start` defaults to `shared`. External `assistant trigger` jobs default to enforced `readonly` instead; use `--isolation worktree` for a triggered job that needs a separate Git checkout.
 
 ### Mode Summary
 
 | Mode | Enforcement | Target requirement | Where tools run | Host MCP / `recall` / bg `jobs` | Concurrency lane | `agy` ACP worker | Lifecycle |
 |---|---|---|---|---|---|---|---|
 | `shared` | `none` | Accessible local dir | Local host, target `cwd` | Yes | `.host` | Yes | Released on teardown |
-| `readonly` | `advisory` | Accessible local dir | Local host, target `cwd` | Yes | `.host` | Yes | Released on teardown |
+| `readonly` | `enforced` | Accessible local dir | Local host, target `cwd` (`readFile`/`recall` only) | `recall` only (`bash`/`writeFile`/`jobs`/`mcp` blocked) | `.host` | Yes | Released on teardown |
 | `worktree` | `checkout_only` | Local Git repo with `HEAD^{commit}` | Local host, `<assistant_dir>/worktrees/<id>/` | Yes (`recall` reads source repo) | `.host` | Yes | Retained on teardown |
 | `container` | `enforced` | Local Git repo with `HEAD^{commit}` | Local Podman/Docker container (`/workspace`) | **No** (host fallback disabled) | Per container profile | **No** (native only) | Stopped & retained |
 | `remote` | `enforced` | Remote absolute POSIX `cwd` (profile or `delegate.start`) | Remote host over `ssh` | **No** (host fallback disabled) | Per remote profile | **No** (native only) | Retained (reattached over SSH) |
@@ -77,7 +77,7 @@ When `isolation` is omitted, `delegate.start` defaults to `shared`. External `as
 ### 3.1 `shared` and `readonly` (Local Directory Modes)
 
 - **`shared`** runs directly in the resolved target directory (`enforcement = none`). Use it for non-Git directories or when you intentionally want edits directly in the live checkout.
-- **`readonly`** runs in the resolved target directory with **`advisory` enforcement only** (`src/assistant/isolation.zig`): `boundary.enforcement()` returns `.advisory` and `capabilities().write_files` remains `true`. Simplex injects explicit prompt guidance (*"Readonly isolation is advisory: do not modify repository files"*) and labels the boundary `Read-only (advisory)` in the UI, but **does not enforce OS-level or filesystem write blocking**. Use `worktree`, `container`, or `remote` when you need actual checkout or process isolation.
+- **`readonly`** runs in the resolved target directory with **enforced `readonly_hat` blocking** (`src/assistant/tool_context.zig`, `src/agent/codemode.zig`): `boundary.enforcement()` returns `.enforced`, `capabilities()` reports `{ exec: false, read_files: true, write_files: false }`, and `codemode` deterministically denies `bash`, `writeFile`, `jobs.*`, and `mcp.*` with a clear reason while keeping `readFile`, `recall`, and worker `delegate.*` calls intact.
 
 ### 3.2 `worktree` (Managed Git Worktrees)
 

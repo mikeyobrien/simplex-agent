@@ -7,6 +7,7 @@ const mcp_manager = @import("../mcp/manager.zig");
 const recall_mod = @import("../journal/recall.zig");
 const tool_card_mod = @import("../tui/tool_card.zig");
 const tools_mod = @import("tools.zig");
+const worker_guard = @import("worker_guard.zig");
 
 const c = struct {
     pub const SimplexQjsCallOut = extern struct {
@@ -163,6 +164,8 @@ pub const HostOptions = struct {
     readonly: bool = false,
     inspection_only: bool = false,
     disable_recall: bool = false,
+    protect_assistant_files: bool = false,
+    assistant_state_dir: ?std.Io.Dir = null,
     workspace: ?std.Io.Dir = null,
     recall_workspace: ?std.Io.Dir = null,
     blob_workspace: ?std.Io.Dir = null,
@@ -972,6 +975,29 @@ const HostContext = struct {
         else
             request.timeout_ms;
 
+        if (self.opts.protect_assistant_files) {
+            const protected = worker_guard.checkBashCommand(.{
+                .allocator = self.allocator,
+                .io = self.io,
+                .workspace = self.effectiveWorkspace(),
+                .assistant_state_dir = self.opts.assistant_state_dir orelse self.opts.blob_workspace,
+                .environ_map = self.opts.environ_map,
+            }, command, argv_opt) catch {
+                out.*.fatal_error = fatal_oom;
+                return;
+            };
+            if (protected) |match| {
+                defer match.deinit(self.allocator);
+                self.setCallErrorFmt(
+                    out,
+                    "Background workers cannot modify protected assistant/auth file '{s}'",
+                    .{match.label},
+                    "Background workers cannot modify protected assistant/auth files",
+                );
+                return;
+            }
+        }
+
         const exec_offset: ?event_log.Offset = self.requireExecutionOffset(out) catch return;
 
         var hook_decision: ?hooks_mod.GateDecision = null;
@@ -1345,6 +1371,29 @@ const HostContext = struct {
         const content = stringArg(args, 1) orelse return self.setCallError(out, message, true);
         const base_dir = self.effectiveWorkspace() orelse std.Io.Dir.cwd();
         const is_abs = std.fs.path.isAbsolute(path);
+
+        if (self.opts.protect_assistant_files) {
+            const protected = worker_guard.checkWritePath(.{
+                .allocator = self.allocator,
+                .io = self.io,
+                .workspace = self.effectiveWorkspace(),
+                .assistant_state_dir = self.opts.assistant_state_dir orelse self.opts.blob_workspace,
+                .environ_map = self.opts.environ_map,
+            }, path) catch {
+                out.*.fatal_error = fatal_oom;
+                return;
+            };
+            if (protected) |match| {
+                defer match.deinit(self.allocator);
+                self.setCallErrorFmt(
+                    out,
+                    "Background workers cannot modify protected assistant/auth file '{s}'",
+                    .{match.label},
+                    "Background workers cannot modify protected assistant/auth files",
+                );
+                return;
+            }
+        }
 
         var hook_decision: ?hooks_mod.GateDecision = null;
         defer if (hook_decision) |d| d.deinit(self.allocator);

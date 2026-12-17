@@ -4,12 +4,14 @@ pub const Backend = enum {
     agy,
     claude_sdk,
     codex_acp,
+    codex,
 
     pub fn name(self: Backend) []const u8 {
         return switch (self) {
             .agy => "agy",
             .claude_sdk => "claude-sdk",
             .codex_acp => "codex-acp",
+            .codex => "codex",
         };
     }
 
@@ -18,6 +20,7 @@ pub const Backend = enum {
             .agy => "failed to spawn agy acp (check PATH or run 'agy --version')",
             .claude_sdk => "Set SIMPLEX_CLAUDE_SDK_NODE and SIMPLEX_CLAUDE_SDK_BRIDGE to absolute paths to Node and the pinned Simplex bridge.",
             .codex_acp => "Set SIMPLEX_CODEX_ACP_BIN to the absolute path to Zed codex-acp 0.16.0 (not codex or codex app-server).",
+            .codex => "Install Codex CLI (codex on PATH or ~/.local/bin/codex) or set SIMPLEX_CODEX_BIN to the absolute path to codex, and sign in with 'codex login'.",
         };
     }
 
@@ -26,12 +29,13 @@ pub const Backend = enum {
             .agy => unreachable,
             .claude_sdk => "Could not start the configured Claude SDK bridge. Check that SIMPLEX_CLAUDE_SDK_NODE and SIMPLEX_CLAUDE_SDK_BRIDGE are executable absolute paths and that Node can run the bridge.",
             .codex_acp => "Could not start the configured Codex ACP adapter. Check that SIMPLEX_CODEX_ACP_BIN is an executable absolute path to Zed codex-acp 0.16.0.",
+            .codex => "Could not start 'codex app-server'. Check SIMPLEX_CODEX_BIN, PATH, or ~/.local/bin/codex.",
         };
     }
 
     pub fn apiKeyName(self: Backend) []const u8 {
         return switch (self) {
-            .agy => unreachable,
+            .agy, .codex => unreachable,
             .claude_sdk => "ANTHROPIC_API_KEY",
             .codex_acp => "SIMPLEX_CODEX_ACP_API_KEY",
         };
@@ -42,6 +46,7 @@ pub const Backend = enum {
             .agy => unreachable,
             .claude_sdk => "Set ANTHROPIC_API_KEY for the Claude SDK bridge.",
             .codex_acp => "Set SIMPLEX_CODEX_ACP_API_KEY to an OpenAI API key with access to the selected model. Simplex does not log in.",
+            .codex => "Authenticate Codex CLI with 'codex login' so ~/.codex/auth.json is valid.",
         };
     }
 
@@ -50,6 +55,7 @@ pub const Backend = enum {
             .agy => unreachable,
             .claude_sdk => "claude-sdk cannot run the Assistant foreground or daemon because it cannot receive the Assistant prompt or call delegate tools. Use it for read-only Assistant workers with delegate.start({ model: 'claude-sdk/default', isolation: 'read-only' }), in normal chat (simplex-agent -m claude-sdk/default), or headless with -p.",
             .codex_acp => "codex-acp cannot run the Assistant foreground or daemon because it cannot receive the Assistant prompt or call delegate tools. Use it for read-only Assistant workers with delegate.start({ model: 'codex-acp/default', isolation: 'read-only' }), in normal chat (simplex-agent -m codex-acp/default), or headless with -p.",
+            .codex => "codex cannot run the Assistant foreground or daemon. Use it for Assistant workers with delegate.start({ model: 'codex/default', isolation: 'read-only' | 'worktree' | 'shared' }), in normal chat (simplex-agent -m codex/default), or headless with -p.",
         };
     }
 
@@ -58,6 +64,7 @@ pub const Backend = enum {
             .agy => "agy did not advertise the required ACP worker capabilities.",
             .claude_sdk => "Expected the pinned Simplex Claude SDK text-only bridge over ACP v1.",
             .codex_acp => "Expected Zed codex-acp 0.16.0 over ACP v1 with its read-only sandbox preset. No prompt was sent before verification.",
+            .codex => "Codex app-server did not complete initialization or model discovery.",
         };
     }
 
@@ -70,7 +77,7 @@ pub const Backend = enum {
         const agent = string(info, "name") orelse return false;
         const release = string(info, "version") orelse return false;
         return switch (self) {
-            .agy => true,
+            .agy, .codex => true,
             .claude_sdk => std.mem.eql(u8, agent, "simplex-claude-sdk") and
                 std.mem.eql(u8, release, "0.3.337") and
                 (if (field(root.value, "_meta")) |meta| if (field(meta, "simplexClaudeTextOnly")) |flag| flag == .bool and flag.bool else false else false),
@@ -101,7 +108,7 @@ pub const Launch = struct {
 
 pub fn launch(backend: Backend, env: *const std.process.Environ.Map, claude_args: *[1][]const u8) Launch {
     return switch (backend) {
-        .agy => unreachable,
+        .agy, .codex => unreachable,
         .claude_sdk => blk: {
             claude_args[0] = env.get("SIMPLEX_CLAUDE_SDK_BRIDGE") orelse "";
             break :blk .{ .backend = backend, .binary = env.get("SIMPLEX_CLAUDE_SDK_NODE") orelse "", .args = claude_args };

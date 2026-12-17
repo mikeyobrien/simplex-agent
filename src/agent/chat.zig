@@ -263,6 +263,7 @@ pub const Session = struct {
     hooks: ?*hooks_mod.Runner = null,
     acp: ?*acp_client.AcpClient = null,
     use_acp: bool = false,
+    readonly_hat: bool = false,
     tools: []const ToolDefinition = tools_mod.default_tools[0..],
     system_prompt: ?[]const u8 = null,
     provider_name: ?[]const u8 = null,

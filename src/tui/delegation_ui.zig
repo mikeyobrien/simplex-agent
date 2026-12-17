@@ -3637,7 +3637,7 @@ fn inputLine(allocator: Allocator, label: []const u8, text: []const u8, raw_curs
 pub fn inspectorProvenance(allocator: Allocator, tr: TranscriptSnapshot, cols: usize, spaces: SpacesContext) Allocator.Error![]u8 {
     const kind = switch (tr.boundary.kind) {
         .worktree => "Worktree",
-        .readonly => "Read-only (advisory)",
+        .readonly => "Read-only (enforced)",
         .shared => "Shared",
         .container => "Container",
         .remote => "Remote",

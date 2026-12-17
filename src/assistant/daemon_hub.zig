@@ -401,6 +401,21 @@ pub const InlineHandler = struct {
     on_line: *const fn (ctx: *anyopaque, subscriber_id: u64, client_id: []const u8, line: []const u8) void,
 };
 
+pub const SideChatBridge = struct {
+    ctx: *anyopaque,
+    on_start: *const fn (ctx: *anyopaque, allocator: Allocator, mode: []const u8, model: ?[]const u8, initial_prompt: ?[]const u8) Allocator.Error![]u8,
+    on_message: *const fn (ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8, text: []const u8) Allocator.Error![]u8,
+    on_cancel: *const fn (ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8) Allocator.Error![]u8,
+    on_escalate: *const fn (ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8, model: ?[]const u8) Allocator.Error![]u8,
+    on_close: *const fn (ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8) Allocator.Error![]u8,
+    on_undo_close: *const fn (ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8) Allocator.Error![]u8,
+    on_erase: *const fn (ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8) Allocator.Error![]u8,
+    on_promote: *const fn (ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8, summary: ?[]const u8, submit_to_main: bool, client_id: []const u8) Allocator.Error![]u8,
+    on_list: *const fn (ctx: *anyopaque, allocator: Allocator) Allocator.Error![]u8,
+    on_get: *const fn (ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8) Allocator.Error![]u8,
+    on_snapshot_array: *const fn (ctx: *anyopaque, allocator: Allocator) Allocator.Error![]u8,
+};
+
 pub const ToolCardSnapshot = struct {
     tool_name: []u8,
     reasoning: []u8,
@@ -859,6 +874,7 @@ pub const SurfaceHub = struct {
     submit_store: ?*Store = null,
     callbacks: Callbacks = .{},
     inline_handler: ?InlineHandler = null,
+    side_chat_bridge: ?SideChatBridge = null,
 
     pub fn start(allocator: Allocator, io: Io, assistant_dir_path: []const u8) !*SurfaceHub {
         const self = try allocator.create(SurfaceHub);
@@ -1008,9 +1024,11 @@ pub const SurfaceHub = struct {
     ) Allocator.Error![]u8 {
         const journal_probe = try self.probeSnapshotJournalInfoUnlocked(allocator, null);
         defer journal_probe.deinit(allocator);
+        const side_chats_json = try self.encodeSideChatsSnapshotUnlocked(allocator);
+        defer allocator.free(side_chats_json);
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
-        const line = try self.encodeSnapshotLocked(work_raw_json, spaces_raw_json, scheduler_owner, null, journal_probe);
+        const line = try self.encodeSnapshotLocked(work_raw_json, spaces_raw_json, side_chats_json, scheduler_owner, null, journal_probe);
         defer self.allocator.free(line);
         const trimmed = std.mem.trimEnd(u8, line, "\r\n");
         return allocator.dupe(u8, trimmed);
@@ -1492,6 +1510,8 @@ pub const SurfaceHub = struct {
     ) (Allocator.Error || error{TooManySubscribers})!u64 {
         const journal_probe = try self.probeSnapshotJournalInfoUnlocked(self.allocator, opts.snapshot_entry_limit);
         defer journal_probe.deinit(self.allocator);
+        const side_chats_json = try self.encodeSideChatsSnapshotUnlocked(self.allocator);
+        defer self.allocator.free(side_chats_json);
 
         self.mutex.lockUncancelable(self.io);
         var unlocked = false;
@@ -1541,7 +1561,7 @@ pub const SurfaceHub = struct {
             removed.deinit(self.allocator);
         }
 
-        const snapshot_line = try self.encodeSnapshotLocked(work_raw_json, opts.spaces_raw_json, scheduler_owner, opts.snapshot_entry_limit, journal_probe);
+        const snapshot_line = try self.encodeSnapshotLocked(work_raw_json, opts.spaces_raw_json, side_chats_json, scheduler_owner, opts.snapshot_entry_limit, journal_probe);
         defer self.allocator.free(snapshot_line);
 
         if (!self.subscribers.items[sub_idx].enqueue(self.allocator, snapshot_line)) return error.OutOfMemory;
@@ -3019,6 +3039,52 @@ pub const SurfaceHub = struct {
         self.wake.notify();
     }
 
+    pub fn setSideChatBridge(self: *SurfaceHub, bridge: ?SideChatBridge) void {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        self.side_chat_bridge = bridge;
+    }
+
+    pub fn getSideChatBridge(self: *SurfaceHub) ?SideChatBridge {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        return self.side_chat_bridge;
+    }
+
+    fn encodeSideChatsSnapshotUnlocked(self: *SurfaceHub, allocator: Allocator) Allocator.Error![]u8 {
+        const bridge = self.getSideChatBridge() orelse return allocator.dupe(u8, "[]");
+        return bridge.on_snapshot_array(bridge.ctx, allocator);
+    }
+
+    pub fn publishSideChatEvent(self: *SurfaceHub, event_type: []const u8, payload_raw_json: []const u8) Allocator.Error!void {
+        self.mutex.lockUncancelable(self.io);
+        {
+            defer self.mutex.unlock(self.io);
+            const next_seq = self.seq + 1;
+            const trimmed = std.mem.trim(u8, payload_raw_json, " \t\r\n");
+            const event_line = blk: {
+                if (trimmed.len >= 2 and trimmed[0] == '{' and trimmed[trimmed.len - 1] == '}') {
+                    const inner = std.mem.trim(u8, trimmed[1 .. trimmed.len - 1], " \t\r\n");
+                    if (inner.len > 0) {
+                        break :blk try std.fmt.allocPrint(self.allocator, "{{\"type\":\"{s}\",\"seq\":{d},{s}}}\n", .{
+                            event_type,
+                            next_seq,
+                            inner,
+                        });
+                    }
+                }
+                break :blk try stdio_rpc.encodeJsonLine(self.allocator, .{
+                    .type = event_type,
+                    .seq = next_seq,
+                });
+            };
+            defer self.allocator.free(event_line);
+            self.seq = next_seq;
+            self.broadcastLocked(event_line);
+        }
+        self.wake.notify();
+    }
+
     pub fn flushSubscribers(self: *SurfaceHub, timeout_ms: i64) void {
         self.wake.notify();
         const deadline = std.Io.Clock.awake.now(self.io).toMilliseconds() + @max(timeout_ms, 0);
@@ -3127,6 +3193,7 @@ pub const SurfaceHub = struct {
         self: *const SurfaceHub,
         work_raw_json: []const u8,
         spaces_raw_json: []const u8,
+        side_chats_raw_json: []const u8,
         scheduler_owner: bool,
         snapshot_limit_override: ?usize,
         journal_probe: SnapshotJournalProbe,
@@ -3212,6 +3279,7 @@ pub const SurfaceHub = struct {
             .surfaces = surfaces,
             .surface_count = surfaces.len,
             .work = stdio_rpc.RawJson{ .raw = work_raw_json },
+            .side_chats = stdio_rpc.RawJson{ .raw = side_chats_raw_json },
             .draft = .{
                 .text = self.draft.text,
                 .cursor = self.draft.cursor,

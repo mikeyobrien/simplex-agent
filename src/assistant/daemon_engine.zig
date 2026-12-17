@@ -10,6 +10,8 @@ const daemon_hub_mod = @import("daemon_hub.zig");
 const image_mod = @import("../image.zig");
 const provider_mod = @import("../providers/provider.zig");
 const runner_mod = @import("runner.zig");
+const side_chat_mod = @import("side_chat.zig");
+const stdio_rpc = @import("../stdio_rpc.zig");
 const store_mod = @import("store.zig");
 const turn_worker_mod = @import("../agent/turn_worker.zig");
 const wake_pipe_mod = @import("../tui/wake_pipe.zig");
@@ -492,6 +494,12 @@ pub const DaemonEngine = struct {
     last_work_version: u64 = 0,
     attention_snapshot_version: ?u64 = null,
     shown_attention: std.AutoHashMapUnmanaged(u64, AttentionKey) = .empty,
+    side_chat_provider_factory: ?side_chat_mod.ProviderFactory = null,
+    side_chat_pool: ?*side_chat_mod.SideChatPool = null,
+    fork_cache_mutex: Io.Mutex = .init,
+    fork_cache_system_prompt: ?[]u8 = null,
+    fork_cache_history: []chat_mod.OwnedMessage = &.{},
+    fork_cache_synced_len: usize = 0,
 
     pub const InitOptions = struct {
         runner: *AssistantRunner,
@@ -507,6 +515,7 @@ pub const DaemonEngine = struct {
         model_hook: ?ModelHook = null,
         setup_notice: ?[]const u8 = null,
         external_stop: ?*const std.atomic.Value(bool) = null,
+        side_chat_provider_factory: ?side_chat_mod.ProviderFactory = null,
     };
 
     pub fn init(allocator: Allocator, io: Io, opts: InitOptions) DaemonEngine {
@@ -526,6 +535,7 @@ pub const DaemonEngine = struct {
             .model_hook = opts.model_hook,
             .setup_notice = opts.setup_notice,
             .external_stop = opts.external_stop,
+            .side_chat_provider_factory = opts.side_chat_provider_factory,
             .command_pipe = WakePipe.init(),
             .mirror = HubMirror.init(allocator),
             .last_work_version = opts.runner.store.currentVersion(),
@@ -535,7 +545,16 @@ pub const DaemonEngine = struct {
     pub fn deinit(self: *DaemonEngine) void {
         self.closeModelQueue();
         self.runner.setDaemonCallbacks(.{});
-        if (self.runner.surfaceHub()) |hub| hub.setTranscriptJournal(null);
+        if (self.runner.surfaceHub()) |hub| {
+            hub.setSideChatBridge(null);
+            hub.setTranscriptJournal(null);
+        }
+        if (self.side_chat_pool) |pool| {
+            pool.deinit();
+            self.allocator.destroy(pool);
+            self.side_chat_pool = null;
+        }
+        self.clearForkCache();
         self.deepen.deinit(self.allocator);
         self.cmd_mutex.lockUncancelable(self.io);
         for (self.pending_cmds.items) |cmd| cmd.deinit(self.allocator);
@@ -550,9 +569,31 @@ pub const DaemonEngine = struct {
     }
 
     pub fn attachToRunner(self: *DaemonEngine) Allocator.Error!void {
+        try self.refreshForkCache();
+        try self.ensureSideChatPool();
         if (self.runner.surfaceHub()) |hub| {
             try self.mirror.markInitialEntriesSynced(self.app, hub);
             hub.setTranscriptJournal(self.session.journal);
+            if (self.side_chat_pool) |pool| {
+                pool.setEventSink(.{
+                    .ctx = hub,
+                    .publish = publishSideChatToHub,
+                });
+            }
+            hub.setSideChatBridge(.{
+                .ctx = self,
+                .on_start = sideChatStartBridge,
+                .on_message = sideChatMessageBridge,
+                .on_cancel = sideChatCancelBridge,
+                .on_escalate = sideChatEscalateBridge,
+                .on_close = sideChatCloseBridge,
+                .on_undo_close = sideChatUndoCloseBridge,
+                .on_erase = sideChatEraseBridge,
+                .on_promote = sideChatPromoteBridge,
+                .on_list = sideChatListBridge,
+                .on_get = sideChatGetBridge,
+                .on_snapshot_array = sideChatSnapshotArrayBridge,
+            });
         }
         self.runner.setDaemonCallbacks(.{
             .ctx = self,
@@ -631,6 +672,7 @@ pub const DaemonEngine = struct {
         self.foreground_busy.store(self.worker.isBusy() or self.deepen.isBusy(), .release);
 
         if (builtin.is_test and self.test_stop_before_mirror) return error.TestInterruptedBeforeMirror;
+        try self.refreshForkCache();
         if (self.runner.surfaceHub()) |hub| {
             try self.mirror.sync(self.app, self.session, hub);
         }
@@ -1437,6 +1479,331 @@ pub const DaemonEngine = struct {
                 _ = try self.worker.startHandoff(self.io, self.session, self.app, self.provider, &self.runner.store, event);
             }
         }
+    }
+
+    pub fn sideChatPool(self: *DaemonEngine) ?*side_chat_mod.SideChatPool {
+        return self.side_chat_pool;
+    }
+
+    fn ensureSideChatPool(self: *DaemonEngine) Allocator.Error!void {
+        if (self.side_chat_pool != null) return;
+        const pool = try self.allocator.create(side_chat_mod.SideChatPool);
+        errdefer self.allocator.destroy(pool);
+        const factory = self.side_chat_provider_factory orelse side_chat_mod.ProviderFactory{
+            .ctx = self,
+            .create = defaultSideChatProvider,
+        };
+        pool.* = side_chat_mod.SideChatPool.init(self.allocator, self.io, .{
+            .provider_factory = factory,
+        });
+        pool.startPoller() catch {};
+        self.side_chat_pool = pool;
+    }
+
+    fn defaultSideChatProvider(
+        ctx: *anyopaque,
+        allocator: Allocator,
+        requested_model: ?[]const u8,
+        _: bool,
+    ) anyerror!side_chat_mod.OwnedProvider {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const model_src = requested_model orelse (self.session.model_name orelse "default");
+        const provider_src = self.session.provider_name orelse "native";
+        const model_label = try allocator.dupe(u8, model_src);
+        errdefer allocator.free(model_label);
+        const provider_name = try allocator.dupe(u8, provider_src);
+        return .{
+            .chat = self.provider,
+            .model_label = model_label,
+            .provider_name = provider_name,
+        };
+    }
+
+    fn publishSideChatToHub(ctx: *anyopaque, event_type: []const u8, payload_raw_json: []const u8) void {
+        const hub: *SurfaceHub = @ptrCast(@alignCast(ctx));
+        hub.publishSideChatEvent(event_type, payload_raw_json) catch {};
+    }
+
+    fn clearForkCache(self: *DaemonEngine) void {
+        self.fork_cache_mutex.lockUncancelable(self.io);
+        defer self.fork_cache_mutex.unlock(self.io);
+        if (self.fork_cache_system_prompt) |sp| {
+            self.allocator.free(sp);
+            self.fork_cache_system_prompt = null;
+        }
+        chat_mod.freeOwnedMessages(self.allocator, self.fork_cache_history);
+        self.fork_cache_history = &.{};
+        self.fork_cache_synced_len = 0;
+    }
+
+    fn refreshForkCache(self: *DaemonEngine) Allocator.Error!void {
+        const sys_same = blk: {
+            self.fork_cache_mutex.lockUncancelable(self.io);
+            defer self.fork_cache_mutex.unlock(self.io);
+            const cur = self.session.system_prompt;
+            const cached = self.fork_cache_system_prompt;
+            if (cur == null and cached == null) break :blk true;
+            if (cur != null and cached != null) break :blk std.mem.eql(u8, cur.?, cached.?);
+            break :blk false;
+        };
+        if (sys_same and self.session.history.items.len == self.fork_cache_synced_len) return;
+
+        const next_history = try self.session.snapshotHistory(self.allocator);
+        errdefer chat_mod.freeOwnedMessages(self.allocator, next_history);
+        const next_sys = if (self.session.system_prompt) |sp| try self.allocator.dupe(u8, sp) else null;
+
+        self.fork_cache_mutex.lockUncancelable(self.io);
+        const old_sys = self.fork_cache_system_prompt;
+        const old_history = self.fork_cache_history;
+        self.fork_cache_system_prompt = next_sys;
+        self.fork_cache_history = next_history;
+        self.fork_cache_synced_len = next_history.len;
+        self.fork_cache_mutex.unlock(self.io);
+
+        if (old_sys) |sp| self.allocator.free(sp);
+        chat_mod.freeOwnedMessages(self.allocator, old_history);
+    }
+
+    fn snapshotForkCache(self: *DaemonEngine, allocator: Allocator) Allocator.Error!side_chat_mod.ParentSnapshot {
+        self.fork_cache_mutex.lockUncancelable(self.io);
+        defer self.fork_cache_mutex.unlock(self.io);
+        const sys_copy = if (self.fork_cache_system_prompt) |sp| try allocator.dupe(u8, sp) else null;
+        errdefer if (sys_copy) |sp| allocator.free(sp);
+        const hist_copy = if (self.fork_cache_history.len == 0)
+            @as([]chat_mod.OwnedMessage, &.{})
+        else blk: {
+            const out = try allocator.alloc(chat_mod.OwnedMessage, self.fork_cache_history.len);
+            var copied: usize = 0;
+            errdefer {
+                for (out[0..copied]) |msg| msg.deinit(allocator);
+                allocator.free(out);
+            }
+            for (self.fork_cache_history, 0..) |msg, idx| {
+                out[idx] = try msg.clone(allocator);
+                copied += 1;
+            }
+            break :blk out;
+        };
+        return .{
+            .system_prompt = sys_copy,
+            .history = hist_copy,
+        };
+    }
+
+    fn encodeSideChatErrorLine(allocator: Allocator, err: anyerror) Allocator.Error![]u8 {
+        const code: []const u8 = switch (err) {
+            error.PoolFull => "pool_full",
+            error.NotFound => "not_found",
+            error.SideChatGone => "gone",
+            error.SideChatBusy => "side_chat_busy",
+            error.SideChatFrozen => "side_chat_frozen",
+            error.SideChatClosed => "side_chat_closed",
+            error.SideChatNotClosed => "side_chat_not_closed",
+            error.EmptyMessage => "invalid_request",
+            error.InvalidMode => "invalid_request",
+            error.ProviderUnavailable => "provider_unavailable",
+            else => "side_chat_error",
+        };
+        const msg: []const u8 = switch (err) {
+            error.PoolFull => "Side chat pool is full (maximum concurrent ephemeral chats reached).",
+            error.NotFound => "Side chat not found.",
+            error.SideChatGone => "Side chat was erased and purged from RAM.",
+            error.SideChatBusy => "Side chat already has a turn in progress.",
+            error.SideChatFrozen => "Side chat was promoted to main and is frozen (read-only).",
+            error.SideChatClosed => "Side chat is closing; undo close before sending new messages.",
+            error.SideChatNotClosed => "Side chat is not in the undo-close grace window.",
+            error.EmptyMessage => "Side chat message cannot be empty.",
+            error.InvalidMode => "Side chat mode must be 'fork' or 'blank'.",
+            error.ProviderUnavailable => "Side chat model provider is unavailable.",
+            else => "Side chat operation failed.",
+        };
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .ok = false,
+            .@"error" = code,
+            .message = msg,
+        });
+    }
+
+    fn sideChatStartBridge(
+        ctx: *anyopaque,
+        allocator: Allocator,
+        mode_raw: []const u8,
+        model_opt: ?[]const u8,
+        initial_prompt: ?[]const u8,
+    ) Allocator.Error![]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const pool = self.side_chat_pool orelse return encodeSideChatErrorLine(allocator, error.ProviderUnavailable);
+        const mode = side_chat_mod.ContextMode.parse(mode_raw) orelse return encodeSideChatErrorLine(allocator, error.InvalidMode);
+        var snap_opt: ?side_chat_mod.ParentSnapshot = null;
+        defer {
+            if (snap_opt) |*snap| {
+                if (snap.system_prompt) |sp| allocator.free(sp);
+                snap.deinit(allocator);
+            }
+        }
+        if (mode == .fork) {
+            snap_opt = try self.snapshotForkCache(allocator);
+        }
+        const started = pool.startChat(.{
+            .mode = mode,
+            .requested_model = model_opt,
+            .parent_snapshot = snap_opt,
+            .initial_prompt = initial_prompt,
+            .environ_map = self.session.environ_map,
+        }) catch |err| return encodeSideChatErrorLine(allocator, err);
+        defer started.deinit(pool.allocator);
+
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .ok = true,
+            .op = "side_chat_start",
+            .side_chat_id = started.id,
+            .side_chat = stdio_rpc.RawJson{ .raw = started.state_json },
+        });
+    }
+
+    fn sideChatMessageBridge(ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8, text: []const u8) Allocator.Error![]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const pool = self.side_chat_pool orelse return encodeSideChatErrorLine(allocator, error.ProviderUnavailable);
+        const state_json = pool.sendMessage(side_chat_id, text) catch |err| return encodeSideChatErrorLine(allocator, err);
+        defer pool.allocator.free(state_json);
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .ok = true,
+            .op = "side_chat_message",
+            .side_chat_id = side_chat_id,
+            .side_chat = stdio_rpc.RawJson{ .raw = state_json },
+        });
+    }
+
+    fn sideChatCancelBridge(ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8) Allocator.Error![]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const pool = self.side_chat_pool orelse return encodeSideChatErrorLine(allocator, error.ProviderUnavailable);
+        const state_json = pool.cancelTurn(side_chat_id) catch |err| return encodeSideChatErrorLine(allocator, err);
+        defer pool.allocator.free(state_json);
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .ok = true,
+            .op = "side_chat_cancel",
+            .side_chat_id = side_chat_id,
+            .side_chat = stdio_rpc.RawJson{ .raw = state_json },
+        });
+    }
+
+    fn sideChatEscalateBridge(ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8, model_opt: ?[]const u8) Allocator.Error![]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const pool = self.side_chat_pool orelse return encodeSideChatErrorLine(allocator, error.ProviderUnavailable);
+        const state_json = pool.escalate(side_chat_id, model_opt) catch |err| return encodeSideChatErrorLine(allocator, err);
+        defer pool.allocator.free(state_json);
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .ok = true,
+            .op = "side_chat_escalate",
+            .side_chat_id = side_chat_id,
+            .side_chat = stdio_rpc.RawJson{ .raw = state_json },
+        });
+    }
+
+    fn sideChatCloseBridge(ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8) Allocator.Error![]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const pool = self.side_chat_pool orelse return encodeSideChatErrorLine(allocator, error.ProviderUnavailable);
+        const state_json = pool.closeChat(side_chat_id) catch |err| return encodeSideChatErrorLine(allocator, err);
+        defer pool.allocator.free(state_json);
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .ok = true,
+            .op = "side_chat_close",
+            .side_chat_id = side_chat_id,
+            .side_chat = stdio_rpc.RawJson{ .raw = state_json },
+        });
+    }
+
+    fn sideChatUndoCloseBridge(ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8) Allocator.Error![]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const pool = self.side_chat_pool orelse return encodeSideChatErrorLine(allocator, error.ProviderUnavailable);
+        const state_json = pool.undoClose(side_chat_id) catch |err| return encodeSideChatErrorLine(allocator, err);
+        defer pool.allocator.free(state_json);
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .ok = true,
+            .op = "side_chat_undo_close",
+            .side_chat_id = side_chat_id,
+            .side_chat = stdio_rpc.RawJson{ .raw = state_json },
+        });
+    }
+
+    fn sideChatEraseBridge(ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8) Allocator.Error![]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const pool = self.side_chat_pool orelse return encodeSideChatErrorLine(allocator, error.ProviderUnavailable);
+        const purged_json = pool.eraseChat(side_chat_id) catch |err| return encodeSideChatErrorLine(allocator, err);
+        defer pool.allocator.free(purged_json);
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .ok = true,
+            .op = "side_chat_erase",
+            .side_chat_id = side_chat_id,
+            .erased = true,
+            .side_chat = stdio_rpc.RawJson{ .raw = purged_json },
+        });
+    }
+
+    fn sideChatPromoteBridge(
+        ctx: *anyopaque,
+        allocator: Allocator,
+        side_chat_id: []const u8,
+        summary_opt: ?[]const u8,
+        submit_to_main: bool,
+        client_id: []const u8,
+    ) Allocator.Error![]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const pool = self.side_chat_pool orelse return encodeSideChatErrorLine(allocator, error.ProviderUnavailable);
+        const promoted = pool.promoteChat(side_chat_id, summary_opt) catch |err| return encodeSideChatErrorLine(allocator, err);
+        defer promoted.deinit(pool.allocator);
+
+        var submitted = false;
+        if (submit_to_main) {
+            if (self.runner.surfaceHub()) |hub| {
+                if (hub.submitWithIdentity(promoted.framed_text, client_id, null, &.{}, null)) |res| {
+                    submitted = res.accepted;
+                } else |_| {}
+            }
+        }
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .ok = true,
+            .op = "side_chat_promote",
+            .side_chat_id = promoted.id,
+            .frozen = true,
+            .submitted_to_main = submitted,
+            .summary = promoted.summary_text,
+            .framed_text = promoted.framed_text,
+            .side_chat = stdio_rpc.RawJson{ .raw = promoted.state_json },
+        });
+    }
+
+    fn sideChatListBridge(ctx: *anyopaque, allocator: Allocator) Allocator.Error![]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const pool = self.side_chat_pool orelse return stdio_rpc.encodeJsonLine(allocator, .{
+            .ok = true,
+            .op = "side_chat_list",
+            .side_chats = stdio_rpc.RawJson{ .raw = "[]" },
+        });
+        const list_json = try pool.encodeListJson(allocator);
+        defer allocator.free(list_json);
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .ok = true,
+            .op = "side_chat_list",
+            .side_chats = stdio_rpc.RawJson{ .raw = list_json },
+        });
+    }
+
+    fn sideChatGetBridge(ctx: *anyopaque, allocator: Allocator, side_chat_id: []const u8) Allocator.Error![]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const pool = self.side_chat_pool orelse return encodeSideChatErrorLine(allocator, error.NotFound);
+        const chat_json = pool.encodeChatJson(allocator, side_chat_id) catch |err| return encodeSideChatErrorLine(allocator, err);
+        defer allocator.free(chat_json);
+        return stdio_rpc.encodeJsonLine(allocator, .{
+            .ok = true,
+            .side_chat = stdio_rpc.RawJson{ .raw = chat_json },
+        });
+    }
+
+    fn sideChatSnapshotArrayBridge(ctx: *anyopaque, allocator: Allocator) Allocator.Error![]u8 {
+        const self: *DaemonEngine = @ptrCast(@alignCast(ctx));
+        const pool = self.side_chat_pool orelse return allocator.dupe(u8, "[]");
+        return pool.encodeListJson(allocator);
     }
 };
 
@@ -2718,4 +3085,122 @@ test "keyed foreground submit replays the original receipt after daemon restart 
             try std.testing.expect(unkeyed.entry_id != (try Client.call(path, .{ .submission_id = "", .attachments = &.{} })).entry_id);
         }
     }
+}
+
+test "side chat completes full turn without blocking or being blocked by foreground_busy" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const GateProvider = struct {
+        started: std.atomic.Value(bool) = .init(false),
+        release: std.atomic.Value(bool) = .init(false),
+
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+        }
+
+        fn complete(ptr: *anyopaque, alloc: Allocator, call_io: Io, _: provider_mod.ChatRequest) ChatProvider.Error!provider_mod.ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.started.store(true, .release);
+            for (0..300) |_| {
+                if (self.release.load(.acquire)) break;
+                call_io.sleep(.fromMilliseconds(10), .awake) catch {};
+            }
+            return .{
+                .text = alloc.dupe(u8, "Main foreground reply") catch return error.OutOfMemory,
+                .model = alloc.dupe(u8, "main-model") catch return error.OutOfMemory,
+            };
+        }
+    };
+
+    const FastSideProvider = struct {
+        fn chatProvider(self: *@This()) ChatProvider {
+            return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+        }
+
+        fn complete(_: *anyopaque, alloc: Allocator, _: Io, _: provider_mod.ChatRequest) ChatProvider.Error!provider_mod.ChatResponse {
+            return .{
+                .text = alloc.dupe(u8, "Side reply while foreground busy") catch return error.OutOfMemory,
+                .model = alloc.dupe(u8, "openai/qwen4-35b-a3b") catch return error.OutOfMemory,
+            };
+        }
+
+        fn create(ctx: *anyopaque, alloc: Allocator, _: ?[]const u8, _: bool) anyerror!side_chat_mod.OwnedProvider {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return .{
+                .chat = self.chatProvider(),
+                .model_label = try alloc.dupe(u8, "openai/qwen4-35b-a3b"),
+                .provider_name = try alloc.dupe(u8, "openai"),
+            };
+        }
+    };
+
+    var fg_gate = GateProvider{};
+    var side_fast = FastSideProvider{};
+    var session = Session.init(allocator);
+    defer session.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = fg_gate.chatProvider(),
+        .side_chat_provider_factory = .{
+            .ctx = &side_fast,
+            .create = FastSideProvider.create,
+        },
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    try std.testing.expect(try worker.startWithPrompt(io, &session, &app, fg_gate.chatProvider(), "Long main turn", "Long main turn"));
+    for (0..100) |_| {
+        if (fg_gate.started.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(fg_gate.started.load(.acquire));
+    try engine.step();
+    try std.testing.expect(engine.foreground_busy.load(.acquire));
+
+    const pool = engine.sideChatPool().?;
+    const started = try pool.startChat(.{
+        .mode = .blank,
+        .initial_prompt = "Quick side question",
+    });
+    defer started.deinit(allocator);
+
+    var side_done = false;
+    for (0..200) |_| {
+        const json = try pool.encodeChatJson(allocator, started.id);
+        defer allocator.free(json);
+        if (std.mem.indexOf(u8, json, "Side reply while foreground busy") != null) {
+            side_done = true;
+            break;
+        }
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(side_done);
+    try std.testing.expect(engine.foreground_busy.load(.acquire));
+
+    fg_gate.release.store(true, .release);
+    for (0..200) |_| {
+        try engine.step();
+        if (!engine.foreground_busy.load(.acquire)) break;
+        try io.sleep(.fromMilliseconds(10), .awake);
+    }
+    try std.testing.expect(!engine.foreground_busy.load(.acquire));
 }

@@ -547,6 +547,46 @@ pub const Server = struct {
         return self.handleCancelTurn(obj, default_client_id);
     }
 
+    pub fn executeSideChatStartJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleSideChatStart(obj);
+    }
+
+    pub fn executeSideChatMessageJson(self: *Server, side_chat_id: []const u8, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleSideChatMessageWithId(side_chat_id, obj);
+    }
+
+    pub fn executeSideChatCancelJson(self: *Server, side_chat_id: []const u8) Allocator.Error![]u8 {
+        return self.handleSideChatById(.cancel, side_chat_id);
+    }
+
+    pub fn executeSideChatEscalateJson(self: *Server, side_chat_id: []const u8, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        return self.handleSideChatEscalateWithId(side_chat_id, obj);
+    }
+
+    pub fn executeSideChatCloseJson(self: *Server, side_chat_id: []const u8) Allocator.Error![]u8 {
+        return self.handleSideChatById(.close, side_chat_id);
+    }
+
+    pub fn executeSideChatUndoCloseJson(self: *Server, side_chat_id: []const u8) Allocator.Error![]u8 {
+        return self.handleSideChatById(.undo_close, side_chat_id);
+    }
+
+    pub fn executeSideChatEraseJson(self: *Server, side_chat_id: []const u8) Allocator.Error![]u8 {
+        return self.handleSideChatById(.erase, side_chat_id);
+    }
+
+    pub fn executeSideChatPromoteJson(self: *Server, side_chat_id: []const u8, obj: std.json.ObjectMap, default_client_id: []const u8) Allocator.Error![]u8 {
+        return self.handleSideChatPromoteWithId(side_chat_id, obj, default_client_id);
+    }
+
+    pub fn executeSideChatListJson(self: *Server) Allocator.Error![]u8 {
+        return self.handleSideChatList();
+    }
+
+    pub fn executeSideChatGetJson(self: *Server, side_chat_id: []const u8) Allocator.Error![]u8 {
+        return self.handleSideChatById(.get, side_chat_id);
+    }
+
     pub fn executeApproveJson(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
         return self.handleApproveWithActor(obj, null, .{});
     }
@@ -775,6 +815,60 @@ pub const Server = struct {
             self.hub.sendLineToSubscriber(subscriber_id, resp);
             return;
         }
+        if (std.mem.eql(u8, op, "side_chat_start")) {
+            const resp = self.handleSideChatStart(obj) catch return;
+            defer self.allocator.free(resp);
+            self.hub.sendLineToSubscriber(subscriber_id, resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "side_chat_message")) {
+            const resp = self.handleSideChatMessage(obj) catch return;
+            defer self.allocator.free(resp);
+            self.hub.sendLineToSubscriber(subscriber_id, resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "side_chat_cancel")) {
+            const resp = self.handleSideChatOpObj(.cancel, obj) catch return;
+            defer self.allocator.free(resp);
+            self.hub.sendLineToSubscriber(subscriber_id, resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "side_chat_escalate")) {
+            const resp = self.handleSideChatEscalate(obj) catch return;
+            defer self.allocator.free(resp);
+            self.hub.sendLineToSubscriber(subscriber_id, resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "side_chat_close")) {
+            const resp = self.handleSideChatOpObj(.close, obj) catch return;
+            defer self.allocator.free(resp);
+            self.hub.sendLineToSubscriber(subscriber_id, resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "side_chat_undo_close")) {
+            const resp = self.handleSideChatOpObj(.undo_close, obj) catch return;
+            defer self.allocator.free(resp);
+            self.hub.sendLineToSubscriber(subscriber_id, resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "side_chat_erase")) {
+            const resp = self.handleSideChatOpObj(.erase, obj) catch return;
+            defer self.allocator.free(resp);
+            self.hub.sendLineToSubscriber(subscriber_id, resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "side_chat_promote")) {
+            const resp = self.handleSideChatPromote(obj, default_client_id) catch return;
+            defer self.allocator.free(resp);
+            self.hub.sendLineToSubscriber(subscriber_id, resp);
+            return;
+        }
+        if (std.mem.eql(u8, op, "side_chat_list")) {
+            const resp = self.handleSideChatList() catch return;
+            defer self.allocator.free(resp);
+            self.hub.sendLineToSubscriber(subscriber_id, resp);
+            return;
+        }
         const sub_actor = SurfaceActor{
             .client_id = default_client_id,
             .surface_kind = @tagName(daemon_hub.SurfaceKind.inferFromClientId(default_client_id)),
@@ -858,6 +952,15 @@ pub const Server = struct {
         if (std.mem.eql(u8, op, "deepen_undo")) return .{ .reply = try self.handleDeepenUndo(obj, "") };
         if (std.mem.eql(u8, op, "set_model") or std.mem.eql(u8, op, "set_model_effort")) return .{ .reply = try self.handleSetModel(obj, "") };
         if (std.mem.eql(u8, op, "transcript_page")) return .{ .reply = try self.handleTranscriptPage(obj) };
+        if (std.mem.eql(u8, op, "side_chat_start")) return .{ .reply = try self.handleSideChatStart(obj) };
+        if (std.mem.eql(u8, op, "side_chat_message")) return .{ .reply = try self.handleSideChatMessage(obj) };
+        if (std.mem.eql(u8, op, "side_chat_cancel")) return .{ .reply = try self.handleSideChatOpObj(.cancel, obj) };
+        if (std.mem.eql(u8, op, "side_chat_escalate")) return .{ .reply = try self.handleSideChatEscalate(obj) };
+        if (std.mem.eql(u8, op, "side_chat_close")) return .{ .reply = try self.handleSideChatOpObj(.close, obj) };
+        if (std.mem.eql(u8, op, "side_chat_undo_close")) return .{ .reply = try self.handleSideChatOpObj(.undo_close, obj) };
+        if (std.mem.eql(u8, op, "side_chat_erase")) return .{ .reply = try self.handleSideChatOpObj(.erase, obj) };
+        if (std.mem.eql(u8, op, "side_chat_promote")) return .{ .reply = try self.handleSideChatPromote(obj, "") };
+        if (std.mem.eql(u8, op, "side_chat_list")) return .{ .reply = try self.handleSideChatList() };
         if (std.mem.eql(u8, op, "shutdown")) return self.handleShutdown();
         if (std.mem.eql(u8, op, "upgrade_v1") or std.mem.eql(u8, op, "upgrade") or std.mem.eql(u8, op, "restart") or std.mem.eql(u8, op, "reload")) {
             return .{ .reply = try encodeError(self.allocator, "offline_required", offline_upgrade_message) };
@@ -929,6 +1032,101 @@ pub const Server = struct {
             },
         };
         return .upgraded_subscriber;
+    }
+
+    const SideChatSimpleOp = enum {
+        cancel,
+        close,
+        undo_close,
+        erase,
+        get,
+    };
+
+    fn handleSideChatStart(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        const bridge = self.hub.getSideChatBridge() orelse return encodeError(self.allocator, "side_chat_unavailable", "Ephemeral side chats are not enabled on this daemon.");
+        const mode_opt = parseOptionalString(obj, "mode") catch return encodeError(self.allocator, "invalid_request", "'mode' must be a string.");
+        var mode: []const u8 = "fork";
+        if (mode_opt) |m| {
+            const trimmed = std.mem.trim(u8, m, " \t\r\n");
+            if (trimmed.len > 0) mode = trimmed;
+        } else if (obj.get("seed_context")) |seed_val| {
+            if (seed_val != .bool) return encodeError(self.allocator, "invalid_request", "'seed_context' must be a boolean.");
+            if (!seed_val.bool) mode = "blank";
+        }
+        const model_opt = parseOptionalString(obj, "model") catch return encodeError(self.allocator, "invalid_request", "'model' must be a string.");
+        const initial_prompt = (parseOptionalString(obj, "initial_prompt") catch return encodeError(self.allocator, "invalid_request", "'initial_prompt' must be a string.")) orelse
+            (parseOptionalString(obj, "text") catch return encodeError(self.allocator, "invalid_request", "'text' must be a string."));
+        return bridge.on_start(bridge.ctx, self.allocator, mode, model_opt, initial_prompt);
+    }
+
+    fn handleSideChatMessage(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        const id = (parseOptionalString(obj, "side_chat_id") catch return encodeError(self.allocator, "invalid_request", "'side_chat_id' must be a string.")) orelse
+            return encodeError(self.allocator, "invalid_request", "Missing required 'side_chat_id' field.");
+        return self.handleSideChatMessageWithId(id, obj);
+    }
+
+    fn handleSideChatMessageWithId(self: *Server, side_chat_id: []const u8, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        const bridge = self.hub.getSideChatBridge() orelse return encodeError(self.allocator, "side_chat_unavailable", "Ephemeral side chats are not enabled on this daemon.");
+        const text = (parseOptionalString(obj, "text") catch return encodeError(self.allocator, "invalid_request", "'text' must be a string.")) orelse
+            (parseOptionalString(obj, "prompt") catch return encodeError(self.allocator, "invalid_request", "'prompt' must be a string.")) orelse
+            return encodeError(self.allocator, "invalid_request", "Missing required 'text' field.");
+        return bridge.on_message(bridge.ctx, self.allocator, side_chat_id, text);
+    }
+
+    fn handleSideChatEscalate(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        const id = (parseOptionalString(obj, "side_chat_id") catch return encodeError(self.allocator, "invalid_request", "'side_chat_id' must be a string.")) orelse
+            return encodeError(self.allocator, "invalid_request", "Missing required 'side_chat_id' field.");
+        return self.handleSideChatEscalateWithId(id, obj);
+    }
+
+    fn handleSideChatEscalateWithId(self: *Server, side_chat_id: []const u8, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        const bridge = self.hub.getSideChatBridge() orelse return encodeError(self.allocator, "side_chat_unavailable", "Ephemeral side chats are not enabled on this daemon.");
+        const model_opt = parseOptionalString(obj, "model") catch return encodeError(self.allocator, "invalid_request", "'model' must be a string.");
+        return bridge.on_escalate(bridge.ctx, self.allocator, side_chat_id, model_opt);
+    }
+
+    fn handleSideChatOpObj(self: *Server, kind: SideChatSimpleOp, obj: std.json.ObjectMap) Allocator.Error![]u8 {
+        const id = (parseOptionalString(obj, "side_chat_id") catch return encodeError(self.allocator, "invalid_request", "'side_chat_id' must be a string.")) orelse
+            return encodeError(self.allocator, "invalid_request", "Missing required 'side_chat_id' field.");
+        return self.handleSideChatById(kind, id);
+    }
+
+    fn handleSideChatById(self: *Server, kind: SideChatSimpleOp, side_chat_id: []const u8) Allocator.Error![]u8 {
+        const bridge = self.hub.getSideChatBridge() orelse return encodeError(self.allocator, "side_chat_unavailable", "Ephemeral side chats are not enabled on this daemon.");
+        return switch (kind) {
+            .cancel => bridge.on_cancel(bridge.ctx, self.allocator, side_chat_id),
+            .close => bridge.on_close(bridge.ctx, self.allocator, side_chat_id),
+            .undo_close => bridge.on_undo_close(bridge.ctx, self.allocator, side_chat_id),
+            .erase => bridge.on_erase(bridge.ctx, self.allocator, side_chat_id),
+            .get => bridge.on_get(bridge.ctx, self.allocator, side_chat_id),
+        };
+    }
+
+    fn handleSideChatPromote(self: *Server, obj: std.json.ObjectMap, default_client_id: []const u8) Allocator.Error![]u8 {
+        const id = (parseOptionalString(obj, "side_chat_id") catch return encodeError(self.allocator, "invalid_request", "'side_chat_id' must be a string.")) orelse
+            return encodeError(self.allocator, "invalid_request", "Missing required 'side_chat_id' field.");
+        return self.handleSideChatPromoteWithId(id, obj, default_client_id);
+    }
+
+    fn handleSideChatPromoteWithId(self: *Server, side_chat_id: []const u8, obj: std.json.ObjectMap, default_client_id: []const u8) Allocator.Error![]u8 {
+        const bridge = self.hub.getSideChatBridge() orelse return encodeError(self.allocator, "side_chat_unavailable", "Ephemeral side chats are not enabled on this daemon.");
+        const summary_opt = parseOptionalString(obj, "summary") catch return encodeError(self.allocator, "invalid_request", "'summary' must be a string.");
+        var submit_to_main = false;
+        if (obj.get("submit_to_main")) |submit_val| {
+            if (submit_val != .bool) return encodeError(self.allocator, "invalid_request", "'submit_to_main' must be a boolean.");
+            submit_to_main = submit_val.bool;
+        }
+        const client_id = (parseOptionalString(obj, "client_id") catch null) orelse default_client_id;
+        return bridge.on_promote(bridge.ctx, self.allocator, side_chat_id, summary_opt, submit_to_main, client_id);
+    }
+
+    fn handleSideChatList(self: *Server) Allocator.Error![]u8 {
+        const bridge = self.hub.getSideChatBridge() orelse return stdio_rpc.encodeJsonLine(self.allocator, .{
+            .ok = true,
+            .op = "side_chat_list",
+            .side_chats = stdio_rpc.RawJson{ .raw = "[]" },
+        });
+        return bridge.on_list(bridge.ctx, self.allocator);
     }
 
     fn handleTranscriptPage(self: *Server, obj: std.json.ObjectMap) Allocator.Error![]u8 {
@@ -1524,6 +1722,7 @@ pub const Server = struct {
             state: []const u8,
             own_state: []const u8,
             parent_id: ?[]const u8,
+            lineage_root_id: ?[]const u8,
             recipient: []const u8,
             model: ?[]const u8,
             provider: ?[]const u8,
@@ -1582,6 +1781,7 @@ pub const Server = struct {
                 .state = @tagName(req.effective_state),
                 .own_state = @tagName(req.own_state),
                 .parent_id = req.parent_id,
+                .lineage_root_id = if (entry) |e| e.lineage_root_id else null,
                 .recipient = req.recipient,
                 .model = if (req.model_name.len > 0) try store_mod.sanitizePublicText(aa, req.model_name) else null,
                 .provider = modelProvider(req.model_name),
@@ -4263,4 +4463,62 @@ test "keyed trigger returns one job across concurrent retry and restart" {
             try std.testing.expect(unkeyed != try Client.call(path, .{ .idempotency_key = null }));
         }
     }
+}
+
+test "control socket status and work JSON surface lineage_root_id on root and child JobItems" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{ .workspace = tmp.dir });
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const parent = try runner.store.createJob(.{
+        .title = "Parent swarm",
+        .goal = "Coordinate children",
+    });
+    defer parent.deinit(allocator);
+
+    const child = try runner.store.createJob(.{
+        .parent_id = parent.id,
+        .title = "Child task",
+        .goal = "Execute subtask",
+    });
+    defer child.deinit(allocator);
+
+    const work_json = try runner.controlServer().?.encodeWorkJson(allocator);
+    defer allocator.free(work_json);
+    const work_parsed = try std.json.parseFromSlice(std.json.Value, allocator, work_json, .{});
+    defer work_parsed.deinit();
+    try std.testing.expectEqual(@as(usize, 1), work_parsed.value.object.get("jobs").?.array.items.len);
+    try std.testing.expectEqualStrings(
+        parent.id,
+        work_parsed.value.object.get("jobs").?.array.items[0].object.get("lineage_root_id").?.string,
+    );
+
+    const status_resp = try sendRequest(allocator, io, runner.controlSocketPath().?, .{ .op = "status" });
+    defer allocator.free(status_resp);
+    const status_parsed = try std.json.parseFromSlice(std.json.Value, allocator, status_resp, .{});
+    defer status_parsed.deinit();
+    const jobs = status_parsed.value.object.get("jobs").?.array.items;
+    var saw_parent = false;
+    var saw_child = false;
+    for (jobs) |item| {
+        const obj = item.object;
+        const id = obj.get("id").?.string;
+        const lineage = obj.get("lineage_root_id").?.string;
+        if (std.mem.eql(u8, id, parent.id)) {
+            try std.testing.expectEqualStrings(parent.id, lineage);
+            saw_parent = true;
+        } else if (std.mem.eql(u8, id, child.id)) {
+            try std.testing.expectEqualStrings(parent.id, obj.get("parent_id").?.string);
+            try std.testing.expectEqualStrings(parent.id, lineage);
+            saw_child = true;
+        }
+    }
+    try std.testing.expect(saw_parent);
+    try std.testing.expect(saw_child);
 }

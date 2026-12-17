@@ -7,6 +7,7 @@ const mcp_config_mod = @import("config.zig");
 const mcp_manager_mod = @import("manager.zig");
 const recall = @import("../journal/recall.zig");
 const tools_mod = @import("../agent/tools.zig");
+const turn_policy = @import("../agent/turn_policy.zig");
 
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
@@ -705,8 +706,10 @@ fn handleCodemodeTool(
         .delegation = ctx.delegation,
         .job_bridge = ctx.job_bridge,
     });
+    defer exec_res.deinit(allocator);
+    const clean_text = try turn_policy.stripChatTemplateTokens(allocator, exec_res.value);
     return .{
-        .text = exec_res.value,
+        .text = clean_text,
         .is_error = exec_res.failed,
     };
 }

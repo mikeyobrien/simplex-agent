@@ -4,6 +4,8 @@ const image = @import("image.zig");
 const std = @import("std");
 const builtin = @import("builtin");
 const acp_client_mod = @import("acp/client.zig");
+const codex_appserver_mod = @import("codex_appserver/client.zig");
+const codex_appserver_protocol_mod = @import("codex_appserver/protocol.zig");
 const AcpBackend = acp_client_mod.Backend;
 const acp_event_bus_mod = @import("acp/event_bus.zig");
 const acp_protocol_mod = @import("acp/protocol.zig");
@@ -45,6 +47,7 @@ const assistant_control_socket_mod = @import("assistant/control_socket.zig");
 const assistant_runner_mod = @import("assistant/runner.zig");
 const daemon_engine_mod = @import("assistant/daemon_engine.zig");
 const daemon_hub_mod = @import("assistant/daemon_hub.zig");
+const side_chat_mod = @import("assistant/side_chat.zig");
 const web_server_mod = @import("assistant/web_server.zig");
 const assistant_store_mod = @import("assistant/store.zig");
 const assistant_worktree_gc_mod = @import("assistant/worktree_gc.zig");
@@ -1583,6 +1586,7 @@ const Runtime = struct {
             .set_provider = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setProviderErased } else null,
             .set_model = if (has_provider_ctl) .{ .ctx = self, .set = Runtime.setModelErased } else null,
             .list_models = if (has_provider_ctl) .{ .ctx = self, .list = Runtime.listModelsErased } else null,
+            .discover_codex_models = if (self.optional_acp != null) .{ .ctx = self, .list = Runtime.discoverCodexModelsErased } else null,
             .acp_clients = .{ .ctx = self, .find = Runtime.findAcpClientErased },
             .set_config = if (self.config_store) |s| .{ .ctx = s, .set = ConfigStore.setErased } else null,
             .run_login = if (self.auth_path != null and self.environ_map != null) .{ .ctx = self, .run = Runtime.runLoginErased } else null,
@@ -1824,6 +1828,19 @@ const Runtime = struct {
         }
     }
 
+    fn discoverCodexModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
+        const self: *Runtime = @ptrCast(@alignCast(ctx));
+        const clients = self.optional_acp orelse return null;
+        if (self.worker.isBusy()) return null;
+        var entries: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (entries.items) |entry| allocator.free(entry);
+            entries.deinit(allocator);
+        }
+        try appendModelCatalog(allocator, &entries, "codex", try clients.codex_appserver.discoverCodexModels(allocator));
+        return try entries.toOwnedSlice(allocator);
+    }
+
     fn listModelsErased(ctx: *anyopaque, allocator: std.mem.Allocator) error{OutOfMemory}!?[][]u8 {
         const self: *Runtime = @ptrCast(@alignCast(ctx));
         var entries: std.ArrayList([]u8) = .empty;
@@ -1901,16 +1918,39 @@ const Runtime = struct {
 const OptionalAcpClients = struct {
     claude: acp_client_mod.AcpClient,
     codex: acp_client_mod.AcpClient,
+    codex_appserver: acp_client_mod.AcpClient,
 
     fn init(allocator: std.mem.Allocator, io: std.Io, cwd: []const u8, env: *const std.process.Environ.Map) !OptionalAcpClients {
+        return initWithOptions(allocator, io, cwd, env, null, null);
+    }
+
+    fn initWithOptions(
+        allocator: std.mem.Allocator,
+        io: std.Io,
+        cwd: []const u8,
+        env: *const std.process.Environ.Map,
+        mcp_recall_exe: ?[]const u8,
+        system_prompt_append: ?[]const u8,
+    ) !OptionalAcpClients {
         var claude = try acp_client_mod.AcpClient.initOptional(allocator, io, .claude_sdk, cwd, env, null);
         errdefer claude.deinit();
-        return .{ .claude = claude, .codex = try acp_client_mod.AcpClient.initOptional(allocator, io, .codex_acp, cwd, env, null) };
+        var codex_acp = try acp_client_mod.AcpClient.initOptional(allocator, io, .codex_acp, cwd, env, null);
+        errdefer codex_acp.deinit();
+        const codex_appserver = try acp_client_mod.AcpClient.initCodexAppServer(allocator, io, .{
+            .cwd = cwd,
+            .host_environ = env,
+            .mcp_recall_exe = mcp_recall_exe,
+            .system_prompt_append = system_prompt_append,
+            .sandbox = .workspace_write,
+            .approval_policy = .never,
+        });
+        return .{ .claude = claude, .codex = codex_acp, .codex_appserver = codex_appserver };
     }
 
     fn deinit(self: *OptionalAcpClients) void {
         self.claude.deinit();
         self.codex.deinit();
+        self.codex_appserver.deinit();
     }
 
     fn client(self: *OptionalAcpClients, backend: AcpBackend) *acp_client_mod.AcpClient {
@@ -1918,12 +1958,14 @@ const OptionalAcpClients = struct {
             .agy => unreachable,
             .claude_sdk => &self.claude,
             .codex_acp => &self.codex,
+            .codex => &self.codex_appserver,
         };
     }
 
     fn appendCatalog(self: *OptionalAcpClients, allocator: std.mem.Allocator, entries: *std.ArrayList([]u8)) std.mem.Allocator.Error!void {
         try Runtime.appendModelCatalog(allocator, entries, self.claude.backend.name(), try self.claude.listModels(allocator));
         try Runtime.appendModelCatalog(allocator, entries, self.codex.backend.name(), try self.codex.listModels(allocator));
+        try Runtime.appendModelCatalog(allocator, entries, self.codex_appserver.backend.name(), try self.codex_appserver.listModels(allocator));
     }
 };
 
@@ -3255,6 +3297,119 @@ const DaemonRuntimeBridge = struct {
         };
         return commands_mod.tryExecute(cmd_ctx, input);
     }
+
+    fn destroyOwnedActiveProvider(ctx: *anyopaque, allocator: std.mem.Allocator) void {
+        const boxed: *ActiveProvider = @ptrCast(@alignCast(ctx));
+        boxed.deinit();
+        allocator.destroy(boxed);
+    }
+
+    fn wrapActiveProvider(allocator: std.mem.Allocator, active: ActiveProvider) error{OutOfMemory}!side_chat_mod.OwnedProvider {
+        const boxed = try allocator.create(ActiveProvider);
+        errdefer allocator.destroy(boxed);
+        boxed.* = active;
+        errdefer boxed.deinit();
+        const prov_name = try allocator.dupe(u8, boxed.providerName());
+        errdefer allocator.free(prov_name);
+        const raw_model = boxed.displayModelLabel();
+        const full_label = if (std.mem.indexOfScalar(u8, raw_model, '/') != null)
+            try allocator.dupe(u8, raw_model)
+        else
+            try std.fmt.allocPrint(allocator, "{s}/{s}", .{ prov_name, raw_model });
+        return .{
+            .chat = boxed.chatProvider(),
+            .model_label = full_label,
+            .provider_name = prov_name,
+            .ctx = boxed,
+            .deinit_fn = destroyOwnedActiveProvider,
+        };
+    }
+
+    fn tryInitSideChatModel(
+        self: *const @This(),
+        allocator: std.mem.Allocator,
+        cfg: *const config_mod.LoadedConfig,
+        ref: config_mod.ModelRef,
+    ) ?side_chat_mod.OwnedProvider {
+        const active = cli_mod.initNativeProvider(
+            allocator,
+            self.io,
+            self.environ_map,
+            cfg,
+            self.auth_path,
+            ref,
+            self.region_override,
+        ) catch return null;
+        return wrapActiveProvider(allocator, active) catch {
+            var tmp = active;
+            tmp.deinit();
+            return null;
+        };
+    }
+
+    fn createSideChatProvider(
+        ctx: *anyopaque,
+        allocator: std.mem.Allocator,
+        requested_model: ?[]const u8,
+        is_escalate: bool,
+    ) anyerror!side_chat_mod.OwnedProvider {
+        const self: *@This() = @ptrCast(@alignCast(ctx));
+        const fresh = try self.loadFreshConfigOrNull();
+        defer if (fresh) |cfg| cfg.deinit(self.allocator);
+        const cfg = if (fresh) |*loaded| loaded else self.loaded_config;
+
+        if (requested_model) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len > 0) {
+                if (config_mod.ModelRef.parseWithProfiles(trimmed, cfg.provider_profiles)) |ref| {
+                    if (self.tryInitSideChatModel(allocator, cfg, ref)) |owned| return owned;
+                }
+            }
+        }
+
+        if (!is_escalate) {
+            if (cfg.findProviderProfile("reef")) |prof| {
+                if (self.tryInitSideChatModel(allocator, cfg, .{
+                    .provider = .profile,
+                    .profile_alias = prof.alias,
+                    .model = "qwen4-35b-a3b",
+                })) |owned| return owned;
+            }
+            if (self.tryInitSideChatModel(allocator, cfg, .{
+                .provider = .openai,
+                .model = "qwen4-35b-a3b",
+            })) |owned| return owned;
+        } else {
+            for ([_]config_mod.ModelRef{
+                .{ .provider = .bedrock, .model = "" },
+                .{ .provider = .chatgpt, .model = "" },
+            }) |candidate| {
+                if (self.tryInitSideChatModel(allocator, cfg, candidate)) |owned| return owned;
+            }
+        }
+
+        if (!self.session.use_acp) {
+            const cur_label = self.active_provider.displayModelLabel();
+            const cur_prov = self.active_provider.providerName();
+            if (config_mod.ModelRef.parseWithProfiles(cur_label, cfg.provider_profiles)) |ref| {
+                if (self.tryInitSideChatModel(allocator, cfg, ref)) |owned| return owned;
+            } else if (config_mod.ModelRef.Provider.parse(cur_prov)) |p| {
+                if (self.tryInitSideChatModel(allocator, cfg, .{ .provider = p, .model = cur_label })) |owned| return owned;
+            }
+        }
+
+        for ([_]config_mod.ModelRef.Provider{ .openai, .chatgpt, .bedrock }) |prov| {
+            if (self.tryInitSideChatModel(allocator, cfg, .{ .provider = prov, .model = "" })) |owned| return owned;
+        }
+        for (cfg.provider_profiles) |prof| {
+            if (self.tryInitSideChatModel(allocator, cfg, .{
+                .provider = .profile,
+                .profile_alias = prof.alias,
+                .model = "",
+            })) |owned| return owned;
+        }
+        return error.ProviderUnavailable;
+    }
 };
 
 fn runAssistantDaemonCommand(
@@ -3586,6 +3741,10 @@ fn runAssistantDaemonCommand(
         },
         .setup_notice = setup_notice,
         .external_stop = &daemon_signal_received,
+        .side_chat_provider_factory = .{
+            .ctx = &bridge,
+            .create = DaemonRuntimeBridge.createSideChatProvider,
+        },
     });
     defer engine.deinit();
     try engine.attachToRunner();
@@ -5387,7 +5546,8 @@ pub fn main(init: std.process.Init) !u8 {
     defer acp_client.deinit();
     acp_client.setEffort(opts.effort.name()) catch {};
 
-    var optional_acp = try OptionalAcpClients.init(allocator, io, foreground_path, init.environ_map);
+    const codex_dev_instructions = "You are running inside Simplex. The attached 'simplex' MCP server exposes recall_search, recall_read_event, and recall_read_turn for searching prior workspace sessions in .simplex/sessions/, as well as codemode and park.";
+    var optional_acp = try OptionalAcpClients.initWithOptions(allocator, io, foreground_path, init.environ_map, self_exe, codex_dev_instructions);
     defer optional_acp.deinit();
     const startup_acp = if (startup_backend) |backend| selectAcpClient(backend, &acp_client, &optional_acp) else null;
     const agy_model_notice: ?[]u8 = if (startup_acp) |acp| blk: {
@@ -5399,7 +5559,7 @@ pub fn main(init: std.process.Init) !u8 {
             logAcpConnectError(acp, err);
             return 1;
         };
-        if (acp.backend == .codex_acp and (chat_flags.effort != null or init.environ_map.get("SIMPLEX_EFFORT") != null or loaded_config.effort != null)) {
+        if ((acp.backend == .codex_acp or acp.backend == .codex) and (chat_flags.effort != null or init.environ_map.get("SIMPLEX_EFFORT") != null or loaded_config.effort != null)) {
             try acp.setEffort(opts.effort.name());
         }
         break :blk null;
@@ -7883,6 +8043,8 @@ test {
     std.testing.refAllDecls(acp_client_mod);
     std.testing.refAllDecls(acp_event_bus_mod);
     std.testing.refAllDecls(acp_protocol_mod);
+    std.testing.refAllDecls(codex_appserver_mod);
+    std.testing.refAllDecls(codex_appserver_protocol_mod);
     std.testing.refAllDecls(annotations_mod);
     std.testing.refAllDecls(app_mod);
     std.testing.refAllDecls(bash_mod);
@@ -7897,6 +8059,7 @@ test {
     std.testing.refAllDecls(codeshape_highlight_mod);
     std.testing.refAllDecls(codeshape_table_mod);
     std.testing.refAllDecls(codemode_mod);
+    _ = @import("agent/worker_guard.zig");
     _ = @import("agent/workspace_diff.zig");
     _ = @import("assistant/places.zig");
     std.testing.refAllDecls(commands_mod);
@@ -7919,7 +8082,11 @@ test {
     std.testing.refAllDecls(assistant_e2e_mod);
     std.testing.refAllDecls(assistant_runner_mod);
     std.testing.refAllDecls(daemon_engine_mod);
+    std.testing.refAllDecls(side_chat_mod);
     std.testing.refAllDecls(web_server_mod);
+    std.testing.refAllDecls(@import("assistant/browser_bridge.zig"));
+    std.testing.refAllDecls(@import("assistant/web_dock.zig"));
+    std.testing.refAllDecls(@import("assistant/web_workspace.zig"));
     std.testing.refAllDecls(attach_client_mod);
     std.testing.refAllDecls(assistant_store_mod);
     std.testing.refAllDecls(assistant_worktree_gc_mod);
@@ -12776,4 +12943,141 @@ test "AttachedRuntime Main-Pane Thread Swap parity: live updates, Ctrl+B toggle,
 
 test "ACP reconnect replays tool-boundary report prose only once after the aggregate reply succeeds" {
     try exerciseAcpHandoff(.tool_then_success);
+}
+
+test "TUI /models codex and /model codex/... discover and switch Codex app-server models, and Assistant workers support read-only and worktree boundaries" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try codex_appserver_mod.writeFakeAppServer(tmp.dir, io);
+
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+    const py_path = try std.fs.path.join(allocator, &.{ cwd, "fake_codex_appserver.py" });
+    defer allocator.free(py_path);
+
+    const wrapper = try std.fmt.allocPrint(allocator, "#!/bin/sh\nexec python3 \"{s}\" \"$@\"\n", .{py_path});
+    defer allocator.free(wrapper);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake-codex", .data = wrapper, .flags = .{ .permissions = .fromMode(0o755) } });
+    const wrapper_path = try std.fs.path.join(allocator, &.{ cwd, "fake-codex" });
+    defer allocator.free(wrapper_path);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/local/bin:/usr/bin:/bin");
+    try env.put("HOME", cwd);
+    try env.put("SIMPLEX_CODEX_BIN", wrapper_path);
+
+    {
+        var agy = try acp_client_mod.AcpClient.init(allocator, io, .{ .binary = "/nonexistent-test-acp", .cwd = cwd, .host_environ = &env });
+        defer agy.deinit();
+        var optional = try OptionalAcpClients.init(allocator, io, cwd, &env);
+        defer optional.deinit();
+        var native = provider_mod.ScriptedChatProvider.init(allocator, "unused-native", &.{});
+        defer native.deinit();
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        session.acp = &agy;
+        session.use_acp = true;
+        session.provider_name = "agy";
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+        var screen = Screen.init(allocator);
+        defer screen.deinit();
+        var runtime: Runtime = .{
+            .allocator = allocator,
+            .io = io,
+            .provider = native.chatProvider(),
+            .acp_client = &agy,
+            .optional_acp = &optional,
+            .environ_map = &env,
+            .app = &app,
+            .session = &session,
+            .worker = &worker,
+            .screen = &screen,
+            .window = .{ .rows = 12, .cols = 60 },
+            .last_spinner_ms = 0,
+        };
+        const Command = struct {
+            fn submit(rt: *Runtime, text: []const u8) !void {
+                _ = rt.app.addPendingSlice(text);
+                _ = try rt.handleEvent(.submit);
+            }
+        };
+
+        try Command.submit(&runtime, "/models codex");
+        const listing = app.copyLatest().?;
+        try std.testing.expect(std.mem.indexOf(u8, listing, "codex/gpt-6.3-astra") != null);
+        try std.testing.expect(std.mem.indexOf(u8, listing, "codex/gpt-6.2-sol") != null);
+
+        try Command.submit(&runtime, "/model codex/gpt-6.2-sol");
+        try std.testing.expectEqualStrings("gpt-6.2-sol", optional.codex_appserver.modelName());
+        try std.testing.expectEqualStrings("codex", session.provider_name.?);
+        try std.testing.expect(session.acp == &optional.codex_appserver);
+
+        try Command.submit(&runtime, "/model codex/default");
+        try std.testing.expectEqualStrings("gpt-6.3-astra", optional.codex_appserver.modelName());
+    }
+
+    try tmp.dir.createDirPath(io, "repo");
+    const repo_path = try std.fs.path.join(allocator, &.{ cwd, "repo" });
+    defer allocator.free(repo_path);
+    try tmp.dir.writeFile(io, .{ .sub_path = "repo/README.md", .data = "hello\n" });
+    {
+        const git_init = try std.process.run(allocator, io, .{
+            .argv = &.{ "git", "-C", repo_path, "init", "-q" },
+        });
+        allocator.free(git_init.stdout);
+        allocator.free(git_init.stderr);
+        const git_add = try std.process.run(allocator, io, .{
+            .argv = &.{ "git", "-C", repo_path, "add", "README.md" },
+        });
+        allocator.free(git_add.stdout);
+        allocator.free(git_add.stderr);
+        const git_commit = try std.process.run(allocator, io, .{
+            .argv = &.{ "git", "-C", repo_path, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "init" },
+        });
+        allocator.free(git_commit.stdout);
+        allocator.free(git_commit.stderr);
+    }
+
+    try env.put("SIMPLEX_FAKE_CODEX_SCENARIO", "verify_config");
+    var runner = (try assistant_runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+        .default_cwd = repo_path,
+        .environ_map = &env,
+    })).?;
+    defer runner.deinit();
+
+    const Cases = struct {
+        isolation: []const u8,
+        expected_sandbox: []const u8,
+    };
+    for ([_]Cases{
+        .{ .isolation = "read-only", .expected_sandbox = "read-only" },
+        .{ .isolation = "worktree", .expected_sandbox = "workspace-write" },
+    }) |tc| {
+        const opts_json = try std.fmt.allocPrint(
+            allocator,
+            "{{\"goal\":\"check sandbox\",\"model\":\"codex/gpt-6.3-astra\",\"isolation\":\"{s}\",\"cwd\":\"{s}\"}}",
+            .{ tc.isolation, repo_path },
+        );
+        defer allocator.free(opts_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, opts_json, .{});
+        defer parsed.deinit();
+        const started = try runner.handleForegroundDelegateCall(allocator, "start", &.{parsed.value});
+        try std.testing.expect(started == .started);
+        defer {
+            allocator.free(started.started.json);
+            started.started.queued.deinit(allocator);
+        }
+        try std.testing.expect(try runner.stepOnce());
+        const completed = (try runner.store.snapshotTranscript(started.started.queued.id)).?;
+        defer completed.deinit(allocator);
+        try std.testing.expect(std.mem.indexOf(u8, completed.outcome, tc.expected_sandbox) != null);
+    }
 }

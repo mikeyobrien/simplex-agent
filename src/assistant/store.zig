@@ -4,6 +4,7 @@ const instructions = @import("../instructions.zig");
 const idempotency = @import("idempotency.zig");
 const record_codec = @import("../journal/record_codec.zig");
 const ReasoningEffort = @import("../providers/provider.zig").ReasoningEffort;
+const turn_policy = @import("../agent/turn_policy.zig");
 pub const isolation = @import("isolation.zig");
 
 const Allocator = std.mem.Allocator;
@@ -952,7 +953,9 @@ pub fn sanitizePublicText(allocator: Allocator, raw: []const u8) Allocator.Error
             i += 1;
         }
     }
-    return out.toOwnedSlice(allocator);
+    const raw_clean = try out.toOwnedSlice(allocator);
+    defer allocator.free(raw_clean);
+    return turn_policy.stripChatTemplateTokens(allocator, raw_clean);
 }
 
 fn normalizeTitle(allocator: Allocator, raw: []const u8) Allocator.Error![]u8 {

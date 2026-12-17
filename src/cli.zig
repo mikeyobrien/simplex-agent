@@ -2,6 +2,7 @@ const std = @import("std");
 const build_options = @import("build_options");
 const bedrock_provider_mod = @import("providers/bedrock_provider.zig");
 const chatgpt_oauth_mod = @import("providers/chatgpt_oauth.zig");
+const codex_appserver_mod = @import("codex_appserver/client.zig");
 const chatgpt_provider_mod = @import("providers/chatgpt_provider.zig");
 const codeshape_mod = @import("codeshape/codeshape.zig");
 const config_mod = @import("config.zig");
@@ -50,7 +51,7 @@ const cli_help_text =
     \\  simplex-agent --tool-cards <mode>          Set tool cards (compact, codeshape)
     \\  simplex-agent --tool-card-lines <n>        Max collapsed tool-card lines in codeshape mode (0 = unlimited)
     \\  simplex-agent --effort <level>             Set reasoning effort (none, minimal, low, medium, high, max)
-    \\  simplex-agent -m, --model <provider/model>  Select provider and model (agy, claude-sdk, codex-acp, bedrock, chatgpt, openai)
+    \\  simplex-agent -m, --model <provider/model>  Select provider and model (agy, claude-sdk, codex-acp, codex, bedrock, chatgpt, openai)
     \\  simplex-agent --region <region>            Set AWS region for Bedrock
     \\  simplex-agent -p, --prompt <text>          Run a single prompt headlessly and exit
     \\  simplex-agent --max-steps <n>              Max model steps per turn (0 = unlimited)
@@ -1158,7 +1159,11 @@ pub const NativeWorkers = struct {
 
     pub fn listModels(self: NativeWorkers, allocator: std.mem.Allocator, io: std.Io, filter: ?[]const u8) error{OutOfMemory}![]ModelEntry {
         if (filter) |name| {
-            if ((ModelRef.Provider.parse(name) orelse ModelRef.Provider.profile).acpBackend() != null) return &.{};
+            const parsed = ModelRef.Provider.parse(name) orelse ModelRef.Provider.profile;
+            if (parsed == .codex) {
+                return listCodexModels(allocator, io, self.environ_map);
+            }
+            if (parsed.acpBackend() != null) return &.{};
         }
         var entries: std.ArrayList(ModelEntry) = .empty;
         errdefer {
@@ -1226,6 +1231,35 @@ pub const NativeWorkers = struct {
         allocator.free(ids);
     }
 
+    fn listCodexModels(allocator: std.mem.Allocator, io: std.Io, environ_map: *const std.process.Environ.Map) error{OutOfMemory}![]ModelEntry {
+        var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+        const cwd_len = std.Io.Dir.cwd().realPath(io, &cwd_buf) catch return &.{};
+        var client = try codex_appserver_mod.Client.init(allocator, io, .{
+            .cwd = cwd_buf[0..cwd_len],
+            .host_environ = environ_map,
+            .advisory_only = true,
+            .sandbox = .read_only,
+        });
+        defer client.deinit();
+        const ids = (try client.discoverModels(allocator)) orelse return &.{};
+        defer freeModelIds(allocator, ids);
+        var entries: std.ArrayList(ModelEntry) = .empty;
+        errdefer {
+            for (entries.items) |entry| allocator.free(entry.id);
+            entries.deinit(allocator);
+        }
+        for (ids) |id| {
+            const qualified = try std.fmt.allocPrint(allocator, "codex/{s}", .{id});
+            errdefer allocator.free(qualified);
+            try entries.append(allocator, .{
+                .id = qualified,
+                .provider = qualified[0.."codex".len],
+                .thinking = std.enums.values(provider_mod.ReasoningEffort),
+            });
+        }
+        return entries.toOwnedSlice(allocator);
+    }
+
     fn supportedEfforts(active: *ActiveProvider, model: []const u8) []const provider_mod.ReasoningEffort {
         return switch (active.inner) {
             .openai, .chatgpt => std.enums.values(provider_mod.ReasoningEffort),
@@ -1250,7 +1284,7 @@ pub fn initNativeProvider(
     region_override: ?[]const u8,
 ) !ActiveProvider {
     switch (selection.provider) {
-        .agy, .claude_sdk, .codex_acp => return error.Unavailable,
+        .agy, .claude_sdk, .codex_acp, .codex => return error.Unavailable,
         .openai => {
             const base_url = resolveExplicitBaseUrl(environ_map, cfg) orelse return error.MissingBaseUrl;
             return initOpenAiProvider(allocator, io, environ_map, cfg, base_url, selection.model);
@@ -1350,7 +1384,7 @@ pub fn selectProviderWithOptions(
 ) !ActiveProvider {
     const selection = options.model orelse try resolveModel(.{}, environ_map, cfg);
     if (selection) |selected| {
-        if (selected.provider == .claude_sdk or selected.provider == .codex_acp) {
+        if (selected.provider == .claude_sdk or selected.provider == .codex_acp or selected.provider == .codex) {
             return .{ .allocator = allocator, .io = io, .inner = .unconfigured };
         }
         if (selected.provider.acpBackend() == null) {

@@ -5982,3 +5982,105 @@ test "Claude Code hook importer translates supported PreToolUse, Stop, and Notif
         try std.testing.expectEqual(@as(usize, 6), second_apply.already_present_count);
     }
 }
+
+test "security hooks example config parses cleanly and destructive-guard hook enforces before_bash and before_write" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const example_raw = try Io.Dir.cwd().readFileAlloc(io, "docs/security-hooks.example.json", allocator, .limited(64 * 1024));
+    defer allocator.free(example_raw);
+
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.writeFile(io, .{ .sub_path = "global/config.json", .data = example_raw });
+
+    var global_dir = try tmp.dir.openDir(io, "global", .{});
+    defer global_dir.close(io);
+    var global_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const global_path = global_buf[0..try global_dir.realPath(io, &global_buf)];
+
+    const loaded = try config_mod.load(allocator, io, .{ .global_dir = global_path });
+    defer loaded.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.before_bash.len);
+    try std.testing.expectEqual(@as(usize, 1), loaded.hooks.before_write.len);
+    try std.testing.expectEqualStrings("destructive-guard", loaded.hooks.before_bash[0].name.?);
+    try std.testing.expectEqual(config_mod.HookFailMode.closed, loaded.hooks.before_bash[0].fail_mode);
+    try std.testing.expectEqual(config_mod.HookFailMode.closed, loaded.hooks.before_write[0].fail_mode);
+
+    var guard_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const guard_path = guard_buf[0..try Io.Dir.cwd().realPathFile(io, "scripts/hooks/destructive-guard.mjs", &guard_buf)];
+    var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const tmp_path = tmp_buf[0..try tmp.dir.realPath(io, &tmp_buf)];
+
+    const argv = [_][]const u8{ "node", guard_path };
+    var runner = try Runner.init(allocator, io, .{
+        .before_bash = &.{.{ .name = "destructive-guard", .argv = &argv, .timeout_ms = 5000, .fail_mode = .closed }},
+        .before_write = &.{.{ .name = "destructive-guard", .argv = &argv, .timeout_ms = 5000, .fail_mode = .closed }},
+    }, .{ .default_cwd = tmp_path });
+    defer runner.deinit();
+
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    const allow_bash = try runner.checkBeforeBash(allocator, .{
+        .command = "zig build test",
+        .cwd = tmp_path,
+    }, &cancelled);
+    defer allow_bash.deinit(allocator);
+    try std.testing.expect(allow_bash.allowed);
+
+    const allow_rm = try runner.checkBeforeBash(allocator, .{
+        .command = "rm -rf zig-cache",
+        .cwd = tmp_path,
+    }, &cancelled);
+    defer allow_rm.deinit(allocator);
+    try std.testing.expect(allow_rm.allowed);
+
+    const deny_sudo = try runner.checkBeforeBash(allocator, .{
+        .command = "sudo id",
+        .cwd = tmp_path,
+    }, &cancelled);
+    defer deny_sudo.deinit(allocator);
+    try std.testing.expect(!deny_sudo.allowed);
+    try std.testing.expect(deny_sudo.reason != null);
+
+    const deny_rm_root = try runner.checkBeforeBash(allocator, .{
+        .command = "rm -rf /",
+        .cwd = tmp_path,
+    }, &cancelled);
+    defer deny_rm_root.deinit(allocator);
+    try std.testing.expect(!deny_rm_root.allowed);
+
+    const deny_force_push = try runner.checkBeforeBash(allocator, .{
+        .command = "git push --force origin main",
+        .cwd = tmp_path,
+    }, &cancelled);
+    defer deny_force_push.deinit(allocator);
+    try std.testing.expect(!deny_force_push.allowed);
+
+    const deny_token_read = try runner.checkBeforeBash(allocator, .{
+        .command = "cat ~/.simplex/assistant/web.token",
+        .cwd = tmp_path,
+    }, &cancelled);
+    defer deny_token_read.deinit(allocator);
+    try std.testing.expect(!deny_token_read.allowed);
+
+    const deny_ssh_write = try runner.checkBeforeWrite(allocator, .{
+        .path = "~/.ssh/authorized_keys",
+        .resolved_path = "/home/agent/.ssh/authorized_keys",
+        .content = "ssh-ed25519 AAAA",
+        .cwd = tmp_path,
+    }, &cancelled);
+    defer deny_ssh_write.deinit(allocator);
+    try std.testing.expect(!deny_ssh_write.allowed);
+    try std.testing.expect(deny_ssh_write.reason != null);
+
+    const allow_write = try runner.checkBeforeWrite(allocator, .{
+        .path = "notes.txt",
+        .resolved_path = tmp_path,
+        .content = "hello",
+        .cwd = tmp_path,
+    }, &cancelled);
+    defer allow_write.deinit(allocator);
+    try std.testing.expect(allow_write.allowed);
+}

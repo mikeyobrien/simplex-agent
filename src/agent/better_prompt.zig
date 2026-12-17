@@ -386,17 +386,10 @@ const DeepenRun = struct {
         output_json: []const u8,
         maybe_nudge: ?[]const u8,
     ) error{OutOfMemory}!void {
-        const content = if (maybe_nudge) |nudge|
-            try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ output_json, nudge })
-        else
-            try self.allocator.dupe(u8, output_json);
-        errdefer self.allocator.free(content);
-        const call_id = try self.allocator.dupe(u8, call.id);
-        errdefer self.allocator.free(call_id);
-        const call_name = try self.allocator.dupe(u8, call.name);
-        errdefer self.allocator.free(call_name);
-        const msg = try OwnedMessage.create(self.allocator, .tool, content, &.{}, call_id, call_name);
-        try working.append(self.allocator, msg);
+        const msg = try turn_policy.makeToolResultMessage(self.allocator, call, output_json, maybe_nudge);
+        errdefer msg.deinit(self.allocator);
+        try working.ensureUnusedCapacity(self.allocator, 1);
+        working.appendAssumeCapacity(msg);
     }
 
     fn completeProviderBounded(

@@ -163,7 +163,7 @@ pub const Boundary = struct {
     }
 
     pub fn enforcement(self: Boundary) Enforcement {
-        if (self.kind == .readonly) return .advisory;
+        if (self.kind == .readonly) return .enforced;
         if (self.runtime) |runtime| return runtime.enforcement;
         return .none;
     }
@@ -171,7 +171,8 @@ pub const Boundary = struct {
     pub fn capabilities(self: Boundary) Capabilities {
         if (self.runtime) |runtime| return runtime.capabilities;
         return switch (self.kind) {
-            .shared, .readonly => .{ .exec = true, .read_files = true, .write_files = true },
+            .shared => .{ .exec = true, .read_files = true, .write_files = true },
+            .readonly => .{ .exec = false, .read_files = true, .write_files = false },
             else => .{},
         };
     }
@@ -295,11 +296,13 @@ fn isProfileId(value: []const u8) bool {
     return isOpaqueId(value);
 }
 
-test "readonly boundary reports guidance without claiming host writes are blocked" {
+test "readonly boundary reports enforced read-only capabilities" {
     const boundary = try Boundary.init(.{ .kind = .readonly }, std.testing.allocator);
     defer boundary.deinit(std.testing.allocator);
-    try std.testing.expectEqual(.advisory, boundary.enforcement());
-    try std.testing.expect(boundary.capabilities().write_files);
+    try std.testing.expectEqual(.enforced, boundary.enforcement());
+    try std.testing.expect(boundary.capabilities().read_files);
+    try std.testing.expect(!boundary.capabilities().write_files);
+    try std.testing.expect(!boundary.capabilities().exec);
 }
 
 test "typed targets cannot address a sibling directory through their subdir" {

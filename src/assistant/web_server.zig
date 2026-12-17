@@ -2,12 +2,16 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const Io = std.Io;
 const builtin = @import("builtin");
+const build_options = @import("build_options");
 
+const browser_bridge = @import("browser_bridge.zig");
 const control_socket = @import("control_socket.zig");
 const daemon_hub = @import("daemon_hub.zig");
 const image_mod = @import("../image.zig");
 const runner_mod = @import("runner.zig");
 const store_mod = @import("store.zig");
+const web_dock = @import("web_dock.zig");
+const web_workspace = @import("web_workspace.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
 const WakePipe = @import("../tui/wake_pipe.zig").WakePipe;
 
@@ -20,9 +24,23 @@ pub const max_upload_body_bytes: usize = daemon_hub.max_upload_bytes;
 pub const max_ws_message_bytes: usize = 256 * 1024;
 pub const max_ws_write_bytes: usize = 2 * 1024 * 1024;
 pub const max_hub_write_bytes: usize = 512 * 1024;
+pub const max_proxy_client_write_bytes: usize = 8 * 1024 * 1024;
+pub const max_proxy_upstream_write_bytes: usize = 1 * 1024 * 1024;
+pub const max_total_proxy_buffer_bytes: usize = 24 * 1024 * 1024;
+pub const max_proxy_drain_bytes_per_tick: usize = 256 * 1024;
+pub const max_proxy_client_drain_bytes_per_tick: usize = 128 * 1024;
+pub const max_proxy_drain_iters_per_tick: usize = 8;
+pub const max_browser_ws_proxies: usize = 8;
+pub const max_pending_browser_jobs: usize = 16;
+pub const max_coalesced_list_waiters: usize = 32;
+pub const browser_worker_count: usize = 2;
+pub const browser_pending_timeout_ms: i64 = 45_000;
+pub const ws_proxy_idle_timeout_ms: i64 = 120_000;
 pub const max_connections: usize = 128;
 pub const max_headers: usize = 64;
 pub const http_idle_timeout_ms: i64 = 15_000;
+pub const max_keep_alive_requests: u16 = 100;
+const healthz_body = "{\"ok\":true,\"status\":\"ok\",\"version\":\"" ++ build_options.version ++ "\"}";
 pub const ws_ping_interval_ms: i64 = 25_000;
 pub const ws_pong_timeout_ms: i64 = 60_000;
 pub const ws_close_drain_timeout_ms: i64 = 1_000;
@@ -67,6 +85,10 @@ pub const Options = struct {
     tailscale_whois_fn: ?TailscaleWhoisFn = null,
     tailscale_whois_ctx: ?*anyopaque = null,
     tailscale_whois_cache_ttl_ms: i64 = default_tailscale_whois_cache_ttl_ms,
+    dock_workspace_roots: []const []const u8 = &.{},
+    agent_browser_bin: ?[]const u8 = null,
+    browser_profiles_dir: ?[]const u8 = null,
+    browser_allowed_loopback_ports: []const u16 = &.{},
 };
 
 pub fn webTokenPathForDir(allocator: Allocator, assistant_dir_path: []const u8) Allocator.Error![]u8 {
@@ -255,6 +277,7 @@ const HttpRequest = struct {
     method: []const u8,
     target: []const u8,
     path: []const u8,
+    http_1_1: bool = true,
     headers: [max_headers]Header,
     header_count: usize,
     body: []const u8,
@@ -293,11 +316,131 @@ const IpRateLimit = struct {
 const ConnPhase = enum {
     http_reading,
     http_writing_close,
+    http_writing_keepalive,
+    browser_pending,
     ws_open,
+    ws_proxy_open,
     ws_closing,
 };
 
+const BrowserJob = union(enum) {
+    list_sessions,
+    launch: struct {
+        conn_id: u64,
+        session: ?[]u8,
+        profile: ?[]u8,
+        url: ?[]u8,
+    },
+    navigate: struct {
+        conn_id: u64,
+        session: []u8,
+        action: []u8,
+        url: ?[]u8,
+    },
+    stop: struct {
+        conn_id: u64,
+        session: []u8,
+    },
+    viewport: struct {
+        conn_id: u64,
+        session: []u8,
+        width: i64,
+        height: i64,
+        scale: i64,
+    },
+    tab: struct {
+        conn_id: u64,
+        session: []u8,
+        action: []u8,
+        tab_id: ?[]u8,
+        url: ?[]u8,
+    },
+    inspect: struct {
+        conn_id: u64,
+        session: []u8,
+        x: i64,
+        y: i64,
+    },
+    ws_upgrade: struct {
+        conn_id: u64,
+        session: []u8,
+        pacing: []u8,
+        max_fps: u16,
+        ws_key: []u8,
+        consumed: usize,
+    },
+
+    fn deinit(self: *BrowserJob, allocator: Allocator) void {
+        switch (self.*) {
+            .list_sessions => {},
+            .launch => |j| {
+                if (j.session) |s| allocator.free(s);
+                if (j.profile) |p| allocator.free(p);
+                if (j.url) |u| allocator.free(u);
+            },
+            .navigate => |j| {
+                allocator.free(j.session);
+                allocator.free(j.action);
+                if (j.url) |u| allocator.free(u);
+            },
+            .stop => |j| allocator.free(j.session),
+            .viewport => |j| allocator.free(j.session),
+            .tab => |j| {
+                allocator.free(j.session);
+                allocator.free(j.action);
+                if (j.tab_id) |t| allocator.free(t);
+                if (j.url) |u| allocator.free(u);
+            },
+            .inspect => |j| allocator.free(j.session),
+            .ws_upgrade => |j| {
+                allocator.free(j.session);
+                allocator.free(j.pacing);
+                allocator.free(j.ws_key);
+            },
+        }
+    }
+};
+
+const BrowserCompletion = union(enum) {
+    http: struct {
+        conn_id: u64,
+        status: u16,
+        reason: []const u8,
+        body: []u8,
+    },
+    list_http: struct {
+        status: u16,
+        reason: []const u8,
+        body: []u8,
+    },
+    ws_ready: struct {
+        conn_id: u64,
+        ws_key: []u8,
+        consumed: usize,
+        upstream: browser_bridge.UpstreamWsConn,
+    },
+    ws_err: struct {
+        conn_id: u64,
+        status: u16,
+        reason: []const u8,
+        body: []u8,
+    },
+
+    fn deinit(self: *BrowserCompletion, allocator: Allocator) void {
+        switch (self.*) {
+            .http => |c| allocator.free(c.body),
+            .list_http => |c| allocator.free(c.body),
+            .ws_ready => |*c| {
+                allocator.free(c.ws_key);
+                c.upstream.deinit(allocator);
+            },
+            .ws_err => |c| allocator.free(c.body),
+        }
+    }
+};
+
 const ClientConn = struct {
+    id: u64 = 0,
     fd: std.posix.fd_t,
     peer_ip: [16]u8,
     phase: ConnPhase = .http_reading,
@@ -305,11 +448,18 @@ const ClientConn = struct {
     read_buf: std.ArrayList(u8) = .empty,
     write_buf: std.ArrayList(u8) = .empty,
     write_offset: usize = 0,
+    static_body: []const u8 = "",
+    static_offset: usize = 0,
+    keep_alive_requests: u16 = 0,
+    current_keep_alive: bool = false,
     hub_fd: std.posix.fd_t = -1,
     hub_sub_id: ?u64 = null,
     hub_read_buf: std.ArrayList(u8) = .empty,
     hub_write_buf: std.ArrayList(u8) = .empty,
     hub_write_offset: usize = 0,
+    proxy_fd: std.posix.fd_t = -1,
+    proxy_write_buf: std.ArrayList(u8) = .empty,
+    proxy_write_offset: usize = 0,
     ws_frag_active: bool = false,
     ws_frag_buf: std.ArrayList(u8) = .empty,
     last_activity_ms: i64,
@@ -317,11 +467,15 @@ const ClientConn = struct {
     close_deadline_ms: i64 = 0,
 
     fn hasPendingWrite(self: *const ClientConn) bool {
-        return self.write_offset < self.write_buf.items.len;
+        return self.write_offset < self.write_buf.items.len or self.static_offset < self.static_body.len;
     }
 
     fn hasPendingHubWrite(self: *const ClientConn) bool {
         return self.hub_fd >= 0 and self.hub_write_offset < self.hub_write_buf.items.len;
+    }
+
+    fn hasPendingProxyWrite(self: *const ClientConn) bool {
+        return self.proxy_fd >= 0 and self.proxy_write_offset < self.proxy_write_buf.items.len;
     }
 
     fn compactWriteBuf(self: *ClientConn) void {
@@ -354,6 +508,21 @@ const ClientConn = struct {
         }
     }
 
+    fn compactProxyWriteBuf(self: *ClientConn) void {
+        if (self.proxy_write_offset == 0) return;
+        if (self.proxy_write_offset >= self.proxy_write_buf.items.len) {
+            self.proxy_write_buf.clearRetainingCapacity();
+            self.proxy_write_offset = 0;
+            return;
+        }
+        if (self.proxy_write_offset >= 4096 and self.proxy_write_offset * 2 >= self.proxy_write_buf.items.len) {
+            const rem = self.proxy_write_buf.items.len - self.proxy_write_offset;
+            std.mem.copyForwards(u8, self.proxy_write_buf.items[0..rem], self.proxy_write_buf.items[self.proxy_write_offset..]);
+            self.proxy_write_buf.items.len = rem;
+            self.proxy_write_offset = 0;
+        }
+    }
+
     fn deinit(self: *ClientConn, allocator: Allocator, hub: *daemon_hub.SurfaceHub) void {
         if (self.hub_sub_id) |sub_id| {
             hub.evictSubscriber(sub_id);
@@ -363,6 +532,10 @@ const ClientConn = struct {
             _ = std.c.close(self.hub_fd);
             self.hub_fd = -1;
         }
+        if (self.proxy_fd >= 0) {
+            _ = std.c.close(self.proxy_fd);
+            self.proxy_fd = -1;
+        }
         if (self.fd >= 0) {
             _ = std.c.close(self.fd);
             self.fd = -1;
@@ -371,6 +544,7 @@ const ClientConn = struct {
         self.write_buf.deinit(allocator);
         self.hub_read_buf.deinit(allocator);
         self.hub_write_buf.deinit(allocator);
+        self.proxy_write_buf.deinit(allocator);
         self.ws_frag_buf.deinit(allocator);
         allocator.destroy(self);
     }
@@ -380,6 +554,7 @@ const PollTrack = struct {
     conn_idx: usize,
     fd_pfd: usize,
     hub_pfd: ?usize,
+    proxy_pfd: ?usize,
 };
 
 pub const WebServer = struct {
@@ -397,12 +572,28 @@ pub const WebServer = struct {
     thread: ?std.Thread = null,
     allow_tailscale: bool = false,
     tailscale_allowed_users: [][]u8 = &.{},
+    dock_workspace_roots: [][]u8 = &.{},
     tailscale_whois_fn: ?TailscaleWhoisFn = null,
     tailscale_whois_ctx: ?*anyopaque = null,
     tailscale_whois_cache_ttl_ms: i64 = default_tailscale_whois_cache_ttl_ms,
     whois_cache: std.ArrayList(TailscaleWhoisCacheEntry) = .empty,
+    static_assets: StaticAssetCache = undefined,
     conns: std.ArrayList(*ClientConn) = .empty,
     rate_limits: std.ArrayList(IpRateLimit) = .empty,
+    agent_browser_bin: ?[]u8 = null,
+    browser_profiles_dir: ?[]u8 = null,
+    browser_home_dir: ?[]u8 = null,
+    browser_env_bin: ?[]u8 = null,
+    browser_allowed_loopback_ports: []u16 = &.{},
+    browser_work_mutex: Io.Mutex = .init,
+    browser_work_wake: WakePipe = undefined,
+    browser_jobs: std.ArrayList(BrowserJob) = .empty,
+    browser_done: std.ArrayList(BrowserCompletion) = .empty,
+    browser_list_waiters: std.ArrayList(u64) = .empty,
+    browser_list_in_flight: bool = false,
+    browser_workers_started: bool = false,
+    browser_workers: [browser_worker_count]?std.Thread = .{ null, null },
+    next_conn_id: u64 = 1,
     next_ws_client_seq: u64 = 1,
 
     pub fn start(
@@ -455,6 +646,59 @@ pub const WebServer = struct {
             allocator.free(owned_allowed_users);
         }
 
+        var dock_roots_list: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (dock_roots_list.items) |r| allocator.free(r);
+            dock_roots_list.deinit(allocator);
+        }
+        for (opts.dock_workspace_roots) |raw_root| {
+            const trimmed = std.mem.trim(u8, raw_root, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            try dock_roots_list.ensureUnusedCapacity(allocator, 1);
+            dock_roots_list.appendAssumeCapacity(try allocator.dupe(u8, trimmed));
+        }
+        const owned_dock_roots = try dock_roots_list.toOwnedSlice(allocator);
+        errdefer {
+            for (owned_dock_roots) |r| allocator.free(r);
+            allocator.free(owned_dock_roots);
+        }
+
+        var static_assets = try StaticAssetCache.init(allocator);
+        errdefer static_assets.deinit(allocator);
+
+        const owned_browser_bin: ?[]u8 = if (opts.agent_browser_bin) |b| try allocator.dupe(u8, b) else null;
+        errdefer if (owned_browser_bin) |b| allocator.free(b);
+        const owned_profiles_dir: ?[]u8 = if (opts.browser_profiles_dir) |p| try allocator.dupe(u8, p) else null;
+        errdefer if (owned_profiles_dir) |p| allocator.free(p);
+
+        const env_map = control.assistantRunner().opts.environ_map;
+        var raw_home: ?[]const u8 = if (env_map) |env| env.get("HOME") else null;
+        var raw_env_bin: ?[]const u8 = if (env_map) |env| env.get("AGENT_BROWSER_BIN") else null;
+        var raw_loopback_ports: ?[]const u8 = if (env_map) |env| env.get("SIMPLEX_BROWSER_ALLOWED_LOOPBACK_PORTS") else null;
+        if (raw_home == null) {
+            if (std.c.getenv("HOME")) |raw| raw_home = std.mem.span(raw);
+        }
+        if (raw_env_bin == null) {
+            if (std.c.getenv("AGENT_BROWSER_BIN")) |raw| raw_env_bin = std.mem.span(raw);
+        }
+        if (raw_loopback_ports == null) {
+            if (std.c.getenv("SIMPLEX_BROWSER_ALLOWED_LOOPBACK_PORTS")) |raw| raw_loopback_ports = std.mem.span(raw);
+        }
+        const owned_home_dir: ?[]u8 = if (raw_home) |h| try allocator.dupe(u8, h) else null;
+        errdefer if (owned_home_dir) |h| allocator.free(h);
+        const owned_env_bin: ?[]u8 = if (raw_env_bin) |eb| try allocator.dupe(u8, eb) else null;
+        errdefer if (owned_env_bin) |eb| allocator.free(eb);
+
+        var owned_loopback_ports: []u16 = &.{};
+        if (opts.browser_allowed_loopback_ports.len > 0) {
+            owned_loopback_ports = try allocator.dupe(u16, opts.browser_allowed_loopback_ports);
+        } else if (raw_loopback_ports) |rp| {
+            if (rp.len > 0) {
+                owned_loopback_ports = try browser_bridge.parseAllowedLoopbackPorts(allocator, rp);
+            }
+        }
+        errdefer if (owned_loopback_ports.len > 0) allocator.free(owned_loopback_ports);
+
         const self = try allocator.create(WebServer);
         errdefer allocator.destroy(self);
 
@@ -468,13 +712,22 @@ pub const WebServer = struct {
             .token = token_copy,
             .token_hash = token_hash,
             .wake = WakePipe.init(),
+            .browser_work_wake = WakePipe.init(),
             .allow_tailscale = opts.allow_tailscale,
             .tailscale_allowed_users = owned_allowed_users,
+            .dock_workspace_roots = owned_dock_roots,
             .tailscale_whois_fn = opts.tailscale_whois_fn,
             .tailscale_whois_ctx = opts.tailscale_whois_ctx,
             .tailscale_whois_cache_ttl_ms = opts.tailscale_whois_cache_ttl_ms,
+            .static_assets = static_assets,
+            .agent_browser_bin = owned_browser_bin,
+            .browser_profiles_dir = owned_profiles_dir,
+            .browser_home_dir = owned_home_dir,
+            .browser_env_bin = owned_env_bin,
+            .browser_allowed_loopback_ports = owned_loopback_ports,
         };
         errdefer self.wake.deinit();
+        errdefer self.browser_work_wake.deinit();
 
         try control.setWebUrl(bound_url);
         errdefer control.setWebUrl(null) catch {};
@@ -499,12 +752,24 @@ pub const WebServer = struct {
     pub fn stop(self: *WebServer) void {
         self.stopping.store(true, .release);
         self.wake.notify();
+        self.browser_work_wake.notify();
         if (self.thread) |t| {
             t.join();
             self.thread = null;
         }
+        for (&self.browser_workers) |*slot| {
+            if (slot.*) |wt| {
+                wt.join();
+                slot.* = null;
+            }
+        }
         self.control.setWebUrl(null) catch {};
         const allocator = self.allocator;
+        for (self.browser_jobs.items) |*job| job.deinit(allocator);
+        self.browser_jobs.deinit(allocator);
+        for (self.browser_done.items) |*done| done.deinit(allocator);
+        self.browser_done.deinit(allocator);
+        self.browser_list_waiters.deinit(allocator);
         const hub = self.control.surfaceHub();
         for (self.conns.items) |conn| {
             conn.deinit(allocator, hub);
@@ -518,6 +783,15 @@ pub const WebServer = struct {
         self.whois_cache.deinit(allocator);
         for (self.tailscale_allowed_users) |u| allocator.free(u);
         if (self.tailscale_allowed_users.len > 0) allocator.free(self.tailscale_allowed_users);
+        for (self.dock_workspace_roots) |r| allocator.free(r);
+        if (self.dock_workspace_roots.len > 0) allocator.free(self.dock_workspace_roots);
+        if (self.agent_browser_bin) |b| allocator.free(b);
+        if (self.browser_profiles_dir) |p| allocator.free(p);
+        if (self.browser_home_dir) |h| allocator.free(h);
+        if (self.browser_env_bin) |eb| allocator.free(eb);
+        if (self.browser_allowed_loopback_ports.len > 0) allocator.free(self.browser_allowed_loopback_ports);
+        self.static_assets.deinit(allocator);
+        self.browser_work_wake.deinit();
         self.wake.deinit();
         _ = std.c.close(self.listen_fd);
         std.crypto.secureZero(u8, self.token);
@@ -561,8 +835,9 @@ pub const WebServer = struct {
                 var fd_events: i16 = 0;
                 switch (conn.phase) {
                     .http_reading => fd_events = std.posix.POLL.IN,
-                    .http_writing_close => fd_events = std.posix.POLL.OUT,
-                    .ws_open => {
+                    .http_writing_close, .http_writing_keepalive => fd_events = std.posix.POLL.OUT,
+                    .browser_pending => fd_events = 0,
+                    .ws_open, .ws_proxy_open => {
                         fd_events = std.posix.POLL.IN;
                         if (conn.hasPendingWrite()) fd_events |= std.posix.POLL.OUT;
                     },
@@ -589,10 +864,23 @@ pub const WebServer = struct {
                     }) catch break;
                 }
 
+                var proxy_pfd: ?usize = null;
+                if (conn.phase == .ws_proxy_open and conn.proxy_fd >= 0) {
+                    var proxy_events: i16 = std.posix.POLL.IN;
+                    if (conn.hasPendingProxyWrite()) proxy_events |= std.posix.POLL.OUT;
+                    proxy_pfd = pfds.items.len;
+                    pfds.append(self.allocator, .{
+                        .fd = conn.proxy_fd,
+                        .events = proxy_events,
+                        .revents = 0,
+                    }) catch break;
+                }
+
                 tracks.append(self.allocator, .{
                     .conn_idx = idx,
                     .fd_pfd = fd_pfd,
                     .hub_pfd = hub_pfd,
+                    .proxy_pfd = proxy_pfd,
                 }) catch break;
             }
 
@@ -603,6 +891,7 @@ pub const WebServer = struct {
                     if (self.stopping.load(.acquire)) break;
                 }
             }
+            self.drainBrowserCompletions(self.nowMs());
 
             if (ready > 0) {
                 if ((pfds.items[0].revents & std.posix.POLL.IN) != 0) {
@@ -618,6 +907,12 @@ pub const WebServer = struct {
                     const revents = pfds.items[track.fd_pfd].revents;
                     if ((revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
                         conn.closed = true;
+                        continue;
+                    }
+                    if (conn.phase == .browser_pending) {
+                        if ((revents & std.posix.POLL.HUP) != 0) {
+                            conn.closed = true;
+                        }
                         continue;
                     }
                     if ((revents & std.posix.POLL.OUT) != 0) {
@@ -638,6 +933,21 @@ pub const WebServer = struct {
                                 }
                                 if ((hrevents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0) {
                                     self.handleHubReadable(conn, tick_now);
+                                }
+                            }
+                        }
+                    }
+                    if (!conn.closed) {
+                        if (track.proxy_pfd) |ppfd| {
+                            const prevents = pfds.items[ppfd].revents;
+                            if ((prevents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0) {
+                                conn.closed = true;
+                            } else {
+                                if ((prevents & std.posix.POLL.OUT) != 0) {
+                                    self.flushProxyWrite(conn);
+                                }
+                                if (!conn.closed and (prevents & (std.posix.POLL.IN | std.posix.POLL.HUP)) != 0) {
+                                    self.handleProxyReadable(conn, tick_now);
                                 }
                             }
                         }
@@ -665,6 +975,8 @@ pub const WebServer = struct {
                 if (!conn.closed and conn.phase == .ws_open) {
                     self.initiateWsClose(conn, close_code, now);
                 }
+            } else if (conn.phase == .ws_proxy_open) {
+                conn.closed = true;
             }
         }
         if (!any_ws) return;
@@ -709,12 +1021,16 @@ pub const WebServer = struct {
             setNonBlocking(client_fd);
             setCloseOnExec(client_fd);
             disableSigpipe(client_fd);
+            setTcpNoDelay(client_fd);
 
             const conn = self.allocator.create(ClientConn) catch {
                 _ = std.c.close(client_fd);
                 continue;
             };
+            const assigned_id = self.next_conn_id;
+            self.next_conn_id += 1;
             conn.* = .{
+                .id = assigned_id,
                 .fd = client_fd,
                 .peer_ip = extractPeerIp(&storage),
                 .last_activity_ms = now,
@@ -731,8 +1047,13 @@ pub const WebServer = struct {
         for (self.conns.items) |conn| {
             if (conn.closed) continue;
             switch (conn.phase) {
-                .http_reading, .http_writing_close => {
+                .http_reading, .http_writing_close, .http_writing_keepalive => {
                     if (now - conn.last_activity_ms >= http_idle_timeout_ms) {
+                        conn.closed = true;
+                    }
+                },
+                .browser_pending => {
+                    if (now - conn.last_activity_ms >= browser_pending_timeout_ms) {
                         conn.closed = true;
                     }
                 },
@@ -747,6 +1068,11 @@ pub const WebServer = struct {
                             conn.closed = true;
                         };
                         self.flushClientWrite(conn);
+                    }
+                },
+                .ws_proxy_open => {
+                    if (now - conn.last_activity_ms >= ws_proxy_idle_timeout_ms) {
+                        conn.closed = true;
                     }
                 },
                 .ws_closing => {
@@ -773,12 +1099,29 @@ pub const WebServer = struct {
 
     fn flushClientWrite(self: *WebServer, conn: *ClientConn) void {
         while (!conn.closed and conn.hasPendingWrite()) {
-            const remaining = conn.write_buf.items[conn.write_offset..];
-            const flags = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
+            const has_buf = conn.write_offset < conn.write_buf.items.len;
+            const has_static = conn.static_offset < conn.static_body.len;
+            const remaining = if (has_buf)
+                conn.write_buf.items[conn.write_offset..]
+            else
+                conn.static_body[conn.static_offset..];
+            var flags: u32 = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
+            if (builtin.os.tag == .linux and has_buf and has_static) {
+                flags |= std.posix.MSG.MORE;
+            }
             const rc = std.c.send(conn.fd, remaining.ptr, remaining.len, flags);
             if (rc > 0) {
-                conn.write_offset += @intCast(rc);
-                conn.compactWriteBuf();
+                const sent: usize = @intCast(rc);
+                if (has_buf) {
+                    conn.write_offset += sent;
+                    conn.compactWriteBuf();
+                } else {
+                    conn.static_offset += sent;
+                    if (conn.static_offset >= conn.static_body.len) {
+                        conn.static_body = "";
+                        conn.static_offset = 0;
+                    }
+                }
                 continue;
             }
             if (rc == 0) {
@@ -795,8 +1138,12 @@ pub const WebServer = struct {
             }
         }
         if (!conn.hasPendingWrite()) {
+            conn.static_body = "";
+            conn.static_offset = 0;
             if (conn.phase == .http_writing_close or conn.phase == .ws_closing) {
                 conn.closed = true;
+            } else if (conn.phase == .http_writing_keepalive) {
+                conn.phase = .http_reading;
             }
         }
         _ = self;
@@ -827,14 +1174,131 @@ pub const WebServer = struct {
         }
     }
 
+    fn flushProxyWrite(self: *WebServer, conn: *ClientConn) void {
+        while (!conn.closed and conn.hasPendingProxyWrite()) {
+            const remaining = conn.proxy_write_buf.items[conn.proxy_write_offset..];
+            const flags = std.posix.MSG.NOSIGNAL | std.posix.MSG.DONTWAIT;
+            const rc = std.c.send(conn.proxy_fd, remaining.ptr, remaining.len, flags);
+            if (rc > 0) {
+                conn.proxy_write_offset += @intCast(rc);
+                conn.compactProxyWriteBuf();
+                continue;
+            }
+            if (rc == 0) {
+                conn.closed = true;
+                return;
+            }
+            switch (std.c.errno(rc)) {
+                .INTR => continue,
+                .AGAIN => return,
+                else => {
+                    conn.closed = true;
+                    return;
+                },
+            }
+        }
+        _ = self;
+    }
+
+    fn totalProxyBufferedBytes(self: *const WebServer) usize {
+        var total: usize = 0;
+        for (self.conns.items) |c| {
+            if (c.closed or c.phase != .ws_proxy_open) continue;
+            total += (c.write_buf.items.len - c.write_offset);
+            total += (c.proxy_write_buf.items.len - c.proxy_write_offset);
+        }
+        return total;
+    }
+
+    fn countActiveBrowserProxies(self: *const WebServer) usize {
+        var count: usize = 0;
+        for (self.conns.items) |c| {
+            if (!c.closed and c.phase == .ws_proxy_open) count += 1;
+        }
+        return count;
+    }
+
+    fn handleProxyReadable(self: *WebServer, conn: *ClientConn, now: i64) void {
+        var tmp: [32768]u8 = undefined;
+        var drained_bytes: usize = 0;
+        var iters: usize = 0;
+        while (!conn.closed and conn.phase == .ws_proxy_open and conn.proxy_fd >= 0 and
+            drained_bytes < max_proxy_drain_bytes_per_tick and iters < max_proxy_drain_iters_per_tick)
+        {
+            iters += 1;
+            const rc = std.c.recv(conn.proxy_fd, &tmp, tmp.len, std.posix.MSG.DONTWAIT);
+            if (rc > 0) {
+                conn.last_activity_ms = now;
+                const n: usize = @intCast(rc);
+                drained_bytes += n;
+                const pending = conn.write_buf.items.len - conn.write_offset;
+                if (pending + n > max_proxy_client_write_bytes or
+                    self.totalProxyBufferedBytes() + n > max_total_proxy_buffer_bytes)
+                {
+                    conn.closed = true;
+                    return;
+                }
+                conn.write_buf.appendSlice(self.allocator, tmp[0..n]) catch {
+                    conn.closed = true;
+                    return;
+                };
+                self.flushClientWrite(conn);
+                continue;
+            }
+            if (rc == 0) {
+                _ = std.c.close(conn.proxy_fd);
+                conn.proxy_fd = -1;
+                if (conn.hasPendingWrite()) {
+                    conn.phase = .http_writing_close;
+                    self.flushClientWrite(conn);
+                } else {
+                    conn.closed = true;
+                }
+                return;
+            }
+            switch (std.c.errno(rc)) {
+                .INTR => continue,
+                .AGAIN => return,
+                else => {
+                    conn.closed = true;
+                    return;
+                },
+            }
+        }
+    }
+
     fn handleClientReadable(self: *WebServer, conn: *ClientConn, now: i64) void {
         var tmp: [16384]u8 = undefined;
+        var proxy_drained: usize = 0;
+        var proxy_iters: usize = 0;
         while (!conn.closed) {
+            if (conn.phase == .ws_proxy_open and
+                (proxy_drained >= max_proxy_client_drain_bytes_per_tick or proxy_iters >= max_proxy_drain_iters_per_tick))
+            {
+                return;
+            }
             const flags = std.posix.MSG.DONTWAIT;
             const rc = std.c.recv(conn.fd, &tmp, tmp.len, flags);
             if (rc > 0) {
                 conn.last_activity_ms = now;
                 const n: usize = @intCast(rc);
+                if (conn.phase == .ws_proxy_open) {
+                    proxy_drained += n;
+                    proxy_iters += 1;
+                    const pending = conn.proxy_write_buf.items.len - conn.proxy_write_offset;
+                    if (pending + n > max_proxy_upstream_write_bytes or
+                        self.totalProxyBufferedBytes() + n > max_total_proxy_buffer_bytes)
+                    {
+                        conn.closed = true;
+                        return;
+                    }
+                    conn.proxy_write_buf.appendSlice(self.allocator, tmp[0..n]) catch {
+                        conn.closed = true;
+                        return;
+                    };
+                    self.flushProxyWrite(conn);
+                    continue;
+                }
                 const max_read = if (conn.phase == .http_reading) blk: {
                     const sample = if (conn.read_buf.items.len > 0) conn.read_buf.items else tmp[0..n];
                     break :blk httpReadLimit(sample);
@@ -852,7 +1316,9 @@ pub const WebServer = struct {
                     return;
                 };
                 if (conn.phase == .http_reading) {
-                    self.tryProcessHttp(conn, now);
+                    while (conn.phase == .http_reading and !conn.closed and conn.read_buf.items.len > 0) {
+                        if (!self.tryProcessHttp(conn, now)) break;
+                    }
                     if (conn.phase == .ws_open and conn.read_buf.items.len > 0) {
                         self.processWsFrames(conn, now);
                     }
@@ -878,7 +1344,8 @@ pub const WebServer = struct {
     }
 
     fn handleHubReadable(self: *WebServer, conn: *ClientConn, now: i64) void {
-        var tmp: [8192]u8 = undefined;
+        var tmp: [16384]u8 = undefined;
+        var enqueued_any = false;
         while (!conn.closed and conn.phase == .ws_open and conn.hub_fd >= 0) {
             const rc = std.c.recv(conn.hub_fd, &tmp, tmp.len, std.posix.MSG.DONTWAIT);
             if (rc > 0) {
@@ -891,87 +1358,121 @@ pub const WebServer = struct {
                     conn.closed = true;
                     return;
                 };
-                self.drainHubLinesToWs(conn, now);
+                if (self.drainHubLinesToWs(conn, now)) {
+                    enqueued_any = true;
+                }
                 continue;
             }
             if (rc == 0) {
+                if (enqueued_any and !conn.closed) self.flushClientWrite(conn);
                 self.initiateWsClose(conn, 1001, now);
                 return;
             }
             switch (std.c.errno(rc)) {
                 .INTR => continue,
-                .AGAIN => return,
+                .AGAIN => break,
                 else => {
+                    if (enqueued_any and !conn.closed) self.flushClientWrite(conn);
                     self.initiateWsClose(conn, 1001, now);
                     return;
                 },
             }
         }
+        if (enqueued_any and !conn.closed) {
+            self.flushClientWrite(conn);
+        }
     }
 
-    fn drainHubLinesToWs(self: *WebServer, conn: *ClientConn, now: i64) void {
-        while (std.mem.indexOfScalar(u8, conn.hub_read_buf.items, '\n')) |nl| {
-            const trimmed = std.mem.trimEnd(u8, conn.hub_read_buf.items[0..nl], "\r");
+    fn drainHubLinesToWs(self: *WebServer, conn: *ClientConn, now: i64) bool {
+        const items = conn.hub_read_buf.items;
+        var pos: usize = 0;
+        var enqueued = false;
+        while (pos < items.len) {
+            const rel_nl = std.mem.indexOfScalar(u8, items[pos..], '\n') orelse break;
+            const line_end = pos + rel_nl;
+            const trimmed = std.mem.trimEnd(u8, items[pos..line_end], "\r");
+            pos = line_end + 1;
             if (trimmed.len > 0) {
                 self.enqueueWsFrame(conn, 0x1, trimmed) catch {
+                    compactSliceHead(&conn.hub_read_buf, pos);
                     self.initiateWsClose(conn, 1011, now);
-                    return;
+                    return enqueued;
                 };
+                enqueued = true;
             }
-            const rem = conn.hub_read_buf.items.len - (nl + 1);
-            if (rem > 0) {
-                std.mem.copyForwards(u8, conn.hub_read_buf.items[0..rem], conn.hub_read_buf.items[nl + 1 ..]);
-            }
-            conn.hub_read_buf.items.len = rem;
         }
-        self.flushClientWrite(conn);
+        if (pos > 0) {
+            compactSliceHead(&conn.hub_read_buf, pos);
+        }
+        return enqueued;
     }
 
-    fn tryProcessHttp(self: *WebServer, conn: *ClientConn, now: i64) void {
+    fn tryProcessHttp(self: *WebServer, conn: *ClientConn, now: i64) bool {
         const parse_outcome = parseHttpRequest(conn.read_buf.items);
         switch (parse_outcome) {
             .incomplete => {
                 if (std.mem.indexOf(u8, conn.read_buf.items, "\r\n\r\n") == null) {
                     if (conn.read_buf.items.len > max_http_header_bytes) {
+                        conn.current_keep_alive = false;
                         self.sendSimpleJson(conn, 431, "Request Header Fields Too Large", "{\"error\":\"headers_too_large\"}", null);
                     }
-                    return;
+                    return false;
                 }
                 if (parseHttpHeadersOnly(conn.read_buf.items)) |hdr_req| {
                     if (std.mem.eql(u8, hdr_req.method, "POST") and std.mem.eql(u8, hdr_req.path, "/api/uploads")) {
                         const auth = self.authenticateRequest(conn, &hdr_req, now);
                         if (auth.kind == .none) {
+                            conn.current_keep_alive = false;
                             self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
-                            return;
+                            return false;
                         }
                         if ((auth.kind == .cookie or auth.kind == .tailscale) and !checkSameOrigin(&hdr_req, isLoopbackPeerIp(conn.peer_ip))) {
+                            conn.current_keep_alive = false;
                             self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
-                            return;
+                            return false;
                         }
                     }
                 }
-                return;
+                return false;
             },
             .too_large => {
+                conn.current_keep_alive = false;
                 self.sendSimpleJson(conn, 413, "Payload Too Large", "{\"error\":\"payload_too_large\"}", null);
-                return;
+                return false;
             },
             .bad_request => {
+                conn.current_keep_alive = false;
                 self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"bad_request\"}", null);
-                return;
+                return false;
             },
             .ready => |req| {
+                const consumed = req.total_consumed;
+                conn.current_keep_alive = shouldKeepAlive(conn, &req);
                 self.dispatchHttp(conn, &req, now);
+                if (!conn.closed and conn.phase != .ws_open and conn.phase != .ws_closing and conn.phase != .http_writing_close and conn.phase != .ws_proxy_open) {
+                    compactSliceHead(&conn.read_buf, consumed);
+                    return conn.phase == .http_reading;
+                }
+                return false;
             },
         }
     }
 
     fn dispatchHttp(self: *WebServer, conn: *ClientConn, req: *const HttpRequest, now: i64) void {
+        if (std.mem.eql(u8, req.path, "/healthz")) {
+            if (std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "HEAD")) {
+                const is_head = std.mem.eql(u8, req.method, "HEAD");
+                const body = if (is_head) "" else healthz_body;
+                self.sendStaticHttpResponse(conn, 200, "OK", "application/json; charset=utf-8", body, healthz_body.len, null, true);
+                return;
+            }
+            self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
+            return;
+        }
+
         if (std.mem.eql(u8, req.method, "GET") or std.mem.eql(u8, req.method, "HEAD")) {
-            if (matchStaticAsset(req.path)) |asset| {
-                const body = if (std.mem.eql(u8, req.method, "HEAD")) "" else asset.body;
-                const extra: ?[]const u8 = if (std.mem.eql(u8, req.path, "/sw.js")) "Cache-Control: no-cache\r\n" else null;
-                self.sendHttpResponse(conn, 200, "OK", asset.content_type, body, asset.body.len, extra, false);
+            if (self.static_assets.match(req.path)) |asset| {
+                self.serveStaticAsset(conn, req, asset);
                 return;
             }
         }
@@ -1038,7 +1539,7 @@ pub const WebServer = struct {
             return;
         }
 
-        if (std.mem.eql(u8, req.path, "/ws")) {
+        if (std.mem.eql(u8, req.path, "/ws") or std.mem.eql(u8, req.path, "/ws/browser")) {
             if (!std.mem.eql(u8, req.method, "GET")) {
                 self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
                 return;
@@ -1052,7 +1553,11 @@ pub const WebServer = struct {
                 self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
                 return;
             }
-            self.handleWsUpgrade(conn, req, now);
+            if (std.mem.eql(u8, req.path, "/ws/browser")) {
+                self.handleBrowserWsUpgrade(conn, req, now);
+            } else {
+                self.handleWsUpgrade(conn, req, now);
+            }
             return;
         }
 
@@ -1060,6 +1565,11 @@ pub const WebServer = struct {
             const auth = self.authenticateRequest(conn, req, now);
             if (auth.kind == .none) {
                 self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
+                return;
+            }
+            const is_dock_api = std.mem.startsWith(u8, req.path, "/api/dock/");
+            if (is_dock_api and !checkSameOrigin(req, trust_forwarded)) {
+                self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
                 return;
             }
             const is_mutating = !std.mem.eql(u8, req.method, "GET") and !std.mem.eql(u8, req.method, "HEAD");
@@ -1147,6 +1657,22 @@ pub const WebServer = struct {
                 self.handleGetTranscript(conn, req);
                 return;
             }
+            if (std.mem.eql(u8, req.path, "/api/workspace/context")) {
+                self.handleGetWorkspaceContext(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/workspace/file")) {
+                self.handleGetWorkspaceFile(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/workspace/diff")) {
+                self.handleGetWorkspaceDiff(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/workspace/checkpoints")) {
+                self.handleGetWorkspaceCheckpoints(conn);
+                return;
+            }
             if (std.mem.eql(u8, req.path, "/api/models")) {
                 const json = self.control.executeListModelsJson(self.allocator) catch {
                     self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
@@ -1154,6 +1680,58 @@ pub const WebServer = struct {
                 };
                 defer self.allocator.free(json);
                 self.sendSimpleJson(conn, 200, "OK", json, null);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/artifacts")) {
+                self.sendSimpleJson(conn, 200, "OK", "{\"ok\":true,\"artifacts\":[]}", null);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/browser/sessions")) {
+                self.handleBrowserListSessions(conn);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/dock/file")) {
+                self.handleDockFile(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/dock/files")) {
+                self.handleDockFiles(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/dock/diff")) {
+                self.handleDockDiff(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/dock/processes")) {
+                self.handleDockProcesses(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/side-chats")) {
+                const resp_line = self.control.executeSideChatListJson() catch {
+                    self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                    return;
+                };
+                defer self.control.allocator.free(resp_line);
+                self.sendControlJsonResponse(conn, resp_line);
+                return;
+            }
+            if (std.mem.startsWith(u8, req.path, "/api/side-chats/")) {
+                const raw_id = req.path["/api/side-chats/".len..];
+                if (raw_id.len == 0 or std.mem.indexOfScalar(u8, raw_id, '/') != null) {
+                    self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+                    return;
+                }
+                const decoded_id = urlDecodeAlloc(self.allocator, raw_id) catch {
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_request\"}", null);
+                    return;
+                };
+                defer self.allocator.free(decoded_id);
+                const resp_line = self.control.executeSideChatGetJson(decoded_id) catch {
+                    self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                    return;
+                };
+                defer self.control.allocator.free(resp_line);
+                self.sendControlJsonResponse(conn, resp_line);
                 return;
             }
             if (std.mem.startsWith(u8, req.path, "/api/delegations/")) {
@@ -1213,6 +1791,34 @@ pub const WebServer = struct {
                 self.handlePostUpload(conn, req);
                 return;
             }
+            if (std.mem.eql(u8, req.path, "/api/dock/exec")) {
+                self.handleDockExec(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/browser/sessions/launch")) {
+                self.handleBrowserLaunch(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/browser/sessions/navigate")) {
+                self.handleBrowserNavigate(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/browser/sessions/stop")) {
+                self.handleBrowserStop(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/browser/sessions/viewport")) {
+                self.handleBrowserViewport(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/browser/sessions/tab")) {
+                self.handleBrowserTab(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/browser/sessions/inspect")) {
+                self.handleBrowserInspect(conn, req);
+                return;
+            }
             if (std.mem.startsWith(u8, req.path, "/api/delegations/") and std.mem.endsWith(u8, req.path, "/cancel")) {
                 const prefix_len = "/api/delegations/".len;
                 const suffix_len = "/cancel".len;
@@ -1252,6 +1858,18 @@ pub const WebServer = struct {
                 return;
             }
             const obj = parsed.value.object;
+            if (std.mem.eql(u8, req.path, "/api/workspace/diff/hunk")) {
+                self.handlePostWorkspaceDiffHunk(conn, obj);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/workspace/checkpoints")) {
+                self.handlePostWorkspaceCheckpoint(conn, obj);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/workspace/checkpoints/restore")) {
+                self.handlePostWorkspaceCheckpointRestore(conn, obj);
+                return;
+            }
 
             const rest_actor = restSurfaceActor(req);
             const resp_line: []u8 = blk: {
@@ -1303,6 +1921,74 @@ pub const WebServer = struct {
                         return;
                     };
                 }
+                if (std.mem.eql(u8, req.path, "/api/side-chats")) {
+                    break :blk self.control.executeSideChatStartJson(obj) catch {
+                        self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                        return;
+                    };
+                }
+                if (std.mem.startsWith(u8, req.path, "/api/side-chats/")) {
+                    const tail = req.path["/api/side-chats/".len..];
+                    const slash = std.mem.indexOfScalar(u8, tail, '/') orelse {
+                        self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+                        return;
+                    };
+                    const raw_id = tail[0..slash];
+                    const action = tail[slash + 1 ..];
+                    if (raw_id.len == 0 or std.mem.indexOfScalar(u8, action, '/') != null) {
+                        self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+                        return;
+                    }
+                    const decoded_id = urlDecodeAlloc(self.allocator, raw_id) catch {
+                        self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_request\"}", null);
+                        return;
+                    };
+                    defer self.allocator.free(decoded_id);
+                    if (std.mem.eql(u8, action, "message")) {
+                        break :blk self.control.executeSideChatMessageJson(decoded_id, obj) catch {
+                            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                            return;
+                        };
+                    }
+                    if (std.mem.eql(u8, action, "cancel")) {
+                        break :blk self.control.executeSideChatCancelJson(decoded_id) catch {
+                            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                            return;
+                        };
+                    }
+                    if (std.mem.eql(u8, action, "escalate")) {
+                        break :blk self.control.executeSideChatEscalateJson(decoded_id, obj) catch {
+                            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                            return;
+                        };
+                    }
+                    if (std.mem.eql(u8, action, "close")) {
+                        break :blk self.control.executeSideChatCloseJson(decoded_id) catch {
+                            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                            return;
+                        };
+                    }
+                    if (std.mem.eql(u8, action, "undo-close") or std.mem.eql(u8, action, "undo_close")) {
+                        break :blk self.control.executeSideChatUndoCloseJson(decoded_id) catch {
+                            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                            return;
+                        };
+                    }
+                    if (std.mem.eql(u8, action, "erase")) {
+                        break :blk self.control.executeSideChatEraseJson(decoded_id) catch {
+                            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                            return;
+                        };
+                    }
+                    if (std.mem.eql(u8, action, "promote")) {
+                        break :blk self.control.executeSideChatPromoteJson(decoded_id, obj, rest_actor.client_id) catch {
+                            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                            return;
+                        };
+                    }
+                    self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+                    return;
+                }
                 self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
                 return;
             };
@@ -1311,7 +1997,341 @@ pub const WebServer = struct {
             return;
         }
 
+        if (std.mem.eql(u8, req.method, "DELETE")) {
+            if (std.mem.startsWith(u8, req.path, "/api/side-chats/")) {
+                const raw_id = req.path["/api/side-chats/".len..];
+                if (raw_id.len == 0 or std.mem.indexOfScalar(u8, raw_id, '/') != null) {
+                    self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+                    return;
+                }
+                const decoded_id = urlDecodeAlloc(self.allocator, raw_id) catch {
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_request\"}", null);
+                    return;
+                };
+                defer self.allocator.free(decoded_id);
+                const resp_line = self.control.executeSideChatEraseJson(decoded_id) catch {
+                    self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                    return;
+                };
+                defer self.control.allocator.free(resp_line);
+                self.sendControlJsonResponse(conn, resp_line);
+                return;
+            }
+            self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"not_found\"}", null);
+            return;
+        }
+
         self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
+    }
+
+    fn handleGetWorkspaceContext(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        var decoded_q: ?[]u8 = null;
+        defer if (decoded_q) |q| self.allocator.free(q);
+        if (req.queryParam("q")) |raw_q| {
+            decoded_q = urlDecodeAlloc(self.allocator, raw_q) catch {
+                self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_query\",\"message\":\"Invalid query encoding.\"}", null);
+                return;
+            };
+        }
+        var limit_opt: ?usize = null;
+        if (req.queryParam("limit")) |raw_lim| {
+            if (raw_lim.len > 0) {
+                const parsed = std.fmt.parseInt(usize, raw_lim, 10) catch {
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_limit\",\"message\":\"limit must be a positive integer.\"}", null);
+                    return;
+                };
+                if (parsed == 0) {
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_limit\",\"message\":\"limit must be at least 1.\"}", null);
+                    return;
+                }
+                limit_opt = parsed;
+            }
+        }
+        const json = web_workspace.encodeContextJson(
+            self.allocator,
+            self.io,
+            self.control.assistantRunner(),
+            decoded_q orelse "",
+            limit_opt,
+        ) catch |err| switch (err) {
+            error.InvalidQuery => {
+                self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_query\",\"message\":\"Query must not contain path traversal.\"}", null);
+                return;
+            },
+            else => {
+                self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+                return;
+            },
+        };
+        defer self.allocator.free(json);
+        self.sendSimpleJson(conn, 200, "OK", json, null);
+    }
+
+    fn handleGetWorkspaceFile(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const raw_path = req.queryParam("path") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path\",\"message\":\"Query parameter 'path' is required.\"}", null);
+            return;
+        };
+        const decoded_path = urlDecodeAlloc(self.allocator, raw_path) catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\",\"message\":\"Invalid path encoding.\"}", null);
+            return;
+        };
+        defer self.allocator.free(decoded_path);
+
+        const resp = web_workspace.encodeFilePreviewJson(
+            self.allocator,
+            self.io,
+            self.control.assistantRunner(),
+            decoded_path,
+        ) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(resp.body);
+        self.sendSimpleJson(conn, resp.status, resp.status_text, resp.body, null);
+    }
+
+    fn handleGetWorkspaceDiff(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        var decoded_path: ?[]u8 = null;
+        defer if (decoded_path) |p| self.allocator.free(p);
+        if (req.queryParam("path")) |raw_path| {
+            decoded_path = urlDecodeAlloc(self.allocator, raw_path) catch {
+                self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\",\"message\":\"Invalid path encoding.\"}", null);
+                return;
+            };
+        }
+        var decoded_base: ?[]u8 = null;
+        defer if (decoded_base) |b| self.allocator.free(b);
+        if (req.queryParam("base")) |raw_base| {
+            decoded_base = urlDecodeAlloc(self.allocator, raw_base) catch {
+                self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_ref\",\"message\":\"Invalid base ref encoding.\"}", null);
+                return;
+            };
+        }
+
+        const resp = web_workspace.encodeDiffJson(
+            self.allocator,
+            self.io,
+            self.control.assistantRunner(),
+            decoded_path,
+            decoded_base,
+        ) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(resp.body);
+        self.sendSimpleJson(conn, resp.status, resp.status_text, resp.body, null);
+    }
+
+    fn handlePostWorkspaceDiffHunk(self: *WebServer, conn: *ClientConn, obj: std.json.ObjectMap) void {
+        const action_val = obj.get("action") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_action\",\"message\":\"Field 'action' is required.\"}", null);
+            return;
+        };
+        const path_val = obj.get("path") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_path\",\"message\":\"Field 'path' is required.\"}", null);
+            return;
+        };
+        const patch_val = obj.get("patch") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_patch\",\"message\":\"Field 'patch' is required.\"}", null);
+            return;
+        };
+        if (action_val != .string or path_val != .string or patch_val != .string) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_request\",\"message\":\"Fields action, path, and patch must be strings.\"}", null);
+            return;
+        }
+
+        const resp = web_workspace.applyDiffHunkJson(
+            self.allocator,
+            self.io,
+            self.control.assistantRunner(),
+            action_val.string,
+            path_val.string,
+            patch_val.string,
+        ) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(resp.body);
+        self.sendSimpleJson(conn, resp.status, resp.status_text, resp.body, null);
+    }
+
+    fn handleGetWorkspaceCheckpoints(self: *WebServer, conn: *ClientConn) void {
+        const resp = web_workspace.encodeCheckpointsJson(
+            self.allocator,
+            self.io,
+            self.control.assistantRunner(),
+        ) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(resp.body);
+        self.sendSimpleJson(conn, resp.status, resp.status_text, resp.body, null);
+    }
+
+    fn handlePostWorkspaceCheckpoint(self: *WebServer, conn: *ClientConn, obj: std.json.ObjectMap) void {
+        var label_opt: ?[]const u8 = null;
+        if (obj.get("label")) |lv| {
+            if (lv == .string) label_opt = lv.string;
+        }
+        const resp = web_workspace.createCheckpointJson(
+            self.allocator,
+            self.io,
+            self.control.assistantRunner(),
+            label_opt,
+        ) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(resp.body);
+        self.sendSimpleJson(conn, resp.status, resp.status_text, resp.body, null);
+    }
+
+    fn handlePostWorkspaceCheckpointRestore(self: *WebServer, conn: *ClientConn, obj: std.json.ObjectMap) void {
+        const ref_val = obj.get("ref") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_ref\",\"message\":\"Field 'ref' is required.\"}", null);
+            return;
+        };
+        if (ref_val != .string) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_ref\",\"message\":\"Field 'ref' must be a string.\"}", null);
+            return;
+        }
+        var confirm_dirty = false;
+        if (obj.get("confirm_dirty")) |cv| {
+            if (cv == .bool) confirm_dirty = cv.bool;
+        }
+        const resp = web_workspace.restoreCheckpointJson(
+            self.allocator,
+            self.io,
+            self.control.assistantRunner(),
+            ref_val.string,
+            confirm_dirty,
+        ) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(resp.body);
+        self.sendSimpleJson(conn, resp.status, resp.status_text, resp.body, null);
+    }
+
+    fn decodeOptionalQueryParam(self: *WebServer, req: *const HttpRequest, name: []const u8) !?[]u8 {
+        const raw = req.queryParam(name) orelse return null;
+        return try urlDecodeAlloc(self.allocator, raw);
+    }
+
+    fn sendDockResponse(self: *WebServer, conn: *ClientConn, resp: web_dock.DockResponse) void {
+        defer resp.deinit(self.allocator);
+        self.sendSimpleJson(conn, resp.status, resp.reason, resp.body, null);
+    }
+
+    fn handleDockFile(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const decoded_path = self.decodeOptionalQueryParam(req, "path") catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\",\"message\":\"Invalid URL encoding in path.\"}", null);
+            return;
+        };
+        defer if (decoded_path) |p| self.allocator.free(p);
+
+        const decoded_root = self.decodeOptionalQueryParam(req, "root") catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\",\"message\":\"Invalid URL encoding in root.\"}", null);
+            return;
+        };
+        defer if (decoded_root) |r| self.allocator.free(r);
+
+        const ctx = web_dock.collectWorkspaceContext(self.allocator, self.io, self.control, self.dock_workspace_roots) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer ctx.deinit(self.allocator);
+
+        const resp = web_dock.handleGetFile(self.allocator, self.io, &ctx, decoded_path, decoded_root) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        self.sendDockResponse(conn, resp);
+    }
+
+    fn handleDockFiles(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const decoded_q = self.decodeOptionalQueryParam(req, "q") catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_query\",\"message\":\"Invalid URL encoding in q.\"}", null);
+            return;
+        };
+        defer if (decoded_q) |q| self.allocator.free(q);
+
+        const decoded_root = self.decodeOptionalQueryParam(req, "root") catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\",\"message\":\"Invalid URL encoding in root.\"}", null);
+            return;
+        };
+        defer if (decoded_root) |r| self.allocator.free(r);
+
+        var limit_opt: ?usize = null;
+        if (req.queryParam("limit")) |raw_limit| {
+            if (raw_limit.len > 0) {
+                limit_opt = std.fmt.parseInt(usize, raw_limit, 10) catch {
+                    self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_limit\",\"message\":\"Query parameter 'limit' must be a positive integer.\"}", null);
+                    return;
+                };
+            }
+        }
+
+        const ctx = web_dock.collectWorkspaceContext(self.allocator, self.io, self.control, self.dock_workspace_roots) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer ctx.deinit(self.allocator);
+
+        const resp = web_dock.handleListFiles(self.allocator, self.io, &ctx, decoded_q, decoded_root, limit_opt) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        self.sendDockResponse(conn, resp);
+    }
+
+    fn handleDockDiff(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const decoded_root = self.decodeOptionalQueryParam(req, "root") catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_path\",\"message\":\"Invalid URL encoding in root.\"}", null);
+            return;
+        };
+        defer if (decoded_root) |r| self.allocator.free(r);
+
+        const ctx = web_dock.collectWorkspaceContext(self.allocator, self.io, self.control, self.dock_workspace_roots) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer ctx.deinit(self.allocator);
+
+        const resp = web_dock.handleGetDiff(self.allocator, self.io, &ctx, decoded_root) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        self.sendDockResponse(conn, resp);
+    }
+
+    fn handleDockProcesses(self: *WebServer, conn: *ClientConn, _: *const HttpRequest) void {
+        const ctx = web_dock.collectWorkspaceContext(self.allocator, self.io, self.control, self.dock_workspace_roots) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer ctx.deinit(self.allocator);
+
+        const resp = web_dock.handleGetProcesses(self.allocator, self.control, &ctx) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        self.sendDockResponse(conn, resp);
+    }
+
+    fn handleDockExec(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const ctx = web_dock.collectWorkspaceContext(self.allocator, self.io, self.control, self.dock_workspace_roots) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer ctx.deinit(self.allocator);
+
+        const resp = web_dock.handlePostExec(self.allocator, self.io, &ctx, req.body) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        self.sendDockResponse(conn, resp);
     }
 
     fn handleGetTranscript(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
@@ -1551,7 +2571,17 @@ pub const WebServer = struct {
                     if (std.mem.eql(u8, err_code, "not_found")) {
                         status = 404;
                         reason = "Not Found";
+                    } else if (std.mem.eql(u8, err_code, "gone")) {
+                        status = 410;
+                        reason = "Gone";
+                    } else if (std.mem.eql(u8, err_code, "pool_full")) {
+                        status = 429;
+                        reason = "Too Many Requests";
                     } else if (std.mem.eql(u8, err_code, "stale_revision") or
+                        std.mem.eql(u8, err_code, "side_chat_busy") or
+                        std.mem.eql(u8, err_code, "side_chat_frozen") or
+                        std.mem.eql(u8, err_code, "side_chat_closed") or
+                        std.mem.eql(u8, err_code, "side_chat_not_closed") or
                         std.mem.eql(u8, err_code, "no_pending_decision") or
                         std.mem.eql(u8, err_code, "already_closed") or
                         std.mem.eql(u8, err_code, "not_ready") or
@@ -1775,6 +2805,678 @@ pub const WebServer = struct {
         });
     }
 
+    fn browserBridgeConfig(self: *const WebServer) browser_bridge.Config {
+        return .{
+            .bin_override = self.agent_browser_bin,
+            .profiles_dir_override = self.browser_profiles_dir,
+            .home_dir = self.browser_home_dir,
+            .env_bin = self.browser_env_bin,
+            .allowed_loopback_ports = self.browser_allowed_loopback_ports,
+        };
+    }
+
+    fn ensureBrowserWorkersStarted(self: *WebServer) bool {
+        if (self.browser_workers_started) return true;
+        var spawned: usize = 0;
+        for (&self.browser_workers) |*slot| {
+            slot.* = std.Thread.spawn(.{}, browserWorkerLoop, .{self}) catch null;
+            if (slot.* != null) spawned += 1;
+        }
+        if (spawned > 0) {
+            self.browser_workers_started = true;
+            return true;
+        }
+        return false;
+    }
+
+    fn enqueueBrowserJob(self: *WebServer, conn: *ClientConn, job: BrowserJob) bool {
+        if (!self.ensureBrowserWorkersStarted()) {
+            var owned = job;
+            owned.deinit(self.allocator);
+            self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"browser_worker_unavailable\"}", null);
+            return false;
+        }
+        self.browser_work_mutex.lockUncancelable(self.io);
+        if (self.browser_jobs.items.len >= max_pending_browser_jobs) {
+            self.browser_work_mutex.unlock(self.io);
+            var owned = job;
+            owned.deinit(self.allocator);
+            self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"browser_busy\"}", null);
+            return false;
+        }
+        self.browser_jobs.append(self.allocator, job) catch {
+            self.browser_work_mutex.unlock(self.io);
+            var owned = job;
+            owned.deinit(self.allocator);
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return false;
+        };
+        conn.phase = .browser_pending;
+        conn.last_activity_ms = self.nowMs();
+        self.browser_work_mutex.unlock(self.io);
+        self.browser_work_wake.notify();
+        return true;
+    }
+
+    fn browserWorkerLoop(self: *WebServer) void {
+        while (!self.stopping.load(.acquire)) {
+            var job_opt: ?BrowserJob = null;
+            self.browser_work_mutex.lockUncancelable(self.io);
+            if (self.browser_jobs.items.len > 0) {
+                job_opt = self.browser_jobs.orderedRemove(0);
+                if (self.browser_jobs.items.len == 0 and !self.stopping.load(.acquire)) {
+                    self.browser_work_wake.drain();
+                }
+            } else if (!self.stopping.load(.acquire)) {
+                self.browser_work_wake.drain();
+            }
+            self.browser_work_mutex.unlock(self.io);
+
+            if (job_opt) |*job| {
+                defer job.deinit(self.allocator);
+                const completion = self.executeBrowserJob(job.*);
+                self.browser_work_mutex.lockUncancelable(self.io);
+                if (self.stopping.load(.acquire)) {
+                    self.browser_work_mutex.unlock(self.io);
+                    var owned = completion;
+                    owned.deinit(self.allocator);
+                    break;
+                }
+                self.browser_done.append(self.allocator, completion) catch {
+                    var owned = completion;
+                    owned.deinit(self.allocator);
+                };
+                self.browser_work_mutex.unlock(self.io);
+                self.wake.notify();
+                continue;
+            }
+
+            if (self.browser_work_wake.readFd()) |wfd| {
+                var pfd = [_]std.posix.pollfd{.{
+                    .fd = wfd,
+                    .events = std.posix.POLL.IN,
+                    .revents = 0,
+                }};
+                _ = std.posix.poll(&pfd, 100) catch 0;
+            } else {
+                self.io.sleep(.fromMilliseconds(20), .awake) catch {};
+            }
+        }
+    }
+
+    fn executeBrowserJob(self: *WebServer, job: BrowserJob) BrowserCompletion {
+        const cfg = self.browserBridgeConfig();
+        switch (job) {
+            .list_sessions => {
+                const res = browser_bridge.listSessionsStatus(self.allocator, self.io, cfg) catch {
+                    const body: []u8 = self.allocator.dupe(u8, "{\"ok\":false,\"error\":\"internal_error\"}") catch &.{};
+                    return .{ .list_http = .{ .status = 500, .reason = "Internal Server Error", .body = body } };
+                };
+                return .{ .list_http = .{ .status = res.status, .reason = res.reason, .body = res.body } };
+            },
+            .launch => |j| {
+                const res = browser_bridge.launchSession(self.allocator, self.io, cfg, j.session, j.profile, j.url) catch {
+                    const body: []u8 = self.allocator.dupe(u8, "{\"ok\":false,\"error\":\"internal_error\"}") catch &.{};
+                    return .{ .http = .{ .conn_id = j.conn_id, .status = 500, .reason = "Internal Server Error", .body = body } };
+                };
+                return .{ .http = .{ .conn_id = j.conn_id, .status = res.status, .reason = res.reason, .body = res.body } };
+            },
+            .navigate => |j| {
+                const res = browser_bridge.navigateSession(self.allocator, self.io, cfg, j.session, j.action, j.url) catch {
+                    const body: []u8 = self.allocator.dupe(u8, "{\"ok\":false,\"error\":\"internal_error\"}") catch &.{};
+                    return .{ .http = .{ .conn_id = j.conn_id, .status = 500, .reason = "Internal Server Error", .body = body } };
+                };
+                return .{ .http = .{ .conn_id = j.conn_id, .status = res.status, .reason = res.reason, .body = res.body } };
+            },
+            .stop => |j| {
+                const res = browser_bridge.stopSession(self.allocator, self.io, cfg, j.session) catch {
+                    const body: []u8 = self.allocator.dupe(u8, "{\"ok\":false,\"error\":\"internal_error\"}") catch &.{};
+                    return .{ .http = .{ .conn_id = j.conn_id, .status = 500, .reason = "Internal Server Error", .body = body } };
+                };
+                return .{ .http = .{ .conn_id = j.conn_id, .status = res.status, .reason = res.reason, .body = res.body } };
+            },
+            .viewport => |j| {
+                const res = browser_bridge.setViewport(self.allocator, self.io, cfg, j.session, j.width, j.height, j.scale) catch {
+                    const body: []u8 = self.allocator.dupe(u8, "{\"ok\":false,\"error\":\"internal_error\"}") catch &.{};
+                    return .{ .http = .{ .conn_id = j.conn_id, .status = 500, .reason = "Internal Server Error", .body = body } };
+                };
+                return .{ .http = .{ .conn_id = j.conn_id, .status = res.status, .reason = res.reason, .body = res.body } };
+            },
+            .tab => |j| {
+                const res = browser_bridge.tabAction(self.allocator, self.io, cfg, j.session, j.action, j.tab_id, j.url) catch {
+                    const body: []u8 = self.allocator.dupe(u8, "{\"ok\":false,\"error\":\"internal_error\"}") catch &.{};
+                    return .{ .http = .{ .conn_id = j.conn_id, .status = 500, .reason = "Internal Server Error", .body = body } };
+                };
+                return .{ .http = .{ .conn_id = j.conn_id, .status = res.status, .reason = res.reason, .body = res.body } };
+            },
+            .inspect => |j| {
+                const res = browser_bridge.inspectElementAtPoint(self.allocator, self.io, cfg, j.session, j.x, j.y) catch {
+                    const body: []u8 = self.allocator.dupe(u8, "{\"ok\":false,\"error\":\"internal_error\"}") catch &.{};
+                    return .{ .http = .{ .conn_id = j.conn_id, .status = 500, .reason = "Internal Server Error", .body = body } };
+                };
+                return .{ .http = .{ .conn_id = j.conn_id, .status = res.status, .reason = res.reason, .body = res.body } };
+            },
+            .ws_upgrade => |j| {
+                var target = browser_bridge.resolveStreamPort(self.allocator, self.io, cfg, j.session) catch {
+                    const body: []u8 = self.allocator.dupe(u8, "{\"error\":\"internal_error\"}") catch &.{};
+                    return .{ .ws_err = .{ .conn_id = j.conn_id, .status = 500, .reason = "Internal Server Error", .body = body } };
+                };
+                defer target.deinit(self.allocator);
+
+                const stream_port: u16 = switch (target) {
+                    .ready => |p| p,
+                    .invalid_session => {
+                        const body: []u8 = self.allocator.dupe(u8, "{\"error\":\"invalid_session\"}") catch &.{};
+                        return .{ .ws_err = .{ .conn_id = j.conn_id, .status = 400, .reason = "Bad Request", .body = body } };
+                    },
+                    .not_installed => {
+                        const body: []u8 = self.allocator.dupe(u8, "{\"error\":\"agent_browser_not_installed\"}") catch &.{};
+                        return .{ .ws_err = .{ .conn_id = j.conn_id, .status = 503, .reason = "Service Unavailable", .body = body } };
+                    },
+                    .session_not_running => {
+                        const body: []u8 = self.allocator.dupe(u8, "{\"error\":\"session_not_running\"}") catch &.{};
+                        return .{ .ws_err = .{ .conn_id = j.conn_id, .status = 404, .reason = "Not Found", .body = body } };
+                    },
+                    .stream_unavailable => {
+                        const body: []u8 = self.allocator.dupe(u8, "{\"error\":\"stream_unavailable\"}") catch &.{};
+                        return .{ .ws_err = .{ .conn_id = j.conn_id, .status = 502, .reason = "Bad Gateway", .body = body } };
+                    },
+                };
+
+                var upstream = browser_bridge.connectLoopbackWs(self.allocator, self.io, stream_port, j.pacing, j.max_fps) catch {
+                    const body: []u8 = self.allocator.dupe(u8, "{\"error\":\"upstream_stream_failed\"}") catch &.{};
+                    return .{ .ws_err = .{ .conn_id = j.conn_id, .status = 502, .reason = "Bad Gateway", .body = body } };
+                };
+                const key_copy = self.allocator.dupe(u8, j.ws_key) catch {
+                    upstream.deinit(self.allocator);
+                    const body: []u8 = self.allocator.dupe(u8, "{\"error\":\"internal_error\"}") catch &.{};
+                    return .{ .ws_err = .{ .conn_id = j.conn_id, .status = 500, .reason = "Internal Server Error", .body = body } };
+                };
+                return .{ .ws_ready = .{
+                    .conn_id = j.conn_id,
+                    .ws_key = key_copy,
+                    .consumed = j.consumed,
+                    .upstream = upstream,
+                } };
+            },
+        }
+    }
+
+    fn findConnById(self: *WebServer, conn_id: u64) ?*ClientConn {
+        for (self.conns.items) |c| {
+            if (!c.closed and c.id == conn_id) return c;
+        }
+        return null;
+    }
+
+    fn drainBrowserCompletions(self: *WebServer, now: i64) void {
+        var ready_batch: std.ArrayList(BrowserCompletion) = .empty;
+        defer {
+            for (ready_batch.items) |*item| item.deinit(self.allocator);
+            ready_batch.deinit(self.allocator);
+        }
+
+        self.browser_work_mutex.lockUncancelable(self.io);
+        if (self.browser_done.items.len > 0) {
+            ready_batch.appendSlice(self.allocator, self.browser_done.items) catch {};
+            self.browser_done.clearRetainingCapacity();
+        }
+        self.browser_work_mutex.unlock(self.io);
+
+        for (ready_batch.items) |*comp| {
+            switch (comp.*) {
+                .http => |c| {
+                    if (self.findConnById(c.conn_id)) |conn| {
+                        if (conn.phase == .browser_pending) {
+                            self.sendSimpleJson(conn, c.status, c.reason, c.body, null);
+                            while (conn.phase == .http_reading and !conn.closed and conn.read_buf.items.len > 0) {
+                                if (!self.tryProcessHttp(conn, now)) break;
+                            }
+                        }
+                    }
+                },
+                .list_http => |c| {
+                    var waiters: std.ArrayList(u64) = .empty;
+                    defer waiters.deinit(self.allocator);
+                    self.browser_work_mutex.lockUncancelable(self.io);
+                    waiters.appendSlice(self.allocator, self.browser_list_waiters.items) catch {};
+                    self.browser_list_waiters.clearRetainingCapacity();
+                    self.browser_list_in_flight = false;
+                    self.browser_work_mutex.unlock(self.io);
+
+                    for (waiters.items) |cid| {
+                        if (self.findConnById(cid)) |conn| {
+                            if (conn.phase == .browser_pending) {
+                                self.sendSimpleJson(conn, c.status, c.reason, c.body, null);
+                                while (conn.phase == .http_reading and !conn.closed and conn.read_buf.items.len > 0) {
+                                    if (!self.tryProcessHttp(conn, now)) break;
+                                }
+                            }
+                        }
+                    }
+                },
+                .ws_err => |c| {
+                    if (self.findConnById(c.conn_id)) |conn| {
+                        if (conn.phase == .browser_pending) {
+                            self.sendSimpleJson(conn, c.status, c.reason, c.body, null);
+                        }
+                    }
+                },
+                .ws_ready => |*c| {
+                    const conn = self.findConnById(c.conn_id) orelse continue;
+                    if (conn.phase != .browser_pending) continue;
+                    if (self.countActiveBrowserProxies() >= max_browser_ws_proxies) {
+                        self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"error\":\"too_many_browser_streams\"}", null);
+                        continue;
+                    }
+                    self.completeBrowserWsUpgrade(conn, c.ws_key, c.consumed, &c.upstream, now);
+                },
+            }
+        }
+    }
+
+    fn completeBrowserWsUpgrade(
+        self: *WebServer,
+        conn: *ClientConn,
+        key_trim: []const u8,
+        consumed: usize,
+        upstream: *browser_bridge.UpstreamWsConn,
+        now: i64,
+    ) void {
+        setNonBlocking(upstream.fd);
+        setCloseOnExec(upstream.fd);
+        disableSigpipe(upstream.fd);
+        setTcpNoDelay(upstream.fd);
+
+        var accept_buf: [28]u8 = undefined;
+        computeWsAcceptKey(key_trim, &accept_buf);
+
+        var resp_buf: [512]u8 = undefined;
+        const resp = std.fmt.bufPrint(
+            &resp_buf,
+            "HTTP/1.1 101 Switching Protocols\r\n" ++
+                "Upgrade: websocket\r\n" ++
+                "Connection: Upgrade\r\n" ++
+                "Sec-WebSocket-Accept: {s}\r\n" ++
+                security_headers ++
+                "\r\n",
+            .{accept_buf[0..]},
+        ) catch {
+            conn.closed = true;
+            return;
+        };
+
+        conn.write_buf.appendSlice(self.allocator, resp) catch {
+            conn.closed = true;
+            return;
+        };
+        if (upstream.trailing.len > 0) {
+            conn.write_buf.appendSlice(self.allocator, upstream.trailing) catch {
+                conn.closed = true;
+                return;
+            };
+        }
+
+        if (consumed < conn.read_buf.items.len) {
+            conn.proxy_write_buf.appendSlice(self.allocator, conn.read_buf.items[consumed..]) catch {
+                conn.closed = true;
+                return;
+            };
+        }
+        conn.read_buf.clearRetainingCapacity();
+
+        conn.proxy_fd = upstream.fd;
+        upstream.fd = -1;
+        conn.phase = .ws_proxy_open;
+        conn.last_activity_ms = now;
+        conn.last_ping_ms = now;
+        self.flushClientWrite(conn);
+        if (!conn.closed and conn.hasPendingProxyWrite()) {
+            self.flushProxyWrite(conn);
+        }
+        if (!conn.closed) {
+            self.handleProxyReadable(conn, now);
+        }
+    }
+
+    fn handleBrowserListSessions(self: *WebServer, conn: *ClientConn) void {
+        if (!self.ensureBrowserWorkersStarted()) {
+            self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"browser_worker_unavailable\"}", null);
+            return;
+        }
+        self.browser_work_mutex.lockUncancelable(self.io);
+        if (self.browser_list_waiters.items.len >= max_coalesced_list_waiters) {
+            self.browser_work_mutex.unlock(self.io);
+            self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"browser_busy\"}", null);
+            return;
+        }
+        const need_spawn_job = !self.browser_list_in_flight;
+        if (need_spawn_job and self.browser_jobs.items.len >= max_pending_browser_jobs) {
+            self.browser_work_mutex.unlock(self.io);
+            self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"ok\":false,\"error\":\"browser_busy\"}", null);
+            return;
+        }
+        self.browser_list_waiters.append(self.allocator, conn.id) catch {
+            self.browser_work_mutex.unlock(self.io);
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        if (need_spawn_job) {
+            self.browser_jobs.append(self.allocator, .list_sessions) catch {
+                _ = self.browser_list_waiters.pop();
+                self.browser_work_mutex.unlock(self.io);
+                self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                return;
+            };
+            self.browser_list_in_flight = true;
+        }
+        conn.phase = .browser_pending;
+        conn.last_activity_ms = self.nowMs();
+        self.browser_work_mutex.unlock(self.io);
+        if (need_spawn_job) self.browser_work_wake.notify();
+    }
+
+    fn handleBrowserLaunch(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, if (req.body.len == 0) "{}" else req.body, .{}) catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        }
+        const obj = parsed.value.object;
+        const session_opt: ?[]u8 = if (obj.get("session")) |v| (if (v == .string) self.allocator.dupe(u8, v.string) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        } else null) else null;
+        errdefer if (session_opt) |s| self.allocator.free(s);
+        const profile_opt: ?[]u8 = if (obj.get("profile")) |v| (if (v == .string) self.allocator.dupe(u8, v.string) catch {
+            if (session_opt) |s| self.allocator.free(s);
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        } else null) else null;
+        const url_opt: ?[]u8 = if (obj.get("url")) |v| (if (v == .string) self.allocator.dupe(u8, v.string) catch {
+            if (session_opt) |s| self.allocator.free(s);
+            if (profile_opt) |p| self.allocator.free(p);
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        } else null) else null;
+
+        _ = self.enqueueBrowserJob(conn, .{ .launch = .{
+            .conn_id = conn.id,
+            .session = session_opt,
+            .profile = profile_opt,
+            .url = url_opt,
+        } });
+    }
+
+    fn handleBrowserNavigate(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, req.body, .{}) catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        }
+        const obj = parsed.value.object;
+        const raw_session: []const u8 = if (obj.get("session")) |v| (if (v == .string) v.string else "") else "";
+        const raw_action: []const u8 = if (obj.get("action")) |v| (if (v == .string) v.string else "") else "";
+        const raw_url: ?[]const u8 = if (obj.get("url")) |v| (if (v == .string) v.string else null) else null;
+
+        const session_copy = self.allocator.dupe(u8, raw_session) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        const action_copy = self.allocator.dupe(u8, raw_action) catch {
+            self.allocator.free(session_copy);
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        const url_copy: ?[]u8 = if (raw_url) |u| (self.allocator.dupe(u8, u) catch {
+            self.allocator.free(session_copy);
+            self.allocator.free(action_copy);
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        }) else null;
+
+        _ = self.enqueueBrowserJob(conn, .{ .navigate = .{
+            .conn_id = conn.id,
+            .session = session_copy,
+            .action = action_copy,
+            .url = url_copy,
+        } });
+    }
+
+    fn handleBrowserStop(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, req.body, .{}) catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        }
+        const obj = parsed.value.object;
+        const raw_session: []const u8 = if (obj.get("session")) |v| (if (v == .string) v.string else "") else "";
+        const session_copy = self.allocator.dupe(u8, raw_session) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        _ = self.enqueueBrowserJob(conn, .{ .stop = .{
+            .conn_id = conn.id,
+            .session = session_copy,
+        } });
+    }
+
+    fn jsonIntField(obj: std.json.ObjectMap, key: []const u8, fallback: i64) i64 {
+        const val = obj.get(key) orelse return fallback;
+        return switch (val) {
+            .integer => |n| n,
+            .float => |f| if (std.math.isFinite(f)) @intFromFloat(@round(f)) else fallback,
+            else => fallback,
+        };
+    }
+
+    fn handleBrowserViewport(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, req.body, .{}) catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        }
+        const obj = parsed.value.object;
+        const raw_session: []const u8 = if (obj.get("session")) |v| (if (v == .string) v.string else "") else "";
+        const width = jsonIntField(obj, "width", 1280);
+        const height = jsonIntField(obj, "height", 720);
+        const scale = jsonIntField(obj, "scale", 1);
+
+        const session_copy = self.allocator.dupe(u8, raw_session) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        _ = self.enqueueBrowserJob(conn, .{ .viewport = .{
+            .conn_id = conn.id,
+            .session = session_copy,
+            .width = width,
+            .height = height,
+            .scale = scale,
+        } });
+    }
+
+    fn handleBrowserTab(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, req.body, .{}) catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        }
+        const obj = parsed.value.object;
+        const raw_session: []const u8 = if (obj.get("session")) |v| (if (v == .string) v.string else "") else "";
+        const raw_action: []const u8 = if (obj.get("action")) |v| (if (v == .string) v.string else "list") else "list";
+        const raw_tab_id: ?[]const u8 = if (obj.get("tabId")) |v| (if (v == .string) v.string else null) else null;
+        const raw_url: ?[]const u8 = if (obj.get("url")) |v| (if (v == .string) v.string else null) else null;
+
+        const session_copy = self.allocator.dupe(u8, raw_session) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        const action_copy = self.allocator.dupe(u8, raw_action) catch {
+            self.allocator.free(session_copy);
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        const tab_id_copy: ?[]u8 = if (raw_tab_id) |t| (self.allocator.dupe(u8, t) catch {
+            self.allocator.free(session_copy);
+            self.allocator.free(action_copy);
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        }) else null;
+        const url_copy: ?[]u8 = if (raw_url) |u| (self.allocator.dupe(u8, u) catch {
+            self.allocator.free(session_copy);
+            self.allocator.free(action_copy);
+            if (tab_id_copy) |t| self.allocator.free(t);
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        }) else null;
+
+        _ = self.enqueueBrowserJob(conn, .{ .tab = .{
+            .conn_id = conn.id,
+            .session = session_copy,
+            .action = action_copy,
+            .tab_id = tab_id_copy,
+            .url = url_copy,
+        } });
+    }
+
+    fn handleBrowserInspect(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, req.body, .{}) catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        }
+        const obj = parsed.value.object;
+        const raw_session: []const u8 = if (obj.get("session")) |v| (if (v == .string) v.string else "") else "";
+        if (obj.get("x") == null or obj.get("y") == null) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"missing_coordinates\"}", null);
+            return;
+        }
+        const x = jsonIntField(obj, "x", 0);
+        const y = jsonIntField(obj, "y", 0);
+
+        const session_copy = self.allocator.dupe(u8, raw_session) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        _ = self.enqueueBrowserJob(conn, .{ .inspect = .{
+            .conn_id = conn.id,
+            .session = session_copy,
+            .x = x,
+            .y = y,
+        } });
+    }
+
+    fn handleBrowserWsUpgrade(self: *WebServer, conn: *ClientConn, req: *const HttpRequest, now: i64) void {
+        _ = now;
+        const upgrade_hdr = req.getHeader("Upgrade") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_upgrade\"}", null);
+            return;
+        };
+        const conn_hdr = req.getHeader("Connection") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_connection\"}", null);
+            return;
+        };
+        const ws_version = req.getHeader("Sec-WebSocket-Version") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_ws_version\"}", null);
+            return;
+        };
+        const ws_key = req.getHeader("Sec-WebSocket-Key") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_ws_key\"}", null);
+            return;
+        };
+
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, upgrade_hdr, " \t"), "websocket") or
+            !headerContainsToken(conn_hdr, "upgrade") or
+            !std.mem.eql(u8, std.mem.trim(u8, ws_version, " \t"), "13"))
+        {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_ws_upgrade\"}", null);
+            return;
+        }
+
+        const key_trim = std.mem.trim(u8, ws_key, " \t");
+        if (key_trim.len == 0 or key_trim.len > 128) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_ws_key\"}", null);
+            return;
+        }
+
+        if (self.countActiveBrowserProxies() >= max_browser_ws_proxies) {
+            self.sendSimpleJson(conn, 503, "Service Unavailable", "{\"error\":\"too_many_browser_streams\"}", null);
+            return;
+        }
+
+        var decoded_session: ?[]u8 = null;
+        defer if (decoded_session) |s| self.allocator.free(s);
+        const session_name: []const u8 = blk: {
+            if (req.queryParam("session")) |raw_sess| {
+                if (raw_sess.len > 0) {
+                    decoded_session = urlDecodeAlloc(self.allocator, raw_sess) catch {
+                        self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_session\"}", null);
+                        return;
+                    };
+                    break :blk decoded_session.?;
+                }
+            }
+            break :blk "default";
+        };
+        if (!browser_bridge.isValidSessionName(session_name)) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_session\"}", null);
+            return;
+        }
+
+        const pacing = browser_bridge.parsePacing(req.queryParam("pacing"));
+        const max_fps = browser_bridge.parseMaxFps(req.queryParam("maxFps"));
+
+        const session_copy = self.allocator.dupe(u8, session_name) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        const pacing_copy = self.allocator.dupe(u8, pacing) catch {
+            self.allocator.free(session_copy);
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        const key_copy = self.allocator.dupe(u8, key_trim) catch {
+            self.allocator.free(session_copy);
+            self.allocator.free(pacing_copy);
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+
+        conn.current_keep_alive = false;
+        _ = self.enqueueBrowserJob(conn, .{ .ws_upgrade = .{
+            .conn_id = conn.id,
+            .session = session_copy,
+            .pacing = pacing_copy,
+            .max_fps = max_fps,
+            .ws_key = key_copy,
+            .consumed = 0,
+        } });
+    }
+
     fn handleWsUpgrade(self: *WebServer, conn: *ClientConn, req: *const HttpRequest, now: i64) void {
         const upgrade_hdr = req.getHeader("Upgrade") orelse {
             self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_upgrade\"}", null);
@@ -1892,9 +3594,12 @@ pub const WebServer = struct {
     }
 
     fn processWsFrames(self: *WebServer, conn: *ClientConn, now: i64) void {
+        var pos: usize = 0;
+        var flushed_hub = false;
+        defer if (pos > 0) compactSliceHead(&conn.read_buf, pos);
         while (!conn.closed and conn.phase == .ws_open) {
-            const buf = conn.read_buf.items;
-            if (buf.len < 2) return;
+            const buf = conn.read_buf.items[pos..];
+            if (buf.len < 2) break;
 
             const b0 = buf[0];
             const b1 = buf[1];
@@ -1916,11 +3621,11 @@ pub const WebServer = struct {
             var header_len: usize = 2;
             var payload_len: u64 = len7;
             if (len7 == 126) {
-                if (buf.len < 4) return;
+                if (buf.len < 4) break;
                 payload_len = std.mem.readInt(u16, buf[2..4], .big);
                 header_len = 4;
             } else if (len7 == 127) {
-                if (buf.len < 10) return;
+                if (buf.len < 10) break;
                 payload_len = std.mem.readInt(u64, buf[2..10], .big);
                 if ((payload_len & (@as(u64, 1) << 63)) != 0) {
                     self.initiateWsClose(conn, 1002, now);
@@ -1935,13 +3640,15 @@ pub const WebServer = struct {
             }
 
             const frame_len = header_len + 4 + @as(usize, @intCast(payload_len));
-            if (buf.len < frame_len) return;
+            if (buf.len < frame_len) break;
 
             const mask_key = buf[header_len .. header_len + 4];
             const payload = buf[header_len + 4 .. frame_len];
             for (payload, 0..) |*byte, idx| {
                 byte.* ^= mask_key[idx & 3];
             }
+
+            pos += frame_len;
 
             switch (opcode) {
                 0x8 => {
@@ -1965,6 +3672,7 @@ pub const WebServer = struct {
                     }
                     if (fin) {
                         if (!self.handleCompleteWsText(conn, payload, now)) return;
+                        flushed_hub = true;
                     } else {
                         conn.ws_frag_buf.clearRetainingCapacity();
                         conn.ws_frag_buf.appendSlice(self.allocator, payload) catch {
@@ -1992,6 +3700,7 @@ pub const WebServer = struct {
                         const ok = self.handleCompleteWsText(conn, conn.ws_frag_buf.items, now);
                         conn.ws_frag_buf.clearRetainingCapacity();
                         if (!ok) return;
+                        flushed_hub = true;
                     }
                 },
                 0x2 => {
@@ -2003,12 +3712,9 @@ pub const WebServer = struct {
                     return;
                 },
             }
-
-            const rem = conn.read_buf.items.len - frame_len;
-            if (rem > 0) {
-                std.mem.copyForwards(u8, conn.read_buf.items[0..rem], conn.read_buf.items[frame_len..]);
-            }
-            conn.read_buf.items.len = rem;
+        }
+        if (flushed_hub and !conn.closed and conn.hasPendingHubWrite()) {
+            self.flushHubWrite(conn);
         }
     }
 
@@ -2019,6 +3725,15 @@ pub const WebServer = struct {
         }
         const trimmed = std.mem.trim(u8, payload, " \t\r\n");
         if (trimmed.len == 0) return true;
+
+        if (std.mem.eql(u8, trimmed, "{\"type\":\"ping\"}") or std.mem.eql(u8, trimmed, "{\"op\":\"ping\"}")) {
+            self.enqueueWsFrame(conn, 0x1, "{\"type\":\"pong\"}") catch {
+                conn.closed = true;
+                return false;
+            };
+            self.flushClientWrite(conn);
+            return true;
+        }
 
         const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{}) catch {
             return true;
@@ -2053,14 +3768,12 @@ pub const WebServer = struct {
             self.initiateWsClose(conn, 1008, now);
             return false;
         }
-        conn.hub_write_buf.appendSlice(self.allocator, line_to_send) catch {
+        conn.hub_write_buf.ensureUnusedCapacity(self.allocator, line_to_send.len + 1) catch {
             conn.closed = true;
             return false;
         };
-        conn.hub_write_buf.append(self.allocator, '\n') catch {
-            conn.closed = true;
-            return false;
-        };
+        conn.hub_write_buf.appendSliceAssumeCapacity(line_to_send);
+        conn.hub_write_buf.appendAssumeCapacity('\n');
         self.flushHubWrite(conn);
         return true;
     }
@@ -2084,9 +3797,10 @@ pub const WebServer = struct {
             std.mem.writeInt(u64, hdr[2..10], payload.len, .big);
             hdr_len = 10;
         }
-        try conn.write_buf.appendSlice(self.allocator, hdr[0..hdr_len]);
+        try conn.write_buf.ensureUnusedCapacity(self.allocator, hdr_len + payload.len);
+        conn.write_buf.appendSliceAssumeCapacity(hdr[0..hdr_len]);
         if (payload.len > 0) {
-            try conn.write_buf.appendSlice(self.allocator, payload);
+            conn.write_buf.appendSliceAssumeCapacity(payload);
         }
     }
 
@@ -2114,6 +3828,84 @@ pub const WebServer = struct {
         self.sendHttpResponse(conn, status, reason, "application/json; charset=utf-8", body, body.len, extra_headers, true);
     }
 
+    fn serveStaticAsset(self: *WebServer, conn: *ClientConn, req: *const HttpRequest, asset: *const StaticAssetEntry) void {
+        const is_head = std.mem.eql(u8, req.method, "HEAD");
+        const vary_hdr = if (asset.compressible) "Vary: Accept-Encoding\r\n" else "";
+        if (req.getHeader("If-None-Match")) |inm| {
+            if (etagMatchesIfNoneMatch(inm, &asset.etag)) {
+                var extra_buf: [256]u8 = undefined;
+                const extra = std.fmt.bufPrint(
+                    &extra_buf,
+                    "ETag: {s}\r\nCache-Control: {s}\r\n{s}",
+                    .{ asset.etag[0..], asset.cache_control, vary_hdr },
+                ) catch {
+                    conn.closed = true;
+                    return;
+                };
+                self.sendStaticHttpResponse(conn, 304, "Not Modified", asset.content_type, "", 0, extra, false);
+                return;
+            }
+        }
+        const use_gzip = asset.gzip_body != null and acceptsGzip(req);
+        const payload = if (use_gzip) asset.gzip_body.? else asset.raw_body;
+        const enc_hdr = if (use_gzip) "Content-Encoding: gzip\r\n" else "";
+        var extra_buf: [320]u8 = undefined;
+        const extra = std.fmt.bufPrint(
+            &extra_buf,
+            "ETag: {s}\r\nCache-Control: {s}\r\n{s}{s}",
+            .{ asset.etag[0..], asset.cache_control, enc_hdr, vary_hdr },
+        ) catch {
+            conn.closed = true;
+            return;
+        };
+        const body = if (is_head) "" else payload;
+        self.sendStaticHttpResponse(conn, 200, "OK", asset.content_type, body, payload.len, extra, false);
+    }
+
+    fn sendStaticHttpResponse(
+        self: *WebServer,
+        conn: *ClientConn,
+        status: u16,
+        reason: []const u8,
+        content_type: []const u8,
+        static_body: []const u8,
+        content_length: usize,
+        extra_headers: ?[]const u8,
+        no_store: bool,
+    ) void {
+        const keep_alive = conn.current_keep_alive and statusAllowsKeepAlive(status);
+        const conn_hdr = if (keep_alive) "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n" else "Connection: close\r\n";
+        const cache_hdr = if (no_store) "Cache-Control: no-store\r\n" else "";
+        const extra = extra_headers orelse "";
+        var hdr_buf: [1792]u8 = undefined;
+        const header = std.fmt.bufPrint(
+            &hdr_buf,
+            "HTTP/1.1 {d} {s}\r\n" ++
+                "Content-Type: {s}\r\n" ++
+                "Content-Length: {d}\r\n" ++
+                "{s}" ++
+                security_headers ++
+                "{s}{s}\r\n",
+            .{ status, reason, content_type, content_length, conn_hdr, cache_hdr, extra },
+        ) catch {
+            conn.closed = true;
+            return;
+        };
+        conn.write_buf.appendSlice(self.allocator, header) catch {
+            conn.closed = true;
+            return;
+        };
+        conn.static_body = static_body;
+        conn.static_offset = 0;
+        if (keep_alive) {
+            conn.keep_alive_requests += 1;
+            conn.phase = .http_writing_keepalive;
+        } else {
+            conn.phase = .http_writing_close;
+        }
+        self.flushClientWrite(conn);
+    }
+
     fn sendHttpResponse(
         self: *WebServer,
         conn: *ClientConn,
@@ -2125,33 +3917,38 @@ pub const WebServer = struct {
         extra_headers: ?[]const u8,
         no_store: bool,
     ) void {
+        const keep_alive = conn.current_keep_alive and statusAllowsKeepAlive(status);
+        const conn_hdr = if (keep_alive) "Connection: keep-alive\r\nKeep-Alive: timeout=15, max=100\r\n" else "Connection: close\r\n";
         const cache_hdr = if (no_store) "Cache-Control: no-store\r\n" else "";
         const extra = extra_headers orelse "";
-        var hdr_buf: [1536]u8 = undefined;
+        var hdr_buf: [1792]u8 = undefined;
         const header = std.fmt.bufPrint(
             &hdr_buf,
             "HTTP/1.1 {d} {s}\r\n" ++
                 "Content-Type: {s}\r\n" ++
                 "Content-Length: {d}\r\n" ++
-                "Connection: close\r\n" ++
+                "{s}" ++
                 security_headers ++
                 "{s}{s}\r\n",
-            .{ status, reason, content_type, content_length, cache_hdr, extra },
+            .{ status, reason, content_type, content_length, conn_hdr, cache_hdr, extra },
         ) catch {
             conn.closed = true;
             return;
         };
-        conn.write_buf.appendSlice(self.allocator, header) catch {
+        conn.write_buf.ensureUnusedCapacity(self.allocator, header.len + body.len) catch {
             conn.closed = true;
             return;
         };
+        conn.write_buf.appendSliceAssumeCapacity(header);
         if (body.len > 0) {
-            conn.write_buf.appendSlice(self.allocator, body) catch {
-                conn.closed = true;
-                return;
-            };
+            conn.write_buf.appendSliceAssumeCapacity(body);
         }
-        conn.phase = .http_writing_close;
+        if (keep_alive) {
+            conn.keep_alive_requests += 1;
+            conn.phase = .http_writing_keepalive;
+        } else {
+            conn.phase = .http_writing_close;
+        }
         self.flushClientWrite(conn);
     }
 
@@ -2358,22 +4155,217 @@ pub const WebServer = struct {
     }
 };
 
-const StaticAsset = struct {
+const StaticAssetEntry = struct {
     content_type: []const u8,
-    body: []const u8,
+    cache_control: []const u8,
+    raw_body: []const u8,
+    gzip_body: ?[]u8 = null,
+    etag: [18]u8 = undefined,
+    compressible: bool = false,
 };
 
-fn matchStaticAsset(path: []const u8) ?StaticAsset {
-    if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html")) return .{ .content_type = "text/html; charset=utf-8", .body = asset_index_html };
-    if (std.mem.eql(u8, path, "/app.css")) return .{ .content_type = "text/css; charset=utf-8", .body = asset_app_css };
-    if (std.mem.eql(u8, path, "/app.js")) return .{ .content_type = "application/javascript; charset=utf-8", .body = asset_app_js };
-    if (std.mem.eql(u8, path, "/manifest.webmanifest")) return .{ .content_type = "application/manifest+json", .body = asset_manifest };
-    if (std.mem.eql(u8, path, "/sw.js")) return .{ .content_type = "application/javascript; charset=utf-8", .body = asset_sw_js };
-    if (std.mem.eql(u8, path, "/icon.svg")) return .{ .content_type = "image/svg+xml", .body = asset_icon_svg };
-    if (std.mem.eql(u8, path, "/icon-192.png")) return .{ .content_type = "image/png", .body = asset_icon_192_png };
-    if (std.mem.eql(u8, path, "/icon-512.png")) return .{ .content_type = "image/png", .body = asset_icon_512_png };
-    if (std.mem.eql(u8, path, "/icon-maskable-512.png")) return .{ .content_type = "image/png", .body = asset_icon_maskable_512_png };
-    return null;
+const StaticAssetCache = struct {
+    index_html: StaticAssetEntry,
+    app_css: StaticAssetEntry,
+    app_js: StaticAssetEntry,
+    manifest: StaticAssetEntry,
+    sw_js: StaticAssetEntry,
+    icon_svg: StaticAssetEntry,
+    icon_192_png: StaticAssetEntry,
+    icon_512_png: StaticAssetEntry,
+    icon_maskable_512_png: StaticAssetEntry,
+
+    fn init(allocator: Allocator) Allocator.Error!StaticAssetCache {
+        var cache = StaticAssetCache{
+            .index_html = makeStaticEntry("text/html; charset=utf-8", "no-cache", asset_index_html, true),
+            .app_css = makeStaticEntry("text/css; charset=utf-8", "public, max-age=0, must-revalidate", asset_app_css, true),
+            .app_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_app_js, true),
+            .manifest = makeStaticEntry("application/manifest+json", "public, max-age=0, must-revalidate", asset_manifest, true),
+            .sw_js = makeStaticEntry("application/javascript; charset=utf-8", "no-cache", asset_sw_js, true),
+            .icon_svg = makeStaticEntry("image/svg+xml", "public, max-age=0, must-revalidate", asset_icon_svg, true),
+            .icon_192_png = makeStaticEntry("image/png", "public, max-age=86400", asset_icon_192_png, false),
+            .icon_512_png = makeStaticEntry("image/png", "public, max-age=86400", asset_icon_512_png, false),
+            .icon_maskable_512_png = makeStaticEntry("image/png", "public, max-age=86400", asset_icon_maskable_512_png, false),
+        };
+        errdefer cache.deinit(allocator);
+
+        const window = try allocator.alloc(u8, std.compress.flate.max_window_len);
+        defer allocator.free(window);
+        const comp = try allocator.create(std.compress.flate.Compress);
+        defer allocator.destroy(comp);
+
+        const compressible_entries = [_]*StaticAssetEntry{
+            &cache.index_html,
+            &cache.app_css,
+            &cache.app_js,
+            &cache.manifest,
+            &cache.sw_js,
+            &cache.icon_svg,
+        };
+        for (compressible_entries) |entry| {
+            if (gzipCompressWithScratch(allocator, comp, window, entry.raw_body)) |gz| {
+                if (gz.len < entry.raw_body.len) {
+                    entry.gzip_body = gz;
+                } else {
+                    allocator.free(gz);
+                }
+            } else |_| {}
+        }
+        return cache;
+    }
+
+    fn deinit(self: *StaticAssetCache, allocator: Allocator) void {
+        const entries = [_]*StaticAssetEntry{
+            &self.index_html,
+            &self.app_css,
+            &self.app_js,
+            &self.manifest,
+            &self.sw_js,
+            &self.icon_svg,
+            &self.icon_192_png,
+            &self.icon_512_png,
+            &self.icon_maskable_512_png,
+        };
+        for (entries) |entry| {
+            if (entry.gzip_body) |gz| {
+                allocator.free(gz);
+                entry.gzip_body = null;
+            }
+        }
+    }
+
+    fn match(self: *const StaticAssetCache, path: []const u8) ?*const StaticAssetEntry {
+        if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html")) return &self.index_html;
+        if (std.mem.eql(u8, path, "/app.css")) return &self.app_css;
+        if (std.mem.eql(u8, path, "/app.js")) return &self.app_js;
+        if (std.mem.eql(u8, path, "/manifest.webmanifest")) return &self.manifest;
+        if (std.mem.eql(u8, path, "/sw.js")) return &self.sw_js;
+        if (std.mem.eql(u8, path, "/icon.svg")) return &self.icon_svg;
+        if (std.mem.eql(u8, path, "/icon-192.png")) return &self.icon_192_png;
+        if (std.mem.eql(u8, path, "/icon-512.png")) return &self.icon_512_png;
+        if (std.mem.eql(u8, path, "/icon-maskable-512.png")) return &self.icon_maskable_512_png;
+        return null;
+    }
+};
+
+fn makeStaticEntry(
+    content_type: []const u8,
+    cache_control: []const u8,
+    raw_body: []const u8,
+    compressible: bool,
+) StaticAssetEntry {
+    var entry = StaticAssetEntry{
+        .content_type = content_type,
+        .cache_control = cache_control,
+        .raw_body = raw_body,
+        .gzip_body = null,
+        .etag = undefined,
+        .compressible = compressible,
+    };
+    computeStrongEtag(raw_body, &entry.etag);
+    return entry;
+}
+
+fn computeStrongEtag(body: []const u8, out: *[18]u8) void {
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(body, &digest, .{});
+    const hex_chars = "0123456789abcdef";
+    out[0] = '"';
+    for (digest[0..8], 0..) |b, i| {
+        out[1 + i * 2] = hex_chars[b >> 4];
+        out[2 + i * 2] = hex_chars[b & 0x0f];
+    }
+    out[17] = '"';
+}
+
+fn gzipCompressWithScratch(
+    allocator: Allocator,
+    comp: *std.compress.flate.Compress,
+    window: []u8,
+    input: []const u8,
+) ![]u8 {
+    var out: std.Io.Writer.Allocating = .init(allocator);
+    errdefer out.deinit();
+    try out.ensureUnusedCapacity(@max(@as(usize, 4096), input.len / 4 + 64));
+    comp.* = try std.compress.flate.Compress.init(&out.writer, window, .gzip, .default);
+    try comp.writer.writeAll(input);
+    try comp.finish();
+    return out.toOwnedSlice();
+}
+
+fn acceptsGzip(req: *const HttpRequest) bool {
+    const raw = req.getHeader("Accept-Encoding") orelse return false;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |item| {
+        const trimmed = std.mem.trim(u8, item, " \t");
+        if (trimmed.len == 0) continue;
+        const semi = std.mem.indexOfScalar(u8, trimmed, ';');
+        const coding = std.mem.trim(u8, if (semi) |i| trimmed[0..i] else trimmed, " \t");
+        if (!std.ascii.eqlIgnoreCase(coding, "gzip") and !std.ascii.eqlIgnoreCase(coding, "x-gzip")) continue;
+        if (semi) |i| {
+            const params = trimmed[i + 1 ..];
+            var p_it = std.mem.splitScalar(u8, params, ';');
+            while (p_it.next()) |param| {
+                const pt = std.mem.trim(u8, param, " \t");
+                if (pt.len >= 2 and (pt[0] == 'q' or pt[0] == 'Q') and pt[1] == '=') {
+                    const qval = std.mem.trim(u8, pt[2..], " \t");
+                    if (isZeroQuality(qval)) return false;
+                }
+            }
+        }
+        return true;
+    }
+    return false;
+}
+
+fn isZeroQuality(qval: []const u8) bool {
+    if (qval.len == 0) return false;
+    var saw_digit = false;
+    for (qval) |c| {
+        if (c == '.') continue;
+        if (c < '0' or c > '9') return false;
+        saw_digit = true;
+        if (c != '0') return false;
+    }
+    return saw_digit;
+}
+
+fn etagMatchesIfNoneMatch(if_none_match: []const u8, etag: []const u8) bool {
+    const trimmed_all = std.mem.trim(u8, if_none_match, " \t");
+    if (std.mem.eql(u8, trimmed_all, "*")) return true;
+    var it = std.mem.splitScalar(u8, trimmed_all, ',');
+    while (it.next()) |raw_part| {
+        var part = std.mem.trim(u8, raw_part, " \t");
+        if (part.len >= 2 and (part[0] == 'W' or part[0] == 'w') and part[1] == '/') {
+            part = part[2..];
+        }
+        if (std.mem.eql(u8, part, etag)) return true;
+    }
+    return false;
+}
+
+fn shouldKeepAlive(conn: *const ClientConn, req: *const HttpRequest) bool {
+    if (conn.keep_alive_requests >= max_keep_alive_requests) return false;
+    if (req.getHeader("Connection")) |conn_hdr| {
+        if (headerContainsToken(conn_hdr, "close")) return false;
+        if (headerContainsToken(conn_hdr, "keep-alive")) return true;
+    }
+    return req.http_1_1;
+}
+
+fn statusAllowsKeepAlive(status: u16) bool {
+    return status != 400 and status != 413 and status != 431 and status < 500;
+}
+
+fn compactSliceHead(buf: *std.ArrayList(u8), consumed: usize) void {
+    if (consumed == 0) return;
+    if (consumed >= buf.items.len) {
+        buf.clearRetainingCapacity();
+        return;
+    }
+    const rem = buf.items.len - consumed;
+    std.mem.copyForwards(u8, buf.items[0..rem], buf.items[consumed..]);
+    buf.items.len = rem;
 }
 
 const ParseOutcome = union(enum) {
@@ -2527,6 +4519,7 @@ fn parseHttpRequest(buf: []const u8) ParseOutcome {
         .method = method,
         .target = target,
         .path = path,
+        .http_1_1 = std.mem.eql(u8, version, "HTTP/1.1"),
         .headers = undefined,
         .header_count = 0,
         .body = "",
@@ -2919,6 +4912,11 @@ fn disableSigpipe(fd: std.posix.fd_t) void {
     }
 }
 
+fn setTcpNoDelay(fd: std.posix.fd_t) void {
+    const enable: c_int = 1;
+    _ = std.c.setsockopt(fd, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, &enable, @sizeOf(c_int));
+}
+
 const TestHttpResponse = struct {
     status: u16,
     headers_raw: []u8,
@@ -2977,28 +4975,57 @@ fn testReadSomeFd(fd: std.posix.fd_t, out: []u8, timeout_ms: i32) !usize {
     }
 }
 
-fn testHttpRequest(allocator: Allocator, io: Io, port: u16, raw_req: []const u8) !TestHttpResponse {
-    var stream = try testConnectTcp(io, port);
-    defer stream.close(io);
-    const fd = stream.socket.handle;
-    try testWriteAllFd(fd, raw_req);
-
+fn testReadHttpResponseFromFd(allocator: Allocator, fd: std.posix.fd_t, is_head: bool) !TestHttpResponse {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(allocator);
     var tmp: [4096]u8 = undefined;
+    var expected_total: ?usize = null;
     while (true) {
+        if (expected_total) |exp| {
+            if (buf.items.len >= exp) break;
+        }
         const n = testReadSomeFd(fd, &tmp, 5_000) catch |err| {
             if (buf.items.len > 0) break;
             return err;
         };
         if (n == 0) break;
         try buf.appendSlice(allocator, tmp[0..n]);
+        if (expected_total == null) {
+            if (std.mem.indexOf(u8, buf.items, "\r\n\r\n")) |sep| {
+                const hdrs = buf.items[0..sep];
+                const first_crlf = std.mem.indexOf(u8, hdrs, "\r\n") orelse hdrs.len;
+                var parts = std.mem.splitScalar(u8, hdrs[0..first_crlf], ' ');
+                _ = parts.next();
+                const st_str = parts.next() orelse "0";
+                const st = std.fmt.parseInt(u16, st_str, 10) catch 0;
+                if (is_head or st == 204 or st == 304) {
+                    expected_total = sep + 4;
+                } else {
+                    var cl: ?usize = null;
+                    var hit = std.mem.splitSequence(u8, hdrs, "\r\n");
+                    _ = hit.next();
+                    while (hit.next()) |line| {
+                        const colon = std.mem.indexOfScalar(u8, line, ':') orelse continue;
+                        const k = std.mem.trim(u8, line[0..colon], " \t");
+                        const v = std.mem.trim(u8, line[colon + 1 ..], " \t");
+                        if (std.ascii.eqlIgnoreCase(k, "Content-Length")) {
+                            cl = std.fmt.parseInt(usize, v, 10) catch null;
+                            break;
+                        }
+                    }
+                    if (cl) |len| {
+                        expected_total = sep + 4 + len;
+                    }
+                }
+            }
+        }
     }
 
     const sep = std.mem.indexOf(u8, buf.items, "\r\n\r\n") orelse return error.InvalidHttpResponse;
     const headers_raw = try allocator.dupe(u8, buf.items[0..sep]);
     errdefer allocator.free(headers_raw);
-    const body = try allocator.dupe(u8, buf.items[sep + 4 ..]);
+    const body_end = if (expected_total) |exp| @min(buf.items.len, exp) else buf.items.len;
+    const body = try allocator.dupe(u8, buf.items[sep + 4 .. body_end]);
     errdefer allocator.free(body);
 
     const first_crlf = std.mem.indexOf(u8, headers_raw, "\r\n") orelse headers_raw.len;
@@ -3015,6 +5042,15 @@ fn testHttpRequest(allocator: Allocator, io: Io, port: u16, raw_req: []const u8)
     };
 }
 
+fn testHttpRequest(allocator: Allocator, io: Io, port: u16, raw_req: []const u8) !TestHttpResponse {
+    var stream = try testConnectTcp(io, port);
+    defer stream.close(io);
+    const fd = stream.socket.handle;
+    try testWriteAllFd(fd, raw_req);
+    const is_head = std.mem.startsWith(u8, raw_req, "HEAD ");
+    return testReadHttpResponseFromFd(allocator, fd, is_head);
+}
+
 const TestWsClient = struct {
     allocator: Allocator,
     io: Io,
@@ -3022,20 +5058,24 @@ const TestWsClient = struct {
     read_buf: std.ArrayList(u8) = .empty,
 
     fn connect(allocator: Allocator, io: Io, port: u16, extra_headers: []const u8) !TestWsClient {
+        return connectPath(allocator, io, port, "/ws", extra_headers);
+    }
+
+    fn connectPath(allocator: Allocator, io: Io, port: u16, path: []const u8, extra_headers: []const u8) !TestWsClient {
         var stream = try testConnectTcp(io, port);
         errdefer stream.close(io);
 
         const key = "dGhlIHNhbXBsZSBub25jZQ==";
         const req = try std.fmt.allocPrint(
             allocator,
-            "GET /ws HTTP/1.1\r\n" ++
+            "GET {s} HTTP/1.1\r\n" ++
                 "Host: 127.0.0.1:{d}\r\n" ++
                 "Upgrade: websocket\r\n" ++
                 "Connection: Upgrade\r\n" ++
                 "Sec-WebSocket-Key: {s}\r\n" ++
                 "Sec-WebSocket-Version: 13\r\n" ++
                 "{s}\r\n",
-            .{ port, key, extra_headers },
+            .{ path, port, key, extra_headers },
         );
         defer allocator.free(req);
         try testWriteAllFd(stream.socket.handle, req);
@@ -5395,4 +7435,1215 @@ test "web POST /api/submit stays foreground-only and ignores extra job fields" {
     const snap = try runner.store.summarySnapshot();
     defer snap.deinit(allocator);
     try std.testing.expectEqual(@as(usize, 0), snap.requests.len);
+}
+
+test "web GET and HEAD /healthz succeed unauthenticated without sensitive state" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "healthz-secret-token-0123456789abcdef";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    const get_req = try std.fmt.allocPrint(allocator, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
+    defer allocator.free(get_req);
+    const get_resp = try testHttpRequest(allocator, io, port, get_req);
+    defer get_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), get_resp.status);
+    try std.testing.expectEqualStrings("no-store", get_resp.headerValue("Cache-Control").?);
+    try std.testing.expect(std.mem.indexOf(u8, get_resp.body, token) == null);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, get_resp.body, .{});
+    defer parsed.deinit();
+    try std.testing.expect(parsed.value.object.get("ok").?.bool);
+    try std.testing.expectEqualStrings("ok", parsed.value.object.get("status").?.string);
+    try std.testing.expectEqualStrings(build_options.version, parsed.value.object.get("version").?.string);
+
+    const head_req = try std.fmt.allocPrint(allocator, "HEAD /healthz HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{port});
+    defer allocator.free(head_req);
+    const head_resp = try testHttpRequest(allocator, io, port, head_req);
+    defer head_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), head_resp.status);
+    try std.testing.expectEqual(@as(usize, 0), head_resp.body.len);
+
+    const post_req = try std.fmt.allocPrint(allocator, "POST /healthz HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 0\r\n\r\n", .{port});
+    defer allocator.free(post_req);
+    const post_resp = try testHttpRequest(allocator, io, port, post_req);
+    defer post_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 405), post_resp.status);
+}
+
+test "web static assets serve pre-compressed gzip, Vary, strong ETag, and 304 Not Modified" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "static-gzip-etag-token-0123456789abcdef";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    const gz_req = try std.fmt.allocPrint(
+        allocator,
+        "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept-Encoding: gzip, deflate\r\n\r\n",
+        .{port},
+    );
+    defer allocator.free(gz_req);
+    const gz_resp = try testHttpRequest(allocator, io, port, gz_req);
+    defer gz_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), gz_resp.status);
+    try std.testing.expectEqualStrings("gzip", gz_resp.headerValue("Content-Encoding").?);
+    try std.testing.expectEqualStrings("Accept-Encoding", gz_resp.headerValue("Vary").?);
+    const etag = gz_resp.headerValue("ETag").?;
+    try std.testing.expectEqual(@as(usize, 18), etag.len);
+    try std.testing.expect(gz_resp.body.len * 3 < asset_app_js.len);
+
+    var input_reader: std.Io.Reader = .fixed(gz_resp.body);
+    const dec_window = try allocator.alloc(u8, std.compress.flate.max_window_len);
+    defer allocator.free(dec_window);
+    var decomp = std.compress.flate.Decompress.init(&input_reader, .gzip, dec_window);
+    const inflated = try decomp.reader.allocRemaining(allocator, .unlimited);
+    defer allocator.free(inflated);
+    try std.testing.expectEqualStrings(asset_app_js, inflated);
+
+    const no_gz_req = try std.fmt.allocPrint(
+        allocator,
+        "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept-Encoding: gzip;q=0, identity\r\n\r\n",
+        .{port},
+    );
+    defer allocator.free(no_gz_req);
+    const no_gz_resp = try testHttpRequest(allocator, io, port, no_gz_req);
+    defer no_gz_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), no_gz_resp.status);
+    try std.testing.expect(no_gz_resp.headerValue("Content-Encoding") == null);
+    try std.testing.expectEqualStrings(asset_app_js, no_gz_resp.body);
+
+    const reval_req = try std.fmt.allocPrint(
+        allocator,
+        "GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept-Encoding: gzip\r\nIf-None-Match: W/{s}\r\n\r\n",
+        .{ port, etag },
+    );
+    defer allocator.free(reval_req);
+    const reval_resp = try testHttpRequest(allocator, io, port, reval_req);
+    defer reval_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 304), reval_resp.status);
+    try std.testing.expectEqual(@as(usize, 0), reval_resp.body.len);
+    try std.testing.expectEqualStrings(etag, reval_resp.headerValue("ETag").?);
+    try std.testing.expectEqualStrings("Accept-Encoding", reval_resp.headerValue("Vary").?);
+}
+
+test "web HTTP/1.1 keep-alive reuses a single TCP socket across multiple requests" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "keepalive-test-token-0123456789abcdef";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    var stream = try testConnectTcp(io, port);
+    defer stream.close(io);
+    const fd = stream.socket.handle;
+
+    const r1 = try std.fmt.allocPrint(allocator, "GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nConnection: keep-alive\r\n\r\n", .{port});
+    defer allocator.free(r1);
+    try testWriteAllFd(fd, r1);
+    const resp1 = try testReadHttpResponseFromFd(allocator, fd, false);
+    defer resp1.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), resp1.status);
+    try std.testing.expectEqualStrings("keep-alive", resp1.headerValue("Connection").?);
+
+    const r2 = try std.fmt.allocPrint(allocator, "GET /app.css HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept-Encoding: gzip\r\nConnection: keep-alive\r\n\r\n", .{port});
+    defer allocator.free(r2);
+    try testWriteAllFd(fd, r2);
+    const resp2 = try testReadHttpResponseFromFd(allocator, fd, false);
+    defer resp2.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), resp2.status);
+    try std.testing.expectEqualStrings("gzip", resp2.headerValue("Content-Encoding").?);
+    const css_etag = resp2.headerValue("ETag").?;
+
+    const r3 = try std.fmt.allocPrint(allocator, "GET /app.css HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nIf-None-Match: {s}\r\nConnection: close\r\n\r\n", .{ port, css_etag });
+    defer allocator.free(r3);
+    try testWriteAllFd(fd, r3);
+    const resp3 = try testReadHttpResponseFromFd(allocator, fd, false);
+    defer resp3.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 304), resp3.status);
+    try std.testing.expectEqualStrings("close", resp3.headerValue("Connection").?);
+}
+
+test "web WS batched frames and hub lines drain cleanly in O(N) without loss" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "ws-batch-test-token-0123456789abcdef";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    const auth_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}\r\n", .{token});
+    defer allocator.free(auth_hdr);
+    var ws_client = try TestWsClient.connect(allocator, io, port, auth_hdr);
+    defer ws_client.close();
+
+    const snap = try ws_client.readUntilEventType("snapshot", 6);
+    defer allocator.free(snap);
+
+    const burst_count: usize = 32;
+    for (0..burst_count) |_| {
+        try ws_client.sendText("{\"type\":\"ping\"}");
+    }
+    for (0..burst_count) |_| {
+        const pong = try ws_client.readUntilEventType("pong", 6);
+        defer allocator.free(pong);
+    }
+}
+
+test "web server /api/side-chats rejects unauth with 401 and supports full ephemeral lifecycle including 410 after erase" {
+    const provider_mod = @import("../providers/provider.zig");
+    const chat_mod = @import("../agent/chat.zig");
+    const app_mod = @import("../tui/app.zig");
+    const turn_worker_mod = @import("../agent/turn_worker.zig");
+    const daemon_engine_mod = @import("daemon_engine.zig");
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "sidechat-test-token-0123456789abcdef";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const FastProvider = struct {
+        fn chatProvider(self: *@This()) provider_mod.ChatProvider {
+            return .{ .ptr = self, .vtable = &.{ .complete = complete } };
+        }
+        fn complete(_: *anyopaque, alloc: Allocator, _: Io, _: provider_mod.ChatRequest) provider_mod.ChatProvider.Error!provider_mod.ChatResponse {
+            return .{
+                .text = alloc.dupe(u8, "Ephemeral HTTP reply") catch return error.OutOfMemory,
+                .model = alloc.dupe(u8, "openai/qwen4-35b-a3b") catch return error.OutOfMemory,
+            };
+        }
+    };
+
+    var prov = FastProvider{};
+    var session = chat_mod.Session.init(allocator);
+    defer session.deinit();
+    var app = app_mod.App.init(allocator);
+    defer app.deinit();
+    var worker = turn_worker_mod.TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    var engine = daemon_engine_mod.DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = prov.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    for ([_]struct { method: []const u8, path: []const u8 }{
+        .{ .method = "GET", .path = "/api/side-chats" },
+        .{ .method = "POST", .path = "/api/side-chats" },
+        .{ .method = "DELETE", .path = "/api/side-chats/sc_unauth" },
+    }) |unauth| {
+        const req = try std.fmt.allocPrint(allocator, "{s} {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 0\r\n\r\n", .{ unauth.method, unauth.path, port });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    const start_body = "{\"mode\":\"blank\",\"initial_prompt\":\"Hello ephemeral\"}";
+    const start_req = try std.fmt.allocPrint(allocator, "POST /api/side-chats HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ port, token, start_body.len, start_body });
+    defer allocator.free(start_req);
+    const start_resp = try testHttpRequest(allocator, io, port, start_req);
+    defer start_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), start_resp.status);
+
+    const start_parsed = try std.json.parseFromSlice(std.json.Value, allocator, start_resp.body, .{});
+    defer start_parsed.deinit();
+    const sc_id = start_parsed.value.object.get("side_chat_id").?.string;
+
+    const del_req = try std.fmt.allocPrint(allocator, "DELETE /api/side-chats/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: 0\r\n\r\n", .{ sc_id, port, token });
+    defer allocator.free(del_req);
+    const del_resp = try testHttpRequest(allocator, io, port, del_req);
+    defer del_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), del_resp.status);
+
+    const get_erased_req = try std.fmt.allocPrint(allocator, "GET /api/side-chats/{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n", .{ sc_id, port, token });
+    defer allocator.free(get_erased_req);
+    const get_erased_resp = try testHttpRequest(allocator, io, port, get_erased_req);
+    defer get_erased_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 410), get_erased_resp.status);
+}
+
+test "web workspace endpoints require auth and block traversal" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "ade-auth-test-token-0123456789abcdef";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "src");
+    try tmp.dir.writeFile(io, .{ .sub_path = "src/hello.zig", .data = "pub fn hello() void {}\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".env", .data = "SECRET=topsecret\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "server.key", .data = "PRIVATE KEY\n" });
+    tmp.dir.symLink(io, "/etc/hosts", "escape.txt", .{}) catch {};
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root_path = root_buf[0..root_len];
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+        .default_cwd = root_path,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    for ([_][]const u8{
+        "GET /api/workspace/context?q=hello",
+        "GET /api/workspace/file?path=src/hello.zig",
+        "GET /api/workspace/diff",
+        "GET /api/workspace/checkpoints",
+    }) |unauth_line| {
+        const req = try std.fmt.allocPrint(allocator, "{s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{ unauth_line, port });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /api/workspace/context?q=hello HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n", .{ port, token });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "src/hello.zig") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, ".env") == null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "server.key") == null);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /api/workspace/context?q=..%2Fetc HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n", .{ port, token });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+    }
+
+    for ([_][]const u8{
+        "../../etc/passwd",
+        ".env",
+        ".git/config",
+        "server.key",
+        "escape.txt",
+    }) |bad_path| {
+        const req = try std.fmt.allocPrint(allocator, "GET /api/workspace/file?path={s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n", .{ bad_path, port, token });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /api/workspace/file?path=src/hello.zig HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n", .{ port, token });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "pub fn hello()") != null);
+    }
+}
+
+test "web ADE git diff, hunk revert, and checkpoint dirty-guard restore" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "ade-git-test-token-0123456789abcdef";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    for ([_][]const []const u8{
+        &.{ "git", "init" },
+        &.{ "git", "config", "user.email", "test@simplex.local" },
+        &.{ "git", "config", "user.name", "Simplex Test" },
+    }) |argv| {
+        const res = try std.process.run(allocator, io, .{ .argv = argv, .cwd = .{ .dir = tmp.dir } });
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+        try std.testing.expect(res.term == .exited and res.term.exited == 0);
+    }
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.txt", .data = "line1\nline2\nline3\n" });
+    for ([_][]const []const u8{
+        &.{ "git", "add", "app.txt" },
+        &.{ "git", "commit", "-m", "initial" },
+    }) |argv| {
+        const res = try std.process.run(allocator, io, .{ .argv = argv, .cwd = .{ .dir = tmp.dir } });
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+        try std.testing.expect(res.term == .exited and res.term.exited == 0);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.txt", .data = "line1\nline2-edited\nline3\n" });
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp.dir.realPath(io, &root_buf);
+    const root_path = root_buf[0..root_len];
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+        .default_cwd = root_path,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    var diff_patch: []u8 = &.{};
+    defer if (diff_patch.len > 0) allocator.free(diff_patch);
+    {
+        const req = try std.fmt.allocPrint(allocator, "GET /api/workspace/diff HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n", .{ port, token });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("is_git_repo").?.bool);
+        try std.testing.expect(parsed.value.object.get("dirty").?.bool);
+        diff_patch = try allocator.dupe(u8, parsed.value.object.get("diff").?.string);
+        try std.testing.expect(std.mem.indexOf(u8, diff_patch, "+line2-edited") != null);
+    }
+
+    var cp_ref: []u8 = &.{};
+    defer if (cp_ref.len > 0) allocator.free(cp_ref);
+    {
+        const body = "{\"label\":\"turn-1\"}";
+        const req = try std.fmt.allocPrint(allocator, "POST /api/workspace/checkpoints HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ port, token, body.len, body });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        const cp_obj = parsed.value.object.get("checkpoint").?.object;
+        cp_ref = try allocator.dupe(u8, cp_obj.get("ref").?.string);
+    }
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "app.txt", .data = "line1\nline2-further\nline3\n" });
+
+    {
+        const body = try std.fmt.allocPrint(allocator, "{{\"ref\":\"{s}\",\"confirm_dirty\":false}}", .{cp_ref});
+        defer allocator.free(body);
+        const req = try std.fmt.allocPrint(allocator, "POST /api/workspace/checkpoints/restore HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ port, token, body.len, body });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 409), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "dirty_worktree") != null);
+    }
+
+    {
+        const body = try std.fmt.allocPrint(allocator, "{{\"ref\":\"{s}\",\"confirm_dirty\":true}}", .{cp_ref});
+        defer allocator.free(body);
+        const req = try std.fmt.allocPrint(allocator, "POST /api/workspace/checkpoints/restore HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ port, token, body.len, body });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const content = try tmp.dir.readFileAlloc(io, "app.txt", allocator, .limited(4096));
+        defer allocator.free(content);
+        try std.testing.expect(std.mem.indexOf(u8, content, "line2-edited") != null);
+    }
+
+    {
+        const body = try stdio_rpc.encodeJson(allocator, .{
+            .action = "revert",
+            .path = "app.txt",
+            .patch = diff_patch,
+        });
+        defer allocator.free(body);
+        const req = try std.fmt.allocPrint(allocator, "POST /api/workspace/diff/hunk HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ port, token, body.len, body });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const content = try tmp.dir.readFileAlloc(io, "app.txt", allocator, .limited(4096));
+        defer allocator.free(content);
+        try std.testing.expectEqualStrings("line1\nline2\nline3\n", content);
+    }
+
+    {
+        const bad_body = "{\"action\":\"revert\",\"path\":\"app.txt\",\"patch\":\"--- a/other.txt\\n+++ b/other.txt\\n@@ -1 +1 @@\\n-a\\n+b\\n\"}";
+        const req = try std.fmt.allocPrint(allocator, "POST /api/workspace/diff/hunk HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}", .{ port, token, bad_body.len, bad_body });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+    }
+}
+
+test "web /api/dock enforces auth, same-origin, path traversal, symlink escape, and sensitive path denial" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "dock-security-token-0123456789abcdef";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "assistant");
+    try tmp.dir.createDirPath(io, "workspace/src");
+    try tmp.dir.createDirPath(io, "outside");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "assistant/web.token", .data = "super-secret-token\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/src/hello.zig", .data = "const a = 1;\nconst b = 2;\nconst c = 3;\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/web.token", .data = "never-expose-me\n" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "outside/secret.txt", .data = "outside-secret\n" });
+
+    var asst_dir = try tmp.dir.openDir(io, "assistant", .{ .iterate = true });
+    defer asst_dir.close(io);
+    var ws_dir = try tmp.dir.openDir(io, "workspace", .{ .iterate = true });
+    defer ws_dir.close(io);
+
+    var ws_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const ws_real = ws_buf[0..try ws_dir.realPath(io, &ws_buf)];
+    var out_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const out_secret_real = out_buf[0..try tmp.dir.realPathFile(io, "outside/secret.txt", &out_buf)];
+    var asst_tok_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const asst_tok_real = asst_tok_buf[0..try tmp.dir.realPathFile(io, "assistant/web.token", &asst_tok_buf)];
+
+    try ws_dir.symLink(io, out_secret_real, "escape_link.txt", .{});
+    try ws_dir.symLink(io, "/etc/passwd", "etc_link.txt", .{});
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, asst_dir, .{
+        .workspace = ws_dir,
+        .default_cwd = ws_real,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+        .dock_workspace_roots = &.{ws_real},
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    for ([_][]const u8{
+        "GET /api/dock/file?path=src/hello.zig HTTP/1.1",
+        "GET /api/dock/files?q=hello HTTP/1.1",
+        "GET /api/dock/diff HTTP/1.1",
+        "GET /api/dock/processes HTTP/1.1",
+    }) |req_line| {
+        const req = try std.fmt.allocPrint(allocator, "{s}\r\nHost: 127.0.0.1:{d}\r\n\r\n", .{ req_line, port });
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    {
+        const body = "{\"command\":\"echo hi\"}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/dock/exec HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/dock/file?path=src/hello.zig HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nCookie: simplex_session={s}\r\nOrigin: https://evil.example\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "forbidden_origin") != null);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/dock/diff HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nOrigin: https://evil.example\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "forbidden_origin") != null);
+    }
+
+    const forbidden_paths = [_][]const u8{
+        "../outside/secret.txt",
+        "src/../../outside/secret.txt",
+        "escape_link.txt",
+        "etc_link.txt",
+        "web.token",
+        "/etc/shadow",
+        "/home/agent/.ssh/id_rsa",
+        out_secret_real,
+        asst_tok_real,
+    };
+    for (forbidden_paths) |bad_path| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/dock/file?path={s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ bad_path, port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "forbidden_path") != null);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/dock/file?path=src/hello.zig HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqualStrings("src/hello.zig", parsed.value.object.get("rel_path").?.string);
+        try std.testing.expectEqualStrings("zig", parsed.value.object.get("language").?.string);
+        try std.testing.expectEqual(@as(i64, 3), parsed.value.object.get("total_lines").?.integer);
+        try std.testing.expect(std.mem.indexOf(u8, parsed.value.object.get("content").?.string, "const b = 2;") != null);
+    }
+
+    {
+        const abs_file = try std.fmt.allocPrint(allocator, "{s}/src/hello.zig", .{ws_real});
+        defer allocator.free(abs_file);
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/dock/file?path={s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ abs_file, port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/dock/files?q=hlo HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "src/hello.zig") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "web.token") == null);
+    }
+
+    {
+        const body = "{\"command\":\"echo dock_exec_ok\"}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/dock/exec HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("ok").?.bool);
+        try std.testing.expectEqual(@as(i64, 0), parsed.value.object.get("exit_code").?.integer);
+        try std.testing.expect(std.mem.indexOf(u8, parsed.value.object.get("stdout").?.string, "dock_exec_ok") != null);
+    }
+
+    {
+        const body = "{\"command\":\"pwd\",\"cwd\":\"/etc\"}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/dock/exec HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Type: application/json\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+    }
+}
+
+test "web /api/dock/diff reports clean repo and live unified diffs with +/- counts" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "dock-diff-token-0123456789abcdef";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io, "assistant");
+    try tmp.dir.createDirPath(io, "repo");
+    var asst_dir = try tmp.dir.openDir(io, "assistant", .{ .iterate = true });
+    defer asst_dir.close(io);
+    var repo_dir = try tmp.dir.openDir(io, "repo", .{ .iterate = true });
+    defer repo_dir.close(io);
+
+    var repo_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const repo_real = repo_buf[0..try repo_dir.realPath(io, &repo_buf)];
+
+    const git_setup = [_][]const []const u8{
+        &.{ "git", "init", "-b", "main" },
+        &.{ "git", "config", "user.name", "Simplex Test" },
+        &.{ "git", "config", "user.email", "test@simplex.local" },
+    };
+    for (git_setup) |argv| {
+        const res = try std.process.run(allocator, io, .{ .argv = argv, .cwd = .{ .path = repo_real } });
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+        try std.testing.expect(res.term == .exited and res.term.exited == 0);
+    }
+
+    try repo_dir.writeFile(io, .{ .sub_path = "app.txt", .data = "line1\nline2\nline3\n" });
+    for ([_][]const []const u8{
+        &.{ "git", "add", "app.txt" },
+        &.{ "git", "commit", "-m", "initial" },
+    }) |argv| {
+        const res = try std.process.run(allocator, io, .{ .argv = argv, .cwd = .{ .path = repo_real } });
+        defer allocator.free(res.stdout);
+        defer allocator.free(res.stderr);
+        try std.testing.expect(res.term == .exited and res.term.exited == 0);
+    }
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, asst_dir, .{
+        .workspace = repo_dir,
+        .default_cwd = repo_real,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+        .dock_workspace_roots = &.{repo_real},
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/dock/diff HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value.object.get("is_git_repo").?.bool);
+        try std.testing.expect(parsed.value.object.get("clean").?.bool);
+        try std.testing.expectEqualStrings("main", parsed.value.object.get("branch").?.string);
+    }
+
+    try repo_dir.writeFile(io, .{ .sub_path = "app.txt", .data = "line1\nline2_changed\nline3\nline4_added\n" });
+    try repo_dir.writeFile(io, .{ .sub_path = "new_note.md", .data = "# Hello\nWorld\n" });
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/dock/diff HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        try std.testing.expect(!parsed.value.object.get("clean").?.bool);
+        try std.testing.expect(parsed.value.object.get("total_additions").?.integer >= 3);
+        try std.testing.expect(parsed.value.object.get("total_deletions").?.integer >= 1);
+        const files = parsed.value.object.get("files").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), files.len);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "line2_changed") != null);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "new_note.md") != null);
+    }
+}
+
+test "web browser endpoints enforce auth, origin checks, session validation, and graceful degradation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "browser-auth-token-0123456789abcdef";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "profiles/github");
+    try tmp.dir.createDirPath(io, "profiles/work-sso");
+    const profiles_path = try tmp.dir.realPathFileAlloc(io, "profiles", allocator);
+    defer allocator.free(profiles_path);
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+        .agent_browser_bin = "/nonexistent/agent-browser-for-unit-test",
+        .browser_profiles_dir = profiles_path,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    inline for ([_][]const u8{
+        "GET /api/browser/sessions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n",
+        "POST /api/browser/sessions/launch HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/browser/sessions/navigate HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/browser/sessions/stop HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/browser/sessions/viewport HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/browser/sessions/tab HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "POST /api/browser/sessions/inspect HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nContent-Length: 2\r\n\r\n{{}}",
+        "GET /ws/browser?session=default HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+    }) |tmpl| {
+        const req = try std.fmt.allocPrint(allocator, tmpl, .{port});
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/browser/sessions/launch HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nCookie: simplex_session={s}\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{{}}",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /ws/browser?session=default HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nCookie: simplex_session={s}\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/browser/sessions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+        defer parsed.deinit();
+        try std.testing.expectEqual(false, parsed.value.object.get("available").?.bool);
+        const profs = parsed.value.object.get("profiles").?.array.items;
+        try std.testing.expectEqual(@as(usize, 2), profs.len);
+        try std.testing.expectEqualStrings("github", profs[0].string);
+        try std.testing.expectEqualStrings("work-sso", profs[1].string);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /ws/browser?session=../escape HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+    }
+
+    inline for ([_][]const u8{
+        "/api/browser/sessions/viewport",
+        "/api/browser/sessions/tab",
+        "/api/browser/sessions/inspect",
+    }) |ep| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nCookie: simplex_session={s}\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{{}}",
+            .{ ep, port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+    }
+
+    {
+        const body = "{\"session\":\"default\",\"url\":\"http://169.254.169.254/latest/meta-data/\"}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/browser/sessions/launch HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), resp.status);
+        try std.testing.expect(std.mem.indexOf(u8, resp.body, "blocked_url_host") != null);
+    }
+
+    {
+        const body = "{\"session\":\"default\"}";
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/browser/sessions/inspect HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, body.len, body },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 400), resp.status);
+    }
+
+    inline for ([_][2][]const u8{
+        .{ "/api/browser/sessions/viewport", "{\"session\":\"default\",\"width\":800,\"height\":600,\"scale\":2}" },
+        .{ "/api/browser/sessions/tab", "{\"session\":\"default\",\"action\":\"new\"}" },
+        .{ "/api/browser/sessions/inspect", "{\"session\":\"default\",\"x\":120,\"y\":240}" },
+    }) |pair| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ pair[0], port, token, pair[1].len, pair[1] },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 503), resp.status);
+    }
+}
+
+test "web server /ws/browser proxies bidirectional WebSocket frames over loopback after auth" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "browser-proxy-token-0123456789abcdef";
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var upstream_listener = try addr.listen(io, .{ .reuse_address = true });
+    defer _ = std.c.close(upstream_listener.socket.handle);
+    const upstream_port = upstream_listener.socket.address.getPort();
+
+    const MockUpstreamCtx = struct {
+        listen_fd: std.posix.fd_t,
+    };
+    const mockThread = try std.Thread.spawn(.{}, struct {
+        fn run(ctx: MockUpstreamCtx) void {
+            var storage: std.posix.sockaddr.storage = std.mem.zeroes(std.posix.sockaddr.storage);
+            var len: std.posix.socklen_t = @sizeOf(std.posix.sockaddr.storage);
+            const rc = std.c.accept(ctx.listen_fd, @ptrCast(&storage), &len);
+            if (rc < 0) return;
+            const fd: std.posix.fd_t = @intCast(rc);
+            defer _ = std.c.close(fd);
+
+            var req_buf: [2048]u8 = undefined;
+            var total: usize = 0;
+            while (total < req_buf.len) {
+                const n = testReadSomeFd(fd, req_buf[total..], 3_000) catch return;
+                if (n == 0) return;
+                total += n;
+                if (std.mem.indexOf(u8, req_buf[0..total], "\r\n\r\n") != null) break;
+            }
+            const req = req_buf[0..total];
+            var key: []const u8 = "";
+            var lines = std.mem.splitSequence(u8, req, "\r\n");
+            while (lines.next()) |line| {
+                if (std.ascii.startsWithIgnoreCase(line, "Sec-WebSocket-Key:")) {
+                    key = std.mem.trim(u8, line["Sec-WebSocket-Key:".len..], " \t");
+                    break;
+                }
+            }
+            if (key.len == 0) return;
+            var accept: [28]u8 = undefined;
+            computeWsAcceptKey(key, &accept);
+
+            const hello_payload = "{\"type\":\"status\",\"connected\":true,\"viewportWidth\":1280,\"viewportHeight\":720}";
+            var resp_buf: [512]u8 = undefined;
+            const resp = std.fmt.bufPrint(
+                &resp_buf,
+                "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {s}\r\n\r\n",
+                .{accept[0..]},
+            ) catch return;
+            testWriteAllFd(fd, resp) catch return;
+
+            var frame_hdr: [2]u8 = .{ 0x81, @intCast(hello_payload.len) };
+            testWriteAllFd(fd, &frame_hdr) catch return;
+            testWriteAllFd(fd, hello_payload) catch return;
+
+            var in_buf: [1024]u8 = undefined;
+            const got = testReadSomeFd(fd, &in_buf, 3_000) catch return;
+            if (got < 6) return;
+            const payload_len: usize = @intCast(in_buf[1] & 0x7f);
+            if (got < 6 + payload_len) return;
+            const mask = in_buf[2..6];
+            var decoded: [256]u8 = undefined;
+            for (0..payload_len) |i| {
+                decoded[i] = in_buf[6 + i] ^ mask[i % 4];
+            }
+            if (std.mem.indexOf(u8, decoded[0..payload_len], "input_mouse") != null) {
+                const reply = "{\"type\":\"frame\",\"seq\":1,\"data\":\"AAAA\"}";
+                var r_hdr: [2]u8 = .{ 0x81, @intCast(reply.len) };
+                testWriteAllFd(fd, &r_hdr) catch return;
+                testWriteAllFd(fd, reply) catch return;
+            }
+        }
+    }.run, .{MockUpstreamCtx{ .listen_fd = upstream_listener.socket.handle }});
+    defer mockThread.join();
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const fake_script = try std.fmt.allocPrint(
+        allocator,
+        "#!/bin/sh\n" ++
+            "case \"$*\" in\n" ++
+            "  *\"session list\"*) printf '{{\"success\":true,\"data\":{{\"sessions\":[\"demo\"]}}}}\n' ;;\n" ++
+            "  *\"stream status\"*) printf '{{\"success\":true,\"data\":{{\"connected\":true,\"enabled\":true,\"port\":{d}}}}}\n' ;;\n" ++
+            "  *) printf '{{\"success\":true,\"data\":{{}}}}\n' ;;\n" ++
+            "esac\n",
+        .{upstream_port},
+    );
+    defer allocator.free(fake_script);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake-agent-browser.sh", .data = fake_script });
+    const fake_path = try tmp.dir.realPathFileAlloc(io, "fake-agent-browser.sh", allocator);
+    defer allocator.free(fake_path);
+    var z_buf: [4096]u8 = undefined;
+    @memcpy(z_buf[0..fake_path.len], fake_path);
+    z_buf[fake_path.len] = 0;
+    _ = std.c.chmod(@ptrCast(&z_buf), 0o755);
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+        .agent_browser_bin = fake_path,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    const bearer_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}\r\n", .{token});
+    defer allocator.free(bearer_hdr);
+
+    var ws = try TestWsClient.connectPath(allocator, io, port, "/ws/browser?session=demo&pacing=ack&maxFps=15", bearer_hdr);
+    defer ws.close();
+
+    const status_msg = try ws.readFrame(3_000);
+    defer allocator.free(status_msg.payload);
+    try std.testing.expect(std.mem.indexOf(u8, status_msg.payload, "\"type\":\"status\"") != null);
+
+    try ws.sendText("{\"type\":\"input_mouse\",\"eventType\":\"mousePressed\",\"x\":10,\"y\":20}");
+
+    const frame_msg = try ws.readFrame(3_000);
+    defer allocator.free(frame_msg.payload);
+    try std.testing.expect(std.mem.indexOf(u8, frame_msg.payload, "\"type\":\"frame\"") != null);
+}
+
+test {
+    _ = browser_bridge;
+}
+
+test "web browser CLI jobs run off serveLoop without stalling /api/status and coalesce concurrent session lists" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const token = "browser-async-token-0123456789abcdef";
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const tmp_path = try tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(tmp_path);
+
+    const counter_path = try std.fs.path.join(allocator, &.{ tmp_path, "calls.log" });
+    defer allocator.free(counter_path);
+    const script_path = try std.fs.path.join(allocator, &.{ tmp_path, "fake-agent-browser.sh" });
+    defer allocator.free(script_path);
+
+    const script_body = try std.fmt.allocPrint(
+        allocator,
+        "#!/bin/sh\n" ++
+            "echo call >> \"{s}\"\n" ++
+            "sleep 0.25\n" ++
+            "echo '{{\"success\":true,\"data\":{{\"sessions\":[]}}}}'\n",
+        .{counter_path},
+    );
+    defer allocator.free(script_body);
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake-agent-browser.sh", .data = script_body });
+    var z_buf: [4096]u8 = undefined;
+    @memcpy(z_buf[0..script_path.len], script_path);
+    z_buf[script_path.len] = 0;
+    _ = std.c.chmod(@ptrCast(&z_buf), 0o755);
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{
+        .workspace = tmp.dir,
+    })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+
+    const srv = try WebServer.start(allocator, io, runner.controlServer().?, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+        .agent_browser_bin = script_path,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    const FetchCtx = struct {
+        allocator: Allocator,
+        io: Io,
+        port: u16,
+        token: []const u8,
+        status: u16 = 0,
+    };
+    var c1 = FetchCtx{ .allocator = allocator, .io = io, .port = port, .token = token };
+    var c2 = FetchCtx{ .allocator = allocator, .io = io, .port = port, .token = token };
+
+    const Worker = struct {
+        fn run(ctx: *FetchCtx) void {
+            const req = std.fmt.allocPrint(
+                ctx.allocator,
+                "GET /api/browser/sessions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+                .{ ctx.port, ctx.token },
+            ) catch return;
+            defer ctx.allocator.free(req);
+            const resp = testHttpRequest(ctx.allocator, ctx.io, ctx.port, req) catch return;
+            defer resp.deinit(ctx.allocator);
+            ctx.status = resp.status;
+        }
+    };
+
+    const t1 = try std.Thread.spawn(.{}, Worker.run, .{&c1});
+    const t2 = try std.Thread.spawn(.{}, Worker.run, .{&c2});
+
+    try io.sleep(.fromMilliseconds(40), .awake);
+    const start_ms = std.Io.Clock.awake.now(io).toMilliseconds();
+    const status_req = try std.fmt.allocPrint(
+        allocator,
+        "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+        .{ port, token },
+    );
+    defer allocator.free(status_req);
+    const status_resp = try testHttpRequest(allocator, io, port, status_req);
+    defer status_resp.deinit(allocator);
+    const elapsed_ms = std.Io.Clock.awake.now(io).toMilliseconds() - start_ms;
+
+    t1.join();
+    t2.join();
+
+    try std.testing.expectEqual(@as(u16, 200), status_resp.status);
+    try std.testing.expect(elapsed_ms < 180);
+    try std.testing.expectEqual(@as(u16, 200), c1.status);
+    try std.testing.expectEqual(@as(u16, 200), c2.status);
+
+    const log_data = try tmp.dir.readFileAlloc(io, "calls.log", allocator, .limited(1024));
+    defer allocator.free(log_data);
+    var lines_count: usize = 0;
+    var it = std.mem.splitScalar(u8, std.mem.trim(u8, log_data, " \t\r\n"), '\n');
+    while (it.next()) |line| {
+        if (line.len > 0) lines_count += 1;
+    }
+    try std.testing.expectEqual(@as(usize, 1), lines_count);
 }

@@ -5,6 +5,7 @@ const Boundary = @import("isolation.zig").Boundary;
 
 const gib: u64 = 1024 * 1024 * 1024;
 const default_profile_workers: usize = 2;
+pub const default_ephemeral_workers: usize = 4;
 
 pub fn hostWorkers(cpus: usize, ram_bytes: u64) usize {
     const constrained = @min(cpus / 2, ram_bytes / (4 * gib));
@@ -34,12 +35,14 @@ fn hostMemoryBytes() u64 {
 
 pub const Lane = union(enum) {
     host,
+    ephemeral,
     container: ?usize,
     remote: ?usize,
 };
 
 pub const Budgets = struct {
     host_auto: usize,
+    ephemeral_limit: usize = default_ephemeral_workers,
     override: ?usize = null,
     containers: []const config.ContainerProfile = &.{},
     remotes: []const config.RemoteProfile = &.{},
@@ -67,6 +70,7 @@ pub const Budgets = struct {
     pub fn limit(self: Budgets, key: Lane) usize {
         return switch (key) {
             .host => self.override orelse self.host_auto,
+            .ephemeral => self.ephemeral_limit,
             .container => |index| if (index) |i| self.profileLimit(self.containers[i].max_workers) else 1,
             .remote => |index| if (index) |i| self.profileLimit(self.remoteProfileAt(i).max_workers) else 1,
         };
@@ -130,4 +134,14 @@ test "profile defaults are independent of host hardware and overridden per lane"
     try std.testing.expectEqual(4, budgets.limit(reef_lane));
     budgets.override = std.math.maxInt(usize);
     try std.testing.expectError(error.WorkerPoolTooLarge, budgets.poolSize());
+}
+
+test "ephemeral lane is independent of host and delegation pool budgets" {
+    const budgets = Budgets{
+        .host_auto = 3,
+        .ephemeral_limit = 4,
+    };
+    try std.testing.expectEqual(@as(usize, 3), budgets.limit(.host));
+    try std.testing.expectEqual(@as(usize, 4), budgets.limit(.ephemeral));
+    try std.testing.expectEqual(@as(usize, 5), try budgets.poolSize());
 }
