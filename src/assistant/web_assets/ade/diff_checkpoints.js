@@ -748,10 +748,18 @@
       refreshCheckpoints();
     }
 
+    function closePanel() {
+      if (!panelOpen) return false;
+      panelOpen = false;
+      dirtyConfirmRef = null;
+      dirtyConfirmFiles = [];
+      renderPanel();
+      return true;
+    }
+
     function togglePanel(tab) {
       if (panelOpen && (!tab || activeTab === tab)) {
-        panelOpen = false;
-        renderPanel();
+        closePanel();
       } else {
         openPanel(tab || activeTab);
       }
@@ -852,6 +860,7 @@
       },
       captureTurnCheckpoint: captureTurnCheckpoint,
       openPanel: openPanel,
+      closePanel: closePanel,
       togglePanel: togglePanel,
       render: function () {
         renderTrigger();

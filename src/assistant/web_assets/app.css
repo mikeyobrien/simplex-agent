@@ -10765,6 +10765,17 @@ strong.is-muted {
   display: block;
 }
 
+.term-canvas-host textarea,
+.term-canvas-host textarea:focus,
+.term-canvas-host textarea:focus-visible {
+  caret-color: transparent;
+  color: transparent;
+  outline: none;
+  box-shadow: none;
+  background: transparent;
+  border: none;
+}
+
 .term-overlay-status {
   position: absolute;
   top: 10px;

@@ -1,13 +1,13 @@
-import { Ghostty, Terminal, FitAddon } from "/terminal/ghostty-web.js";
+import { FitAddon, Ghostty, Terminal } from "./ghostty-web.js";
 import {
-  Osc8Tracker,
   detectLocalPorts,
-  parseFileReferences,
+  encodeAccessoryKey,
   extractRecentTerminalOutput,
   formatSendToChatSnippet,
-  encodeAccessoryKey,
+  Osc8Tracker,
+  parseFileReferences,
   sanitizeExternalUrl,
-} from "/terminal/terminal-utils.mjs";
+} from "./terminal-utils.mjs";
 
 const DARK_THEME = {
   background: "#0e1013",
@@ -59,90 +59,143 @@ const LIGHT_THEME = {
   brightWhite: "#ffffff",
 };
 
-function currentThemePalette() {
-  const theme = document.documentElement.getAttribute("data-theme");
-  return theme === "light" ? LIGHT_THEME : DARK_THEME;
-}
+const TERMINAL_NO_RECONNECT_CLOSE_CODES = new Set([401, 404, 4401, 4404]);
 
-function getDockBridge() {
-  return typeof window !== "undefined" && window.SimplexDockBridge
-    ? window.SimplexDockBridge
-    : null;
-}
-
-function showLocalToast(message) {
-  const bridge = getDockBridge();
-  if (bridge && typeof bridge.showToast === "function") {
-    bridge.showToast(message);
-    return;
+export function shouldReconnectTermClose(
+  closeCode,
+  active,
+  activeSessionId,
+  sessionId,
+  activeSession,
+  connTag
+) {
+  if (!active || activeSessionId !== sessionId) return false;
+  if (connTag === "exited") return false;
+  if (activeSession && activeSession.alive === false) return false;
+  if (typeof closeCode === "number" && TERMINAL_NO_RECONNECT_CLOSE_CODES.has(closeCode)) {
+    return false;
   }
-  const el = document.getElementById("toast");
-  if (!el) return;
-  el.textContent = message;
-  el.classList.add("show");
-  clearTimeout(el._simplexDockTimer);
-  el._simplexDockTimer = setTimeout(() => {
-    el.classList.remove("show");
-  }, 2600);
+  return true;
 }
 
-function wsUrl(pathAndQuery) {
-  const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
-  return proto + "//" + window.location.host + pathAndQuery;
-}
+export function initGhosttyTerminal(deps = {}) {
+  const doc = deps.document || (typeof document !== "undefined" ? document : null);
+  const win = deps.window || (typeof window !== "undefined" ? window : null);
+  if (!doc || !win) return null;
 
-async function apiJson(url, opts = {}) {
-  const res = await fetch(url, {
-    credentials: "same-origin",
-    headers: {
-      "Content-Type": "application/json",
-      ...(opts.headers || {}),
-    },
-    ...opts,
-  });
-  let data = null;
-  try {
-    data = await res.json();
-  } catch (_) {}
-  return { ok: res.ok, status: res.status, data };
-}
+  const GhosttyCtor = deps.Ghostty || Ghostty;
+  const TerminalCtor = deps.Terminal || Terminal;
+  const FitAddonCtor = deps.FitAddon || FitAddon;
+  const WebSocketCtor = deps.WebSocket || (typeof WebSocket !== "undefined" ? WebSocket : null);
+  const fetchFn = deps.fetch || (typeof fetch === "function" ? fetch.bind(globalThis) : null);
+  const TextDecoderCtor = deps.TextDecoder || TextDecoder;
+  const ResizeObserverCtor =
+    deps.ResizeObserver !== undefined
+      ? deps.ResizeObserver
+      : typeof ResizeObserver === "function"
+        ? ResizeObserver
+        : null;
+  const MutationObserverCtor =
+    deps.MutationObserver !== undefined
+      ? deps.MutationObserver
+      : typeof MutationObserver === "function"
+        ? MutationObserver
+        : null;
+  const setTimeoutFn = deps.setTimeout || setTimeout;
+  const clearTimeoutFn = deps.clearTimeout || clearTimeout;
 
-function initGhosttyTerminal() {
-  const terminalPane = document.getElementById("dockTerminalPane");
-  const termStatusDot = document.getElementById("termStatusDot");
-  const termStatusMeta = document.getElementById("termStatusMeta");
-  const termSessionSelect = document.getElementById("termSessionSelect");
-  const termNewBtn = document.getElementById("termNewBtn");
-  const termClearBtn = document.getElementById("termClearBtn");
-  const termSendChatBtn = document.getElementById("termSendChatBtn");
-  const termControlBtn = document.getElementById("termControlBtn");
-  const termKillBtn = document.getElementById("termKillBtn");
-  const termAgentBanner = document.getElementById("termAgentBanner");
-  const termTakeoverBtn = document.getElementById("termTakeoverBtn");
-  const termPortsBar = document.getElementById("termPortsBar");
-  const termCanvasHost = document.getElementById("termCanvasHost");
-  const termOverlayStatus = document.getElementById("termOverlayStatus");
-  const termSelectionPill = document.getElementById("termSelectionPill");
-  const termTouchBar = document.getElementById("termTouchBar");
-  const termTouchToggle = document.getElementById("termTouchToggle");
-  const termModCtrl = document.getElementById("termModCtrl");
-  const termModAlt = document.getElementById("termModAlt");
+  function currentThemePalette() {
+    const theme = doc.documentElement ? doc.documentElement.getAttribute("data-theme") : null;
+    return theme === "light" ? LIGHT_THEME : DARK_THEME;
+  }
 
-  if (!terminalPane || !termCanvasHost) return;
+  function getDockBridge() {
+    return win && win.SimplexDockBridge ? win.SimplexDockBridge : null;
+  }
+
+  function showLocalToast(message) {
+    const bridge = getDockBridge();
+    if (bridge && typeof bridge.showToast === "function") {
+      bridge.showToast(message);
+      return;
+    }
+    const el = doc.getElementById("toast");
+    if (!el) return;
+    el.textContent = message;
+    el.classList.add("show");
+    clearTimeoutFn(el._simplexDockTimer);
+    el._simplexDockTimer = setTimeoutFn(() => {
+      el.classList.remove("show");
+    }, 2600);
+  }
+
+  function wsUrl(pathAndQuery) {
+    const proto = win.location.protocol === "https:" ? "wss:" : "ws:";
+    return proto + "//" + win.location.host + pathAndQuery;
+  }
+
+  async function apiJson(url, opts = {}) {
+    const res = await fetchFn(url, {
+      credentials: "same-origin",
+      headers: {
+        "Content-Type": "application/json",
+        ...(opts.headers || {}),
+      },
+      ...opts,
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch (_) {}
+    return { ok: res.ok, status: res.status, data };
+  }
+
+  const terminalPane = doc.getElementById("dockTerminalPane");
+  const termStatusDot = doc.getElementById("termStatusDot");
+  const termStatusMeta = doc.getElementById("termStatusMeta");
+  const termSessionSelect = doc.getElementById("termSessionSelect");
+  const termNewBtn = doc.getElementById("termNewBtn");
+  const termClearBtn = doc.getElementById("termClearBtn");
+  const termSendChatBtn = doc.getElementById("termSendChatBtn");
+  const termControlBtn = doc.getElementById("termControlBtn");
+  const termKillBtn = doc.getElementById("termKillBtn");
+  const termAgentBanner = doc.getElementById("termAgentBanner");
+  const termTakeoverBtn = doc.getElementById("termTakeoverBtn");
+  const termPortsBar = doc.getElementById("termPortsBar");
+  const termCanvasHost = doc.getElementById("termCanvasHost");
+  const termOverlayStatus = doc.getElementById("termOverlayStatus");
+  const termSelectionPill = doc.getElementById("termSelectionPill");
+  const termTouchBar = doc.getElementById("termTouchBar");
+  const termTouchToggle = doc.getElementById("termTouchToggle");
+  const termModCtrl = doc.getElementById("termModCtrl");
+  const termModAlt = doc.getElementById("termModAlt");
+
+  if (!terminalPane || !termCanvasHost) return null;
 
   const textEncoder = new TextEncoder();
-  const textDecoder = new TextDecoder("utf-8", { fatal: false });
   const osc8Tracker = new Osc8Tracker(256);
   const BACKTICK_KEY = String.fromCharCode(96);
 
   const state = {
     active: false,
+    // Explicit WasmMount FSM (ISM-20):
+    // { tag: "idle" } | { tag: "loading", promise } | { tag: "mounting", promise }
+    // | { tag: "mounted", ghostty, term, fitAddon, observer } | { tag: "failed", error }
+    wasmMount: { tag: "idle" },
     ghostty: null,
     ghosttyLoading: null,
+    mountPromise: null,
     term: null,
     fitAddon: null,
     termResizeObserver: null,
     termResizeTimer: null,
+    // Explicit TermConn FSM (ISM-19):
+    // { tag: "inactive", gen }
+    // | { tag: "connecting" | "live", sessionId, ws, gen, decoder }
+    // | { tag: "reconnecting", sessionId, attempt, timer, gen }
+    // | { tag: "exited", sessionId, exitCode, gen }
+    connGen: 0,
+    termConn: { tag: "inactive", gen: 0 },
     termWs: null,
     termReconnectTimer: null,
     termReconnectAttempt: 0,
@@ -152,20 +205,50 @@ function initGhosttyTerminal() {
     detectedPorts: new Map(),
     stickyMods: { ctrl: false, alt: false },
     rttWaiter: null,
+    killInFlight: false,
   };
 
   function isMobileLayout() {
-    return window.innerWidth <= 767;
+    return win.innerWidth <= 767;
+  }
+
+  function clearRttWaiter(reason) {
+    if (!state.rttWaiter) return;
+    const waiter = state.rttWaiter;
+    state.rttWaiter = null;
+    if (waiter.timer) clearTimeoutFn(waiter.timer);
+    if (typeof waiter.reject === "function") {
+      waiter.reject(new Error(reason || "Terminal disconnected"));
+    }
+  }
+
+  function clearTermResizeTimer() {
+    if (state.termResizeTimer) {
+      clearTimeoutFn(state.termResizeTimer);
+      state.termResizeTimer = null;
+    }
   }
 
   async function loadGhosttyWasm() {
     if (state.ghostty) return state.ghostty;
     if (!state.ghosttyLoading) {
       setTermOverlay("Loading Ghostty VT WASM…");
-      state.ghosttyLoading = Ghostty.load("/terminal/ghostty-vt.wasm").then((g) => {
-        state.ghostty = g;
-        return g;
-      });
+      const loadPromise = Promise.resolve()
+        .then(() => GhosttyCtor.load("/terminal/ghostty-vt.wasm"))
+        .then(
+          (g) => {
+            state.ghostty = g;
+            return g;
+          },
+          (err) => {
+            // ISM-20: never poison ghosttyLoading with a permanently rejected promise
+            state.ghosttyLoading = null;
+            state.wasmMount = { tag: "failed", error: err };
+            throw err;
+          }
+        );
+      state.ghosttyLoading = loadPromise;
+      state.wasmMount = { tag: "loading", promise: loadPromise };
     }
     return state.ghosttyLoading;
   }
@@ -183,7 +266,8 @@ function initGhosttyTerminal() {
 
   function updateTerminalChrome() {
     const sess = state.activeSession;
-    const connected = state.termWs && state.termWs.readyState === WebSocket.OPEN;
+    const wsOpenCode = WebSocketCtor ? WebSocketCtor.OPEN : 1;
+    const connected = Boolean(state.termWs && state.termWs.readyState === wsOpenCode);
     if (termStatusDot) {
       termStatusDot.classList.remove("is-live", "is-agent", "is-error");
       if (sess && sess.alive && connected) {
@@ -229,7 +313,7 @@ function initGhosttyTerminal() {
     if (!termSessionSelect) return;
     termSessionSelect.textContent = "";
     for (const s of state.sessions) {
-      const opt = document.createElement("option");
+      const opt = doc.createElement("option");
       opt.value = s.id;
       opt.textContent = (s.alive ? "● " : "○ ") + (s.title || s.id) + " (" + s.id + ")";
       if (s.id === state.activeSessionId) opt.selected = true;
@@ -243,8 +327,8 @@ function initGhosttyTerminal() {
     const bridge = getDockBridge();
     if (bridge && typeof bridge.openUrlInBrowser === "function") {
       bridge.openUrlInBrowser(safe);
-    } else {
-      window.open(safe, "_blank", "noopener,noreferrer");
+    } else if (typeof win.open === "function") {
+      win.open(safe, "_blank", "noopener,noreferrer");
     }
   }
 
@@ -281,19 +365,19 @@ function initGhosttyTerminal() {
     termPortsBar.classList.remove("hidden");
     const sorted = Array.from(state.detectedPorts.values()).sort((a, b) => a.port - b.port);
     for (const item of sorted) {
-      const btn = document.createElement("button");
+      const btn = doc.createElement("button");
       btn.type = "button";
       btn.className = "term-port-pill";
       btn.setAttribute("data-port", String(item.port));
       btn.setAttribute("data-port-url", item.url);
       btn.title = "Open " + item.url + " in Simplex Live Browser";
 
-      const bolt = document.createElement("span");
+      const bolt = doc.createElement("span");
       bolt.className = "term-port-pill-bolt";
       bolt.setAttribute("aria-hidden", "true");
       bolt.textContent = "⚡";
 
-      const label = document.createElement("span");
+      const label = doc.createElement("span");
       label.textContent = ":" + item.port + " detected · Open in Browser";
 
       btn.appendChild(bolt);
@@ -415,7 +499,7 @@ function initGhosttyTerminal() {
       showLocalToast("No terminal output to send");
       return false;
     }
-    const composer = document.getElementById("composerInput");
+    const composer = doc.getElementById("composerInput");
     if (!composer) return false;
     const existing = composer.value || "";
     composer.value = existing.trim()
@@ -435,7 +519,8 @@ function initGhosttyTerminal() {
 
   function sendRawTerminalInput(str) {
     if (!str) return false;
-    if (!state.termWs || state.termWs.readyState !== WebSocket.OPEN) return false;
+    const wsOpenCode = WebSocketCtor ? WebSocketCtor.OPEN : 1;
+    if (!state.termWs || state.termWs.readyState !== wsOpenCode) return false;
     state.termWs.send(textEncoder.encode(str));
     return true;
   }
@@ -449,90 +534,120 @@ function initGhosttyTerminal() {
 
   async function ensureGhosttyTerminalMounted() {
     if (state.term) return state.term;
-    const ghostty = await loadGhosttyWasm();
-    const term = new Terminal({
-      ghostty,
-      cols: 100,
-      rows: 30,
-      fontSize: 13,
-      fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
-      scrollback: 10000,
-      cursorBlink: true,
-      cursorStyle: "bar",
-      smoothScrollDuration: 60,
-      theme: currentThemePalette(),
-      onLinkActivate: handleTerminalLinkActivate,
-    });
-    const fitAddon = new FitAddon();
-    term.loadAddon(fitAddon);
-    termCanvasHost.textContent = "";
-    term.open(termCanvasHost);
-    registerSimplexLinkProviders(term);
+    // ISM-20: single-flight mount lock prevents duplicate Terminal + ResizeObserver construction
+    if (state.mountPromise) return state.mountPromise;
 
-    term.onData((data) => {
-      if ((state.stickyMods.ctrl || state.stickyMods.alt) && data.length === 1) {
-        const encoded = encodeAccessoryKey(data, state.stickyMods);
-        clearStickyModifiers();
-        sendRawTerminalInput(encoded);
-        return;
-      }
-      sendRawTerminalInput(data);
-    });
+    const mountJob = (async () => {
+      try {
+        const ghostty = await loadGhosttyWasm();
+        if (state.term) return state.term;
 
-    term.onResize(({ cols, rows }) => {
-      if (state.activeSession) {
-        state.activeSession.cols = cols;
-        state.activeSession.rows = rows;
-      }
-      updateTerminalChrome();
-      if (state.termWs && state.termWs.readyState === WebSocket.OPEN) {
-        state.termWs.send(JSON.stringify({ type: "resize", cols, rows }));
-      }
-    });
+        const term = new TerminalCtor({
+          ghostty,
+          cols: 100,
+          rows: 30,
+          fontSize: 13,
+          fontFamily: 'ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace',
+          scrollback: 10000,
+          cursorBlink: true,
+          cursorStyle: "bar",
+          smoothScrollDuration: 60,
+          theme: currentThemePalette(),
+          onLinkActivate: handleTerminalLinkActivate,
+        });
+        const fitAddon = new FitAddonCtor();
+        term.loadAddon(fitAddon);
+        termCanvasHost.textContent = "";
+        term.open(termCanvasHost);
+        registerSimplexLinkProviders(term);
 
-    term.onSelectionChange(() => {
-      updateSelectionPill();
-    });
+        term.onData((data) => {
+          if ((state.stickyMods.ctrl || state.stickyMods.alt) && data.length === 1) {
+            const encoded = encodeAccessoryKey(data, state.stickyMods);
+            clearStickyModifiers();
+            sendRawTerminalInput(encoded);
+            return;
+          }
+          sendRawTerminalInput(data);
+        });
 
-    term.attachCustomKeyEventHandler((ev) => {
-      if (
-        (ev.metaKey || ev.ctrlKey) &&
-        !ev.altKey &&
-        ev.key.toLowerCase() === "l" &&
-        (ev.metaKey || ev.shiftKey)
-      ) {
-        ev.preventDefault();
-        sendTerminalToChat();
-        return true;
-      }
-      if ((ev.ctrlKey || ev.metaKey) && ev.key === BACKTICK_KEY) {
-        ev.preventDefault();
-        const bridge = getDockBridge();
-        if (bridge && typeof bridge.close === "function") bridge.close();
-        return true;
-      }
-      return false;
-    });
+        term.onResize(({ cols, rows }) => {
+          if (state.activeSession) {
+            state.activeSession.cols = cols;
+            state.activeSession.rows = rows;
+          }
+          updateTerminalChrome();
+          const wsOpenCode = WebSocketCtor ? WebSocketCtor.OPEN : 1;
+          if (state.termWs && state.termWs.readyState === wsOpenCode) {
+            state.termWs.send(JSON.stringify({ type: "resize", cols, rows }));
+          }
+        });
 
-    state.term = term;
-    state.fitAddon = fitAddon;
+        term.onSelectionChange(() => {
+          updateSelectionPill();
+        });
 
-    if (typeof ResizeObserver === "function") {
-      state.termResizeObserver = new ResizeObserver(() => {
+        term.attachCustomKeyEventHandler((ev) => {
+          if (
+            (ev.metaKey || ev.ctrlKey) &&
+            !ev.altKey &&
+            ev.key.toLowerCase() === "l" &&
+            (ev.metaKey || ev.shiftKey)
+          ) {
+            ev.preventDefault();
+            sendTerminalToChat();
+            return true;
+          }
+          if ((ev.ctrlKey || ev.metaKey) && ev.key === BACKTICK_KEY) {
+            ev.preventDefault();
+            const bridge = getDockBridge();
+            if (bridge && typeof bridge.close === "function") bridge.close();
+            return true;
+          }
+          return false;
+        });
+
+        state.term = term;
+        state.fitAddon = fitAddon;
+
+        if (typeof ResizeObserverCtor === "function") {
+          state.termResizeObserver = new ResizeObserverCtor(() => {
+            scheduleFitTerminal();
+          });
+          state.termResizeObserver.observe(termCanvasHost);
+        }
+
+        state.wasmMount = {
+          tag: "mounted",
+          ghostty,
+          term,
+          fitAddon,
+          observer: state.termResizeObserver,
+        };
+
         scheduleFitTerminal();
-      });
-      state.termResizeObserver.observe(termCanvasHost);
-    }
+        setTermOverlay("");
+        return term;
+      } catch (err) {
+        state.wasmMount = { tag: "failed", error: err };
+        throw err;
+      } finally {
+        state.mountPromise = null;
+      }
+    })();
 
-    scheduleFitTerminal();
-    setTermOverlay("");
-    return term;
+    state.mountPromise = mountJob;
+    if (state.wasmMount.tag !== "loading") {
+      state.wasmMount = { tag: "mounting", promise: mountJob };
+    }
+    return mountJob;
   }
 
   function scheduleFitTerminal() {
     if (!state.active || !state.fitAddon || !state.term) return;
-    clearTimeout(state.termResizeTimer);
-    state.termResizeTimer = setTimeout(() => {
+    clearTermResizeTimer();
+    state.termResizeTimer = setTimeoutFn(() => {
+      state.termResizeTimer = null;
       if (!state.active || !state.fitAddon || !state.term) return;
       if (termCanvasHost.clientWidth < 40 || termCanvasHost.clientHeight < 40) return;
       try {
@@ -543,8 +658,13 @@ function initGhosttyTerminal() {
   }
 
   function disconnectTerminalWs() {
-    clearTimeout(state.termReconnectTimer);
-    state.termReconnectTimer = null;
+    state.connGen += 1;
+    if (state.termReconnectTimer) {
+      clearTimeoutFn(state.termReconnectTimer);
+      state.termReconnectTimer = null;
+    }
+    clearTermResizeTimer();
+    clearRttWaiter("Terminal disconnected");
     if (state.termWs) {
       const ws = state.termWs;
       state.termWs = null;
@@ -556,21 +676,28 @@ function initGhosttyTerminal() {
         ws.close(1000, "panel_closed");
       } catch (_) {}
     }
+    state.termConn = { tag: "inactive", gen: state.connGen };
   }
 
   function connectTerminalWs(sessionId) {
     disconnectTerminalWs();
-    if (!sessionId || !state.active) return;
+    if (!sessionId || !state.active || !WebSocketCtor) return;
+    const gen = ++state.connGen;
     const url = wsUrl("/ws/terminal?session=" + encodeURIComponent(sessionId));
-    const ws = new WebSocket(url);
+    const ws = new WebSocketCtor(url);
     ws.binaryType = "arraybuffer";
+    let connDecoder = new TextDecoderCtor("utf-8", { fatal: false });
     state.termWs = ws;
+    state.termConn = { tag: "connecting", sessionId, ws, gen, decoder: connDecoder };
     setTermOverlay("Connecting…");
     updateTerminalChrome();
 
     ws.onopen = () => {
-      if (state.termWs !== ws) return;
+      if (state.termWs !== ws || state.connGen !== gen) return;
+      // ISM-19: fresh TextDecoder per connection prevents partial UTF-8 corruption across reconnects
+      connDecoder = new TextDecoderCtor("utf-8", { fatal: false });
       state.termReconnectAttempt = 0;
+      state.termConn = { tag: "live", sessionId, ws, gen, decoder: connDecoder };
       setTermOverlay("");
       osc8Tracker.reset();
       if (state.term) {
@@ -580,10 +707,10 @@ function initGhosttyTerminal() {
     };
 
     ws.onmessage = (event) => {
-      if (state.termWs !== ws) return;
+      if (state.termWs !== ws || state.connGen !== gen) return;
       if (event.data instanceof ArrayBuffer) {
         const bytes = new Uint8Array(event.data);
-        const decoded = textDecoder.decode(bytes, { stream: true });
+        const decoded = connDecoder.decode(bytes, { stream: true });
         osc8Tracker.feed(decoded);
         const foundPorts = detectLocalPorts(decoded);
         if (foundPorts.length > 0) {
@@ -646,6 +773,7 @@ function initGhosttyTerminal() {
         } else if (msg.type === "exit" && state.activeSession) {
           state.activeSession.alive = false;
           state.activeSession.exitCode = msg.exitCode;
+          state.termConn = { tag: "exited", sessionId, exitCode: msg.exitCode, gen };
           updateTerminalChrome();
         } else if (msg.type === "control_locked") {
           showLocalToast("Agent owns this terminal — click Takeover to type");
@@ -653,23 +781,63 @@ function initGhosttyTerminal() {
       }
     };
 
-    ws.onclose = () => {
-      if (state.termWs !== ws) return;
+    ws.onclose = (ev) => {
+      if (state.termWs !== ws || state.connGen !== gen) return;
       state.termWs = null;
+      clearTermResizeTimer();
+      clearRttWaiter("Terminal WebSocket closed");
       updateTerminalChrome();
-      if (state.active && state.activeSessionId === sessionId) {
-        const delay = Math.min(4000, 400 * Math.pow(1.6, state.termReconnectAttempt++));
-        setTermOverlay("Reconnecting…");
-        state.termReconnectTimer = setTimeout(() => {
-          if (state.active && state.activeSessionId === sessionId) {
-            connectTerminalWs(sessionId);
+
+      const closeCode = ev && typeof ev.code === "number" ? ev.code : 0;
+      const connTag = state.termConn.tag;
+      if (
+        !shouldReconnectTermClose(
+          closeCode,
+          state.active,
+          state.activeSessionId,
+          sessionId,
+          state.activeSession,
+          connTag
+        )
+      ) {
+        if (closeCode === 401 || closeCode === 4401) {
+          setTermOverlay("Sign in to use terminal");
+          state.termConn = { tag: "inactive", gen };
+        } else if (
+          closeCode === 404 ||
+          closeCode === 4404 ||
+          connTag === "exited" ||
+          (state.activeSession && state.activeSession.alive === false)
+        ) {
+          if (closeCode === 404 || closeCode === 4404) {
+            setTermOverlay("Terminal session ended");
           }
-        }, delay);
+          state.termConn = {
+            tag: "exited",
+            sessionId,
+            exitCode: state.activeSession ? state.activeSession.exitCode : null,
+            gen,
+          };
+        } else {
+          state.termConn = { tag: "inactive", gen };
+        }
+        return;
       }
+
+      const attempt = state.termReconnectAttempt++;
+      const delay = Math.min(4000, 400 * Math.pow(1.6, attempt));
+      setTermOverlay("Reconnecting…");
+      const timer = setTimeoutFn(() => {
+        state.termReconnectTimer = null;
+        if (state.connGen !== gen || !state.active || state.activeSessionId !== sessionId) return;
+        connectTerminalWs(sessionId);
+      }, delay);
+      state.termReconnectTimer = timer;
+      state.termConn = { tag: "reconnecting", sessionId, attempt, timer, gen };
     };
 
     ws.onerror = () => {
-      if (state.termWs !== ws) return;
+      if (state.termWs !== ws || state.connGen !== gen) return;
       updateTerminalChrome();
     };
   }
@@ -688,6 +856,7 @@ function initGhosttyTerminal() {
   }
 
   async function spawnTerminalSession(opts = {}) {
+    if (!state.active) return null;
     const dims = state.fitAddon ? state.fitAddon.proposeDimensions() : null;
     const payload = {
       cols: (dims && dims.cols) || (state.term && state.term.cols) || 100,
@@ -708,9 +877,11 @@ function initGhosttyTerminal() {
     const sess = res.data.session;
     state.activeSession = sess;
     state.activeSessionId = sess.id;
+    state.termReconnectAttempt = 0;
     state.detectedPorts.clear();
     renderDetectedPortsBar();
     await refreshTerminalSessions();
+    if (!state.active) return sess;
     connectTerminalWs(sess.id);
     return sess;
   }
@@ -722,10 +893,17 @@ function initGhosttyTerminal() {
       setTermOverlay("Ghostty WASM load failed");
       return;
     }
+    // ISM-20: re-check state.active after async WASM mount before fetching/spawning PTYs
+    if (!state.active) return;
+
     const list = await refreshTerminalSessions();
+    if (!state.active) return;
+
+    const wsOpenCode = WebSocketCtor ? WebSocketCtor.OPEN : 1;
     if (state.activeSessionId && list.some((s) => s.id === state.activeSessionId)) {
       state.activeSession = list.find((s) => s.id === state.activeSessionId) || null;
-      if (!state.termWs || state.termWs.readyState > WebSocket.OPEN) {
+      if (!state.termWs || state.termWs.readyState > wsOpenCode) {
+        state.termReconnectAttempt = 0;
         connectTerminalWs(state.activeSessionId);
       }
       return;
@@ -734,6 +912,7 @@ function initGhosttyTerminal() {
     if (alive) {
       state.activeSession = alive;
       state.activeSessionId = alive.id;
+      state.termReconnectAttempt = 0;
       renderSessionSelect();
       connectTerminalWs(alive.id);
     } else {
@@ -759,38 +938,49 @@ function initGhosttyTerminal() {
   }
 
   async function killActiveTerminalSession() {
-    if (!state.activeSessionId) return;
+    // ISM-19: guard double-click / concurrent kill requests
+    if (state.killInFlight || !state.activeSessionId) return;
+    state.killInFlight = true;
+    if (termKillBtn) termKillBtn.disabled = true;
     const doomedId = state.activeSessionId;
-    disconnectTerminalWs();
-    await apiJson("/api/terminal/sessions?session=" + encodeURIComponent(doomedId), {
-      method: "DELETE",
-    });
-    state.activeSessionId = null;
-    state.activeSession = null;
-    state.detectedPorts.clear();
-    renderDetectedPortsBar();
-    if (state.term) state.term.reset();
-    const list = await refreshTerminalSessions();
-    const next = list.find((s) => s.alive);
-    if (next) {
-      state.activeSessionId = next.id;
-      state.activeSession = next;
-      renderSessionSelect();
-      connectTerminalWs(next.id);
-    } else {
-      updateTerminalChrome();
-      setTermOverlay("No active shell · Click + to start");
+    try {
+      disconnectTerminalWs();
+      await apiJson("/api/terminal/sessions?session=" + encodeURIComponent(doomedId), {
+        method: "DELETE",
+      });
+      state.activeSessionId = null;
+      state.activeSession = null;
+      state.termReconnectAttempt = 0;
+      state.detectedPorts.clear();
+      renderDetectedPortsBar();
+      if (state.term) state.term.reset();
+      const list = await refreshTerminalSessions();
+      if (!state.active) return;
+      const next = list.find((s) => s.alive);
+      if (next) {
+        state.activeSessionId = next.id;
+        state.activeSession = next;
+        renderSessionSelect();
+        connectTerminalWs(next.id);
+      } else {
+        updateTerminalChrome();
+        setTermOverlay("No active shell · Click + to start");
+      }
+    } finally {
+      state.killInFlight = false;
+      if (termKillBtn) termKillBtn.disabled = false;
     }
   }
 
   async function measureRtt(samples = 9) {
     await ensureTerminalReady();
-    if (!state.termWs || state.termWs.readyState !== WebSocket.OPEN) {
+    const wsOpenCode = WebSocketCtor ? WebSocketCtor.OPEN : 1;
+    if (!state.termWs || state.termWs.readyState !== wsOpenCode) {
       throw new Error("Terminal WebSocket not connected");
     }
     const probe = (inputStr, expectedToken) =>
       new Promise((resolve, reject) => {
-        const timer = setTimeout(() => {
+        const timer = setTimeoutFn(() => {
           state.rttWaiter = null;
           reject(new Error("RTT probe timeout for " + expectedToken));
         }, 4000);
@@ -798,8 +988,10 @@ function initGhosttyTerminal() {
           token: expectedToken,
           acc: "",
           startedAt: performance.now(),
+          timer,
+          reject,
           resolve: (res) => {
-            clearTimeout(timer);
+            clearTimeoutFn(timer);
             resolve(res);
           },
         };
@@ -826,6 +1018,17 @@ function initGhosttyTerminal() {
     };
   }
 
+  function switchSession(id) {
+    if (!id || id === state.activeSessionId) return;
+    state.activeSessionId = id;
+    state.activeSession = state.sessions.find((s) => s.id === id) || null;
+    // ISM-19: reset backoff counter when switching sessions
+    state.termReconnectAttempt = 0;
+    state.detectedPorts.clear();
+    renderDetectedPortsBar();
+    connectTerminalWs(id);
+  }
+
   function activate() {
     state.active = true;
     terminalPane.classList.remove("hidden");
@@ -844,13 +1047,7 @@ function initGhosttyTerminal() {
   // Controls wiring
   if (termSessionSelect) {
     termSessionSelect.addEventListener("change", () => {
-      const id = termSessionSelect.value;
-      if (!id || id === state.activeSessionId) return;
-      state.activeSessionId = id;
-      state.activeSession = state.sessions.find((s) => s.id === id) || null;
-      state.detectedPorts.clear();
-      renderDetectedPortsBar();
-      connectTerminalWs(id);
+      switchSession(termSessionSelect.value);
     });
   }
   if (termNewBtn) {
@@ -927,28 +1124,33 @@ function initGhosttyTerminal() {
     });
   }
 
-  window.addEventListener("resize", () => {
-    scheduleFitTerminal();
-  });
-  if (window.visualViewport) {
-    window.visualViewport.addEventListener("resize", () => {
+  if (typeof win.addEventListener === "function") {
+    win.addEventListener("resize", () => {
+      scheduleFitTerminal();
+    });
+  }
+  if (win.visualViewport && typeof win.visualViewport.addEventListener === "function") {
+    win.visualViewport.addEventListener("resize", () => {
       scheduleFitTerminal();
     });
   }
 
-  const themeObserver = new MutationObserver(() => {
-    if (state.term) {
-      state.term.options.theme = currentThemePalette();
-    }
-  });
-  themeObserver.observe(document.documentElement, {
-    attributes: true,
-    attributeFilter: ["data-theme"],
-  });
+  if (typeof MutationObserverCtor === "function" && doc.documentElement) {
+    const themeObserver = new MutationObserverCtor(() => {
+      if (state.term) {
+        state.term.options.theme = currentThemePalette();
+      }
+    });
+    themeObserver.observe(doc.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+  }
 
   function getTerminalState() {
     const bridge = getDockBridge();
     const dockState = bridge && typeof bridge.getState === "function" ? bridge.getState() : {};
+    const wsOpenCode = WebSocketCtor ? WebSocketCtor.OPEN : 1;
     return {
       open: Boolean(dockState.open),
       active: state.active,
@@ -960,9 +1162,15 @@ function initGhosttyTerminal() {
       rows: state.term ? state.term.rows : 0,
       activeSessionId: state.activeSessionId,
       activeSession: state.activeSession,
-      wsOpen: Boolean(state.termWs && state.termWs.readyState === WebSocket.OPEN),
+      wsOpen: Boolean(state.termWs && state.termWs.readyState === wsOpenCode),
       detectedPorts: Array.from(state.detectedPorts.values()),
       sessionsCount: state.sessions.length,
+      termConnState: state.termConn.tag,
+      wasmMountState: state.wasmMount.tag,
+      termReconnectAttempt: state.termReconnectAttempt,
+      killInFlight: state.killInFlight,
+      hasPendingRttWaiter: Boolean(state.rttWaiter),
+      hasPendingResizeTimer: Boolean(state.termResizeTimer),
     };
   }
 
@@ -977,13 +1185,17 @@ function initGhosttyTerminal() {
     readScreenText,
     spawnTerminalSession,
     toggleTerminalController,
+    killActiveTerminalSession,
+    switchSession,
+    ensureGhosttyTerminalMounted,
+    ensureTerminalReady,
     getState: getTerminalState,
   };
 
-  window.SimplexTerminal = api;
+  win.SimplexTerminal = api;
 
   // Cohesive facade wired directly to app.js's unified Right-Dock
-  window.SimplexDock = {
+  win.SimplexDock = {
     open(mode, payload) {
       const bridge = getDockBridge();
       if (bridge && typeof bridge.open === "function") {
@@ -1018,10 +1230,16 @@ function initGhosttyTerminal() {
   if (bridge && typeof bridge.onTerminalReady === "function") {
     bridge.onTerminalReady(api);
   }
+
+  return api;
 }
 
-if (document.readyState === "loading") {
-  document.addEventListener("DOMContentLoaded", initGhosttyTerminal);
-} else {
-  initGhosttyTerminal();
+if (typeof document !== "undefined") {
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", () => {
+      initGhosttyTerminal();
+    });
+  } else {
+    initGhosttyTerminal();
+  }
 }

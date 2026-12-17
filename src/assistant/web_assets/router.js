@@ -627,6 +627,18 @@
           delegationId: effectiveId,
           job: null,
           detail: null,
+          error: err,
+          ambiguousMatches: [],
+        };
+      }
+
+      if (err) {
+        return {
+          resolution: "error",
+          delegationId: effectiveId,
+          job: null,
+          detail: null,
+          error: err,
           ambiguousMatches: [],
         };
       }
@@ -636,6 +648,7 @@
         delegationId: effectiveId,
         job: null,
         detail: null,
+        error: null,
         ambiguousMatches: [],
       };
     }
@@ -697,6 +710,17 @@
         delegationId: "",
         job: null,
         detail: null,
+        error: errByRaw,
+        ambiguousMatches: [],
+      };
+    }
+    if (errByRaw) {
+      return {
+        resolution: "error",
+        delegationId: "",
+        job: null,
+        detail: null,
+        error: errByRaw,
         ambiguousMatches: [],
       };
     }
@@ -964,6 +988,7 @@
         resolution: res.resolution,
         job: res.job,
         detail: res.detail,
+        error: res.error || null,
         ambiguousMatches: res.ambiguousMatches,
         review: review,
         canonicalUrl: null,
@@ -979,6 +1004,8 @@
         resolved.documentTitle = "Choose Work Item · Simplex";
       } else if (res.resolution === "not_found") {
         resolved.documentTitle = "Not Found · Simplex";
+      } else if (res.resolution === "error") {
+        resolved.documentTitle = "Error Loading Work Item · Simplex";
       } else {
         resolved.documentTitle = (res.delegationId || "Loading") + " · Simplex";
       }
@@ -1104,6 +1131,7 @@
       if (parts.pathname.startsWith("//")) return false;
       const nextUrl = parts.pathname + parts.search;
       if (nextUrl === currentUrl) return false;
+      routeSeq += 1;
       currentUrl = nextUrl;
       parsedRoute = parseUrl(nextUrl);
       const existingState = win && win.history && "state" in win.history ? win.history.state : null;

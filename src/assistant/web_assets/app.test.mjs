@@ -1,8 +1,8 @@
-import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import path from "node:path";
 import { createRequire } from "node:module";
+import path from "node:path";
+import test from "node:test";
 
 const require = createRequire(import.meta.url);
 const pwa = require("./app.js");
@@ -7078,4 +7078,687 @@ test("Skill autocomplete DOM integration: /api/skills loads, refreshes open menu
   await app.loadInstalledSkills();
   assert.equal(skillsFetchCount, 2);
   assert.equal(app.store.installedSkills.length, 2);
+});
+
+/* =========================================================================
+ * TRACK 3 REGRESSION TESTS: ISM-17, ISM-18, ISM-21, ISM-23, ISM-48, ISM-51
+ * ========================================================================= */
+test("ISM-17: DraftSync FSM restores 500ms debounce, prefix-echo guard, blocks conflict/inflight sends, cancels on UseRemote, and clears conflict_info", () => {
+  assert.equal(pwa.DRAFT_DEBOUNCE_MS, 500);
+
+  // 1. Prefix-echo self-origin conflict guard + own-echo dirty tail + conflict_info clearing
+  const store = pwa.createStore("web_client_1");
+  pwa.applyServerEvent(store, {
+    type: "snapshot",
+    draft: { text: "", cursor: 0, rev: 1, origin_client_id: "" },
+  });
+  pwa.setLocalDraft(store, "hello world", 11);
+  pwa.markDraftSent(store, "hello", 5);
+  assert.equal(store.draft.syncState, "inflight");
+
+  // Origin-less prefix echo of currently inflight text must NOT trigger a conflict
+  const prefixRes = pwa.applyServerEvent(store, {
+    type: "draft_update",
+    text: "hello",
+    cursor: 5,
+    rev: 2,
+    origin_client_id: "",
+  });
+  assert.equal(store.draft.conflict, false);
+  assert.equal(store.draft.conflict_info, null);
+  assert.equal(store.draft.rev, 2);
+  assert.equal(store.draft.dirty, true);
+  assert.equal(prefixRes.draftNeedsFlush, true);
+
+  // Own-echo with dirty tail clears conflict_info and requests follow-up flush
+  store.draft.conflict = true;
+  store.draft.conflict_info = { server_text: "stale" };
+  const ownEchoRes = pwa.applyServerEvent(store, {
+    type: "draft_update",
+    text: "hello wo",
+    cursor: 8,
+    rev: 3,
+    origin_client_id: "web_client_1",
+  });
+  assert.equal(store.draft.conflict, false);
+  assert.equal(store.draft.conflict_info, null);
+  assert.equal(ownEchoRes.draftNeedsFlush, true);
+
+  // 2. App-level scheduleDraftSync + inflight serialization + conflict gating + UseRemote cancellation
+  const { app, doc, win, sentOps } = createAppTestHarness({ fullShell: true });
+  const timers = new Map();
+  let nextId = 1;
+  win.setTimeout = (fn, ms) => {
+    const id = nextId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  win.clearTimeout = (id) => {
+    timers.delete(id);
+  };
+  const flushTimers = () => {
+    const entries = Array.from(timers.entries());
+    timers.clear();
+    for (const [, t] of entries) t.fn();
+  };
+
+  const composer = doc.getElementById("composerInput");
+  app.handleIncomingEvent({
+    type: "snapshot",
+    draft: { text: "base", cursor: 4, rev: 1, origin_client_id: "other" },
+  });
+  sentOps.length = 0;
+
+  // First edit schedules 500ms debounce and sends once
+  composer.value = "base one";
+  composer.selectionStart = 8;
+  composer.dispatchEvent({ type: "input" });
+  assert.equal(app.store.draft.syncState, "debouncing");
+  assert.equal(timers.size, 1);
+  assert.equal(Array.from(timers.values())[0].ms, 500);
+  flushTimers();
+  assert.equal(sentOps.filter((o) => o.op === "draft_update").length, 1);
+  assert.equal(app.store.draft.syncState, "inflight");
+
+  // Second edit while inflight must NOT send a second overlapping draft_update
+  composer.value = "base one two";
+  composer.selectionStart = 12;
+  composer.dispatchEvent({ type: "input" });
+  flushTimers();
+  assert.equal(
+    sentOps.filter((o) => o.op === "draft_update").length,
+    1,
+    "must not clobber active inflight draft_update"
+  );
+
+  // When server acks first send, dirty tail flushes automatically
+  app.handleIncomingEvent({
+    op: "draft_update",
+    accepted: true,
+    rev: 2,
+    text: "base one",
+    cursor: 8,
+    origin_client_id: app.store.clientId,
+  });
+  assert.equal(sentOps.filter((o) => o.op === "draft_update").length, 2);
+  assert.equal(sentOps[sentOps.length - 1].text, "base one two");
+
+  // Ack second send -> clean
+  app.handleIncomingEvent({
+    op: "draft_update",
+    accepted: true,
+    rev: 3,
+    text: "base one two",
+    cursor: 12,
+    origin_client_id: app.store.clientId,
+  });
+  assert.equal(app.store.draft.syncState, "clean");
+
+  // Trigger conflict: arm debounce timer, then remote edit arrives -> conflict blocks send
+  sentOps.length = 0;
+  composer.value = "local divergent";
+  composer.selectionStart = 15;
+  composer.dispatchEvent({ type: "input" });
+  app.handleIncomingEvent({
+    type: "draft_update",
+    text: "remote winner",
+    cursor: 13,
+    rev: 4,
+    origin_client_id: "tui_other",
+    origin_label: "Mac TUI",
+  });
+  assert.equal(app.store.draft.conflict, true);
+  assert.equal(app.store.draft.syncState, "conflict");
+  assert.ok(app.store.draft.conflict_info);
+
+  // Typing more during conflict must NOT arm or send draft_update
+  composer.value = "local divergent 2";
+  composer.dispatchEvent({ type: "input" });
+  flushTimers();
+  assert.equal(
+    sentOps.filter((o) => o.op === "draft_update").length,
+    0,
+    "scheduleDraftSync must never send during conflict"
+  );
+
+  // Arm a stray timer before clicking Use Remote -> Use Remote cancels it and clears conflict_info
+  timers.set(999, { fn: () => sentOps.push({ op: "draft_update", text: "STALE" }), ms: 500 });
+  doc.getElementById("draftUseRemoteBtn").dispatchEvent({ type: "click" });
+  assert.equal(composer.value, "remote winner");
+  assert.equal(app.store.draft.conflict, false);
+  assert.equal(app.store.draft.conflict_info, null);
+  assert.equal(app.store.draft.syncState, "clean");
+});
+
+test("ISM-18: ConnectionFsm blocks sign-out resurrection mid-probe, enforces pong watchdog on visibilitychange, clears countdown in closeSocket, and tears down WS+overlays on signOut", async () => {
+  let resolveAuthCheck = null;
+  let authCheckCalls = 0;
+  const sockets = [];
+  class FakeSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      this.closed = false;
+      sockets.push(this);
+    }
+    send(raw) {
+      this.sent.push(JSON.parse(raw));
+    }
+    close() {
+      this.closed = true;
+      this.readyState = 3;
+    }
+  }
+
+  let initialDone = false;
+  const { app, doc, win } = createAppTestHarness({
+    fullShell: true,
+    WebSocket: FakeSocket,
+    fetch: async (url) => {
+      if (url === "/api/auth/check") {
+        authCheckCalls += 1;
+        if (!initialDone) {
+          initialDone = true;
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { method: "cookie", user: "dev" };
+            },
+          };
+        }
+        return await new Promise((resolve) => {
+          resolveAuthCheck = () =>
+            resolve({
+              ok: true,
+              status: 200,
+              async json() {
+                return { method: "cookie", user: "dev" };
+              },
+            });
+        });
+      }
+      if (url === "/api/logout") {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { ok: true };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {};
+        },
+      };
+    },
+  });
+
+  await new Promise(setImmediate);
+  assert.equal(sockets.length, 1);
+  sockets[0].readyState = 1;
+  sockets[0].onopen();
+  assert.equal(app.getConnectionFsmState().tag, "connected");
+
+  // 1. closeSocket(false) clears reconnect countdown timer
+  app.scheduleReconnectForTest(false);
+  assert.equal(app.getConnectionFsmState().hasReconnectCountdown, true);
+  app.closeSocketForTest(false);
+  assert.equal(app.getConnectionFsmState().hasReconnectCountdown, false);
+  assert.equal(app.getConnectionFsmState().hasTimer, false);
+
+  // 2. Pong deadline watchdog on visibilitychange triggers reconnect when pong is stale
+  const wsLive = sockets[0];
+  wsLive.readyState = 1;
+  app._setSocketForTest(wsLive);
+  app.store.connection = "connected";
+  app.store.lastPongAt = Date.now() - pwa.PONG_TIMEOUT_MS - 10000;
+  const authBeforeVis = authCheckCalls;
+  doc.visibilityState = "visible";
+  doc.body.dispatchEvent({ type: "visibilitychange" });
+  await new Promise(setImmediate);
+  assert.equal(
+    authCheckCalls,
+    authBeforeVis + 1,
+    "stale lastPongAt on visibilitychange must trigger auth/reconnect probe"
+  );
+  assert.equal(wsLive.closed, true, "stale half-open socket must be closed");
+
+  // 3. Sign out WHILE /api/auth/check is in-flight + verify Terminal/Browser/Overlays teardown
+  let terminalDeactivated = 0;
+  win.SimplexTerminal = {
+    deactivate() {
+      terminalDeactivated += 1;
+    },
+  };
+  app.openRightDock("browser");
+  app.setModelPickerOpenForTest(true);
+  app.setBrowserOverlayFlagsForTest({ bookmarksOpen: true, picking: true });
+
+  const socketsBeforeSignOut = sockets.length;
+  doc.getElementById("signOutItem").dispatchEvent({ type: "click" });
+  await new Promise(setImmediate);
+
+  assert.equal(app.getConnectionFsmState().signedOut, true);
+  assert.equal(app.getConnectionFsmState().tag, "signed_out");
+  assert.ok(terminalDeactivated >= 1, "signOut must deactivate SimplexTerminal WS");
+  assert.equal(app.getBrowserState().open, false, "signOut must close Live Browser lens");
+  assert.equal(app.getRightDockState().open, false, "signOut must close right dock");
+  assert.deepEqual(app.getOpenOverlays(), [], "signOut must close all overlays");
+
+  // Now the in-flight /api/auth/check resolves 200 OK -> MUST NOT resurrect session!
+  assert.ok(resolveAuthCheck, "expected pending auth check");
+  resolveAuthCheck();
+  await new Promise(setImmediate);
+  assert.equal(
+    app.getConnectionFsmState().signedOut,
+    true,
+    "late auth probe must not clear signedOut"
+  );
+  assert.equal(
+    sockets.length,
+    socketsBeforeSignOut,
+    "late auth probe must not open a new WebSocket"
+  );
+  assert.ok(
+    !doc.getElementById("authGate").classList.contains("hidden"),
+    "auth gate must stay visible after late auth probe"
+  );
+});
+
+test("ISM-23: OverlayStack routes Escape & outside-click for popovers/pickers/drawers without falling through to cancel_turn", () => {
+  const { app, doc, sentOps } = createAppTestHarness({ fullShell: true });
+  app.handleIncomingEvent({
+    type: "snapshot",
+    turn: { busy: true, phase: "thinking" },
+  });
+  assert.equal(app.store.turn.busy, true);
+
+  const pressEsc = () =>
+    doc.body.dispatchEvent({ type: "keydown", key: "Escape", preventDefault() {} });
+  const cancelCount = () => sentOps.filter((o) => o.op === "cancel_turn").length;
+
+  // Each of these overlays previously fell through to cancel_turn
+  app.setModelPickerOpenForTest(true);
+  pressEsc();
+  assert.equal(cancelCount(), 0, "Escape with modelPickerOpen must not send cancel_turn");
+  assert.ok(!app.getOpenOverlays().includes("modelPicker"));
+
+  const adeDiff = doc.getElementById("adeDiffDrawer");
+  if (adeDiff) {
+    adeDiff.classList.remove("hidden");
+    pressEsc();
+    assert.equal(cancelCount(), 0, "Escape with adeDiffDrawer open must not send cancel_turn");
+    assert.ok(adeDiff.classList.contains("hidden"));
+  }
+
+  app.setBrowserOverlayFlagsForTest({ bookmarksOpen: true });
+  pressEsc();
+  assert.equal(
+    cancelCount(),
+    0,
+    "Escape with browserState.bookmarksOpen must not send cancel_turn"
+  );
+  assert.equal(app.getBrowserState().bookmarksOpen, false);
+
+  app.setBrowserOverlayFlagsForTest({ streamMenuOpen: true });
+  pressEsc();
+  assert.equal(
+    cancelCount(),
+    0,
+    "Escape with browserState.streamMenuOpen must not send cancel_turn"
+  );
+  assert.equal(app.getBrowserState().streamMenuOpen, false);
+
+  app.setBrowserOverlayFlagsForTest({ picking: true });
+  pressEsc();
+  assert.equal(cancelCount(), 0, "Escape with browserState.picking must not send cancel_turn");
+  assert.equal(app.getBrowserState().picking, false);
+
+  app.setSelectionSideQuoteForTest("selected snippet");
+  pressEsc();
+  assert.equal(cancelCount(), 0, "Escape with selectionSideAskBtn must not send cancel_turn");
+  assert.ok(!app.getOpenOverlays().includes("selectionSideAskBtn"));
+
+  // Outside-click closes browser popovers too
+  app.setBrowserOverlayFlagsForTest({ bookmarksOpen: true, streamMenuOpen: true });
+  doc.body.dispatchEvent({ type: "click", target: doc.body });
+  assert.equal(app.getBrowserState().bookmarksOpen, false);
+  assert.equal(app.getBrowserState().streamMenuOpen, false);
+
+  // With ZERO overlays open, Escape now cancels the busy turn
+  pressEsc();
+  assert.equal(cancelCount(), 1, "Escape with no open overlays should send cancel_turn");
+});
+
+test("ISM-21: Live Browser FSM resets lastFrameSeq, guards createImageBitmap staleness & decode errors, arms reconnectTimer, clears picking/timers on unmount, and suppresses mouseReleased after pick", async () => {
+  const browserSockets = [];
+  class FakeBrowserSocket {
+    constructor(url) {
+      this.url = url;
+      this.readyState = 0;
+      this.sent = [];
+      this.onopen = null;
+      this.onmessage = null;
+      this.onerror = null;
+      this.onclose = null;
+      browserSockets.push(this);
+    }
+    send(raw) {
+      this.sent.push(JSON.parse(raw));
+    }
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  const { app, doc, win } = createAppTestHarness({ fullShell: true });
+  win.WebSocket = FakeBrowserSocket;
+  win.atob = (s) => Buffer.from(s, "base64").toString("binary");
+
+  const timers = new Map();
+  let nextTimerId = 1;
+  win.setTimeout = (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id;
+  };
+  win.clearTimeout = (id) => {
+    timers.delete(id);
+  };
+
+  // Mock canvas 2d context
+  let drawCount = 0;
+  const canvas = doc.getElementById("browserViewportCanvas");
+  canvas.getContext = () => ({
+    drawImage() {
+      drawCount += 1;
+    },
+  });
+
+  // 1. Stale createImageBitmap().then() guard across session switch + lastFrameSeq reset
+  let resolveSlowBitmap = null;
+  let slowBitmapClosed = false;
+  win.createImageBitmap = () =>
+    new Promise((resolve) => {
+      resolveSlowBitmap = () =>
+        resolve({
+          width: 320,
+          height: 200,
+          close() {
+            slowBitmapClosed = true;
+          },
+        });
+    });
+
+  app.openRightDock("browser", { session: "sess_a" });
+  app.connectBrowserStream("sess_a");
+  const sockA = browserSockets[browserSockets.length - 1];
+  sockA.readyState = 1;
+  sockA.onopen();
+  app.paintBrowserFrameToCanvas(Buffer.from("jpeg1").toString("base64"), 50);
+  assert.equal(app.getBrowserState().lastFrameSeq, 50);
+
+  // Switch to sess_b BEFORE sockA's bitmap finishes decoding -> lastFrameSeq resets to 0
+  app.connectBrowserStream("sess_b");
+  const sockB = browserSockets[browserSockets.length - 1];
+  sockB.readyState = 1;
+  sockB.onopen();
+  assert.equal(app.getBrowserState().lastFrameSeq, 0, "lastFrameSeq must reset on session switch");
+
+  // Resolve stale bitmap from sockA -> must close bitmap without drawing or acking on sockB
+  resolveSlowBitmap();
+  await new Promise(setImmediate);
+  assert.equal(slowBitmapClosed, true, "stale bitmap must be closed");
+  assert.equal(drawCount, 0, "stale bitmap must not paint over new session");
+  assert.equal(sockB.sent.filter((m) => m.type === "frame_ack").length, 0);
+
+  // 2. createImageBitmap().catch() still sends frame_ack so pacing never stalls
+  win.createImageBitmap = () => Promise.reject(new Error("corrupt jpeg"));
+  app.paintBrowserFrameToCanvas(Buffer.from("bad").toString("base64"), 1);
+  await new Promise(setImmediate);
+  assert.equal(app.getBrowserState().lastFrameSeq, 1, "lower seq=1 accepted after reset");
+  assert.deepEqual(
+    sockB.sent.filter((m) => m.type === "frame_ack"),
+    [{ type: "frame_ack", seq: 1 }],
+    "decode error must recover and ack frame"
+  );
+
+  // 3. Picking mousedown followed by mouseup suppresses mouseReleased leak
+  const stage = doc.getElementById("browserViewportStage");
+  stage.getBoundingClientRect = () => ({ left: 0, top: 0, width: 640, height: 400 });
+  app.setBrowserOverlayFlagsForTest({ picking: true });
+  sockB.sent.length = 0;
+  stage.dispatchEvent({ type: "mousedown", clientX: 100, clientY: 100, preventDefault() {} });
+  stage.dispatchEvent({ type: "mouseup", clientX: 100, clientY: 100 });
+  assert.equal(app.getBrowserState().picking, false);
+  assert.equal(
+    sockB.sent.filter((m) => m.type === "mouse" && m.event === "mouseReleased").length,
+    0,
+    "mouseup immediately following pick must not leak mouseReleased"
+  );
+
+  // 4. Unexpected ws.onclose arms reconnectTimer
+  sockB.onclose({ code: 1006 });
+  assert.equal(app.getBrowserState().wsStatus, "reconnecting");
+  assert.equal(app.getBrowserState().hasReconnectTimer, true);
+
+  // 5. unmountBrowserLens clears picking and timers
+  app.setBrowserOverlayFlagsForTest({ picking: true });
+  app.unmountBrowserLens();
+  assert.equal(app.getBrowserState().picking, false);
+  assert.equal(app.getBrowserState().hasReconnectTimer, false);
+  assert.equal(app.getBrowserState().hasViewportSyncTimer, false);
+});
+
+test("ISM-48: Right-Dock restores pre-theater width on close, cleans up split drag listeners, preserves split terminal on openUrlInBrowser, and renders empty prototypes cleanly", async () => {
+  const { app, doc, win } = createAppTestHarness({
+    fullShell: true,
+    fetch: async (url) => {
+      if (url === "/api/prototypes") {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return { prototypes: [] };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {};
+        },
+      };
+    },
+  });
+
+  // 1. closeRightDock restores dockPreTheaterWidth
+  app.openRightDock("files");
+  const normalWidth = app.getDockWidthForTest().dockWidth;
+  app.toggleDockTheater(true);
+  assert.equal(app.getDockWidthForTest().dockTheater, true);
+  assert.ok(app.getDockWidthForTest().dockWidth > normalWidth);
+  app.closeRightDock();
+  assert.equal(app.getDockWidthForTest().dockTheater, false);
+  assert.equal(
+    app.getDockWidthForTest().dockWidth,
+    normalWidth,
+    "closeRightDock must restore dockPreTheaterWidth"
+  );
+
+  // 2. mountSplitLens cleans up window pointer listeners when unmounted mid-drag
+  const addedWinEvents = new Map();
+  const origAdd = win.addEventListener.bind(win);
+  const origRemove = win.removeEventListener.bind(win);
+  win.addEventListener = (type, fn) => {
+    addedWinEvents.set(type, (addedWinEvents.get(type) || 0) + 1);
+    origAdd(type, fn);
+  };
+  win.removeEventListener = (type, fn) => {
+    addedWinEvents.set(type, (addedWinEvents.get(type) || 0) - 1);
+    origRemove(type, fn);
+  };
+
+  let terminalDeactivates = 0;
+  win.SimplexTerminal = {
+    activate() {},
+    deactivate() {
+      terminalDeactivates += 1;
+    },
+    fit() {},
+  };
+  app.openRightDock("split");
+  const resizer = doc.getElementById("dockBody").querySelector(".dock-split-resizer");
+  assert.ok(resizer, "split lens must render resizer");
+  const wrap = doc.getElementById("dockBody").querySelector(".dock-split-wrap");
+  wrap.getBoundingClientRect = () => ({ left: 0, top: 0, width: 600, height: 600 });
+  resizer.dispatchEvent({ type: "pointerdown", preventDefault() {} });
+  assert.equal(addedWinEvents.get("pointermove"), 1);
+
+  // openUrlInBrowser in split mode must NOT destroy/deactivate terminal WS
+  const deactivatesBeforeUrl = terminalDeactivates;
+  win.SimplexDockBridge.openUrlInBrowser("http://127.0.0.1:5173");
+  assert.equal(
+    terminalDeactivates,
+    deactivatesBeforeUrl,
+    "openUrlInBrowser in split mode must not tear down terminal WS"
+  );
+  assert.equal(app.getBrowserState().activeUrl, "http://127.0.0.1:5173");
+
+  // Unmounting split lens mid-drag removes all 3 window pointer listeners
+  app.closeRightDock();
+  assert.equal(addedWinEvents.get("pointermove"), 0);
+  assert.equal(addedWinEvents.get("pointerup"), 0);
+  assert.equal(addedWinEvents.get("pointercancel"), 0);
+
+  // 3. fetchPrototypes clears loading BEFORE rendering empty state
+  app.openRightDock("prototypes");
+  await app.fetchPrototypes(true);
+  const bodyHtml = doc.getElementById("dockBody").innerHTML;
+  assert.ok(
+    bodyHtml.includes("No prototypes found in workspace."),
+    "empty prototypes lens must not freeze on Loading prototypes…"
+  );
+  assert.ok(!bodyHtml.includes("Loading prototypes…"));
+});
+
+test("ISM-51: Artifact drawer never caches error responses, bumps fetchGen on close, and dock files clears currentFile on error", async () => {
+  let artifactOk = false;
+  let resolveSlowArtifact = null;
+  let useSlowArtifact = false;
+  let fileOk = true;
+
+  const { app, doc } = createAppTestHarness({
+    fullShell: true,
+    fetch: async (url) => {
+      if (url.startsWith("/api/artifacts")) {
+        if (useSlowArtifact) {
+          return await new Promise((resolve) => {
+            resolveSlowArtifact = () =>
+              resolve({
+                ok: true,
+                status: 200,
+                headers: { get: () => "text/plain" },
+                async text() {
+                  return "late content";
+                },
+              });
+          });
+        }
+        if (!artifactOk) {
+          return {
+            ok: false,
+            status: 500,
+            headers: { get: () => "text/plain" },
+            async text() {
+              return "err";
+            },
+          };
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: { get: () => "text/markdown" },
+          async text() {
+            return "# Recovered Artifact";
+          },
+        };
+      }
+      if (url.startsWith("/api/dock/file")) {
+        if (fileOk) {
+          return {
+            ok: true,
+            status: 200,
+            async json() {
+              return { ok: true, path: "a.js", content: "const a = 1;", binary: false };
+            },
+          };
+        }
+        return {
+          ok: false,
+          status: 404,
+          async json() {
+            return { ok: false, message: "File not found" };
+          },
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { files: [] };
+        },
+      };
+    },
+  });
+
+  // 1. Failed artifact fetch must NOT cache { error } so retry succeeds
+  await app.openArtifactDrawer({ path: "notes/plan.md", name: "plan.md", ext: "md" });
+  assert.equal(
+    app.getArtifactCacheForTest().has("notes/plan.md"),
+    false,
+    "artifactContentCache must never cache error entries"
+  );
+  assert.match(doc.getElementById("artifactDrawerBody").innerHTML, /Could not load plan.md/);
+
+  app.closeArtifactDrawer();
+  artifactOk = true;
+  await app.openArtifactDrawer({ path: "notes/plan.md", name: "plan.md", ext: "md" });
+  assert.equal(app.getArtifactCacheForTest().get("notes/plan.md"), "# Recovered Artifact");
+
+  // 2. closeArtifactDrawer bumps artifactFetchGen so late response is discarded
+  app.closeArtifactDrawer();
+  useSlowArtifact = true;
+  const openPromise = app.openArtifactDrawer({ path: "notes/slow.md", name: "slow.md", ext: "md" });
+  await new Promise(setImmediate);
+  app.closeArtifactDrawer();
+  resolveSlowArtifact();
+  await openPromise;
+  assert.equal(
+    app.getArtifactCacheForTest().has("notes/slow.md"),
+    false,
+    "late artifact response after close must be ignored"
+  );
+
+  // 3. Dock files clears currentFile on error
+  app.openDockFile("a.js");
+  await new Promise(setImmediate);
+  assert.equal(app.getDockFilesStateForTest().currentFile.path, "a.js");
+  assert.equal(app.getDockFilesStateForTest().error, null);
+
+  fileOk = false;
+  app.openDockFile("missing.js");
+  await new Promise(setImmediate);
+  assert.equal(
+    app.getDockFilesStateForTest().currentFile,
+    null,
+    "fetchDockFileContent must clear currentFile on error"
+  );
+  assert.equal(app.getDockFilesStateForTest().error, "File not found");
 });

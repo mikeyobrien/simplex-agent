@@ -225,6 +225,11 @@
     }
 
     function hidePicker() {
+      if (fetchTimer) {
+        clearTimeout(fetchTimer);
+        fetchTimer = null;
+      }
+      fetchSeq += 1;
       activeTrigger = null;
       pickerItems = [];
       selectedIdx = 0;
@@ -287,8 +292,9 @@
         menu.classList.remove("hidden");
         return;
       }
-      if (selectedIdx >= pickerItems.length) selectedIdx = 0;
-      if (selectedIdx < 0) selectedIdx = pickerItems.length - 1;
+      const maxShown = Math.min(pickerItems.length, 10);
+      if (selectedIdx >= maxShown) selectedIdx = 0;
+      if (selectedIdx < 0) selectedIdx = maxShown - 1;
 
       const rows = pickerItems.slice(0, 10).map(function (item, idx) {
         const meta = kindMeta(item.kind);

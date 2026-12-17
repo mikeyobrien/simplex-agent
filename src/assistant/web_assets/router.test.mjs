@@ -1,6 +1,6 @@
-import test from "node:test";
 import assert from "node:assert/strict";
 import { createRequire } from "node:module";
+import test from "node:test";
 
 const require = createRequire(import.meta.url);
 const Router = require("./router.js");
@@ -449,4 +449,59 @@ test("hash-only popstate is a no-op and isSpaNavigableUrl rejects non-http proto
   assert.equal(Router.isSpaNavigableUrl("javascript:alert(1)", ""), false);
   assert.equal(Router.isSpaNavigableUrl("tel:+15551234567", ""), false);
   assert.equal(Router.isSpaNavigableUrl("data:text/html,hi", ""), false);
+});
+
+test("ISM-22: resolveRoute exits pending with explicit error state on non-404 delegation load errors", () => {
+  const err500 = { status: 500, message: "Internal Server Error" };
+  const resolved = Router.resolveRoute(Router.parseUrl("/work/dlg_42"), {
+    jobs: [],
+    spaces: [],
+    detailsMap: new Map(),
+    errorsMap: new Map([["dlg_42", err500]]),
+    receivedSnapshot: true,
+  });
+  assert.equal(resolved.kind, "delegation");
+  assert.equal(resolved.resolution, "error");
+  assert.equal(resolved.delegationId, "dlg_42");
+  assert.deepEqual(resolved.error, err500);
+  assert.equal(resolved.documentTitle, "Error Loading Work Item · Simplex");
+
+  const err403 = { status: 403, message: "Forbidden" };
+  const resolvedRaw = Router.resolveRoute(Router.parseUrl("/work/missing-slug"), {
+    jobs: [],
+    spaces: [],
+    detailsMap: new Map(),
+    errorsMap: new Map([["missing-slug", err403]]),
+    receivedSnapshot: false,
+  });
+  assert.equal(resolvedRaw.resolution, "error");
+  assert.deepEqual(resolvedRaw.error, err403);
+});
+
+test("ISM-22: router.canonicalize bumps routeSeq and preserves subsequent popstate Back/Forward transitions", () => {
+  const browser = createMockBrowser("/work");
+  const router = Router.createRouter(browser.win);
+  const events = [];
+  router.start();
+  router.subscribe((ev) => events.push(ev));
+
+  router.navigate("/work/dlg_9");
+  const seqBeforeCanon = router.getSeq();
+  const changed = router.canonicalize("/work/build-fsm--dlg_9");
+  assert.equal(changed, true);
+  assert.equal(router.getSeq(), seqBeforeCanon + 1, "canonicalize must bump routeSeq");
+  assert.equal(router.getUrl(), "/work/build-fsm--dlg_9");
+
+  // No-op canonicalize to same URL must not bump seq
+  const seqAfterCanon = router.getSeq();
+  assert.equal(router.canonicalize("/work/build-fsm--dlg_9"), false);
+  assert.equal(router.getSeq(), seqAfterCanon);
+
+  // Back must transition cleanly to /work with incremented seq
+  browser.win.history.back();
+  const last = events[events.length - 1];
+  assert.equal(last.reason, "popstate");
+  assert.equal(last.url, "/work");
+  assert.equal(last.seq, seqAfterCanon + 1);
+  router.stop();
 });
