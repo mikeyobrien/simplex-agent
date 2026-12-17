@@ -52,6 +52,7 @@ pub fn modelContextWindowTokens(model_name: ?[]const u8) ?usize {
     {
         return 200_000;
     }
+    if (provider_mod.containsAsciiIgnoreCase(id, "qwen4")) return 262_144;
     if (provider_mod.containsAsciiIgnoreCase(id, "llama") or
         provider_mod.containsAsciiIgnoreCase(id, "deepseek") or
         provider_mod.containsAsciiIgnoreCase(id, "qwen"))
@@ -59,6 +60,189 @@ pub fn modelContextWindowTokens(model_name: ?[]const u8) ?usize {
         return 128_000;
     }
     return null;
+}
+
+pub fn resolveContextWindowTokens(
+    config_override: ?usize,
+    endpoint_tokens: ?usize,
+    model_name: ?[]const u8,
+) ?usize {
+    if (config_override) |tokens| {
+        if (tokens > 0) return tokens;
+    }
+    if (endpoint_tokens) |tokens| {
+        if (tokens > 0) return tokens;
+    }
+    return modelContextWindowTokens(model_name);
+}
+
+pub const GuardrailProfileSetting = enum {
+    auto,
+    minimal,
+    assisted,
+
+    pub fn name(self: GuardrailProfileSetting) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn parse(text: []const u8) ?GuardrailProfileSetting {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(trimmed, "auto")) return .auto;
+        if (std.ascii.eqlIgnoreCase(trimmed, "minimal")) return .minimal;
+        if (std.ascii.eqlIgnoreCase(trimmed, "assisted")) return .assisted;
+        return null;
+    }
+};
+
+pub const GuardrailProfile = enum {
+    minimal,
+    assisted,
+
+    pub fn name(self: GuardrailProfile) []const u8 {
+        return @tagName(self);
+    }
+
+    pub fn parse(text: []const u8) ?GuardrailProfile {
+        const trimmed = std.mem.trim(u8, text, " \t\r\n");
+        if (std.ascii.eqlIgnoreCase(trimmed, "minimal")) return .minimal;
+        if (std.ascii.eqlIgnoreCase(trimmed, "assisted")) return .assisted;
+        return null;
+    }
+
+    pub fn scanLeakedToolCalls(self: GuardrailProfile) bool {
+        return self == .assisted;
+    }
+
+    pub fn stripChatTemplateControlTokens(self: GuardrailProfile) bool {
+        return self == .assisted;
+    }
+
+    pub fn enableBehavioralNudges(self: GuardrailProfile) bool {
+        return self == .assisted;
+    }
+
+    pub fn enableLoopBreaker(self: GuardrailProfile) bool {
+        return self == .assisted;
+    }
+
+    pub fn enableProactiveCompaction(self: GuardrailProfile) bool {
+        return self == .assisted;
+    }
+
+    pub fn resolve(
+        setting: GuardrailProfileSetting,
+        provider_name: ?[]const u8,
+        endpoint_url: ?[]const u8,
+    ) GuardrailProfile {
+        return switch (setting) {
+            .minimal => .minimal,
+            .assisted => .assisted,
+            .auto => autoResolveGuardrailProfile(provider_name, endpoint_url),
+        };
+    }
+};
+
+fn parseIpv4Octets(host: []const u8) ?[4]u8 {
+    var octets: [4]u8 = undefined;
+    var parts = std.mem.splitScalar(u8, host, '.');
+    var count: usize = 0;
+    while (parts.next()) |part| {
+        if (count >= 4 or part.len == 0 or part.len > 3) return null;
+        octets[count] = std.fmt.parseInt(u8, part, 10) catch return null;
+        count += 1;
+    }
+    return if (count == 4) octets else null;
+}
+
+fn endsWithAsciiIgnoreCase(haystack: []const u8, suffix: []const u8) bool {
+    if (haystack.len < suffix.len) return false;
+    return std.ascii.eqlIgnoreCase(haystack[haystack.len - suffix.len ..], suffix);
+}
+
+fn extractUrlHost(url: []const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, url, " \t\r\n");
+    if (trimmed.len == 0) return null;
+    if (std.Uri.parse(trimmed)) |uri| {
+        const component = uri.host orelse return null;
+        const raw = switch (component) {
+            .raw => |s| s,
+            .percent_encoded => |s| s,
+        };
+        const stripped = std.mem.trim(u8, raw, "[]");
+        return if (stripped.len > 0) stripped else null;
+    } else |_| {
+        return null;
+    }
+}
+
+pub fn isLocalOrPrivateEndpoint(url: []const u8) bool {
+    const host = extractUrlHost(url) orelse return false;
+    if (std.ascii.eqlIgnoreCase(host, "localhost") or
+        endsWithAsciiIgnoreCase(host, ".localhost") or
+        endsWithAsciiIgnoreCase(host, ".local") or
+        endsWithAsciiIgnoreCase(host, ".lan") or
+        endsWithAsciiIgnoreCase(host, ".home") or
+        endsWithAsciiIgnoreCase(host, ".internal") or
+        endsWithAsciiIgnoreCase(host, ".ts.net"))
+    {
+        return true;
+    }
+    if (std.mem.indexOfScalar(u8, host, ':') != null) {
+        if (std.mem.eql(u8, host, "::1") or std.mem.eql(u8, host, "::")) return true;
+        if (host.len >= 2) {
+            const c0 = std.ascii.toLower(host[0]);
+            const c1 = std.ascii.toLower(host[1]);
+            if (c0 == 'f' and (c1 == 'c' or c1 == 'd')) return true;
+            if (host.len >= 3 and c0 == 'f' and c1 == 'e') {
+                const c2 = std.ascii.toLower(host[2]);
+                if (c2 == '8' or c2 == '9' or c2 == 'a' or c2 == 'b') return true;
+            }
+        }
+        return false;
+    }
+    if (std.mem.indexOfScalar(u8, host, '.') == null) {
+        return true;
+    }
+    if (parseIpv4Octets(host)) |octets| {
+        const a = octets[0];
+        const b = octets[1];
+        if (a == 127 or a == 10) return true;
+        if (a == 172 and b >= 16 and b <= 31) return true;
+        if (a == 192 and b == 168) return true;
+        if (a == 100 and b >= 64 and b <= 127) return true;
+        if (a == 169 and b == 254) return true;
+        if (a == 0 and b == 0 and octets[2] == 0 and octets[3] == 0) return true;
+        return false;
+    }
+    return false;
+}
+
+fn isCloudOrAcpProvider(provider_name: []const u8) bool {
+    const trimmed = std.mem.trim(u8, provider_name, " \t\r\n");
+    return std.ascii.eqlIgnoreCase(trimmed, "agy") or
+        std.ascii.eqlIgnoreCase(trimmed, "anthropic") or
+        std.ascii.eqlIgnoreCase(trimmed, "bedrock") or
+        std.ascii.eqlIgnoreCase(trimmed, "chatgpt") or
+        std.ascii.eqlIgnoreCase(trimmed, "claude") or
+        std.ascii.eqlIgnoreCase(trimmed, "claude_sdk") or
+        std.ascii.eqlIgnoreCase(trimmed, "claude-sdk") or
+        std.ascii.eqlIgnoreCase(trimmed, "codex") or
+        std.ascii.eqlIgnoreCase(trimmed, "codex_acp") or
+        std.ascii.eqlIgnoreCase(trimmed, "codex-acp") or
+        std.ascii.eqlIgnoreCase(trimmed, "openai");
+}
+
+fn autoResolveGuardrailProfile(provider_name: ?[]const u8, endpoint_url: ?[]const u8) GuardrailProfile {
+    if (endpoint_url) |url| {
+        const trimmed = std.mem.trim(u8, url, " \t\r\n");
+        if (trimmed.len > 0) {
+            return if (isLocalOrPrivateEndpoint(trimmed)) .assisted else .minimal;
+        }
+    }
+    if (provider_name) |name| {
+        if (isCloudOrAcpProvider(name)) return .minimal;
+    }
+    return .assisted;
 }
 
 pub fn proactiveCompactBytes(context_window_tokens: ?usize) usize {
@@ -327,6 +511,47 @@ pub const LoopGuard = struct {
             .call_hash = hashCall(tool_name, call_input),
             .outcome_hash = hashOutcome(failed, output),
         }, failed);
+    }
+
+    pub fn recordToolStepForProfile(
+        self: *LoopGuard,
+        profile: GuardrailProfile,
+        tool_name: []const u8,
+        call_input: []const u8,
+        output: []const u8,
+        failed: bool,
+    ) GuardAction {
+        if (!profile.enableLoopBreaker()) {
+            self.consecutive_truncations = 0;
+            self.consecutive_invalid_calls = 0;
+            return .none;
+        }
+        return self.recordToolStep(tool_name, call_input, output, failed);
+    }
+
+    pub fn recordInvalidCallForProfile(
+        self: *LoopGuard,
+        profile: GuardrailProfile,
+        tool_name: []const u8,
+        call_input: []const u8,
+        error_output: []const u8,
+    ) GuardAction {
+        if (!profile.enableLoopBreaker()) {
+            self.consecutive_truncations = 0;
+            return .none;
+        }
+        return self.recordInvalidCall(tool_name, call_input, error_output);
+    }
+
+    pub fn recordTruncatedReplyForProfile(
+        self: *LoopGuard,
+        profile: GuardrailProfile,
+    ) TruncationAction {
+        const action = self.recordTruncatedReply();
+        if (!profile.enableBehavioralNudges() and action == .reject_with_nudge) {
+            return .reject;
+        }
+        return action;
     }
 };
 
@@ -666,9 +891,20 @@ pub const NativeReplyKind = enum {
         empty_reply_retries: usize,
         leaked_tool_call_retries: usize,
     ) NativeReplyKind {
+        return classifyForProfile(.assisted, response, has_parked_items, has_tools, empty_reply_retries, leaked_tool_call_retries);
+    }
+
+    pub fn classifyForProfile(
+        profile: GuardrailProfile,
+        response: ChatResponse,
+        has_parked_items: bool,
+        has_tools: bool,
+        empty_reply_retries: usize,
+        leaked_tool_call_retries: usize,
+    ) NativeReplyKind {
         if (response.tool_calls.len > 0) return .tool_calls;
         if (std.mem.trim(u8, response.text, " \t\r\n").len > 0) {
-            if (has_tools and containsLeakedToolCall(response.text)) {
+            if (profile.scanLeakedToolCalls() and has_tools and containsLeakedToolCall(response.text)) {
                 if (leaked_tool_call_retries < max_leaked_tool_call_retries) {
                     return .retry_leaked_tool_call;
                 }
@@ -869,7 +1105,17 @@ pub fn prepareWireMessages(
     working: *std.ArrayList(OwnedMessage),
     compact_threshold_bytes: usize,
 ) error{OutOfMemory}![]provider_mod.Message {
-    if (totalWorkingBytes(working.items) > compact_threshold_bytes) {
+    return prepareWireMessagesForProfile(.assisted, allocator, system_prompt, working, compact_threshold_bytes);
+}
+
+pub fn prepareWireMessagesForProfile(
+    profile: GuardrailProfile,
+    allocator: std.mem.Allocator,
+    system_prompt: ?[]const u8,
+    working: *std.ArrayList(OwnedMessage),
+    compact_threshold_bytes: usize,
+) error{OutOfMemory}![]provider_mod.Message {
+    if (profile.enableProactiveCompaction() and totalWorkingBytes(working.items) > compact_threshold_bytes) {
         _ = try compactWorkingHistory(allocator, working);
     }
     return chat_mod.toWireMessages(allocator, system_prompt, working.items);
@@ -968,9 +1214,23 @@ pub fn makeToolResultMessage(
     output: []const u8,
     maybe_nudge: ?[]const u8,
 ) error{OutOfMemory}!OwnedMessage {
-    const clean_output = try stripChatTemplateTokens(allocator, output);
+    return makeToolResultMessageForProfile(.assisted, allocator, call, output, maybe_nudge);
+}
+
+pub fn makeToolResultMessageForProfile(
+    profile: GuardrailProfile,
+    allocator: std.mem.Allocator,
+    call: provider_mod.ToolCall,
+    output: []const u8,
+    maybe_nudge: ?[]const u8,
+) error{OutOfMemory}!OwnedMessage {
+    const effective_nudge = if (profile.enableBehavioralNudges()) maybe_nudge else null;
+    const clean_output = if (profile.stripChatTemplateControlTokens())
+        try stripChatTemplateTokens(allocator, output)
+    else
+        try allocator.dupe(u8, output);
     defer allocator.free(clean_output);
-    const content = if (maybe_nudge) |nudge|
+    const content = if (effective_nudge) |nudge|
         try std.fmt.allocPrint(allocator, "{s}\n\n{s}", .{ clean_output, nudge })
     else
         try allocator.dupe(u8, clean_output);
@@ -1237,4 +1497,107 @@ test "RetryCounters onEvent applies unified reset table across inbox drain, tool
     try std.testing.expectEqual(@as(usize, 0), state.counters.empty_reply_retries);
     try std.testing.expectEqual(@as(usize, 0), state.counters.leaked_tool_call_retries);
     try std.testing.expectEqual(@as(usize, 0), state.counters.parking_nudges);
+}
+
+test "resolveContextWindowTokens prioritizes config override over endpoint metadata over static fallback" {
+    try std.testing.expectEqual(@as(?usize, 356_864), resolveContextWindowTokens(356_864, 262_144, "openai/qwen3-coder"));
+    try std.testing.expectEqual(@as(?usize, 262_144), resolveContextWindowTokens(null, 262_144, "openai/qwen3-coder"));
+    try std.testing.expectEqual(@as(?usize, 262_144), resolveContextWindowTokens(0, 262_144, "openai/qwen3-coder"));
+    try std.testing.expectEqual(@as(?usize, 128_000), resolveContextWindowTokens(null, null, "openai/qwen3-coder"));
+    try std.testing.expectEqual(@as(?usize, 262_144), resolveContextWindowTokens(null, null, "reef/qwen4-35b-a3b"));
+    try std.testing.expectEqual(@as(?usize, null), resolveContextWindowTokens(null, null, "custom/unknown"));
+}
+
+test "GuardrailProfile resolves cloud and ACP providers to minimal and local endpoints to assisted with overrides" {
+    try std.testing.expectEqual(GuardrailProfile.minimal, GuardrailProfile.resolve(.auto, "agy", null));
+    try std.testing.expectEqual(GuardrailProfile.minimal, GuardrailProfile.resolve(.auto, "anthropic", null));
+    try std.testing.expectEqual(GuardrailProfile.minimal, GuardrailProfile.resolve(.auto, "bedrock", null));
+    try std.testing.expectEqual(GuardrailProfile.minimal, GuardrailProfile.resolve(.auto, "chatgpt", null));
+    try std.testing.expectEqual(GuardrailProfile.minimal, GuardrailProfile.resolve(.auto, "codex", null));
+    try std.testing.expectEqual(GuardrailProfile.minimal, GuardrailProfile.resolve(.auto, "claude", null));
+    try std.testing.expectEqual(GuardrailProfile.minimal, GuardrailProfile.resolve(.auto, "openai", null));
+    try std.testing.expectEqual(GuardrailProfile.minimal, GuardrailProfile.resolve(.auto, "openai", "https://api.openai.com/v1"));
+    try std.testing.expectEqual(GuardrailProfile.minimal, GuardrailProfile.resolve(.auto, "openrouter", "https://openrouter.ai/api/v1"));
+
+    try std.testing.expectEqual(GuardrailProfile.assisted, GuardrailProfile.resolve(.auto, "openai", "http://127.0.0.1:8000/v1"));
+    try std.testing.expectEqual(GuardrailProfile.assisted, GuardrailProfile.resolve(.auto, "openai", "http://localhost:11434/v1"));
+    try std.testing.expectEqual(GuardrailProfile.assisted, GuardrailProfile.resolve(.auto, "reef-qwen4", "http://100.88.42.10:8000/v1"));
+    try std.testing.expectEqual(GuardrailProfile.assisted, GuardrailProfile.resolve(.auto, "reef-qwen4", "http://reef.tail99.ts.net:8000/v1"));
+    try std.testing.expectEqual(GuardrailProfile.assisted, GuardrailProfile.resolve(.auto, "lan-vllm", "http://192.168.1.50:8000/v1"));
+    try std.testing.expectEqual(GuardrailProfile.assisted, GuardrailProfile.resolve(.auto, "lan-vllm", "http://10.0.0.5:8000/v1"));
+    try std.testing.expectEqual(GuardrailProfile.assisted, GuardrailProfile.resolve(.auto, "lan-vllm", "http://172.20.0.4:8000/v1"));
+    try std.testing.expectEqual(GuardrailProfile.assisted, GuardrailProfile.resolve(.auto, "lan-vllm", "http://gpu-box:8000/v1"));
+    try std.testing.expectEqual(GuardrailProfile.assisted, GuardrailProfile.resolve(.auto, "lan-vllm", "http://[::1]:8000/v1"));
+
+    try std.testing.expectEqual(GuardrailProfile.minimal, GuardrailProfile.resolve(.minimal, "reef-qwen4", "http://127.0.0.1:8000/v1"));
+    try std.testing.expectEqual(GuardrailProfile.assisted, GuardrailProfile.resolve(.assisted, "bedrock", null));
+
+    try std.testing.expectEqual(GuardrailProfileSetting.auto, GuardrailProfileSetting.parse("auto").?);
+    try std.testing.expectEqual(GuardrailProfileSetting.minimal, GuardrailProfileSetting.parse("minimal").?);
+    try std.testing.expectEqual(GuardrailProfileSetting.assisted, GuardrailProfileSetting.parse("assisted").?);
+    try std.testing.expectEqual(@as(?GuardrailProfileSetting, null), GuardrailProfileSetting.parse("invalid"));
+}
+
+test "GuardrailProfile isolates leaked-tag scanning, chat-template stripping, loop nudges, and proactive compaction to assisted" {
+    const allocator = std.testing.allocator;
+    const leaked = ChatResponse{
+        .model = @constCast("test"),
+        .text = @constCast("<tool_call>\n<function=bash>\n<parameter=cmd>ls</parameter>\n</function>\n</tool_call>"),
+    };
+    try std.testing.expectEqual(NativeReplyKind.prose, NativeReplyKind.classifyForProfile(.minimal, leaked, false, true, 0, 0));
+    try std.testing.expectEqual(NativeReplyKind.retry_leaked_tool_call, NativeReplyKind.classifyForProfile(.assisted, leaked, false, true, 0, 0));
+
+    const call = provider_mod.ToolCall{
+        .id = @constCast("c1"),
+        .name = @constCast("codemode"),
+        .arguments = @constCast("{}"),
+    };
+    const token = chat_template_control_tokens[0];
+    const tagged = try std.fmt.allocPrint(allocator, "ok{s}end", .{token});
+    defer allocator.free(tagged);
+
+    var minimal_msg = try makeToolResultMessageForProfile(.minimal, allocator, call, tagged, repeat_nudge_text);
+    defer minimal_msg.deinit(allocator);
+    try std.testing.expectEqualStrings(tagged, minimal_msg.contentSlice());
+
+    var assisted_msg = try makeToolResultMessageForProfile(.assisted, allocator, call, tagged, repeat_nudge_text);
+    defer assisted_msg.deinit(allocator);
+    try std.testing.expect(std.mem.indexOf(u8, assisted_msg.contentSlice(), token) == null);
+    try std.testing.expect(std.mem.indexOf(u8, assisted_msg.contentSlice(), repeat_nudge_text) != null);
+
+    var minimal_guard: LoopGuard = .{};
+    for (0..6) |_| {
+        try std.testing.expectEqual(GuardAction.none, minimal_guard.recordToolStepForProfile(.minimal, "codemode", "{}", "same", false));
+    }
+    try std.testing.expectEqual(TruncationAction.reject, minimal_guard.recordTruncatedReplyForProfile(.minimal));
+    try std.testing.expectEqual(TruncationAction.reject, minimal_guard.recordTruncatedReplyForProfile(.minimal));
+    try std.testing.expectEqual(TruncationAction.reject, minimal_guard.recordTruncatedReplyForProfile(.minimal));
+    try std.testing.expectEqual(TruncationAction.stop, minimal_guard.recordTruncatedReplyForProfile(.minimal));
+
+    var assisted_guard: LoopGuard = .{};
+    try std.testing.expectEqual(GuardAction.none, assisted_guard.recordToolStepForProfile(.assisted, "codemode", "{}", "same", false));
+    try std.testing.expectEqual(GuardAction.none, assisted_guard.recordToolStepForProfile(.assisted, "codemode", "{}", "same", false));
+    try std.testing.expectEqual(GuardAction.nudge_repeat, assisted_guard.recordToolStepForProfile(.assisted, "codemode", "{}", "same", false));
+
+    var working: std.ArrayList(OwnedMessage) = .empty;
+    defer {
+        for (working.items) |msg| msg.deinit(allocator);
+        working.deinit(allocator);
+    }
+    const big = try allocator.alloc(u8, 4096);
+    defer allocator.free(big);
+    @memset(big, 'a');
+    try working.ensureUnusedCapacity(allocator, 4);
+    working.appendAssumeCapacity(try OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "prompt"), &.{}, null, null));
+    working.appendAssumeCapacity(try OwnedMessage.create(allocator, .tool, try allocator.dupe(u8, big), &.{}, try allocator.dupe(u8, "c1"), try allocator.dupe(u8, "codemode")));
+    working.appendAssumeCapacity(try OwnedMessage.create(allocator, .assistant, try allocator.dupe(u8, "step 1"), &.{}, null, null));
+    working.appendAssumeCapacity(try OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "next"), &.{}, null, null));
+
+    const minimal_wire = try prepareWireMessagesForProfile(.minimal, allocator, null, &working, 256);
+    defer allocator.free(minimal_wire);
+    try std.testing.expectEqual(@as(usize, 4096), working.items[1].contentSlice().len);
+
+    const assisted_wire = try prepareWireMessagesForProfile(.assisted, allocator, null, &working, 256);
+    defer allocator.free(assisted_wire);
+    try std.testing.expect(working.items[1].contentSlice().len < 4096);
 }

@@ -282,6 +282,20 @@ pub fn formatTruncatedToolCallError(allocator: std.mem.Allocator, usage: Usage) 
     return std.json.Stringify.valueAlloc(allocator, .{ .@"error" = message }, .{});
 }
 
+pub const ModelInfo = struct {
+    id: []u8,
+    context_window_tokens: ?usize = null,
+
+    pub fn deinit(self: ModelInfo, allocator: std.mem.Allocator) void {
+        allocator.free(self.id);
+    }
+};
+
+pub fn freeModelInfos(allocator: std.mem.Allocator, infos: []const ModelInfo) void {
+    for (infos) |info| info.deinit(allocator);
+    if (infos.len > 0) allocator.free(infos);
+}
+
 pub const ChatProvider = struct {
     ptr: *anyopaque,
     vtable: *const VTable,
@@ -302,6 +316,18 @@ pub const ChatProvider = struct {
             io: std.Io,
             request: ChatRequest,
         ) Error!ChatResponse,
+        cachedContextWindowTokens: ?*const fn (
+            ptr: *anyopaque,
+            io: std.Io,
+        ) ?usize = null,
+        contextWindowTokens: ?*const fn (
+            ptr: *anyopaque,
+            allocator: std.mem.Allocator,
+            io: std.Io,
+        ) ?usize = null,
+        endpointUrl: ?*const fn (
+            ptr: *anyopaque,
+        ) ?[]const u8 = null,
     };
 
     pub fn complete(
@@ -311,6 +337,28 @@ pub const ChatProvider = struct {
         request: ChatRequest,
     ) Error!ChatResponse {
         return self.vtable.complete(self.ptr, allocator, io, request);
+    }
+
+    pub fn cachedContextWindowTokens(
+        self: ChatProvider,
+        io: std.Io,
+    ) ?usize {
+        const f = self.vtable.cachedContextWindowTokens orelse return null;
+        return f(self.ptr, io);
+    }
+
+    pub fn contextWindowTokens(
+        self: ChatProvider,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+    ) ?usize {
+        const f = self.vtable.contextWindowTokens orelse return null;
+        return f(self.ptr, allocator, io);
+    }
+
+    pub fn endpointUrl(self: ChatProvider) ?[]const u8 {
+        const f = self.vtable.endpointUrl orelse return null;
+        return f(self.ptr);
     }
 };
 
@@ -405,6 +453,8 @@ pub const ScriptedChatProvider = struct {
     model: []const u8,
     steps: []const Step,
     next_index: usize = 0,
+    context_window_tokens: ?usize = null,
+    endpoint_url: ?[]const u8 = null,
     recorded_requests: std.ArrayList([]RecordedMessage) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, model: []const u8, steps: []const Step) ScriptedChatProvider {
@@ -428,8 +478,33 @@ pub const ScriptedChatProvider = struct {
             .ptr = self,
             .vtable = &.{
                 .complete = completeErased,
+                .cachedContextWindowTokens = cachedContextWindowTokensErased,
+                .contextWindowTokens = contextWindowTokensErased,
+                .endpointUrl = endpointUrlErased,
             },
         };
+    }
+
+    fn cachedContextWindowTokensErased(
+        ptr: *anyopaque,
+        _: std.Io,
+    ) ?usize {
+        const self: *const ScriptedChatProvider = @ptrCast(@alignCast(ptr));
+        return self.context_window_tokens;
+    }
+
+    fn contextWindowTokensErased(
+        ptr: *anyopaque,
+        _: std.mem.Allocator,
+        _: std.Io,
+    ) ?usize {
+        const self: *const ScriptedChatProvider = @ptrCast(@alignCast(ptr));
+        return self.context_window_tokens;
+    }
+
+    fn endpointUrlErased(ptr: *anyopaque) ?[]const u8 {
+        const self: *const ScriptedChatProvider = @ptrCast(@alignCast(ptr));
+        return self.endpoint_url;
     }
 
     pub fn recordedCount(self: *const ScriptedChatProvider) usize {

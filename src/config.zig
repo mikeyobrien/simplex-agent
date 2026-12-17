@@ -5,7 +5,10 @@ const mcp_config_mod = @import("mcp/config.zig");
 const openai_compat_mod = @import("providers/openai_compat.zig");
 const provider_mod = @import("providers/provider.zig");
 const tool_card_mod = @import("tui/tool_card.zig");
+const turn_policy_mod = @import("agent/turn_policy.zig");
 
+pub const GuardrailProfile = turn_policy_mod.GuardrailProfile;
+pub const GuardrailProfileSetting = turn_policy_mod.GuardrailProfileSetting;
 pub const LayoutMode = codeshape.LayoutMode;
 pub const ProviderReasoningMode = openai_compat_mod.ReasoningMode;
 pub const ReasoningEffort = provider_mod.ReasoningEffort;
@@ -81,6 +84,7 @@ pub const ProviderProfile = struct {
     default_effort: ?ReasoningEffort = null,
     reasoning_mode: ?ProviderReasoningMode = null,
     max_context: ?usize = null,
+    guardrail_profile: ?GuardrailProfileSetting = null,
 };
 
 pub fn isValidProviderAlias(name: []const u8) bool {
@@ -176,6 +180,10 @@ pub const ProviderMap = struct {
                 try writer.objectField("max_context");
                 try writer.write(max_ctx);
             }
+            if (profile.guardrail_profile) |gp| {
+                try writer.objectField("guardrail_profile");
+                try writer.write(gp.name());
+            }
             try writer.endObject();
         }
         try writer.endObject();
@@ -270,9 +278,16 @@ fn parseProviderProfileObject(
     }
 
     var max_context: ?usize = null;
-    if (obj.get("max_context")) |v| {
+    if (obj.get("context_window") orelse obj.get("max_context")) |v| {
         if (v == .integer and v.integer > 0) {
             max_context = std.math.cast(usize, v.integer);
+        }
+    }
+
+    var guardrail_profile: ?GuardrailProfileSetting = null;
+    if (obj.get("guardrail_profile")) |v| {
+        if (v == .string) {
+            guardrail_profile = GuardrailProfileSetting.parse(v.string);
         }
     }
 
@@ -287,6 +302,7 @@ fn parseProviderProfileObject(
         .default_effort = default_effort_val,
         .reasoning_mode = reasoning_mode,
         .max_context = max_context,
+        .guardrail_profile = guardrail_profile,
     };
 }
 
@@ -1532,6 +1548,8 @@ pub const RawConfig = struct {
     base_url: ?[]const u8 = null,
     region: ?[]const u8 = null,
     api_key: ?[]const u8 = null,
+    context_window: ?usize = null,
+    guardrail_profile: ?[]const u8 = null,
     providers: ?ProviderMap = null,
     remotes: ?RemoteMap = null,
     hooks: ?HooksConfig = null,
@@ -1590,6 +1608,8 @@ pub const LoadedConfig = struct {
     base_url: ?[]u8 = null,
     region: ?[]u8 = null,
     api_key: ?[]u8 = null,
+    context_window: ?usize = null,
+    guardrail_profile: ?GuardrailProfileSetting = null,
     assistant_workspace: ?[]u8 = null,
     assistant_worktree_gc: ?bool = null,
     assistant_web_enabled: ?bool = null,
@@ -1625,6 +1645,25 @@ pub const LoadedConfig = struct {
 
     pub fn findProviderProfile(self: *const LoadedConfig, alias: []const u8) ?ProviderProfile {
         return findProviderProfileInSlice(self.provider_profiles, alias);
+    }
+
+    pub fn effectiveGuardrailProfileSetting(self: *const LoadedConfig, provider_alias: ?[]const u8) GuardrailProfileSetting {
+        if (provider_alias) |alias| {
+            if (self.findProviderProfile(alias)) |profile| {
+                if (profile.guardrail_profile) |setting| return setting;
+            }
+        }
+        return self.guardrail_profile orelse .auto;
+    }
+
+    pub fn effectiveContextWindowOverride(self: *const LoadedConfig, active_max_context: ?usize) ?usize {
+        if (active_max_context) |tokens| {
+            if (tokens > 0) return tokens;
+        }
+        if (self.context_window) |tokens| {
+            if (tokens > 0) return tokens;
+        }
+        return null;
     }
 
     pub fn findRemoteProfile(self: *const LoadedConfig, name: []const u8) ?RemoteProfile {
@@ -2054,6 +2093,8 @@ fn writeConfigFile(
         .base_url = cfg.base_url,
         .region = cfg.region,
         .api_key = cfg.api_key,
+        .context_window = cfg.context_window,
+        .guardrail_profile = if (cfg.guardrail_profile) |gp| gp.name() else null,
         .providers = if (cfg.provider_profiles.len != 0) .{ .entries = cfg.provider_profiles } else null,
         .remotes = if (cfg.remotes.len != 0) .{ .entries = cfg.remotes } else null,
         .hooks = if (!cfg.hooks.isEmpty()) cfg.hooks else null,
@@ -2263,6 +2304,7 @@ fn mergeLayer(
                 .default_effort = profile.default_effort,
                 .reasoning_mode = profile.reasoning_mode,
                 .max_context = profile.max_context,
+                .guardrail_profile = profile.guardrail_profile,
             };
         }
         if (dst.provider_storage) |*previous| previous.deinit();
@@ -2319,6 +2361,12 @@ fn mergeLayer(
     }
     if (src.api_key) |val| {
         if (val.len > 0) try replaceOwned(allocator, &dst.api_key, val);
+    }
+    if (src.context_window) |val| {
+        if (val > 0) dst.context_window = val;
+    }
+    if (src.guardrail_profile) |val| {
+        if (GuardrailProfileSetting.parse(val)) |parsed| dst.guardrail_profile = parsed;
     }
 }
 
@@ -4427,4 +4475,74 @@ test "review.cdp defaults to false, supports global opt-in, and ignores workspac
     });
     defer opted_out.deinit(allocator);
     try std.testing.expect(!opted_out.review().cdp);
+}
+
+test "config loads optional guardrail_profile and context_window overrides backwards-compatibly" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = root_buf[0..try tmp.dir.realPath(io, &root_buf)];
+    const global_dir = try std.fs.path.join(allocator, &.{ root, "global" });
+    defer allocator.free(global_dir);
+    const project_dir = try std.fs.path.join(allocator, &.{ root, "project" });
+    defer allocator.free(project_dir);
+    try tmp.dir.createDirPath(io, "global");
+    try tmp.dir.createDirPath(io, "project/.simplex");
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/config.json",
+        .data =
+        \\{
+        \\  "model": "bedrock/us.anthropic.claude-sonnet-4-6"
+        \\}
+        \\
+        ,
+    });
+
+    const baseline = try load(allocator, io, .{
+        .cwd = project_dir,
+        .global_dir = global_dir,
+    });
+    defer baseline.deinit(allocator);
+    try std.testing.expectEqual(@as(?usize, null), baseline.context_window);
+    try std.testing.expectEqual(@as(?GuardrailProfileSetting, null), baseline.guardrail_profile);
+    try std.testing.expectEqual(GuardrailProfileSetting.auto, baseline.effectiveGuardrailProfileSetting("bedrock"));
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "global/config.json",
+        .data =
+        \\{
+        \\  "context_window": 196608,
+        \\  "guardrail_profile": "minimal",
+        \\  "providers": {
+        \\    "reef-qwen4": {
+        \\      "dialect": "openai",
+        \\      "base_url": "http://100.88.1.2:8000/v1",
+        \\      "context_window": 262144,
+        \\      "guardrail_profile": "assisted"
+        \\    }
+        \\  }
+        \\}
+        \\
+        ,
+    });
+
+    const configured = try load(allocator, io, .{
+        .cwd = project_dir,
+        .global_dir = global_dir,
+    });
+    defer configured.deinit(allocator);
+
+    try std.testing.expectEqual(@as(?usize, 196_608), configured.context_window);
+    try std.testing.expectEqual(@as(?GuardrailProfileSetting, .minimal), configured.guardrail_profile);
+    try std.testing.expectEqual(GuardrailProfileSetting.minimal, configured.effectiveGuardrailProfileSetting("openai"));
+    try std.testing.expectEqual(GuardrailProfileSetting.assisted, configured.effectiveGuardrailProfileSetting("reef-qwen4"));
+    const reef = configured.findProviderProfile("reef-qwen4").?;
+    try std.testing.expectEqual(@as(?usize, 262_144), reef.max_context);
+    try std.testing.expectEqual(@as(?usize, 262_144), configured.effectiveContextWindowOverride(reef.max_context));
+    try std.testing.expectEqual(@as(?usize, 196_608), configured.effectiveContextWindowOverride(null));
 }
