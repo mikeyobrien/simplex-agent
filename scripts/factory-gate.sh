@@ -261,7 +261,7 @@ if (stepsOk !== stepsTotal || stepsTotal < 14) {
   console.error("[stage-2] FAILED: Zig build steps incomplete (" + stepsOk + "/" + stepsTotal + ")");
   process.exit(1);
 }
-const MIN_APP_ZIG_TESTS = 930;
+const MIN_APP_ZIG_TESTS = 937;
 const MAX_ZIG_SKIPS = 2;
 const appSuiteMatch = log.match(/run test simplex-agent-tests\s+(?:(cached)|(\d+)\s+pass(?:,\s+(\d+)\s+skip)?\s+\((\d+)\s+total\))/);
 const appSuiteCached = Boolean(appSuiteMatch && appSuiteMatch[1] === "cached");

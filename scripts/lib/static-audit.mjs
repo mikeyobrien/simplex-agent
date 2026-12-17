@@ -8,9 +8,10 @@ const WEB_ASSETS_DIR = path.join(ROOT, "src", "assistant", "web_assets");
 const WEB_SERVER_ZIG = path.join(ROOT, "src", "assistant", "web_server.zig");
 const SCRIPTS_DIR = path.join(ROOT, "scripts");
 
-const MIN_JS_TESTS = 94;
-const MIN_ZIG_STATIC_TESTS = 938;
+const MIN_JS_TESTS = 124;
+const MIN_ZIG_STATIC_TESTS = 945;
 const MAX_ZIG_SKIP_DECLS = 7;
+const MIN_EMBEDDED_ASSETS = 21;
 
 const failures = [];
 const checks = {};
@@ -653,9 +654,13 @@ function checkAssetIntegrity() {
       }
     }
   }
-  // Core runtime assets always required by PWA
+  // Core runtime assets always required by PWA (including dynamic ES module & Ghostty WASM assets)
   referencedAssets.add("index.html");
   referencedAssets.add("sw.js");
+  referencedAssets.add("terminal/ghostty-vt.wasm");
+  referencedAssets.add("terminal/ghostty-web.js");
+  referencedAssets.add("terminal/terminal-utils.mjs");
+  referencedAssets.add("terminal/terminal-panel.js");
 
   const webServerZig = fs.existsSync(WEB_SERVER_ZIG) ? fs.readFileSync(WEB_SERVER_ZIG, "utf8") : "";
   const verified = [];
@@ -682,7 +687,13 @@ function checkAssetIntegrity() {
     }
     verified.push({ asset, bytes: stat.size });
   }
-  checks.assetIntegrity = { count: verified.length, assets: verified };
+  if (verified.length < MIN_EMBEDDED_ASSETS) {
+    fail(
+      "asset_integrity",
+      `Verified embedded asset count dropped below floor: ${verified.length} < ${MIN_EMBEDDED_ASSETS}`
+    );
+  }
+  checks.assetIntegrity = { count: verified.length, floor: MIN_EMBEDDED_ASSETS, assets: verified };
 }
 
 // 3. CSS structural sanity

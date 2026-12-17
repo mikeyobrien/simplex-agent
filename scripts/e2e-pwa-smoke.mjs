@@ -174,6 +174,7 @@ async function runSecurityAndAssetProbes(baseUrl, assetsBaseUrl, token) {
     { method: "GET", path: "/api/transcript" },
     { method: "GET", path: "/api/models" },
     { method: "GET", path: "/api/auth/check" },
+    { method: "GET", path: "/api/terminal/sessions" },
     { method: "POST", path: "/api/submit", body: JSON.stringify({ text: "unauth probe" }) },
   ];
 
@@ -870,6 +871,232 @@ async function main() {
       }
     }
 
+    // 3F-2. v0.6.0 Integration Gate: Ghostty VT WASM Terminal + Unified Right-Dock Split + Canonical URL Router Deep-Link
+    const preNavInPageErrors = evalJson(
+      abPath,
+      sessionId,
+      `JSON.stringify({ errors: window.__factoryErrors || [], consoleErrors: window.__factoryConsoleErrors || [] })`
+    );
+
+    // 3F-2a. Open Ghostty VT WASM Terminal inside unified Right-Dock and verify live PTY echo
+    const dockOpenState = evalJson(
+      abPath,
+      sessionId,
+      `(function () {
+        if (!window.SimplexDock || typeof window.SimplexDock.open !== "function") {
+          return JSON.stringify({ ok: false, reason: "SimplexDock missing" });
+        }
+        window.SimplexDock.open("terminal");
+        return JSON.stringify({
+          ok: true,
+          dockOpen: Boolean(document.getElementById("app")?.classList.contains("dock-open")),
+          terminalPanes: document.querySelectorAll("#dockTerminalPane").length,
+          lenses: Array.from(document.querySelectorAll("#dockLensSwitcher [data-dock-lens]")).map((el) => el.getAttribute("data-dock-lens"))
+        });
+      })()`
+    );
+
+    let termReady = false;
+    let termState = null;
+    for (let i = 0; i < 40; i++) {
+      await sleep(200);
+      termState = evalJson(
+        abPath,
+        sessionId,
+        `JSON.stringify(window.SimplexTerminal ? window.SimplexTerminal.getState() : { missing: true })`
+      );
+      if (
+        termState.ghosttyLoaded &&
+        termState.termOpen &&
+        termState.wsOpen &&
+        termState.activeSessionId
+      ) {
+        termReady = true;
+        break;
+      }
+    }
+
+    let termEchoMatched = false;
+    if (termReady) {
+      evalJson(
+        abPath,
+        sessionId,
+        `JSON.stringify({ sent: Boolean(window.SimplexTerminal.sendInput("echo SIMPLEX_V060_GHOSTTY_OK\\n")) })`
+      );
+      for (let i = 0; i < 25; i++) {
+        await sleep(150);
+        const screenProbe = evalJson(
+          abPath,
+          sessionId,
+          `JSON.stringify({ text: window.SimplexTerminal.readScreenText() })`
+        );
+        if (screenProbe.text && screenProbe.text.includes("SIMPLEX_V060_GHOSTTY_OK")) {
+          termEchoMatched = true;
+          break;
+        }
+      }
+    }
+
+    const termShot = path.join(screenshotsDir, "07-ghostty-terminal-desktop-1440x900.png");
+    runAgentBrowser(abPath, sessionId, ["screenshot", termShot]);
+    report.screenshots.ghosttyTerminalDesktop = termShot;
+
+    const termOverflow = evalJson(
+      abPath,
+      sessionId,
+      `JSON.stringify({ overflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth) })`
+    );
+
+    // 3F-2b. Switch to unified Split lens (Browser + Ghostty Terminal side-by-side)
+    const splitState = evalJson(
+      abPath,
+      sessionId,
+      `(function () {
+        window.SimplexDock.open("split");
+        const wrap = document.querySelector(".dock-split-wrap");
+        const browserVisible = Boolean(document.getElementById("browserPanel") && !document.getElementById("browserPanel").classList.contains("hidden"));
+        const termVisible = Boolean(document.getElementById("dockTerminalPane") && !document.getElementById("dockTerminalPane").classList.contains("hidden"));
+        const overflowPx = Math.max(0, document.documentElement.scrollWidth - window.innerWidth);
+        return JSON.stringify({
+          splitWrapPresent: Boolean(wrap),
+          browserVisible,
+          termVisible,
+          terminalPanes: document.querySelectorAll("#dockTerminalPane").length,
+          overflowPx
+        });
+      })()`
+    );
+    await sleep(250);
+    const splitShot = path.join(screenshotsDir, "08-right-dock-split-desktop-1440x900.png");
+    runAgentBrowser(abPath, sessionId, ["screenshot", splitShot]);
+    report.screenshots.rightDockSplitDesktop = splitShot;
+
+    // Cleanly close test PTY session and dock
+    if (termState && termState.activeSessionId) {
+      await fetch(
+        `${baseUrl}/api/terminal/sessions?session=${encodeURIComponent(termState.activeSessionId)}`,
+        {
+          method: "DELETE",
+          headers: { Authorization: `Bearer ${token}` },
+        }
+      ).catch(() => {});
+    }
+    evalJson(
+      abPath,
+      sessionId,
+      `JSON.stringify({ closed: (window.SimplexDock && window.SimplexDock.close(), true) })`
+    );
+
+    // 3F-2c. Canonical URL Router + Zig SPA Deep-Link Fallback (reload on /work/recent + unknown route recovery)
+    runAgentBrowser(abPath, sessionId, ["open", `${baseUrl}/work/recent`]);
+    let deepLinkReady = false;
+    let deepLinkState = null;
+    for (let i = 0; i < 30; i++) {
+      await sleep(200);
+      deepLinkState = evalJson(
+        abPath,
+        sessionId,
+        `JSON.stringify({
+          pathname: window.location.pathname,
+          gateHidden: Boolean(document.getElementById("authGate")?.classList.contains("hidden")),
+          workVisible: Boolean(document.getElementById("workDashboard") && !document.getElementById("workDashboard").classList.contains("hidden")),
+          recentActive: Boolean(document.getElementById("wdTabRecent")?.classList.contains("active")),
+          overflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth)
+        })`
+      );
+      if (
+        deepLinkState.gateHidden &&
+        deepLinkState.pathname === "/work/recent" &&
+        deepLinkState.workVisible &&
+        deepLinkState.recentActive
+      ) {
+        deepLinkReady = true;
+        break;
+      }
+    }
+
+    runAgentBrowser(abPath, sessionId, ["open", `${baseUrl}/nonexistent-v060-route`]);
+    let recoveryReady = false;
+    let recoveryState = null;
+    for (let i = 0; i < 25; i++) {
+      await sleep(200);
+      recoveryState = evalJson(
+        abPath,
+        sessionId,
+        `JSON.stringify({
+          pathname: window.location.pathname,
+          gateHidden: Boolean(document.getElementById("authGate")?.classList.contains("hidden")),
+          hasRecoveryCard: Boolean(document.querySelector(".route-recovery-card")),
+          overflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth)
+        })`
+      );
+      if (recoveryState.gateHidden && recoveryState.hasRecoveryCard) {
+        recoveryReady = true;
+        break;
+      }
+    }
+
+    if (recoveryReady) {
+      runAgentBrowser(abPath, sessionId, ["click", '[data-action="route-go-assistant"]']);
+      await sleep(250);
+    }
+    const postRecoveryPath = evalJson(
+      abPath,
+      sessionId,
+      `JSON.stringify({ pathname: window.location.pathname })`
+    );
+
+    report.v060 = {
+      dockOpenState,
+      termReady,
+      termState,
+      termEchoMatched,
+      termOverflowPx: termOverflow.overflowPx,
+      splitState,
+      deepLinkReady,
+      deepLinkState,
+      recoveryReady,
+      recoveryState,
+      postRecoveryPath: postRecoveryPath.pathname,
+    };
+
+    if (!dockOpenState.ok || dockOpenState.terminalPanes !== 1) {
+      failures.push(
+        `Unified Right-Dock terminal invariant failed: ${JSON.stringify(dockOpenState)}`
+      );
+    }
+    if (!termReady || !termEchoMatched) {
+      failures.push(
+        `Ghostty VT WASM terminal live PTY check failed: termReady=${termReady}, echo=${termEchoMatched}, state=${JSON.stringify(termState)}`
+      );
+    }
+    if ((termOverflow.overflowPx || 0) > 0) {
+      failures.push(
+        `Ghostty Terminal pane caused horizontal overflow: ${termOverflow.overflowPx}px`
+      );
+    }
+    if (
+      !splitState.splitWrapPresent ||
+      !splitState.browserVisible ||
+      !splitState.termVisible ||
+      splitState.terminalPanes !== 1 ||
+      (splitState.overflowPx || 0) > 0
+    ) {
+      failures.push(
+        `Unified Right-Dock Split lens invariant failed: ${JSON.stringify(splitState)}`
+      );
+    }
+    if (!deepLinkReady || (deepLinkState && deepLinkState.overflowPx > 0)) {
+      failures.push(
+        `Canonical URL Router SPA deep-link (/work/recent) failed: ${JSON.stringify(deepLinkState)}`
+      );
+    }
+    if (!recoveryReady || postRecoveryPath.pathname !== "/") {
+      failures.push(
+        `Canonical URL Router unknown-route recovery failed: recovery=${JSON.stringify(recoveryState)}, afterClick=${JSON.stringify(postRecoveryPath)}`
+      );
+    }
+
     // Collect final browser errors, console errors, and network failures
     const abErrors = runAgentBrowser(abPath, sessionId, ["errors"], ["--json"])?.data?.errors || [];
     const abConsoleErrors = (
@@ -887,8 +1114,16 @@ async function main() {
       `JSON.stringify({ errors: window.__factoryErrors || [], consoleErrors: window.__factoryConsoleErrors || [] })`
     );
 
-    report.browser.pageErrors = [...abErrors, ...(inPageErrors.errors || [])];
-    report.browser.consoleErrors = [...abConsoleErrors, ...(inPageErrors.consoleErrors || [])];
+    report.browser.pageErrors = [
+      ...abErrors,
+      ...(preNavInPageErrors.errors || []),
+      ...(inPageErrors.errors || []),
+    ];
+    report.browser.consoleErrors = [
+      ...abConsoleErrors,
+      ...(preNavInPageErrors.consoleErrors || []),
+      ...(inPageErrors.consoleErrors || []),
+    ];
     report.browser.failedRequests = failedNetReqs;
 
     if (report.browser.pageErrors.length > 0) {

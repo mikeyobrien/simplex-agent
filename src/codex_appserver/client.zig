@@ -890,7 +890,7 @@ pub const Client = struct {
         errdefer self.disconnectLocked();
 
         const init_id = self.allocRequestId();
-        const init_line = try protocol.buildInitializeRequest(self.allocator, init_id, "simplex", "0.5.0");
+        const init_line = try protocol.buildInitializeRequest(self.allocator, init_id, "simplex", "0.6.0");
         defer self.allocator.free(init_line);
         try self.stdio.writeAll(self.io, init_line);
         const init_resp = try self.waitForResponseLocked(init_id, handshake_timeout_ms, cancelled);
