@@ -160,6 +160,39 @@ pub const JobState = enum {
     }
 };
 
+pub const NeedsYouReason = union(enum) {
+    overdue_wake: i64,
+    cap_blocked: CapKind,
+    settled_failure,
+    question: []const u8,
+    unspecified,
+};
+
+pub const JobPhase = union(enum) {
+    scheduled: ?WakeSpec,
+    queued,
+    running: ?i64,
+    waiting: []const u8,
+    needs_you: NeedsYouReason,
+    ready: bool,
+    delivery_blocked,
+    paused,
+    contact_lost,
+    failed,
+    handled: ?i64,
+};
+
+pub const OwnerWriteHealth = enum {
+    healthy,
+    write_faulted,
+};
+
+pub const StoreMode = union(enum) {
+    memory,
+    owner: OwnerWriteHealth,
+    observer,
+};
+
 pub const EventKind = enum {
     request,
     progress,
@@ -833,6 +866,39 @@ const JobRecord = struct {
         return self.workflow.wake != null or self.workflow.handoff_packet != null;
     }
 
+    fn isArmedWake(self: *const JobRecord) bool {
+        return self.state == .scheduled and self.workflow.wake != null;
+    }
+
+    fn needsYouReason(self: *const JobRecord) ?NeedsYouReason {
+        if (self.state != .needs_you) return null;
+        if (self.overdue_ms) |ms| return .{ .overdue_wake = ms };
+        if (self.cap_blocker) |cap| return .{ .cap_blocked = cap };
+        if (self.settled_failed) return .settled_failure;
+        if (self.blocker_text.len != 0) return .{ .question = self.blocker_text };
+        return .unspecified;
+    }
+
+    fn isOverdueWake(self: *const JobRecord) bool {
+        return if (self.needsYouReason()) |reason| reason == .overdue_wake else false;
+    }
+
+    fn phase(self: *const JobRecord) JobPhase {
+        return switch (self.state) {
+            .scheduled => .{ .scheduled = self.workflow.wake },
+            .queued => .queued,
+            .running => .{ .running = self.active_since_ms },
+            .waiting => .{ .waiting = self.waiting_reason },
+            .needs_you => .{ .needs_you = self.needsYouReason().? },
+            .ready => .{ .ready = self.announced },
+            .delivery_blocked => .delivery_blocked,
+            .paused => .paused,
+            .contact_lost => .contact_lost,
+            .failed => .failed,
+            .handled => .{ .handled = self.handled_at_ms },
+        };
+    }
+
     fn clearOverdue(self: *JobRecord, allocator: Allocator) void {
         if (self.overdue_ms == null) return;
         self.overdue_ms = null;
@@ -855,6 +921,91 @@ const JobRecord = struct {
 
     fn repoRootAlloc(self: *const JobRecord, allocator: Allocator) Allocator.Error!?[]u8 {
         return if (self.target) |target| try allocator.dupe(u8, target.repo) else null;
+    }
+
+    fn clone(self: *const JobRecord, allocator: Allocator) Allocator.Error!JobRecord {
+        var copy: JobRecord = .{
+            .id = &.{},
+            .numeric_id = self.numeric_id,
+            .parent_id = null,
+            .lineage_root_id = null,
+            .chain_depth = self.chain_depth,
+            .workflow = .{},
+            .reschedules = self.reschedules,
+            .iterations = self.iterations,
+            .gate_retry_index = self.gate_retry_index,
+            .runtime_ms = self.runtime_ms,
+            .active_since_ms = self.active_since_ms,
+            .settled_at_ms = self.settled_at_ms,
+            .settled_order = self.settled_order,
+            .settled_failed = self.settled_failed,
+            .last_snoozed_until_ms = self.last_snoozed_until_ms,
+            .last_probe_index = self.last_probe_index,
+            .last_probe_baseline_index = self.last_probe_baseline_index,
+            .last_probe_evidence_index = self.last_probe_evidence_index,
+            .overdue_ms = self.overdue_ms,
+            .cap_blocker = self.cap_blocker,
+            .pre_overdue_attention = self.pre_overdue_attention,
+            .title = &.{},
+            .goal = &.{},
+            .recipient_kind = self.recipient_kind,
+            .recipient_job_id = null,
+            .next_action = &.{},
+            .state = self.state,
+            .location = self.location,
+            .target = null,
+            .boundary = .{ .kind = self.boundary.kind, .profile = null },
+            .model_name = &.{},
+            .reasoning_effort = self.reasoning_effort,
+            .rev = self.rev,
+            .ack_rev = self.ack_rev,
+            .turns = self.turns,
+            .created_at_ms = self.created_at_ms,
+            .updated_at_ms = self.updated_at_ms,
+            .started_at_ms = self.started_at_ms,
+            .last_contact_ms = self.last_contact_ms,
+            .finished_at_ms = self.finished_at_ms,
+            .seen_at_ms = self.seen_at_ms,
+            .handled_at_ms = self.handled_at_ms,
+            .disposition_seq = self.disposition_seq,
+            .announced = self.announced,
+            .acp_prompt_fence_rev = self.acp_prompt_fence_rev,
+            .authorized = self.authorized,
+            .trigger_identity = self.trigger_identity,
+            .waiting_reason = &.{},
+            .blocker_text = &.{},
+            .question_choices = &.{},
+            .last_progress = &.{},
+            .outcome = &.{},
+            .result = null,
+            .last_steer_text = &.{},
+            .events = .empty,
+        };
+        errdefer copy.deinit(allocator);
+
+        copy.id = try allocator.dupe(u8, self.id);
+        if (self.parent_id) |p| copy.parent_id = try allocator.dupe(u8, p);
+        if (self.lineage_root_id) |id| copy.lineage_root_id = try allocator.dupe(u8, id);
+        copy.workflow = try self.workflow.clone(allocator);
+        copy.title = try allocator.dupe(u8, self.title);
+        copy.goal = try allocator.dupe(u8, self.goal);
+        if (self.recipient_job_id) |r| copy.recipient_job_id = try allocator.dupe(u8, r);
+        copy.next_action = try allocator.dupe(u8, self.next_action);
+        if (self.target) |target| copy.target = try target.clone(allocator);
+        copy.boundary = try self.boundary.clone(allocator);
+        copy.model_name = try allocator.dupe(u8, self.model_name);
+        copy.waiting_reason = try allocator.dupe(u8, self.waiting_reason);
+        copy.blocker_text = try allocator.dupe(u8, self.blocker_text);
+        copy.question_choices = try dupeOwnedStrings(allocator, self.question_choices);
+        copy.last_progress = try allocator.dupe(u8, self.last_progress);
+        copy.outcome = try allocator.dupe(u8, self.outcome);
+        if (self.result) |result| copy.result = try result.clone(allocator);
+        copy.last_steer_text = try allocator.dupe(u8, self.last_steer_text);
+        try copy.events.ensureTotalCapacityPrecise(allocator, self.events.items.len);
+        for (self.events.items) |ev| {
+            copy.events.appendAssumeCapacity(try ev.clone(allocator));
+        }
+        return copy;
     }
 
     fn deinit(self: *JobRecord, allocator: Allocator) void {
@@ -1149,6 +1300,78 @@ pub const Store = struct {
         };
     }
 
+    pub fn storeMode(self: *const Store) StoreMode {
+        if (self.file == null and self.store_dir == null) return .memory;
+        if (self.is_scheduler_owner) {
+            return .{ .owner = if (self.journal_write_failed) .write_faulted else .healthy };
+        }
+        return .observer;
+    }
+
+    pub fn recoverJournalWriteFault(self: *Store) !bool {
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+
+        if (!self.journal_write_failed) return false;
+        const file = self.file orelse {
+            self.journal_write_failed = false;
+            return true;
+        };
+
+        var probe = Store.initInMemory(self.allocator, self.io);
+        probe.is_scheduler_owner = true;
+        probe.file = file;
+        defer {
+            probe.file = null;
+            probe.deinit();
+        }
+        try probe.replayAndTruncatePartialTail();
+        try file.sync(self.io);
+
+        self.swapReplayedStateLocked(&probe);
+        self.replayed_length = probe.replayed_length;
+        self.observed_file_size = probe.observed_file_size;
+        self.observed_inode = probe.observed_inode;
+        self.observed_mtime_ns = probe.observed_mtime_ns;
+        self.observed_ctime_ns = probe.observed_ctime_ns;
+        self.tail_anchor = probe.tail_anchor;
+        self.tail_anchor_len = probe.tail_anchor_len;
+        self.last_refresh_parsed_bytes = probe.last_refresh_parsed_bytes;
+        self.journal_write_failed = false;
+        self.bumpVersion();
+        return true;
+    }
+
+    fn cloneReplayStateLocked(self: *const Store) Allocator.Error!Store {
+        var copy = Store.initInMemory(self.allocator, self.io);
+        errdefer copy.deinit();
+        copy.is_scheduler_owner = false;
+        copy.next_numeric_id = self.next_numeric_id;
+        copy.had_clean_shutdown = self.had_clean_shutdown;
+        copy.has_extended_work_schema = self.has_extended_work_schema;
+        copy.needs_extended_work_schema = self.needs_extended_work_schema;
+        copy.settlement_order = self.settlement_order;
+        copy.last_submit_receipt = self.last_submit_receipt;
+        copy.submit_receipts = try self.submit_receipts.clone(self.allocator);
+        try copy.jobs.ensureTotalCapacityPrecise(self.allocator, self.jobs.items.len);
+        for (self.jobs.items) |*job| {
+            copy.jobs.appendAssumeCapacity(try job.clone(self.allocator));
+        }
+        return copy;
+    }
+
+    fn swapReplayedStateLocked(self: *Store, other: *Store) void {
+        std.mem.swap(std.ArrayList(JobRecord), &self.jobs, &other.jobs);
+        std.mem.swap(SubmitReceipts, &self.submit_receipts, &other.submit_receipts);
+        self.last_submit_receipt = other.last_submit_receipt;
+        self.next_numeric_id = other.next_numeric_id;
+        self.had_clean_shutdown = other.had_clean_shutdown;
+        self.has_extended_work_schema = other.has_extended_work_schema;
+        self.needs_extended_work_schema = other.needs_extended_work_schema;
+        self.settlement_order = other.settlement_order;
+    }
+
     pub fn open(allocator: Allocator, io: Io, dir: Dir) !Store {
         return openWithClock(allocator, io, dir, null);
     }
@@ -1270,7 +1493,9 @@ pub const Store = struct {
             self.verifyTailAnchorLocked(file);
 
         if (can_try_incremental) {
-            if (self.replayRangeLocked(file, self.replayed_length, stat.size)) |tail_res| {
+            var staged = try self.cloneReplayStateLocked();
+            defer staged.deinit();
+            if (staged.replayRangeLocked(file, self.replayed_length, stat.size)) |tail_res| {
                 self.observed_file_size = stat.size;
                 self.observed_inode = stat.inode;
                 self.observed_mtime_ns = stat.mtime.nanoseconds;
@@ -1278,6 +1503,7 @@ pub const Store = struct {
                 self.last_refresh_parsed_bytes = tail_res.parsed_bytes;
                 self.incremental_tail_count += 1;
                 if (tail_res.valid_end > self.replayed_length) {
+                    self.swapReplayedStateLocked(&staged);
                     self.replayed_length = tail_res.valid_end;
                     if (tail_res.tail_anchor_len > 0) {
                         self.tail_anchor = tail_res.tail_anchor;
@@ -1308,12 +1534,7 @@ pub const Store = struct {
         {
             return false;
         }
-        std.mem.swap(std.ArrayList(JobRecord), &self.jobs, &replay.jobs);
-        std.mem.swap(SubmitReceipts, &self.submit_receipts, &replay.submit_receipts);
-        self.last_submit_receipt = replay.last_submit_receipt;
-        self.next_numeric_id = replay.next_numeric_id;
-        self.had_clean_shutdown = replay.had_clean_shutdown;
-        self.settlement_order = replay.settlement_order;
+        self.swapReplayedStateLocked(&replay);
         self.replayed_length = replay.replayed_length;
         self.observed_file_size = replay.observed_file_size;
         self.observed_inode = replay.observed_inode;
@@ -1412,8 +1633,82 @@ pub const Store = struct {
         }
         if (job.state == .needs_you and state != .needs_you) {
             clearOwnedStrings(self.allocator, &job.question_choices);
+            job.clearOverdue(self.allocator);
         }
         job.setState(state, timestamp);
+    }
+
+    fn transitionToOverdueWakeLocked(self: *Store, job: *JobRecord, overdue_ms: i64, waiting_reason: []u8, now_ms: i64) void {
+        job.rev += 1;
+        if (job.overdue_ms == null) job.pre_overdue_attention = job.workflow.attention;
+        job.overdue_ms = overdue_ms;
+        self.allocator.free(job.waiting_reason);
+        job.waiting_reason = waiting_reason;
+        job.announced = false;
+        job.workflow.attention = .interrupting;
+        self.setJobStateLocked(job, .needs_you, now_ms);
+    }
+
+    fn transitionToCapBlockedLocked(self: *Store, job: *JobRecord, cap: CapKind, blocker: []u8, now_ms: i64) void {
+        job.clearOverdue(self.allocator);
+        job.cap_blocker = cap;
+        job.announced = false;
+        job.rev += 1;
+        self.setJobStateLocked(job, .needs_you, now_ms);
+        job.workflow.attention = .interrupting;
+        self.allocator.free(job.blocker_text);
+        job.blocker_text = blocker;
+    }
+
+    fn transitionToQuestionLocked(self: *Store, job: *JobRecord, clean_choices: [][]u8, now_ms: i64) void {
+        job.clearOverdue(self.allocator);
+        self.setJobStateLocked(job, .needs_you, now_ms);
+        job.updated_at_ms = now_ms;
+        job.last_contact_ms = now_ms;
+        job.announced = false;
+        freeOwnedStrings(self.allocator, job.question_choices);
+        job.question_choices = clean_choices;
+    }
+
+    fn transitionToSettledFailureNeedsYouLocked(self: *Store, job: *JobRecord, blocker_copy: []u8, timestamp: i64) void {
+        job.clearOverdue(self.allocator);
+        self.allocator.free(job.blocker_text);
+        job.blocker_text = blocker_copy;
+        job.workflow.attention = .interrupting;
+        job.announced = false;
+        job.finished_at_ms = timestamp;
+        job.rev += 1;
+        job.updated_at_ms = timestamp;
+        self.setJobStateLocked(job, .needs_you, timestamp);
+        self.settlement_order += 1;
+        job.settled_order = self.settlement_order;
+        job.settled_at_ms = timestamp;
+        job.settled_failed = true;
+    }
+
+    fn transitionToHandledLocked(self: *Store, job: *JobRecord, now_ms: i64, mark_announced: bool, force_settled_failed: ?bool) void {
+        job.clearOverdue(self.allocator);
+        self.setJobStateLocked(job, .handled, now_ms);
+        job.handled_at_ms = now_ms;
+        job.updated_at_ms = now_ms;
+        if (mark_announced) job.announced = true;
+        if (force_settled_failed) |failed| job.settled_failed = failed;
+    }
+
+    fn degradeScheduledWithoutWakeLocked(self: *Store, job: *JobRecord, now_ms: i64) !void {
+        const note = "Scheduled job is missing wake metadata; paused on startup for review.";
+        try job.events.ensureUnusedCapacity(self.allocator, 1);
+        try replaceOwned(self.allocator, &job.waiting_reason, "Missing wake metadata");
+        self.setJobStateLocked(job, .paused, now_ms);
+        job.updated_at_ms = now_ms;
+        job.events.appendAssumeCapacity(.{
+            .kind = .status,
+            .timestamp_ms = now_ms,
+            .rev = job.rev,
+            .text = try self.allocator.dupe(u8, note),
+        });
+        try self.persistEventLocked(job.id, .status, now_ms, job.rev, note);
+        try self.persistJobStateLocked(job);
     }
 
     fn findJobIndexLocked(self: *const Store, id_or_handle: []const u8) ?usize {
@@ -1869,7 +2164,7 @@ pub const Store = struct {
 
     fn spawnRecurringChildLocked(self: *Store, parent_idx: usize, now_ms: i64) !usize {
         const parent = &self.jobs.items[parent_idx];
-        const wake = parent.workflow.wake.?;
+        const wake = parent.workflow.wake orelse return error.InvalidWakeSchedule;
         const numeric_id = self.next_numeric_id;
         const child_id = try std.fmt.allocPrint(self.allocator, "dlg_{d}", .{numeric_id});
         errdefer self.allocator.free(child_id);
@@ -1984,7 +2279,7 @@ pub const Store = struct {
     }
 
     fn fireRecurringWakeLocked(self: *Store, job_idx: usize, now_ms: i64, reason: []const u8) !bool {
-        const wake = self.jobs.items[job_idx].workflow.wake.?;
+        const wake = self.jobs.items[job_idx].workflow.wake orelse return false;
         const due_ms = wake.trigger.run_after_ms orelse self.jobs.items[job_idx].created_at_ms;
         const next_ms = try nextRecurringFireMs(wake.trigger, due_ms, now_ms);
         const is_main = wake.target == .main;
@@ -2006,7 +2301,7 @@ pub const Store = struct {
 
     fn evaluateWakeLocked(self: *Store, job_idx: usize, tick: *WakeTick) !bool {
         const job = &self.jobs.items[job_idx];
-        const wake = job.workflow.wake.?;
+        const wake = job.workflow.wake orelse return false;
         const trigger = wake.trigger;
         if (trigger.isRecurring()) {
             const due_ms = trigger.run_after_ms orelse job.created_at_ms;
@@ -2046,7 +2341,9 @@ pub const Store = struct {
                 return true;
             }
             const fired = try self.fireRecurringWakeLocked(job_idx, tick.now_ms, "Recurring wake due");
-            if (self.jobs.items[job_idx].workflow.wake.?.trigger.run_after_ms) |next_ms| tick.consider(next_ms);
+            if (self.jobs.items[job_idx].workflow.wake) |updated_wake| {
+                if (updated_wake.trigger.run_after_ms) |next_ms| tick.consider(next_ms);
+            }
             return fired;
         }
         if (trigger.watch) |watch| {
@@ -2074,7 +2371,8 @@ pub const Store = struct {
     }
 
     fn publishWakeLocked(self: *Store, job: *JobRecord, now_ms: i64, wake: @FieldType(WorkflowEvent, "wake_fired"), dependency: ?*const JobRecord) !bool {
-        const trigger = job.workflow.wake.?.trigger;
+        const wake_spec = job.workflow.wake orelse return false;
+        const trigger = wake_spec.trigger;
         var outcomes: [max_barrier_dependencies][]const u8 = undefined;
         var count: usize = 0;
         defer for (outcomes[0..count]) |outcome| self.allocator.free(outcome);
@@ -2098,7 +2396,8 @@ pub const Store = struct {
     const WakePreconditions = union(enum) { waiting, dropped, eligible: ?*const JobRecord };
 
     fn wakePreconditionsLocked(self: *Store, job: *JobRecord, tick: *WakeTick) !WakePreconditions {
-        const trigger = job.workflow.wake.?.trigger;
+        const wake_spec = job.workflow.wake orelse return .waiting;
+        const trigger = wake_spec.trigger;
         var eligible_at = @max(job.created_at_ms, trigger.run_after_ms orelse job.created_at_ms);
         var first: ?*const JobRecord = null;
         var all_settled_at = eligible_at;
@@ -2201,8 +2500,9 @@ pub const Store = struct {
         defer self.mutex.unlock(self.io);
         var tick: WakeTick = .{ .now_ms = self.nowMs() };
         for (self.jobs.items) |*job| {
-            if (job.state != .scheduled or !job.authorized) continue;
-            const watch = job.workflow.wake.?.trigger.watch orelse continue;
+            if (!job.isArmedWake() or !job.authorized) continue;
+            const wake_spec = job.workflow.wake orelse continue;
+            const watch = wake_spec.trigger.watch orelse continue;
             const deadline = watchDeadline(job, watch);
             if (tick.now_ms >= deadline) continue;
             if (lastProbe(job)) |previous| {
@@ -2347,7 +2647,7 @@ pub const Store = struct {
             return .{
                 .id = owned_id,
                 .state = updated.state,
-                .run_after_ms = updated.workflow.wake.?.trigger.run_after_ms,
+                .run_after_ms = if (updated.workflow.wake) |w| w.trigger.run_after_ms else null,
             };
         }
         const event: WorkflowEvent = switch (action) {
@@ -2383,15 +2683,15 @@ pub const Store = struct {
         const job = &self.jobs.items[self.findJobIndexLocked(id) orelse return false];
         if (!job.authorized or job.rev != expected_rev) return false;
         const now_ms = self.nowMs();
-        const armed = job.state == .scheduled;
-        const overdue = job.state == .needs_you and job.overdue_ms != null;
+        const armed = job.isArmedWake();
+        const overdue = job.isOverdueWake();
         switch (event) {
             .wake_fired, .wake_snoozed => {
                 if ((!armed and !overdue) or job.workflow.wake == null) return false;
                 if (!try self.checkActiveBudgetLocked(job, now_ms, false)) return false;
             },
             .wake_probe, .wake_overdue => {
-                if (!armed or job.workflow.wake == null) return false;
+                if (!armed) return false;
                 if (!try self.checkActiveBudgetLocked(job, now_ms, false)) return false;
             },
             .wake_disposition => |value| switch (value.action) {
@@ -2476,33 +2776,25 @@ pub const Store = struct {
     ) void {
         switch (event) {
             .wake_fired => |fired| {
-                job.clearOverdue(self.allocator);
                 job.rev += 1;
                 if (fired.next_run_after_ms) |next_ms| {
-                    job.workflow.wake.?.trigger.run_after_ms = next_ms;
+                    if (job.workflow.wake) |*wake| wake.trigger.run_after_ms = next_ms;
                     self.setJobStateLocked(job, .scheduled, now_ms);
                 } else {
-                    self.setJobStateLocked(job, if (job.workflow.wake.?.target == .worker) .queued else .ready, now_ms);
+                    const target_worker = if (job.workflow.wake) |wake| wake.target == .worker else true;
+                    self.setJobStateLocked(job, if (target_worker) .queued else .ready, now_ms);
                 }
                 job.announced = false;
             },
             .wake_snoozed => |value| {
                 job.rev += 1;
-                job.workflow.wake.?.trigger.run_after_ms = value.run_after_ms;
+                if (job.workflow.wake) |*wake| wake.trigger.run_after_ms = value.run_after_ms;
                 job.last_snoozed_until_ms = value.run_after_ms;
-                job.clearOverdue(self.allocator);
                 job.announced = false;
                 self.setJobStateLocked(job, .scheduled, now_ms);
             },
             .wake_overdue => |value| {
-                job.rev += 1;
-                if (job.overdue_ms == null) job.pre_overdue_attention = job.workflow.attention;
-                job.overdue_ms = value.overdue_ms;
-                self.allocator.free(job.waiting_reason);
-                job.waiting_reason = waiting_reason.?;
-                job.announced = false;
-                job.workflow.attention = .interrupting;
-                self.setJobStateLocked(job, .needs_you, now_ms);
+                self.transitionToOverdueWakeLocked(job, value.overdue_ms, waiting_reason.?, now_ms);
             },
             .wake_probe => |probe| {
                 const index = job.events.items.len;
@@ -2519,25 +2811,14 @@ pub const Store = struct {
             },
             .wake_disposition => |value| {
                 if (value.cap) |cap| {
-                    job.clearOverdue(self.allocator);
-                    job.cap_blocker = cap;
-                    job.announced = false;
-                    job.rev += 1;
-                    self.setJobStateLocked(job, .needs_you, now_ms);
-                    job.workflow.attention = .interrupting;
-                    self.allocator.free(job.blocker_text);
-                    job.blocker_text = blocker.?;
+                    self.transitionToCapBlockedLocked(job, cap, blocker.?, now_ms);
                 } else if (value.action == .drop) {
                     job.rev += 1;
-                    job.clearOverdue(self.allocator);
-                    self.setJobStateLocked(job, .handled, now_ms);
-                    job.handled_at_ms = now_ms;
-                    job.settled_failed = true;
+                    self.transitionToHandledLocked(job, now_ms, false, true);
                 } else if (value.action == .skip_overlap or value.action == .skip_missed) {
                     job.rev += 1;
-                    job.clearOverdue(self.allocator);
                     if (value.run_after_ms) |next_ms| {
-                        job.workflow.wake.?.trigger.run_after_ms = next_ms;
+                        if (job.workflow.wake) |*wake| wake.trigger.run_after_ms = next_ms;
                     }
                     self.setJobStateLocked(job, .scheduled, now_ms);
                     job.announced = false;
@@ -2773,7 +3054,7 @@ pub const Store = struct {
         if (j.state == .handled) return error.JobClosed;
 
         const now_ms = self.nowMs();
-        if (j.state == .scheduled or (j.state == .needs_you and j.overdue_ms != null)) {
+        if (j.state == .scheduled or j.isOverdueWake()) {
             const id = try self.allocator.dupe(u8, j.id);
             errdefer self.allocator.free(id);
             try self.publishWorkflowEventLocked(j, .{ .wake_disposition = .{
@@ -3200,12 +3481,7 @@ pub const Store = struct {
         try j.events.ensureUnusedCapacity(self.allocator, 1);
         try replaceOwned(self.allocator, &j.blocker_text, clean);
         transferred = true;
-        self.setJobStateLocked(j, .needs_you, now_ms);
-        j.updated_at_ms = now_ms;
-        j.last_contact_ms = now_ms;
-        j.announced = false;
-        freeOwnedStrings(self.allocator, j.question_choices);
-        j.question_choices = clean_choices;
+        self.transitionToQuestionLocked(j, clean_choices, now_ms);
         j.events.appendAssumeCapacity(.{
             .kind = .question,
             .timestamp_ms = now_ms,
@@ -3361,11 +3637,11 @@ pub const Store = struct {
             try replaceOwned(self.allocator, &target.waiting_reason, rollup);
 
             if (total_kids > 0 and done_kids == total_kids and target.state == .waiting) {
-                target.setState(.queued, now_ms);
+                self.setJobStateLocked(target, .queued, now_ms);
                 try replaceOwned(self.allocator, &target.waiting_reason, "");
             }
         } else if (target.state == .waiting) {
-            target.setState(.queued, now_ms);
+            self.setJobStateLocked(target, .queued, now_ms);
             try replaceOwned(self.allocator, &target.waiting_reason, "");
         }
 
@@ -3465,7 +3741,11 @@ pub const Store = struct {
         if (guard) |expected| {
             if (!std.meta.eql(expected, workGuard(j)) or !self.workActions(j).answer) return error.StaleWorkTarget;
         }
-        if (j.state != .needs_you or j.cap_blocker != null or j.overdue_ms != null) return error.NoPendingDecision;
+        const reason = j.needsYouReason() orelse return error.NoPendingDecision;
+        switch (reason) {
+            .question, .unspecified => {},
+            .overdue_wake, .cap_blocked, .settled_failure => return error.NoPendingDecision,
+        }
         if (expected_rev) |rev| if (j.rev != rev) return error.NoPendingDecision;
         if (expected_decision_seq) |dseq| if (workGuard(j).decision_seq != dseq) return error.StaleRevision;
 
@@ -3507,7 +3787,11 @@ pub const Store = struct {
     }
 
     fn canSteerGateFailure(job: *const JobRecord) bool {
-        if (job.state != .needs_you or job.cap_blocker != null or job.settled_failed) return false;
+        const reason = job.needsYouReason() orelse return false;
+        switch (reason) {
+            .cap_blocked, .settled_failure => return false,
+            .overdue_wake, .question, .unspecified => {},
+        }
         var index = job.events.items.len;
         while (index > 0) {
             index -= 1;
@@ -3597,10 +3881,7 @@ pub const Store = struct {
 
     fn markHandledLocked(self: *Store, j: *JobRecord) !bool {
         const now_ms = self.nowMs();
-        j.state = .handled;
-        j.handled_at_ms = now_ms;
-        j.updated_at_ms = now_ms;
-        j.announced = true;
+        self.transitionToHandledLocked(j, now_ms, true, null);
         try j.events.ensureUnusedCapacity(self.allocator, 1);
         j.events.appendAssumeCapacity(.{
             .kind = .accepted,
@@ -4004,7 +4285,12 @@ pub const Store = struct {
 
     fn workObligation(j: *const JobRecord) ?WorkObligation {
         return switch (j.state) {
-            .needs_you => if (j.overdue_ms != null) .overdue_wake else if (j.cap_blocker != null or j.settled_failed) .failure else if (j.blocker_text.len != 0) .answer else null,
+            .needs_you => switch (j.needsYouReason().?) {
+                .overdue_wake => .overdue_wake,
+                .cap_blocked, .settled_failure => .failure,
+                .question => .answer,
+                .unspecified => null,
+            },
             .ready => if (!routesReadyToMainThread(j) and
                 (j.recipient_kind == .user or (j.isWorkflow() and j.workflow.attention == .interrupting)) and
                 (j.workflow.wake == null or j.workflow.wake.?.target != .main)) .review else null,
@@ -4015,7 +4301,7 @@ pub const Store = struct {
 
     fn workActions(self: *const Store, j: *const JobRecord) WorkActions {
         const obligation = workObligation(j);
-        const armed = j.state == .scheduled and j.workflow.wake != null;
+        const armed = j.isArmedWake();
         const overdue = obligation == .overdue_wake;
         return .{
             .run_now = armed or overdue,
@@ -4031,7 +4317,11 @@ pub const Store = struct {
 
     fn workGuard(j: *const JobRecord) WorkGuard {
         const kind: ?EventKind = switch (j.state) {
-            .needs_you => if (j.cap_blocker != null or j.settled_failed) .wake_disposition else if (j.overdue_ms != null) .wake_overdue else .question,
+            .needs_you => switch (j.needsYouReason().?) {
+                .cap_blocked, .settled_failure => .wake_disposition,
+                .overdue_wake => .wake_overdue,
+                .question, .unspecified => .question,
+            },
             .ready => .outcome,
             .failed, .delivery_blocked => .failed,
             else => null,
@@ -4529,32 +4819,36 @@ pub const Store = struct {
         var changed = false;
         for (self.jobs.items) |*j| {
             if (j.authorized and j.state == .scheduled) {
-                const wake = j.workflow.wake.?;
-                if (wake.trigger.run_after_ms) |due_ms| {
-                    const overdue_ms = now_ms -| due_ms;
-                    if (overdue_ms > missed_wake_grace_ms) {
-                        if (wake.trigger.isRecurring()) {
-                            switch (wake.missed_policy) {
-                                .ask => try self.publishWorkflowEventLocked(j, .{ .wake_overdue = .{ .overdue_ms = overdue_ms } }, now_ms, true, null),
-                                .drop => {
-                                    const next_ms = try nextRecurringFireMs(wake.trigger, due_ms, now_ms);
-                                    try self.publishWorkflowEventLocked(j, .{ .wake_disposition = .{
-                                        .action = .skip_missed,
-                                        .reason = "Missed recurring ticks skipped by policy",
-                                        .run_after_ms = next_ms,
-                                    } }, now_ms, true, null);
-                                },
-                                .fire_once => continue,
+                if (j.workflow.wake) |wake| {
+                    if (wake.trigger.run_after_ms) |due_ms| {
+                        const overdue_ms = now_ms -| due_ms;
+                        if (overdue_ms > missed_wake_grace_ms) {
+                            if (wake.trigger.isRecurring()) {
+                                switch (wake.missed_policy) {
+                                    .ask => try self.publishWorkflowEventLocked(j, .{ .wake_overdue = .{ .overdue_ms = overdue_ms } }, now_ms, true, null),
+                                    .drop => {
+                                        const next_ms = try nextRecurringFireMs(wake.trigger, due_ms, now_ms);
+                                        try self.publishWorkflowEventLocked(j, .{ .wake_disposition = .{
+                                            .action = .skip_missed,
+                                            .reason = "Missed recurring ticks skipped by policy",
+                                            .run_after_ms = next_ms,
+                                        } }, now_ms, true, null);
+                                    },
+                                    .fire_once => continue,
+                                }
+                            } else {
+                                switch (wake.missed_policy) {
+                                    .ask => try self.publishWorkflowEventLocked(j, .{ .wake_overdue = .{ .overdue_ms = overdue_ms } }, now_ms, true, null),
+                                    .drop => try self.publishWorkflowEventLocked(j, .{ .wake_disposition = .{ .action = .drop, .reason = "Missed wake dropped by policy" } }, now_ms, true, null),
+                                    .fire_once => continue,
+                                }
                             }
-                        } else {
-                            switch (wake.missed_policy) {
-                                .ask => try self.publishWorkflowEventLocked(j, .{ .wake_overdue = .{ .overdue_ms = overdue_ms } }, now_ms, true, null),
-                                .drop => try self.publishWorkflowEventLocked(j, .{ .wake_disposition = .{ .action = .drop, .reason = "Missed wake dropped by policy" } }, now_ms, true, null),
-                                .fire_once => continue,
-                            }
+                            changed = true;
                         }
-                        changed = true;
                     }
+                } else {
+                    try self.degradeScheduledWithoutWakeLocked(j, now_ms);
+                    changed = true;
                 }
             }
             if (j.state == .ready and routesReadyToMainThread(j)) j.announced = false;
@@ -4595,6 +4889,7 @@ pub const Store = struct {
 
     fn appendEncodedLineLocked(self: *Store, line: []const u8) !?u64 {
         const file = self.file orelse return null;
+        if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         if (self.journal_write_failed) return error.JournalUnavailable;
 
         const end_pos = try file.length(self.io);
@@ -5290,19 +5585,7 @@ pub const Store = struct {
                             const blocker_copy = try self.allocator.dupe(u8, clean);
                             errdefer self.allocator.free(blocker_copy);
                             try job.events.ensureUnusedCapacity(self.allocator, 1);
-                            job.clearOverdue(self.allocator);
-                            self.allocator.free(job.blocker_text);
-                            job.blocker_text = blocker_copy;
-                            job.workflow.attention = .interrupting;
-                            job.announced = false;
-                            job.finished_at_ms = timestamp;
-                            job.rev += 1;
-                            job.updated_at_ms = timestamp;
-                            self.setJobStateLocked(job, .needs_you, timestamp);
-                            self.settlement_order += 1;
-                            job.settled_order = self.settlement_order;
-                            job.settled_at_ms = timestamp;
-                            job.settled_failed = true;
+                            self.transitionToSettledFailureNeedsYouLocked(job, blocker_copy, timestamp);
                             job.events.appendAssumeCapacity(.{
                                 .kind = .wake_disposition,
                                 .timestamp_ms = timestamp,
@@ -7914,4 +8197,273 @@ test "handoff payloads include human user_steers with transcript cursors and exc
     try std.testing.expect(std.mem.indexOf(u8, delivered_text.?, expected_child_ref) != null);
     try std.testing.expect(std.mem.indexOf(u8, delivered_text.?, "Check error handling path") != null);
     try std.testing.expect(std.mem.indexOf(u8, delivered_text.?, "Assistant child note") == null);
+}
+
+test "refreshObserver transactional incremental tail leaves observer untouched on malformed multi-line append" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var writer = try Store.open(allocator, io, tmp.dir);
+    defer writer.deinit();
+
+    const job1 = try writer.createJob(.{
+        .title = "Base job",
+        .goal = "Must stay intact on corrupt incremental tail",
+    });
+    defer job1.deinit(allocator);
+
+    const len_after_job1 = (try tmp.dir.statFile(io, store_file_name, .{})).size;
+    try std.testing.expect(len_after_job1 > 0);
+
+    var observer = try Store.openObserver(allocator, io, tmp.dir);
+    defer observer.deinit();
+    const version_before = observer.currentVersion();
+    const next_id_before = observer.next_numeric_id;
+    try std.testing.expectEqual(@as(usize, 1), observer.jobs.items.len);
+
+    const job2 = try writer.createJob(.{
+        .title = "Committed before corrupt line",
+        .goal = "Should not leak into observer on failed multi-line tail",
+    });
+    defer job2.deinit(allocator);
+    const claimed = (try writer.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+
+    const len_after_valid_lines = (try tmp.dir.statFile(io, store_file_name, .{})).size;
+    try std.testing.expect(len_after_valid_lines > len_after_job1);
+    {
+        const f = try tmp.dir.openFile(io, store_file_name, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, "{not-valid-json\n", len_after_valid_lines);
+        try f.sync(io);
+    }
+
+    try std.testing.expectError(error.CorruptDelegationStore, observer.refreshObserver());
+    try std.testing.expectEqual(@as(usize, 1), observer.jobs.items.len);
+    try std.testing.expectEqual(len_after_job1, observer.replayed_length);
+    try std.testing.expectEqual(version_before, observer.currentVersion());
+    try std.testing.expectEqual(next_id_before, observer.next_numeric_id);
+    try std.testing.expect((try observer.snapshotTranscript(job2.id)) == null);
+    const snap1 = (try observer.snapshotTranscript(job1.id)).?;
+    defer snap1.deinit(allocator);
+    try std.testing.expectEqual(JobState.queued, snap1.state);
+
+    {
+        const f = try tmp.dir.openFile(io, store_file_name, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.setLength(io, len_after_job1);
+        try f.sync(io);
+    }
+    try std.testing.expect(!(try observer.refreshObserver()));
+    try std.testing.expectEqual(@as(usize, 1), observer.jobs.items.len);
+    const snap1_after_rollback = (try observer.snapshotTranscript(job1.id)).?;
+    defer snap1_after_rollback.deinit(allocator);
+    try std.testing.expectEqual(JobState.queued, snap1_after_rollback.state);
+}
+
+test "StoreMode distinguishes memory, owner health, and observer and recovers from journal write fault" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var mem = Store.initInMemory(allocator, io);
+    defer mem.deinit();
+    try std.testing.expectEqual(StoreMode.memory, mem.storeMode());
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var owner = try Store.open(allocator, io, tmp.dir);
+    defer owner.deinit();
+    try std.testing.expectEqual(StoreMode{ .owner = .healthy }, owner.storeMode());
+
+    var observer = try Store.openObserver(allocator, io, tmp.dir);
+    defer observer.deinit();
+    try std.testing.expectEqual(StoreMode.observer, observer.storeMode());
+    try std.testing.expectError(error.AssistantReadOnly, observer.recoverJournalWriteFault());
+
+    const first = try owner.createJob(.{ .title = "Before fault", .goal = "Persist cleanly" });
+    defer first.deinit(allocator);
+    const clean_len = (try tmp.dir.statFile(io, store_file_name, .{})).size;
+
+    {
+        const f = try tmp.dir.openFile(io, store_file_name, .{ .mode = .read_write });
+        defer f.close(io);
+        try f.writePositionalAll(io, "{\"record\":\"partial_torn_tail", clean_len);
+        try f.sync(io);
+    }
+
+    owner.journal_write_failed = true;
+    try std.testing.expectEqual(StoreMode{ .owner = .write_faulted }, owner.storeMode());
+    try std.testing.expectError(error.JournalUnavailable, owner.createJob(.{ .title = "Blocked", .goal = "Should fail" }));
+
+    try std.testing.expect(try owner.recoverJournalWriteFault());
+    try std.testing.expectEqual(StoreMode{ .owner = .healthy }, owner.storeMode());
+    try std.testing.expect(!(try owner.recoverJournalWriteFault()));
+    try std.testing.expectEqual(clean_len, (try tmp.dir.statFile(io, store_file_name, .{})).size);
+
+    const after = try owner.createJob(.{ .title = "After recovery", .goal = "Commits cleanly" });
+    defer after.deinit(allocator);
+    try std.testing.expect(try observer.refreshObserver());
+    const after_snap = (try observer.snapshotTranscript(after.id)).?;
+    defer after_snap.deinit(allocator);
+    try std.testing.expectEqualStrings("After recovery", after_snap.title);
+
+    owner.releaseSchedulerLock();
+    try std.testing.expectEqual(StoreMode.observer, owner.storeMode());
+}
+
+test "reconcileOnStartup degrades scheduled job without workflow wake metadata safely" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var created_id: []u8 = &.{};
+    defer allocator.free(created_id);
+    {
+        var store = try Store.openWithClock(allocator, io, tmp.dir, 10_000);
+        defer store.deinit();
+        const job = try store.createJob(.{
+            .title = "Orphaned scheduled record",
+            .goal = "Ensure startup reconciliation does not panic when wake metadata is absent",
+        });
+        defer job.deinit(allocator);
+        created_id = try allocator.dupe(u8, job.id);
+
+        const encoded = try record_codec.encodeLine(allocator, .{
+            .schema = schema_version,
+            .record = "job_state",
+            .id = job.id,
+            .state = "scheduled",
+            .rev = @as(u64, 0),
+            .ack_rev = @as(u64, 0),
+            .turns = @as(u32, 0),
+            .runtime_ms = @as(i64, 0),
+            .updated_at_ms = @as(i64, 12_000),
+            .last_contact_ms = @as(i64, 12_000),
+        });
+        defer allocator.free(encoded.line);
+
+        const f = try tmp.dir.openFile(io, store_file_name, .{ .mode = .read_write });
+        defer f.close(io);
+        const end_pos = try f.length(io);
+        try f.writePositionalAll(io, encoded.line, end_pos);
+        try f.sync(io);
+    }
+
+    var reopened = try Store.openWithClock(allocator, io, tmp.dir, 90_000);
+    defer reopened.deinit();
+
+    try std.testing.expect(reopened.reconciled_on_open);
+    const snap = (try reopened.snapshotTranscript(created_id)).?;
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(JobState.paused, snap.state);
+    try std.testing.expectEqualStrings("Missing wake metadata", snap.waiting_reason);
+    var saw_degrade_status = false;
+    for (snap.events) |ev| {
+        if (ev.kind == .status and std.mem.indexOf(u8, ev.text, "missing wake metadata") != null) {
+            saw_degrade_status = true;
+            break;
+        }
+    }
+    try std.testing.expect(saw_degrade_status);
+
+    const tick = try reopened.evaluateWakes();
+    try std.testing.expect(!tick.changed);
+    const AcceptAll = struct {
+        fn accept(_: *anyopaque, _: []const u8, _: isolation.Boundary.Spec) bool {
+            return true;
+        }
+    };
+    var dummy: u8 = 0;
+    try std.testing.expect((try reopened.claimDueWatch(.{ .ctx = &dummy, .accept = AcceptAll.accept })) == null);
+}
+
+test "JobRecord NeedsYouReason classifies question, overdue wake, and cap blocker transitions" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var store = Store.initInMemory(allocator, io);
+    defer store.deinit();
+    store.now_ms_override = 10_000;
+
+    const q_job = try store.createJob(.{ .title = "Question job", .goal = "Need user decision" });
+    defer q_job.deinit(allocator);
+    const q_work = (try store.claimNextQueued()).?;
+    defer q_work.deinit(allocator);
+    try std.testing.expectEqual(StepApplyResult.applied, try store.applyStepOutcome(q_work.id, q_work.rev, .{
+        .question_with_choices = .{
+            .text = "Deploy to staging?",
+            .choices = &.{ "Yes", "No" },
+        },
+    }));
+
+    const q_idx = store.findJobIndexLocked(q_job.id).?;
+    const q_reason = store.jobs.items[q_idx].needsYouReason().?;
+    try std.testing.expect(q_reason == .question);
+    try std.testing.expectEqualStrings("Deploy to staging?", q_reason.question);
+    try std.testing.expectEqual(@as(?WorkObligation, .answer), Store.workObligation(&store.jobs.items[q_idx]));
+    try std.testing.expect(store.jobs.items[q_idx].phase() == .needs_you);
+
+    const ans = try store.answer(q_job.id, "Yes");
+    defer ans.deinit(allocator);
+    try std.testing.expectEqual(JobState.queued, store.jobs.items[q_idx].state);
+    try std.testing.expect(store.jobs.items[q_idx].needsYouReason() == null);
+    try std.testing.expectEqual(@as(usize, 0), store.jobs.items[q_idx].question_choices.len);
+
+    const wake_job = try store.createJob(.{
+        .title = "Overdue wake job",
+        .goal = "Check overdue and snooze transitions",
+        .workflow = .{
+            .attention = .ambient,
+            .wake = .{
+                .target = .worker,
+                .missed_policy = .ask,
+                .trigger = .{ .run_after_ms = 20_000 },
+            },
+            .caps = .{ .max_reschedules = 1 },
+        },
+    });
+    defer wake_job.deinit(allocator);
+    const w_idx = store.findJobIndexLocked(wake_job.id).?;
+    try std.testing.expect(store.jobs.items[w_idx].isArmedWake());
+    try std.testing.expect(try store.recordWorkflowEvent(wake_job.id, 0, .{ .wake_overdue = .{ .overdue_ms = 90_000 } }));
+    try std.testing.expect(store.jobs.items[w_idx].isOverdueWake());
+    try std.testing.expectEqual(NeedsYouReason{ .overdue_wake = 90_000 }, store.jobs.items[w_idx].needsYouReason().?);
+    try std.testing.expectEqual(@as(?WorkObligation, .overdue_wake), Store.workObligation(&store.jobs.items[w_idx]));
+    try std.testing.expectEqual(AttentionTier.interrupting, store.jobs.items[w_idx].workflow.attention);
+    try std.testing.expectError(error.NoPendingDecision, store.answer(wake_job.id, "not a question"));
+
+    const snoozed = try store.controlWakeUpdate(wake_job.id, null, .{ .snooze = 30_000 }, null);
+    defer allocator.free(snoozed.id);
+    try std.testing.expectEqual(JobState.scheduled, snoozed.state);
+    try std.testing.expect(store.jobs.items[w_idx].isArmedWake());
+    try std.testing.expect(store.jobs.items[w_idx].overdue_ms == null);
+    try std.testing.expectEqual(AttentionTier.ambient, store.jobs.items[w_idx].workflow.attention);
+
+    try store.escalateCapLocked(wake_job.id, .reschedules, .{
+        .caps = .{ .max_reschedules = 1 },
+        .reschedules = 1,
+        .iterations = 0,
+        .runtime_ms = 0,
+    }, 15_000, "Cap reached");
+    try std.testing.expectEqual(NeedsYouReason{ .cap_blocked = .reschedules }, store.jobs.items[w_idx].needsYouReason().?);
+    try std.testing.expectEqual(@as(?WorkObligation, .failure), Store.workObligation(&store.jobs.items[w_idx]));
+    try std.testing.expectError(error.NoPendingDecision, store.answer(wake_job.id, "still blocked"));
+
+    const handle_job = try store.createJob(.{ .title = "Handle transition", .goal = "Verify settled_order on markHandled" });
+    defer handle_job.deinit(allocator);
+    const h_idx = store.findJobIndexLocked(handle_job.id).?;
+    store.setJobStateLocked(&store.jobs.items[h_idx], .paused, 20_000);
+    try std.testing.expect(store.jobs.items[h_idx].settled_order == null);
+    try std.testing.expect(try store.markHandled(handle_job.id));
+    try std.testing.expectEqual(JobState.handled, store.jobs.items[h_idx].state);
+    try std.testing.expect(store.jobs.items[h_idx].settled_order != null);
+    try std.testing.expect(store.jobs.items[h_idx].handled_at_ms != null);
+    try std.testing.expect(store.jobs.items[h_idx].announced);
+    try std.testing.expect(store.jobs.items[h_idx].phase() == .handled);
 }
