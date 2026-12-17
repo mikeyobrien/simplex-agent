@@ -345,6 +345,24 @@ pub const ReadResult = struct {
     eof: bool = false,
 };
 
+pub const ActivePty = struct {
+    pid: std.posix.pid_t,
+    master_fd: std.posix.fd_t,
+};
+
+pub const ExitedPty = struct {
+    pid: std.posix.pid_t,
+    exit_code: ?i32 = null,
+    notified: bool = false,
+    draining_fd: ?std.posix.fd_t = null,
+};
+
+pub const PtyLifecycle = union(enum) {
+    running: ActivePty,
+    fd_closed_awaiting_exit: std.posix.pid_t,
+    exited: ExitedPty,
+};
+
 pub const PtySession = struct {
     id: []u8,
     title: []u8,
@@ -352,10 +370,7 @@ pub const PtySession = struct {
     shell: []u8,
     cols: u16,
     rows: u16,
-    pid: std.posix.pid_t,
-    master_fd: std.posix.fd_t,
-    alive: bool = true,
-    exit_code: ?i32 = null,
+    lifecycle: PtyLifecycle,
     controller: Controller = .human,
     created_at_ms: i64,
     last_activity_ms: i64,
@@ -364,10 +379,66 @@ pub const PtySession = struct {
     input_offset: usize = 0,
     ports: std.ArrayList(DetectedPort) = .empty,
     port_scanner: PortScanner = .{},
-    exited_notified: bool = false,
+
+    pub fn isAlive(self: *const PtySession) bool {
+        return self.lifecycle != .exited;
+    }
+
+    pub fn masterFd(self: *const PtySession) ?std.posix.fd_t {
+        return switch (self.lifecycle) {
+            .running => |a| a.master_fd,
+            .fd_closed_awaiting_exit => null,
+            .exited => |e| e.draining_fd,
+        };
+    }
+
+    pub fn childPid(self: *const PtySession) std.posix.pid_t {
+        return switch (self.lifecycle) {
+            .running => |a| a.pid,
+            .fd_closed_awaiting_exit => |p| p,
+            .exited => |e| e.pid,
+        };
+    }
+
+    pub fn exitCode(self: *const PtySession) ?i32 {
+        return switch (self.lifecycle) {
+            .exited => |e| e.exit_code,
+            .running, .fd_closed_awaiting_exit => null,
+        };
+    }
+
+    pub fn isExitedUnnotified(self: *const PtySession) bool {
+        return switch (self.lifecycle) {
+            .exited => |e| !e.notified,
+            .running, .fd_closed_awaiting_exit => false,
+        };
+    }
+
+    pub fn markExitedNotified(self: *PtySession) void {
+        switch (self.lifecycle) {
+            .exited => |*e| e.notified = true,
+            .running, .fd_closed_awaiting_exit => {},
+        }
+    }
+
+    fn closeMasterFd(self: *PtySession) void {
+        switch (self.lifecycle) {
+            .running => |a| {
+                _ = std.c.close(a.master_fd);
+                self.lifecycle = .{ .fd_closed_awaiting_exit = a.pid };
+            },
+            .fd_closed_awaiting_exit => {},
+            .exited => |*e| {
+                if (e.draining_fd) |fd| {
+                    _ = std.c.close(fd);
+                    e.draining_fd = null;
+                }
+            },
+        }
+    }
 
     pub fn hasPendingInputWrite(self: *const PtySession) bool {
-        return self.master_fd >= 0 and self.input_offset < self.input_buf.items.len;
+        return self.lifecycle == .running and self.input_offset < self.input_buf.items.len;
     }
 
     pub fn compactInputBuf(self: *PtySession) void {
@@ -386,10 +457,7 @@ pub const PtySession = struct {
     }
 
     fn deinit(self: *PtySession, allocator: Allocator) void {
-        if (self.master_fd >= 0) {
-            _ = std.c.close(self.master_fd);
-            self.master_fd = -1;
-        }
+        self.closeMasterFd();
         allocator.free(self.id);
         allocator.free(self.title);
         allocator.free(self.cwd);
@@ -402,10 +470,14 @@ pub const PtySession = struct {
     }
 };
 
+const ReapPhase = union(enum) {
+    grace: i64,
+    kill_sent,
+};
+
 const ReapingChild = struct {
     pid: std.posix.pid_t,
-    kill_deadline_ms: i64,
-    sigkill_sent: bool = false,
+    phase: ReapPhase,
 };
 
 pub const PtyManager = struct {
@@ -420,15 +492,19 @@ pub const PtyManager = struct {
 
     pub fn deinit(self: *PtyManager) void {
         for (self.sessions.items) |sess| {
-            if (sess.master_fd >= 0) {
-                _ = std.c.close(sess.master_fd);
-                sess.master_fd = -1;
-            }
-            if (sess.alive and sess.pid > 0) {
-                signalProcessGroup(sess.pid, std.posix.SIG.HUP);
-                signalProcessGroup(sess.pid, std.posix.SIG.TERM);
-                self.reapChildBlocking(sess.pid);
-                sess.alive = false;
+            sess.closeMasterFd();
+            const live_pid: ?std.posix.pid_t = switch (sess.lifecycle) {
+                .running => |a| a.pid,
+                .fd_closed_awaiting_exit => |p| p,
+                .exited => null,
+            };
+            if (live_pid) |pid| {
+                if (pid > 0) {
+                    signalProcessGroup(pid, std.posix.SIG.HUP);
+                    signalProcessGroup(pid, std.posix.SIG.TERM);
+                    self.reapChildBlocking(pid);
+                }
+                sess.lifecycle = .{ .exited = .{ .pid = pid, .exit_code = null, .notified = true } };
             }
             sess.deinit(self.allocator);
         }
@@ -459,7 +535,7 @@ pub const PtyManager = struct {
     pub fn countAlive(self: *const PtyManager) usize {
         var n: usize = 0;
         for (self.sessions.items) |s| {
-            if (s.alive) n += 1;
+            if (s.isAlive()) n += 1;
         }
         return n;
     }
@@ -530,6 +606,14 @@ pub const PtyManager = struct {
         }
         var argv_buf = [_:null]?[*:0]const u8{ shell_z.ptr, null };
 
+        var ring = try ScrollbackRing.init(self.allocator, scrollback_capacity);
+        errdefer ring.deinit(self.allocator);
+
+        const sess = try self.allocator.create(PtySession);
+        errdefer self.allocator.destroy(sess);
+
+        try self.sessions.ensureUnusedCapacity(self.allocator, 1);
+
         var ws = std.posix.winsize{
             .row = rows,
             .col = cols,
@@ -570,12 +654,6 @@ pub const PtyManager = struct {
 
         _ = std.c.close(slave_fd);
 
-        var ring = try ScrollbackRing.init(self.allocator, scrollback_capacity);
-        errdefer ring.deinit(self.allocator);
-
-        const sess = try self.allocator.create(PtySession);
-        errdefer self.allocator.destroy(sess);
-
         sess.* = .{
             .id = id,
             .title = title,
@@ -583,10 +661,10 @@ pub const PtyManager = struct {
             .shell = shell,
             .cols = cols,
             .rows = rows,
-            .pid = pid,
-            .master_fd = master_fd,
-            .alive = true,
-            .exit_code = null,
+            .lifecycle = .{ .running = .{
+                .pid = pid,
+                .master_fd = master_fd,
+            } },
             .controller = opts.controller,
             .created_at_ms = now_ms,
             .last_activity_ms = now_ms,
@@ -594,22 +672,28 @@ pub const PtyManager = struct {
         };
 
         if (self.sessions.items.len >= max_sessions * 2) {
-            self.pruneOldestExited();
+            _ = self.pruneOldestExited(null);
         }
-        try self.sessions.ensureUnusedCapacity(self.allocator, 1);
         self.sessions.appendAssumeCapacity(sess);
         self.next_seq += 1;
         return sess;
     }
 
-    fn pruneOldestExited(self: *PtyManager) void {
+    pub fn pruneOldestExited(self: *PtyManager, out_id_buf: ?*[32]u8) ?[]const u8 {
         for (self.sessions.items, 0..) |s, idx| {
-            if (!s.alive) {
+            if (!s.isAlive()) {
+                var id_len: usize = 0;
+                if (out_id_buf) |buf| {
+                    id_len = @min(s.id.len, buf.len);
+                    @memcpy(buf[0..id_len], s.id[0..id_len]);
+                }
                 const removed = self.sessions.orderedRemove(idx);
                 removed.deinit(self.allocator);
-                return;
+                if (out_id_buf) |buf| return buf[0..id_len];
+                return "";
             }
         }
+        return null;
     }
 
     pub fn resize(self: *PtyManager, id: []const u8, raw_cols: u16, raw_rows: u16, now_ms: i64) ?*PtySession {
@@ -619,17 +703,20 @@ pub const PtyManager = struct {
         sess.cols = cols;
         sess.rows = rows;
         sess.last_activity_ms = now_ms;
-        if (sess.master_fd >= 0 and sess.alive) {
-            var ws = std.posix.winsize{
-                .row = rows,
-                .col = cols,
-                .xpixel = 0,
-                .ypixel = 0,
-            };
-            _ = std.c.ioctl(sess.master_fd, std.posix.T.IOCSWINSZ, &ws);
-            if (sess.pid > 0) {
-                signalProcessGroup(sess.pid, std.posix.SIG.WINCH);
-            }
+        switch (sess.lifecycle) {
+            .running => |active| {
+                var ws = std.posix.winsize{
+                    .row = rows,
+                    .col = cols,
+                    .xpixel = 0,
+                    .ypixel = 0,
+                };
+                _ = std.c.ioctl(active.master_fd, std.posix.T.IOCSWINSZ, &ws);
+                if (active.pid > 0) {
+                    signalProcessGroup(active.pid, std.posix.SIG.WINCH);
+                }
+            },
+            .fd_closed_awaiting_exit, .exited => {},
         }
         return sess;
     }
@@ -642,7 +729,7 @@ pub const PtyManager = struct {
     }
 
     pub fn enqueueInput(self: *PtyManager, sess: *PtySession, data: []const u8, now_ms: i64) bool {
-        if (!sess.alive or sess.master_fd < 0 or data.len == 0) return false;
+        if (sess.lifecycle != .running or data.len == 0) return false;
         sess.last_activity_ms = now_ms;
         const pending = sess.input_buf.items.len - sess.input_offset;
         if (pending + data.len > max_input_buf_bytes) return false;
@@ -652,10 +739,13 @@ pub const PtyManager = struct {
     }
 
     pub fn flushInput(_: *PtyManager, sess: *PtySession) void {
-        if (sess.master_fd < 0) return;
+        const master_fd = switch (sess.lifecycle) {
+            .running => |active| active.master_fd,
+            .fd_closed_awaiting_exit, .exited => return,
+        };
         while (sess.input_offset < sess.input_buf.items.len) {
             const slice = sess.input_buf.items[sess.input_offset..];
-            const rc = std.c.write(sess.master_fd, slice.ptr, slice.len);
+            const rc = std.c.write(master_fd, slice.ptr, slice.len);
             if (rc > 0) {
                 sess.input_offset += @intCast(rc);
                 continue;
@@ -665,8 +755,7 @@ pub const PtyManager = struct {
                 .INTR => continue,
                 .AGAIN => break,
                 else => {
-                    _ = std.c.close(sess.master_fd);
-                    sess.master_fd = -1;
+                    sess.closeMasterFd();
                     break;
                 },
             }
@@ -676,8 +765,9 @@ pub const PtyManager = struct {
 
     pub fn readOutput(self: *PtyManager, sess: *PtySession, out_buf: []u8, now_ms: i64) ReadResult {
         var res = ReadResult{};
-        if (sess.master_fd < 0 or out_buf.len == 0) return res;
-        const rc = std.c.read(sess.master_fd, out_buf.ptr, out_buf.len);
+        const master_fd = sess.masterFd() orelse return res;
+        if (out_buf.len == 0) return res;
+        const rc = std.c.read(master_fd, out_buf.ptr, out_buf.len);
         if (rc > 0) {
             const n: usize = @intCast(rc);
             sess.last_activity_ms = now_ms;
@@ -688,8 +778,7 @@ pub const PtyManager = struct {
         }
         if (rc == 0) {
             res.eof = true;
-            _ = std.c.close(sess.master_fd);
-            sess.master_fd = -1;
+            sess.closeMasterFd();
             self.pollChildStatus(sess);
             return res;
         }
@@ -697,15 +786,13 @@ pub const PtyManager = struct {
             .AGAIN, .INTR => return res,
             .IO => {
                 res.eof = true;
-                _ = std.c.close(sess.master_fd);
-                sess.master_fd = -1;
+                sess.closeMasterFd();
                 self.pollChildStatus(sess);
                 return res;
             },
             else => {
                 res.eof = true;
-                _ = std.c.close(sess.master_fd);
-                sess.master_fd = -1;
+                sess.closeMasterFd();
                 self.pollChildStatus(sess);
                 return res;
             },
@@ -723,26 +810,27 @@ pub const PtyManager = struct {
         }
         const idx = found_idx orelse return false;
         const sess = self.sessions.orderedRemove(idx);
-        const pid = sess.pid;
-        const was_alive = sess.alive;
-        if (sess.master_fd >= 0) {
-            _ = std.c.close(sess.master_fd);
-            sess.master_fd = -1;
-        }
+        const live_pid: ?std.posix.pid_t = switch (sess.lifecycle) {
+            .running => |a| a.pid,
+            .fd_closed_awaiting_exit => |p| p,
+            .exited => null,
+        };
         sess.deinit(self.allocator);
 
-        if (was_alive and pid > 0) {
-            signalProcessGroup(pid, std.posix.SIG.HUP);
-            signalProcessGroup(pid, std.posix.SIG.TERM);
-            var status: c_int = 0;
-            const w = waitpid(pid, &status, WNOHANG);
-            if (w == 0) {
-                self.reaping.append(self.allocator, .{
-                    .pid = pid,
-                    .kill_deadline_ms = now_ms + reap_grace_ms,
-                }) catch {
-                    self.reapChildBlocking(pid);
-                };
+        if (live_pid) |pid| {
+            if (pid > 0) {
+                signalProcessGroup(pid, std.posix.SIG.HUP);
+                signalProcessGroup(pid, std.posix.SIG.TERM);
+                var status: c_int = 0;
+                const w = waitpid(pid, &status, WNOHANG);
+                if (w == 0) {
+                    self.reaping.append(self.allocator, .{
+                        .pid = pid,
+                        .phase = .{ .grace = now_ms + reap_grace_ms },
+                    }) catch {
+                        self.reapChildBlocking(pid);
+                    };
+                }
             }
         }
         return true;
@@ -750,7 +838,7 @@ pub const PtyManager = struct {
 
     pub fn housekeep(self: *PtyManager, now_ms: i64) void {
         for (self.sessions.items) |sess| {
-            if (sess.alive) {
+            if (sess.isAlive()) {
                 self.pollChildStatus(sess);
             }
         }
@@ -763,23 +851,42 @@ pub const PtyManager = struct {
                 _ = self.reaping.swapRemove(i);
                 continue;
             }
-            if (!entry.sigkill_sent and now_ms >= entry.kill_deadline_ms) {
-                signalProcessGroup(entry.pid, std.posix.SIG.KILL);
-                entry.sigkill_sent = true;
+            switch (entry.phase) {
+                .grace => |deadline_ms| {
+                    if (now_ms >= deadline_ms) {
+                        signalProcessGroup(entry.pid, std.posix.SIG.KILL);
+                        entry.phase = .kill_sent;
+                    }
+                },
+                .kill_sent => {},
             }
             i += 1;
         }
     }
 
     fn pollChildStatus(_: *PtyManager, sess: *PtySession) void {
-        if (!sess.alive or sess.pid <= 0) return;
+        const pid: std.posix.pid_t, const open_fd: ?std.posix.fd_t = switch (sess.lifecycle) {
+            .running => |a| .{ a.pid, a.master_fd },
+            .fd_closed_awaiting_exit => |p| .{ p, null },
+            .exited => return,
+        };
+        if (pid <= 0) return;
         var status: c_int = 0;
-        const w = waitpid(sess.pid, &status, WNOHANG);
-        if (w == sess.pid) {
-            sess.alive = false;
-            sess.exit_code = decodeWaitStatus(status);
+        const w = waitpid(pid, &status, WNOHANG);
+        if (w == pid) {
+            sess.lifecycle = .{ .exited = .{
+                .pid = pid,
+                .exit_code = decodeWaitStatus(status),
+                .notified = false,
+                .draining_fd = open_fd,
+            } };
         } else if (w < 0) {
-            sess.alive = false;
+            sess.lifecycle = .{ .exited = .{
+                .pid = pid,
+                .exit_code = null,
+                .notified = false,
+                .draining_fd = open_fd,
+            } };
         }
     }
 
@@ -874,11 +981,11 @@ fn writeSessionObject(jw: *std.json.Stringify, sess: *const PtySession) !void {
     try jw.objectField("rows");
     try jw.write(sess.rows);
     try jw.objectField("pid");
-    try jw.write(sess.pid);
+    try jw.write(sess.childPid());
     try jw.objectField("alive");
-    try jw.write(sess.alive);
+    try jw.write(sess.isAlive());
     try jw.objectField("exitCode");
-    try jw.write(sess.exit_code);
+    try jw.write(sess.exitCode());
     try jw.objectField("controller");
     try jw.write(sess.controller.asSlice());
     try jw.objectField("detectedPorts");
@@ -1166,15 +1273,15 @@ test "PtyManager spawns real PTY, echoes output, resizes TIOCSWINSZ, replays scr
         .rows = 28,
         .title = "test-pty",
     }, 1000);
-    const pid = sess.pid;
-    try std.testing.expect(sess.alive);
-    try std.testing.expect(sess.master_fd >= 0);
+    const pid = sess.childPid();
+    try std.testing.expect(sess.isAlive());
+    const master_fd = sess.masterFd() orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u16, 90), sess.cols);
     try std.testing.expectEqual(@as(u16, 28), sess.rows);
 
     try std.testing.expect(mgr.resize(sess.id, 120, 36, 1100) != null);
     var actual_ws: std.posix.winsize = undefined;
-    try std.testing.expectEqual(@as(c_int, 0), std.c.ioctl(sess.master_fd, std.posix.T.IOCGWINSZ, &actual_ws));
+    try std.testing.expectEqual(@as(c_int, 0), std.c.ioctl(master_fd, std.posix.T.IOCGWINSZ, &actual_ws));
     try std.testing.expectEqual(@as(u16, 120), actual_ws.col);
     try std.testing.expectEqual(@as(u16, 36), actual_ws.row);
 
@@ -1186,7 +1293,8 @@ test "PtyManager spawns real PTY, echoes output, resizes TIOCSWINSZ, replays scr
     var found_ghostty_env = false;
     var attempts: usize = 0;
     while (attempts < 80) : (attempts += 1) {
-        var pfd = [_]std.posix.pollfd{.{ .fd = sess.master_fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        const cur_fd = sess.masterFd() orelse break;
+        var pfd = [_]std.posix.pollfd{.{ .fd = cur_fd, .events = std.posix.POLL.IN, .revents = 0 }};
         _ = std.posix.poll(&pfd, 25) catch 0;
         const rr = mgr.readOutput(sess, &read_buf, 1300 + @as(i64, @intCast(attempts * 10)));
         if (rr.len > 0) {
@@ -1219,4 +1327,139 @@ test "PtyManager spawns real PTY, echoes output, resizes TIOCSWINSZ, replays scr
     try std.testing.expectEqual(@as(usize, 0), mgr.reaping.items.len);
     var status: c_int = 0;
     try std.testing.expectEqual(@as(std.posix.pid_t, -1), waitpid(pid, &status, WNOHANG));
+}
+
+test "PtyLifecycle transitions cleanly from running to exited with exit code and closes master FD" {
+    const allocator = std.testing.allocator;
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const io = std.testing.io;
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp_dir.dir.realPath(io, &root_buf);
+    const root = try allocator.dupe(u8, root_buf[0..root_len]);
+    const roots = try allocator.alloc([]u8, 1);
+    roots[0] = root;
+    const ctx = web_dock.WorkspaceContext{
+        .roots = roots,
+        .assistant_dir = null,
+        .home_dir = null,
+    };
+    defer ctx.deinit(allocator);
+
+    var mgr = PtyManager.init(allocator);
+    defer mgr.deinit();
+
+    const sess = try mgr.spawn(io, &ctx, .{ .title = "exit-lifecycle" }, 1000);
+    const raw_fd = sess.masterFd() orelse return error.TestUnexpectedResult;
+    try std.testing.expect(sess.lifecycle == .running);
+    try std.testing.expect(mgr.enqueueInput(sess, "exit 42\n", 1010));
+
+    var read_buf: [4096]u8 = undefined;
+    var attempts: usize = 0;
+    while (attempts < 100 and (sess.isAlive() or sess.masterFd() != null)) : (attempts += 1) {
+        if (sess.masterFd()) |fd| {
+            var pfd = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+            _ = std.posix.poll(&pfd, 25) catch 0;
+            _ = mgr.readOutput(sess, &read_buf, 1100 + @as(i64, @intCast(attempts * 10)));
+        } else {
+            var ts = std.posix.timespec{ .sec = 0, .nsec = 15_000_000 };
+            _ = std.c.nanosleep(&ts, null);
+        }
+        mgr.housekeep(1100 + @as(i64, @intCast(attempts * 10)));
+    }
+
+    try std.testing.expect(sess.lifecycle == .exited);
+    try std.testing.expect(!sess.isAlive());
+    try std.testing.expect(sess.masterFd() == null);
+    try std.testing.expectEqual(@as(?i32, 42), sess.exitCode());
+    try std.testing.expect(sess.isExitedUnnotified());
+    sess.markExitedNotified();
+    try std.testing.expect(!sess.isExitedUnnotified());
+
+    try std.testing.expect(!mgr.enqueueInput(sess, "nope\n", 3000));
+    const fd_check = std.c.fcntl(raw_fd, std.posix.F.GETFD);
+    try std.testing.expect(fd_check < 0);
+}
+
+test "PtyManager.spawn pre-allocates before fork so OOM never orphans a child process" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const io = std.testing.io;
+
+    var root_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root_len = try tmp_dir.dir.realPath(io, &root_buf);
+    const root = try std.testing.allocator.dupe(u8, root_buf[0..root_len]);
+    const roots = try std.testing.allocator.alloc([]u8, 1);
+    roots[0] = root;
+    const ctx = web_dock.WorkspaceContext{
+        .roots = roots,
+        .assistant_dir = null,
+        .home_dir = null,
+    };
+    defer ctx.deinit(std.testing.allocator);
+
+    var fail_index: usize = 0;
+    while (fail_index < 128) : (fail_index += 1) {
+        var failing = std.testing.FailingAllocator.init(std.testing.allocator, .{
+            .fail_index = fail_index,
+        });
+        var mgr = PtyManager.init(failing.allocator());
+        defer mgr.deinit();
+
+        const res = mgr.spawn(io, &ctx, .{ .title = "oom-test" }, 1000);
+        if (res) |_| {
+            try std.testing.expectEqual(@as(usize, 1), mgr.sessions.items.len);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(@as(usize, 0), mgr.sessions.items.len);
+            try std.testing.expectEqual(@as(usize, 0), mgr.reaping.items.len);
+        }
+    }
+}
+
+test "PtyManager.pruneOldestExited removes oldest exited session and returns its id" {
+    const allocator = std.testing.allocator;
+    var mgr = PtyManager.init(allocator);
+    defer mgr.deinit();
+
+    const makeExited = struct {
+        fn run(alloc: Allocator, id: []const u8) !*PtySession {
+            const s = try alloc.create(PtySession);
+            errdefer alloc.destroy(s);
+            const id_c = try alloc.dupe(u8, id);
+            errdefer alloc.free(id_c);
+            const title_c = try alloc.dupe(u8, "sh");
+            errdefer alloc.free(title_c);
+            const cwd_c = try alloc.dupe(u8, "/tmp");
+            errdefer alloc.free(cwd_c);
+            const shell_c = try alloc.dupe(u8, "/bin/sh");
+            errdefer alloc.free(shell_c);
+            const ring = try ScrollbackRing.init(alloc, 64);
+            s.* = .{
+                .id = id_c,
+                .title = title_c,
+                .cwd = cwd_c,
+                .shell = shell_c,
+                .cols = 80,
+                .rows = 24,
+                .lifecycle = .{ .exited = .{ .pid = 1, .exit_code = 0, .notified = true } },
+                .created_at_ms = 100,
+                .last_activity_ms = 100,
+                .scrollback = ring,
+            };
+            return s;
+        }
+    }.run;
+
+    try mgr.sessions.ensureUnusedCapacity(allocator, 2);
+    mgr.sessions.appendAssumeCapacity(try makeExited(allocator, "pty_1"));
+    mgr.sessions.appendAssumeCapacity(try makeExited(allocator, "pty_2"));
+
+    var id_buf: [32]u8 = undefined;
+    const pruned = mgr.pruneOldestExited(&id_buf) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("pty_1", pruned);
+    try std.testing.expect(mgr.findById("pty_1") == null);
+    try std.testing.expect(mgr.findById("pty_2") != null);
 }
