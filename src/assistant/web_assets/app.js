@@ -58,7 +58,7 @@
   }
 
   function isWideDockLens(lensId) {
-    return lensId === "prototypes" || lensId === "browser";
+    return lensId === "prototypes" || lensId === "browser" || lensId === "split";
   }
 
   function getDefaultDockWidthForLens(lensId, viewportWidth, activeRailWidth) {
@@ -6794,6 +6794,8 @@
       dockCloseBtn: $("dockCloseBtn"),
       dockBody: $("dockBody"),
       dockLensStash: $("dockLensStash"),
+      dockTerminalPane: $("dockTerminalPane"),
+      dockSplitAxisBtn: $("dockSplitAxisBtn"),
       sideChatMenuItem: $("sideChatMenuItem"),
       sideDock: $("sideDock"),
       selectionSideAskBtn: $("selectionSideAskBtn"),
@@ -13783,6 +13785,7 @@
         els.dockWideBtn.setAttribute("aria-label", dockTheater ? "Restore dock width" : "Expand dock width");
         els.dockWideBtn.setAttribute("title", dockTheater ? "Restore comfortable width" : "Expand dock width (comfortable / wide)");
       }
+      updateSplitAxisButtonUi();
       if (els.browserExpandBtn) {
         els.browserExpandBtn.setAttribute("aria-pressed", dockTheater ? "true" : "false");
         els.browserExpandBtn.classList.toggle("is-active", dockTheater);
@@ -14581,7 +14584,53 @@
 
     let termLensHandlers = null;
 
+    let dockSplitAxis = "vertical";
+    let dockSplitRatio = 46;
+
+    function updateSplitAxisButtonUi() {
+      if (!els.dockSplitAxisBtn) return;
+      const canHorizontal = (win && win.innerWidth ? win.innerWidth : 1440) >= 768;
+      const showBtn = dockOpen && activeDockLensId === "split" && canHorizontal;
+      els.dockSplitAxisBtn.classList.toggle("hidden", !showBtn);
+      const effectiveAxis = canHorizontal ? dockSplitAxis : "vertical";
+      els.dockSplitAxisBtn.classList.toggle("is-active", effectiveAxis === "horizontal");
+      els.dockSplitAxisBtn.setAttribute("aria-pressed", String(effectiveAxis === "horizontal"));
+      if (els.dockBody && typeof els.dockBody.querySelector === "function") {
+        const splitWrap = els.dockBody.querySelector(".dock-split-wrap");
+        if (splitWrap) {
+          splitWrap.setAttribute("data-split-axis", effectiveAxis);
+          const resizer = splitWrap.querySelector(".dock-split-resizer");
+          if (resizer) {
+            resizer.setAttribute("aria-orientation", effectiveAxis === "horizontal" ? "vertical" : "horizontal");
+          }
+        }
+      }
+    }
+
+    function setDockSplitAxis(axis) {
+      if (axis !== "vertical" && axis !== "horizontal") return;
+      dockSplitAxis = axis;
+      updateSplitAxisButtonUi();
+      if (win && win.SimplexTerminal && typeof win.SimplexTerminal.fit === "function") {
+        win.SimplexTerminal.fit();
+      }
+    }
+
+    function hasGhosttyTerminalController() {
+      return Boolean(win && win.SimplexTerminal && typeof win.SimplexTerminal.activate === "function" && els.dockTerminalPane);
+    }
+
     function mountTerminalLens(container) {
+      updateSplitAxisButtonUi();
+      if (hasGhosttyTerminalController()) {
+        if (container && els.dockTerminalPane.parentNode !== container) {
+          container.textContent = "";
+          container.appendChild(els.dockTerminalPane);
+        }
+        win.SimplexTerminal.activate();
+        return;
+      }
+
       const onSubmit = function (e) {
         if (!e.target || e.target.id !== "dockTermForm") return;
         e.preventDefault();
@@ -14628,6 +14677,16 @@
     }
 
     function unmountTerminalLens(container) {
+      if (win && win.SimplexTerminal && typeof win.SimplexTerminal.deactivate === "function") {
+        win.SimplexTerminal.deactivate();
+      }
+      if (els.dockTerminalPane) {
+        els.dockTerminalPane.classList.add("hidden");
+        els.dockTerminalPane.setAttribute("aria-hidden", "true");
+        if (els.dockLensStash && els.dockTerminalPane.parentNode !== els.dockLensStash) {
+          els.dockLensStash.appendChild(els.dockTerminalPane);
+        }
+      }
       if (termLensHandlers && container && typeof container.removeEventListener === "function") {
         container.removeEventListener("submit", termLensHandlers.onSubmit);
         container.removeEventListener("click", termLensHandlers.onClick);
@@ -14636,7 +14695,79 @@
       termLensHandlers = null;
     }
 
-    let protoLensHandlers = null;
+    function mountSplitLens(container, ctx) {
+      if (!container) return;
+      container.textContent = "";
+      const wrap = doc.createElement("div");
+      wrap.className = "dock-split-wrap";
+      const canHorizontal = (win && win.innerWidth ? win.innerWidth : 1440) >= 768;
+      const effectiveAxis = canHorizontal ? dockSplitAxis : "vertical";
+      wrap.setAttribute("data-split-axis", effectiveAxis);
+      if (wrap.style && typeof wrap.style.setProperty === "function") {
+        wrap.style.setProperty("--dock-split-ratio", dockSplitRatio + "%");
+      }
+
+      const browserSlot = doc.createElement("div");
+      browserSlot.className = "dock-split-slot dock-split-browser-slot";
+
+      const resizer = doc.createElement("div");
+      resizer.className = "dock-split-resizer";
+      resizer.setAttribute("role", "separator");
+      resizer.setAttribute("aria-label", "Resize browser and terminal split");
+      resizer.setAttribute("aria-orientation", effectiveAxis === "horizontal" ? "vertical" : "horizontal");
+      resizer.tabIndex = 0;
+
+      const termSlot = doc.createElement("div");
+      termSlot.className = "dock-split-slot dock-split-terminal-slot";
+
+      wrap.appendChild(browserSlot);
+      wrap.appendChild(resizer);
+      wrap.appendChild(termSlot);
+      container.appendChild(wrap);
+
+      if (typeof resizer.addEventListener === "function") {
+        resizer.addEventListener("pointerdown", function (e) {
+          e.preventDefault();
+          const rect = wrap.getBoundingClientRect();
+          const horiz = wrap.getAttribute("data-split-axis") === "horizontal";
+          const onMove = function (ev) {
+            const ratio = horiz
+              ? ((ev.clientX - rect.left) / Math.max(1, rect.width)) * 100
+              : ((ev.clientY - rect.top) / Math.max(1, rect.height)) * 100;
+            dockSplitRatio = Math.max(22, Math.min(78, Math.round(ratio)));
+            if (wrap.style && typeof wrap.style.setProperty === "function") {
+              wrap.style.setProperty("--dock-split-ratio", dockSplitRatio + "%");
+            }
+            if (win && win.SimplexTerminal && typeof win.SimplexTerminal.fit === "function") {
+              win.SimplexTerminal.fit();
+            }
+          };
+          const onUp = function () {
+            win.removeEventListener("pointermove", onMove);
+            win.removeEventListener("pointerup", onUp);
+            win.removeEventListener("pointercancel", onUp);
+            if (win && win.SimplexTerminal && typeof win.SimplexTerminal.fit === "function") {
+              win.SimplexTerminal.fit();
+            }
+          };
+          win.addEventListener("pointermove", onMove);
+          win.addEventListener("pointerup", onUp);
+          win.addEventListener("pointercancel", onUp);
+        });
+      }
+
+      mountBrowserLens(browserSlot, ctx);
+      mountTerminalLens(termSlot, ctx);
+      updateSplitAxisButtonUi();
+    }
+
+    function unmountSplitLens(container) {
+      unmountBrowserLens();
+      unmountTerminalLens(container);
+      updateSplitAxisButtonUi();
+    }
+
+        let protoLensHandlers = null;
 
     function openPrototypeViewer(slug) {
       const clean = String(slug || "").trim();
@@ -15578,6 +15709,14 @@
         unmount: unmountBrowserLens
       });
       registerRightDockLens({
+        id: "split",
+        label: "Split",
+        icon: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.75" y="2.5" width="12.5" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/><path d="M8 2.5v11" stroke="currentColor" stroke-width="1.2"/></svg>',
+        shortcut: "Cmd+Shift+\\",
+        mount: mountSplitLens,
+        unmount: unmountSplitLens
+      });
+      registerRightDockLens({
         id: "prototypes",
         label: "Prototypes",
         icon: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.2 13.4 5.2v5.6L8 13.8 2.6 10.8V5.2L8 2.2Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/><path d="M8 7.8v6M8 7.8 13.4 5.2M8 7.8 2.6 5.2" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/></svg>',
@@ -15587,6 +15726,37 @@
       });
       syncDockDomState();
       if (win && typeof win === "object") {
+        win.SimplexDockBridge = {
+          open: function (lensId, payload) {
+            return openRightDock(lensId || "terminal", payload || null);
+          },
+          close: function () {
+            return closeRightDock();
+          },
+          setSplitAxis: setDockSplitAxis,
+          openUrlInBrowser: function (url) {
+            if (dockOpen && activeDockLensId === "split") {
+              browserState.activeUrl = String(url || "");
+              renderBrowserPanel();
+              return openRightDock("split", { url: url });
+            }
+            return openRightDock("browser", { url: url });
+          },
+          openFileAtLine: function (filePath, line) {
+            return openDockFile(filePath, { startLine: line || null });
+          },
+          showToast: showToast,
+          onTerminalReady: function () {
+            if (dockOpen && (activeDockLensId === "terminal" || activeDockLensId === "split")) {
+              mountActiveDockLens(activeDockLensPayload || {});
+            }
+          },
+          getState: function () {
+            const base = getRightDockState();
+            base.splitAxis = dockSplitAxis;
+            return base;
+          }
+        };
         win.registerRightDockLens = registerRightDockLens;
         win.SimplexRightDock = {
           registerLens: registerRightDockLens,
@@ -15659,6 +15829,11 @@
       if (els.dockWideBtn) {
         els.dockWideBtn.addEventListener("click", function () {
           toggleDockTheater();
+        });
+      }
+      if (els.dockSplitAxisBtn) {
+        els.dockSplitAxisBtn.addEventListener("click", function () {
+          setDockSplitAxis(dockSplitAxis === "horizontal" ? "vertical" : "horizontal");
         });
       }
       if (els.dockRefreshBtn) {
@@ -17323,9 +17498,14 @@
           else openActivityDrawer("activity");
           return;
         }
-        if (mod && e.key.toLowerCase() === "b") {
+        if (mod && !e.shiftKey && !e.altKey && e.key.toLowerCase() === "b") {
           e.preventDefault();
           toggleRail();
+          return;
+        }
+        if (mod && !e.shiftKey && !e.altKey && e.key === BACKTICK) {
+          e.preventDefault();
+          toggleRightDock("terminal");
           return;
         }
         if (mod && (e.key === ";" || e.code === "Semicolon")) {

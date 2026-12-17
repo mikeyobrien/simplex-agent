@@ -3785,7 +3785,7 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
 
   // Built-in lenses registered cleanly
   const initialIds = app.getRightDockLenses().map((l) => l.id);
-  assert.deepEqual(initialIds, ["files", "diffs", "terminal", "sidechat", "browser", "prototypes"]);
+  assert.deepEqual(initialIds, ["files", "diffs", "terminal", "sidechat", "browser", "split", "prototypes"]);
 
   // External lens registration (e.g. Browser or Side Chat)
   assert.equal(typeof win.registerRightDockLens, "function");
@@ -3806,7 +3806,7 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
     }
   });
 
-  assert.deepEqual(app.getRightDockLenses().map((l) => l.id), ["files", "diffs", "terminal", "sidechat", "browser", "prototypes", "side-chat"]);
+  assert.deepEqual(app.getRightDockLenses().map((l) => l.id), ["files", "diffs", "terminal", "sidechat", "browser", "split", "prototypes", "side-chat"]);
   const switcher = doc.getElementById("dockLensSwitcher");
   assert.ok(switcher.querySelector('[data-dock-lens="side-chat"]'));
   assert.match(switcher.textContent, /Side Chat/);
@@ -3836,7 +3836,7 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
 
   // Unregister removes lens cleanly
   assert.equal(app.unregisterRightDockLens("side-chat"), true);
-  assert.deepEqual(app.getRightDockLenses().map((l) => l.id), ["files", "diffs", "terminal", "sidechat", "browser", "prototypes"]);
+  assert.deepEqual(app.getRightDockLenses().map((l) => l.id), ["files", "diffs", "terminal", "sidechat", "browser", "split", "prototypes"]);
 });
 
 test("Clicking a file:// link in chat intercepts cleanly and opens Right-Dock Files lens highlighted at #L10-L20", async () => {

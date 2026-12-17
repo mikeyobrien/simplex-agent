@@ -182,7 +182,7 @@ check("web_server_csp_headers", "web_server.zig enforces strict CSP, X-Content-T
   assert.ok(csp.includes("default-src 'self'"), `CSP missing default-src 'self': ${csp}`);
   assert.ok(csp.includes("script-src 'self'"), `CSP missing script-src 'self': ${csp}`);
   assert.ok(csp.includes("frame-ancestors 'none'"), `CSP missing frame-ancestors 'none': ${csp}`);
-  assert.ok(!/unsafe-inline|unsafe-eval/i.test(csp), `CSP must not allow unsafe-inline or unsafe-eval: ${csp}`);
+  assert.ok(!/(?:^|[\s'])unsafe-inline\b|(?:^|[\s'])unsafe-eval\b/i.test(csp), `CSP must not allow unsafe-inline or unsafe-eval: ${csp}`);
 });
 
 const report = {

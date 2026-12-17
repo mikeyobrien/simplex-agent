@@ -5,6 +5,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 
 const browser_bridge = @import("browser_bridge.zig");
+const pty_bridge = @import("pty_bridge.zig");
 const control_socket = @import("control_socket.zig");
 const daemon_hub = @import("daemon_hub.zig");
 const image_mod = @import("../image.zig");
@@ -56,7 +57,7 @@ const security_headers =
     "X-Content-Type-Options: nosniff\r\n" ++
     "Referrer-Policy: no-referrer\r\n" ++
     "X-Frame-Options: DENY\r\n" ++
-    "Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'\r\n";
+    "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'\r\n";
 
 const asset_index_html = @embedFile("web_assets/index.html");
 const asset_app_css = @embedFile("web_assets/app.css");
@@ -74,6 +75,10 @@ const asset_icon_svg = @embedFile("web_assets/icon.svg");
 const asset_icon_192_png = @embedFile("web_assets/icon-192.png");
 const asset_icon_512_png = @embedFile("web_assets/icon-512.png");
 const asset_icon_maskable_512_png = @embedFile("web_assets/icon-maskable-512.png");
+const asset_terminal_ghostty_wasm = @embedFile("web_assets/terminal/ghostty-vt.wasm");
+const asset_terminal_ghostty_js = @embedFile("web_assets/terminal/ghostty-web.js");
+const asset_terminal_utils_mjs = @embedFile("web_assets/terminal/terminal-utils.mjs");
+const asset_terminal_panel_js = @embedFile("web_assets/terminal/terminal-panel.js");
 
 pub const tailscale_whois_cache_max_entries: usize = 32;
 pub const default_tailscale_whois_cache_ttl_ms: i64 = 30_000;
@@ -331,6 +336,7 @@ const ConnPhase = enum {
     browser_pending,
     ws_open,
     ws_proxy_open,
+    ws_terminal_open,
     ws_closing,
 };
 
@@ -472,7 +478,10 @@ const ClientConn = struct {
     proxy_write_buf: std.ArrayList(u8) = .empty,
     proxy_write_offset: usize = 0,
     ws_frag_active: bool = false,
+    ws_frag_opcode: u8 = 0x1,
     ws_frag_buf: std.ArrayList(u8) = .empty,
+    terminal_session_id: [32]u8 = undefined,
+    terminal_session_id_len: u8 = 0,
     last_activity_ms: i64,
     last_ping_ms: i64,
     close_deadline_ms: i64 = 0,
@@ -487,6 +496,10 @@ const ClientConn = struct {
 
     fn hasPendingProxyWrite(self: *const ClientConn) bool {
         return self.proxy_fd >= 0 and self.proxy_write_offset < self.proxy_write_buf.items.len;
+    }
+
+    fn terminalSessionId(self: *const ClientConn) []const u8 {
+        return self.terminal_session_id[0..self.terminal_session_id_len];
     }
 
     fn compactWriteBuf(self: *ClientConn) void {
@@ -568,6 +581,11 @@ const PollTrack = struct {
     proxy_pfd: ?usize,
 };
 
+const PtyPollTrack = struct {
+    sess_idx: usize,
+    pfd_idx: usize,
+};
+
 pub const WebServer = struct {
     allocator: Allocator,
     io: Io,
@@ -607,6 +625,7 @@ pub const WebServer = struct {
     browser_list_in_flight: bool = false,
     browser_workers_started: bool = false,
     browser_workers: [browser_worker_count]?std.Thread = .{ null, null },
+    pty: pty_bridge.PtyManager,
     next_conn_id: u64 = 1,
     next_ws_client_seq: u64 = 1,
 
@@ -752,6 +771,7 @@ pub const WebServer = struct {
             .browser_home_dir = owned_home_dir,
             .browser_env_bin = owned_env_bin,
             .browser_allowed_loopback_ports = owned_loopback_ports,
+            .pty = pty_bridge.PtyManager.init(allocator),
         };
         errdefer self.wake.deinit();
         errdefer self.browser_work_wake.deinit();
@@ -791,6 +811,7 @@ pub const WebServer = struct {
             }
         }
         self.control.setWebUrl(null) catch {};
+        self.pty.deinit();
         const allocator = self.allocator;
         for (self.browser_jobs.items) |*job| job.deinit(allocator);
         self.browser_jobs.deinit(allocator);
@@ -839,10 +860,13 @@ pub const WebServer = struct {
         defer pfds.deinit(self.allocator);
         var tracks: std.ArrayList(PollTrack) = .empty;
         defer tracks.deinit(self.allocator);
+        var pty_tracks: std.ArrayList(PtyPollTrack) = .empty;
+        defer pty_tracks.deinit(self.allocator);
 
         while (!self.stopping.load(.acquire)) {
             pfds.clearRetainingCapacity();
             tracks.clearRetainingCapacity();
+            pty_tracks.clearRetainingCapacity();
 
             pfds.append(self.allocator, .{
                 .fd = self.listen_fd,
@@ -867,7 +891,7 @@ pub const WebServer = struct {
                     .http_reading => fd_events = std.posix.POLL.IN,
                     .http_writing_close, .http_writing_keepalive => fd_events = std.posix.POLL.OUT,
                     .browser_pending => fd_events = 0,
-                    .ws_open, .ws_proxy_open => {
+                    .ws_open, .ws_proxy_open, .ws_terminal_open => {
                         fd_events = std.posix.POLL.IN;
                         if (conn.hasPendingWrite()) fd_events |= std.posix.POLL.OUT;
                     },
@@ -911,6 +935,22 @@ pub const WebServer = struct {
                     .fd_pfd = fd_pfd,
                     .hub_pfd = hub_pfd,
                     .proxy_pfd = proxy_pfd,
+                }) catch break;
+            }
+
+            for (self.pty.sessions.items, 0..) |sess, sidx| {
+                if (sess.master_fd < 0) continue;
+                var pty_events: i16 = std.posix.POLL.IN;
+                if (sess.hasPendingInputWrite()) pty_events |= std.posix.POLL.OUT;
+                const pfd_idx = pfds.items.len;
+                pfds.append(self.allocator, .{
+                    .fd = sess.master_fd,
+                    .events = pty_events,
+                    .revents = 0,
+                }) catch break;
+                pty_tracks.append(self.allocator, .{
+                    .sess_idx = sidx,
+                    .pfd_idx = pfd_idx,
                 }) catch break;
             }
 
@@ -983,6 +1023,19 @@ pub const WebServer = struct {
                         }
                     }
                 }
+
+                for (pty_tracks.items) |pt| {
+                    if (pt.sess_idx >= self.pty.sessions.items.len) continue;
+                    const sess = self.pty.sessions.items[pt.sess_idx];
+                    if (sess.master_fd < 0) continue;
+                    const revents = pfds.items[pt.pfd_idx].revents;
+                    if ((revents & std.posix.POLL.OUT) != 0) {
+                        self.pty.flushInput(sess);
+                    }
+                    if ((revents & (std.posix.POLL.IN | std.posix.POLL.HUP | std.posix.POLL.ERR)) != 0) {
+                        self.handlePtyReadable(sess, tick_now);
+                    }
+                }
             }
 
             self.housekeepConnections(self.nowMs());
@@ -1005,6 +1058,9 @@ pub const WebServer = struct {
                 if (!conn.closed and conn.phase == .ws_open) {
                     self.initiateWsClose(conn, close_code, now);
                 }
+            } else if (conn.phase == .ws_terminal_open) {
+                any_ws = true;
+                self.initiateWsClose(conn, close_code, now);
             } else if (conn.phase == .ws_proxy_open) {
                 conn.closed = true;
             }
@@ -1074,6 +1130,8 @@ pub const WebServer = struct {
     }
 
     fn housekeepConnections(self: *WebServer, now: i64) void {
+        self.pty.housekeep(now);
+        self.notifyExitedPtySessions();
         for (self.conns.items) |conn| {
             if (conn.closed) continue;
             switch (conn.phase) {
@@ -1087,7 +1145,7 @@ pub const WebServer = struct {
                         conn.closed = true;
                     }
                 },
-                .ws_open => {
+                .ws_open, .ws_terminal_open => {
                     if (now - conn.last_activity_ms >= ws_pong_timeout_ms) {
                         conn.closed = true;
                         continue;
@@ -1349,11 +1407,11 @@ pub const WebServer = struct {
                     while (conn.phase == .http_reading and !conn.closed and conn.read_buf.items.len > 0) {
                         if (!self.tryProcessHttp(conn, now)) break;
                     }
-                    if (conn.phase == .ws_open and conn.read_buf.items.len > 0) {
+                    if ((conn.phase == .ws_open or conn.phase == .ws_terminal_open) and conn.read_buf.items.len > 0) {
                         self.processWsFrames(conn, now);
                     }
                     if (conn.phase != .http_reading) break;
-                } else if (conn.phase == .ws_open) {
+                } else if (conn.phase == .ws_open or conn.phase == .ws_terminal_open) {
                     self.processWsFrames(conn, now);
                 }
                 continue;
@@ -1569,7 +1627,7 @@ pub const WebServer = struct {
             return;
         }
 
-        if (std.mem.eql(u8, req.path, "/ws") or std.mem.eql(u8, req.path, "/ws/browser")) {
+        if (std.mem.eql(u8, req.path, "/ws") or std.mem.eql(u8, req.path, "/ws/browser") or std.mem.eql(u8, req.path, "/ws/terminal")) {
             if (!std.mem.eql(u8, req.method, "GET")) {
                 self.sendSimpleJson(conn, 405, "Method Not Allowed", "{\"error\":\"method_not_allowed\"}", null);
                 return;
@@ -1585,6 +1643,8 @@ pub const WebServer = struct {
             }
             if (std.mem.eql(u8, req.path, "/ws/browser")) {
                 self.handleBrowserWsUpgrade(conn, req, now);
+            } else if (std.mem.eql(u8, req.path, "/ws/terminal")) {
+                self.handleTerminalWsUpgrade(conn, req, now);
             } else {
                 self.handleWsUpgrade(conn, req, now);
             }
@@ -1611,7 +1671,7 @@ pub const WebServer = struct {
                 self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
                 return;
             }
-            const is_dock_api = std.mem.startsWith(u8, req.path, "/api/dock/");
+            const is_dock_api = std.mem.startsWith(u8, req.path, "/api/dock/") or std.mem.startsWith(u8, req.path, "/api/terminal/");
             if (is_dock_api and !checkSameOrigin(req, trust_forwarded)) {
                 self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
                 return;
@@ -1746,6 +1806,10 @@ pub const WebServer = struct {
                 self.handleBrowserListSessions(conn);
                 return;
             }
+            if (std.mem.eql(u8, req.path, "/api/terminal/sessions")) {
+                self.handleTerminalListSessions(conn);
+                return;
+            }
             if (std.mem.eql(u8, req.path, "/api/dock/file")) {
                 self.handleDockFile(conn, req);
                 return;
@@ -1873,6 +1937,18 @@ pub const WebServer = struct {
             }
             if (std.mem.eql(u8, req.path, "/api/browser/sessions/inspect")) {
                 self.handleBrowserInspect(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/terminal/sessions")) {
+                self.handleTerminalSpawn(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/terminal/sessions/resize")) {
+                self.handleTerminalResize(conn, req);
+                return;
+            }
+            if (std.mem.eql(u8, req.path, "/api/terminal/sessions/control")) {
+                self.handleTerminalControl(conn, req);
                 return;
             }
             if (std.mem.startsWith(u8, req.path, "/api/delegations/") and std.mem.endsWith(u8, req.path, "/cancel")) {
@@ -2054,6 +2130,10 @@ pub const WebServer = struct {
         }
 
         if (std.mem.eql(u8, req.method, "DELETE")) {
+            if (std.mem.eql(u8, req.path, "/api/terminal/sessions")) {
+                self.handleTerminalDelete(conn, req);
+                return;
+            }
             if (std.mem.startsWith(u8, req.path, "/api/side-chats/")) {
                 const raw_id = req.path["/api/side-chats/".len..];
                 if (raw_id.len == 0 or std.mem.indexOfScalar(u8, raw_id, '/') != null) {
@@ -3791,6 +3871,523 @@ pub const WebServer = struct {
         } });
     }
 
+    fn handleTerminalListSessions(self: *WebServer, conn: *ClientConn) void {
+        self.pty.housekeep(self.nowMs());
+        const json = self.pty.encodeSessionListJson(self.allocator) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(json);
+        self.sendSimpleJson(conn, 200, "OK", json, null);
+    }
+
+    fn handleTerminalSpawn(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const body_trim = std.mem.trim(u8, req.body, " \t\r\n");
+        const effective_body = if (body_trim.len == 0) "{}" else body_trim;
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, effective_body, .{}) catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_request\"}", null);
+            return;
+        }
+        const obj = parsed.value.object;
+        var opts = pty_bridge.SpawnOptions{};
+        if (obj.get("cwd")) |v| {
+            if (v == .string) opts.cwd = v.string;
+        }
+        if (obj.get("title")) |v| {
+            if (v == .string) opts.title = v.string;
+        }
+        if (obj.get("shell")) |v| {
+            if (v == .string) opts.shell = v.string;
+        }
+        if (obj.get("cols")) |v| {
+            if (v == .integer and v.integer > 0 and v.integer <= 1000) {
+                opts.cols = @intCast(v.integer);
+            }
+        }
+        if (obj.get("rows")) |v| {
+            if (v == .integer and v.integer > 0 and v.integer <= 1000) {
+                opts.rows = @intCast(v.integer);
+            }
+        }
+        if (obj.get("controller")) |v| {
+            if (v == .string) {
+                if (pty_bridge.Controller.parse(v.string)) |c| opts.controller = c;
+            }
+        }
+        if (obj.get("readonly")) |v| {
+            if (v == .bool and v.bool) opts.readonly = true;
+        }
+
+        const ctx = web_dock.collectWorkspaceContext(self.allocator, self.io, self.control, self.dock_workspace_roots) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer ctx.deinit(self.allocator);
+
+        const sess = self.pty.spawn(self.io, &ctx, opts, self.nowMs()) catch |err| switch (err) {
+            error.ReadonlyHat => {
+                self.sendSimpleJson(conn, 403, "Forbidden", "{\"ok\":false,\"error\":\"readonly_hat\",\"message\":\"Terminal spawning is blocked in readonly mode.\"}", null);
+                return;
+            },
+            error.MaxSessionsReached => {
+                self.sendSimpleJson(conn, 429, "Too Many Requests", "{\"ok\":false,\"error\":\"max_sessions_reached\",\"message\":\"Maximum concurrent terminal sessions reached.\"}", null);
+                return;
+            },
+            error.ForbiddenPath, error.NoWorkspaceRoot => {
+                self.sendSimpleJson(conn, 403, "Forbidden", "{\"ok\":false,\"error\":\"forbidden_path\",\"message\":\"Working directory is outside authorized workspace roots.\"}", null);
+                return;
+            },
+            error.FileNotFound => {
+                self.sendSimpleJson(conn, 404, "Not Found", "{\"ok\":false,\"error\":\"cwd_not_found\",\"message\":\"Working directory not found.\"}", null);
+                return;
+            },
+            error.InvalidPath, error.InvalidShell => {
+                self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_request\",\"message\":\"Invalid working directory or shell.\"}", null);
+                return;
+            },
+            error.OpenPtyFailed, error.ForkFailed => {
+                self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"pty_spawn_failed\"}", null);
+                return;
+            },
+            error.OutOfMemory => {
+                self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+                return;
+            },
+        };
+
+        const json = pty_bridge.PtyManager.encodeSessionResponseJson(self.allocator, sess) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(json);
+        self.sendSimpleJson(conn, 201, "Created", json, null);
+    }
+
+    fn handleTerminalResize(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, req.body, .{}) catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_request\"}", null);
+            return;
+        }
+        const obj = parsed.value.object;
+        const id = blk: {
+            if (obj.get("session")) |v| if (v == .string) break :blk v.string;
+            if (obj.get("id")) |v| if (v == .string) break :blk v.string;
+            break :blk "";
+        };
+        if (!pty_bridge.isValidSessionId(id)) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_session\"}", null);
+            return;
+        }
+        const cols: u16 = blk: {
+            if (obj.get("cols")) |v| {
+                if (v == .integer and v.integer > 0 and v.integer <= 1000) break :blk @intCast(v.integer);
+            }
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_dimensions\"}", null);
+            return;
+        };
+        const rows: u16 = blk: {
+            if (obj.get("rows")) |v| {
+                if (v == .integer and v.integer > 0 and v.integer <= 1000) break :blk @intCast(v.integer);
+            }
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_dimensions\"}", null);
+            return;
+        };
+
+        const sess = self.pty.resize(id, cols, rows, self.nowMs()) orelse {
+            self.sendSimpleJson(conn, 404, "Not Found", "{\"ok\":false,\"error\":\"session_not_found\"}", null);
+            return;
+        };
+
+        var ev_buf: [128]u8 = undefined;
+        if (std.fmt.bufPrint(&ev_buf, "{{\"type\":\"resized\",\"sessionId\":\"{s}\",\"cols\":{d},\"rows\":{d}}}", .{ sess.id, sess.cols, sess.rows })) |ev| {
+            self.broadcastTerminalFrame(sess.id, 0x1, ev);
+        } else |_| {}
+
+        const json = pty_bridge.PtyManager.encodeSessionResponseJson(self.allocator, sess) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(json);
+        self.sendSimpleJson(conn, 200, "OK", json, null);
+    }
+
+    fn handleTerminalControl(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, req.body, .{}) catch {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_json\"}", null);
+            return;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_request\"}", null);
+            return;
+        }
+        const obj = parsed.value.object;
+        const id = blk: {
+            if (obj.get("session")) |v| if (v == .string) break :blk v.string;
+            if (obj.get("id")) |v| if (v == .string) break :blk v.string;
+            break :blk "";
+        };
+        if (!pty_bridge.isValidSessionId(id)) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_session\"}", null);
+            return;
+        }
+        const raw_ctrl = blk: {
+            if (obj.get("controller")) |v| if (v == .string) break :blk v.string;
+            break :blk "";
+        };
+        const ctrl = pty_bridge.Controller.parse(raw_ctrl) orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_controller\"}", null);
+            return;
+        };
+
+        const sess = self.pty.setController(id, ctrl, self.nowMs()) orelse {
+            self.sendSimpleJson(conn, 404, "Not Found", "{\"ok\":false,\"error\":\"session_not_found\"}", null);
+            return;
+        };
+
+        var ev_buf: [128]u8 = undefined;
+        if (std.fmt.bufPrint(&ev_buf, "{{\"type\":\"control\",\"sessionId\":\"{s}\",\"controller\":\"{s}\"}}", .{ sess.id, sess.controller.asSlice() })) |ev| {
+            self.broadcastTerminalFrame(sess.id, 0x1, ev);
+        } else |_| {}
+
+        const json = pty_bridge.PtyManager.encodeSessionResponseJson(self.allocator, sess) catch {
+            self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"internal_error\"}", null);
+            return;
+        };
+        defer self.allocator.free(json);
+        self.sendSimpleJson(conn, 200, "OK", json, null);
+    }
+
+    fn handleTerminalDelete(self: *WebServer, conn: *ClientConn, req: *const HttpRequest) void {
+        var owned_id: ?[]u8 = null;
+        defer if (owned_id) |oi| self.allocator.free(oi);
+
+        const id: []const u8 = blk: {
+            if (req.queryParam("session")) |s| if (s.len > 0) break :blk s;
+            if (req.queryParam("id")) |s| if (s.len > 0) break :blk s;
+            const body_trim = std.mem.trim(u8, req.body, " \t\r\n");
+            if (body_trim.len > 0) {
+                const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, body_trim, .{}) catch break :blk "";
+                defer parsed.deinit();
+                if (parsed.value == .object) {
+                    if (parsed.value.object.get("session")) |v| {
+                        if (v == .string) {
+                            owned_id = self.allocator.dupe(u8, v.string) catch break :blk "";
+                            break :blk owned_id.?;
+                        }
+                    }
+                    if (parsed.value.object.get("id")) |v| {
+                        if (v == .string) {
+                            owned_id = self.allocator.dupe(u8, v.string) catch break :blk "";
+                            break :blk owned_id.?;
+                        }
+                    }
+                }
+            }
+            break :blk "";
+        };
+
+        if (!pty_bridge.isValidSessionId(id)) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid_session\"}", null);
+            return;
+        }
+        const now = self.nowMs();
+        for (self.conns.items) |c| {
+            if (!c.closed and c.phase == .ws_terminal_open and std.mem.eql(u8, c.terminalSessionId(), id)) {
+                self.initiateWsClose(c, 1000, now);
+            }
+        }
+        if (!self.pty.deleteSession(id, now)) {
+            self.sendSimpleJson(conn, 404, "Not Found", "{\"ok\":false,\"error\":\"session_not_found\"}", null);
+            return;
+        }
+        var resp_buf: [128]u8 = undefined;
+        const body = std.fmt.bufPrint(&resp_buf, "{{\"ok\":true,\"deleted\":\"{s}\"}}", .{id}) catch "{\"ok\":true}";
+        self.sendSimpleJson(conn, 200, "OK", body, null);
+    }
+
+    fn handleTerminalWsUpgrade(self: *WebServer, conn: *ClientConn, req: *const HttpRequest, now: i64) void {
+        const upgrade_hdr = req.getHeader("Upgrade") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_upgrade\"}", null);
+            return;
+        };
+        const conn_hdr = req.getHeader("Connection") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_connection\"}", null);
+            return;
+        };
+        const ws_version = req.getHeader("Sec-WebSocket-Version") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_ws_version\"}", null);
+            return;
+        };
+        const ws_key = req.getHeader("Sec-WebSocket-Key") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_ws_key\"}", null);
+            return;
+        };
+        if (!std.ascii.eqlIgnoreCase(std.mem.trim(u8, upgrade_hdr, " \t"), "websocket") or
+            !headerContainsToken(conn_hdr, "upgrade") or
+            !std.mem.eql(u8, std.mem.trim(u8, ws_version, " \t"), "13"))
+        {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_ws_upgrade\"}", null);
+            return;
+        }
+        const key_trim = std.mem.trim(u8, ws_key, " \t");
+        if (key_trim.len == 0 or key_trim.len > 128) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_ws_key\"}", null);
+            return;
+        }
+
+        const session_id = req.queryParam("session") orelse {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_session\"}", null);
+            return;
+        };
+        if (!pty_bridge.isValidSessionId(session_id)) {
+            self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"invalid_session\"}", null);
+            return;
+        }
+        const sess = self.pty.findById(session_id) orelse {
+            self.sendSimpleJson(conn, 404, "Not Found", "{\"error\":\"session_not_found\"}", null);
+            return;
+        };
+
+        var accept_buf: [28]u8 = undefined;
+        computeWsAcceptKey(key_trim, &accept_buf);
+
+        var resp_buf: [256]u8 = undefined;
+        const resp = std.fmt.bufPrint(
+            &resp_buf,
+            "HTTP/1.1 101 Switching Protocols\r\n" ++
+                "Upgrade: websocket\r\n" ++
+                "Connection: Upgrade\r\n" ++
+                "Sec-WebSocket-Accept: {s}\r\n" ++
+                "\r\n",
+            .{accept_buf[0..]},
+        ) catch {
+            conn.closed = true;
+            return;
+        };
+
+        conn.write_buf.appendSlice(self.allocator, resp) catch {
+            conn.closed = true;
+            return;
+        };
+        conn.phase = .ws_terminal_open;
+        @memcpy(conn.terminal_session_id[0..sess.id.len], sess.id);
+        conn.terminal_session_id_len = @intCast(sess.id.len);
+        conn.last_activity_ms = now;
+        conn.last_ping_ms = now;
+
+        const hello_json = pty_bridge.PtyManager.encodeHelloEventJson(self.allocator, sess) catch {
+            conn.closed = true;
+            return;
+        };
+        defer self.allocator.free(hello_json);
+        self.enqueueWsFrame(conn, 0x1, hello_json) catch {
+            conn.closed = true;
+            return;
+        };
+
+        const replay = sess.scrollback.copySnapshot(self.allocator) catch {
+            conn.closed = true;
+            return;
+        };
+        defer self.allocator.free(replay);
+
+        const chunk_size: usize = 32 * 1024;
+        var off: usize = 0;
+        while (off < replay.len) {
+            const end = @min(off + chunk_size, replay.len);
+            self.enqueueWsFrame(conn, 0x2, replay[off..end]) catch {
+                conn.closed = true;
+                return;
+            };
+            off = end;
+        }
+
+        var done_buf: [96]u8 = undefined;
+        const done_msg = std.fmt.bufPrint(&done_buf, "{{\"type\":\"replay_end\",\"bytes\":{d}}}", .{replay.len}) catch "{\"type\":\"replay_end\",\"bytes\":0}";
+        self.enqueueWsFrame(conn, 0x1, done_msg) catch {
+            conn.closed = true;
+            return;
+        };
+
+        self.flushClientWrite(conn);
+    }
+
+    fn handlePtyReadable(self: *WebServer, sess: *pty_bridge.PtySession, now: i64) void {
+        var buf: [8192]u8 = undefined;
+        var iters: usize = 0;
+        var ports_changed = false;
+        while (iters < 8 and sess.master_fd >= 0) : (iters += 1) {
+            const rr = self.pty.readOutput(sess, &buf, now);
+            if (rr.len > 0) {
+                self.broadcastTerminalFrame(sess.id, 0x2, buf[0..rr.len]);
+            }
+            if (rr.ports_changed) ports_changed = true;
+            if (rr.eof or rr.len == 0) break;
+        }
+        if (ports_changed) {
+            if (pty_bridge.PtyManager.encodePortsEventJson(self.allocator, sess)) |ev| {
+                defer self.allocator.free(ev);
+                self.broadcastTerminalFrame(sess.id, 0x1, ev);
+            } else |_| {}
+        }
+        if (!sess.alive and !sess.exited_notified) {
+            self.notifySessionExit(sess);
+        }
+    }
+
+    fn notifyExitedPtySessions(self: *WebServer) void {
+        for (self.pty.sessions.items) |sess| {
+            if (!sess.alive and !sess.exited_notified) {
+                self.notifySessionExit(sess);
+            }
+        }
+    }
+
+    fn notifySessionExit(self: *WebServer, sess: *pty_bridge.PtySession) void {
+        sess.exited_notified = true;
+        var buf: [128]u8 = undefined;
+        const msg = if (sess.exit_code) |code|
+            std.fmt.bufPrint(&buf, "{{\"type\":\"exit\",\"sessionId\":\"{s}\",\"exitCode\":{d}}}", .{ sess.id, code }) catch return
+        else
+            std.fmt.bufPrint(&buf, "{{\"type\":\"exit\",\"sessionId\":\"{s}\",\"exitCode\":null}}", .{sess.id}) catch return;
+        self.broadcastTerminalFrame(sess.id, 0x1, msg);
+    }
+
+    fn broadcastTerminalFrame(self: *WebServer, session_id: []const u8, opcode: u8, payload: []const u8) void {
+        for (self.conns.items) |conn| {
+            if (conn.closed or conn.phase != .ws_terminal_open) continue;
+            if (!std.mem.eql(u8, conn.terminalSessionId(), session_id)) continue;
+            self.enqueueWsFrame(conn, opcode, payload) catch {
+                conn.closed = true;
+                continue;
+            };
+            self.flushClientWrite(conn);
+        }
+    }
+
+    fn handleTerminalWsBinary(self: *WebServer, conn: *ClientConn, payload: []const u8, now: i64) bool {
+        const sess = self.pty.findById(conn.terminalSessionId()) orelse {
+            self.initiateWsClose(conn, 1000, now);
+            return false;
+        };
+        if (sess.controller != .human) {
+            self.enqueueWsFrame(conn, 0x1, "{\"type\":\"control_locked\",\"controller\":\"agent\"}") catch {
+                conn.closed = true;
+                return false;
+            };
+            self.flushClientWrite(conn);
+            return true;
+        }
+        _ = self.pty.enqueueInput(sess, payload, now);
+        return true;
+    }
+
+    fn handleTerminalWsText(self: *WebServer, conn: *ClientConn, payload: []const u8, now: i64) bool {
+        if (!std.unicode.utf8ValidateSlice(payload)) {
+            self.initiateWsClose(conn, 1007, now);
+            return false;
+        }
+        const trimmed = std.mem.trim(u8, payload, " \t\r\n");
+        if (trimmed.len == 0) return true;
+
+        const parsed = std.json.parseFromSlice(std.json.Value, self.allocator, trimmed, .{}) catch {
+            return true;
+        };
+        defer parsed.deinit();
+        if (parsed.value != .object) return true;
+        const obj = parsed.value.object;
+        const msg_type = blk: {
+            if (obj.get("type")) |v| if (v == .string) break :blk v.string;
+            break :blk "";
+        };
+
+        if (std.mem.eql(u8, msg_type, "ping")) {
+            var pong_buf: [96]u8 = undefined;
+            const pong = if (obj.get("ts")) |ts_val| blk: {
+                if (ts_val == .integer) {
+                    break :blk std.fmt.bufPrint(&pong_buf, "{{\"type\":\"pong\",\"ts\":{d}}}", .{ts_val.integer}) catch "{\"type\":\"pong\"}";
+                }
+                break :blk "{\"type\":\"pong\"}";
+            } else "{\"type\":\"pong\"}";
+            self.enqueueWsFrame(conn, 0x1, pong) catch {
+                conn.closed = true;
+                return false;
+            };
+            self.flushClientWrite(conn);
+            return true;
+        }
+
+        const sess = self.pty.findById(conn.terminalSessionId()) orelse {
+            self.initiateWsClose(conn, 1000, now);
+            return false;
+        };
+
+        if (std.mem.eql(u8, msg_type, "resize")) {
+            const cols_v = obj.get("cols") orelse return true;
+            const rows_v = obj.get("rows") orelse return true;
+            if (cols_v == .integer and rows_v == .integer and cols_v.integer > 0 and cols_v.integer <= 1000 and rows_v.integer > 0 and rows_v.integer <= 1000) {
+                if (self.pty.resize(sess.id, @intCast(cols_v.integer), @intCast(rows_v.integer), now)) |resized| {
+                    var ev_buf: [128]u8 = undefined;
+                    if (std.fmt.bufPrint(&ev_buf, "{{\"type\":\"resized\",\"sessionId\":\"{s}\",\"cols\":{d},\"rows\":{d}}}", .{ resized.id, resized.cols, resized.rows })) |ev| {
+                        self.broadcastTerminalFrame(resized.id, 0x1, ev);
+                    } else |_| {}
+                }
+            }
+            return true;
+        }
+
+        if (std.mem.eql(u8, msg_type, "control")) {
+            if (obj.get("controller")) |v| {
+                if (v == .string) {
+                    if (pty_bridge.Controller.parse(v.string)) |ctrl| {
+                        if (self.pty.setController(sess.id, ctrl, now)) |updated| {
+                            var ev_buf: [128]u8 = undefined;
+                            if (std.fmt.bufPrint(&ev_buf, "{{\"type\":\"control\",\"sessionId\":\"{s}\",\"controller\":\"{s}\"}}", .{ updated.id, updated.controller.asSlice() })) |ev| {
+                                self.broadcastTerminalFrame(updated.id, 0x1, ev);
+                            } else |_| {}
+                        }
+                    }
+                }
+            }
+            return true;
+        }
+
+        if (std.mem.eql(u8, msg_type, "clear")) {
+            sess.scrollback.clear();
+            return true;
+        }
+
+        if (std.mem.eql(u8, msg_type, "input")) {
+            if (obj.get("data")) |v| {
+                if (v == .string and v.string.len > 0) {
+                    if (sess.controller != .human) {
+                        self.enqueueWsFrame(conn, 0x1, "{\"type\":\"control_locked\",\"controller\":\"agent\"}") catch {
+                            conn.closed = true;
+                            return false;
+                        };
+                        self.flushClientWrite(conn);
+                        return true;
+                    }
+                    _ = self.pty.enqueueInput(sess, v.string, now);
+                }
+            }
+            return true;
+        }
+
+        return true;
+    }
+
     fn handleWsUpgrade(self: *WebServer, conn: *ClientConn, req: *const HttpRequest, now: i64) void {
         const upgrade_hdr = req.getHeader("Upgrade") orelse {
             self.sendSimpleJson(conn, 400, "Bad Request", "{\"error\":\"missing_upgrade\"}", null);
@@ -3911,7 +4508,7 @@ pub const WebServer = struct {
         var pos: usize = 0;
         var flushed_hub = false;
         defer if (pos > 0) compactSliceHead(&conn.read_buf, pos);
-        while (!conn.closed and conn.phase == .ws_open) {
+        while (!conn.closed and (conn.phase == .ws_open or conn.phase == .ws_terminal_open)) {
             const buf = conn.read_buf.items[pos..];
             if (buf.len < 2) break;
 
@@ -3985,14 +4582,19 @@ pub const WebServer = struct {
                         return;
                     }
                     if (fin) {
-                        if (!self.handleCompleteWsText(conn, payload, now)) return;
-                        flushed_hub = true;
+                        if (conn.phase == .ws_terminal_open) {
+                            if (!self.handleTerminalWsText(conn, payload, now)) return;
+                        } else {
+                            if (!self.handleCompleteWsText(conn, payload, now)) return;
+                            flushed_hub = true;
+                        }
                     } else {
                         conn.ws_frag_buf.clearRetainingCapacity();
                         conn.ws_frag_buf.appendSlice(self.allocator, payload) catch {
                             conn.closed = true;
                             return;
                         };
+                        conn.ws_frag_opcode = 0x1;
                         conn.ws_frag_active = true;
                     }
                 },
@@ -4011,15 +4613,40 @@ pub const WebServer = struct {
                     };
                     if (fin) {
                         conn.ws_frag_active = false;
-                        const ok = self.handleCompleteWsText(conn, conn.ws_frag_buf.items, now);
+                        const frag_op = conn.ws_frag_opcode;
+                        const ok = if (conn.phase == .ws_terminal_open) blk: {
+                            if (frag_op == 0x2) {
+                                break :blk self.handleTerminalWsBinary(conn, conn.ws_frag_buf.items, now);
+                            }
+                            break :blk self.handleTerminalWsText(conn, conn.ws_frag_buf.items, now);
+                        } else blk: {
+                            flushed_hub = true;
+                            break :blk self.handleCompleteWsText(conn, conn.ws_frag_buf.items, now);
+                        };
                         conn.ws_frag_buf.clearRetainingCapacity();
                         if (!ok) return;
-                        flushed_hub = true;
                     }
                 },
                 0x2 => {
-                    self.initiateWsClose(conn, 1003, now);
-                    return;
+                    if (conn.phase != .ws_terminal_open) {
+                        self.initiateWsClose(conn, 1003, now);
+                        return;
+                    }
+                    if (conn.ws_frag_active) {
+                        self.initiateWsClose(conn, 1002, now);
+                        return;
+                    }
+                    if (fin) {
+                        if (!self.handleTerminalWsBinary(conn, payload, now)) return;
+                    } else {
+                        conn.ws_frag_buf.clearRetainingCapacity();
+                        conn.ws_frag_buf.appendSlice(self.allocator, payload) catch {
+                            conn.closed = true;
+                            return;
+                        };
+                        conn.ws_frag_opcode = 0x2;
+                        conn.ws_frag_active = true;
+                    }
                 },
                 else => {
                     self.initiateWsClose(conn, 1002, now);
@@ -4495,6 +5122,10 @@ const StaticAssetCache = struct {
     icon_192_png: StaticAssetEntry,
     icon_512_png: StaticAssetEntry,
     icon_maskable_512_png: StaticAssetEntry,
+    terminal_ghostty_wasm: StaticAssetEntry,
+    terminal_ghostty_js: StaticAssetEntry,
+    terminal_utils_mjs: StaticAssetEntry,
+    terminal_panel_js: StaticAssetEntry,
 
     fn init(allocator: Allocator) Allocator.Error!StaticAssetCache {
         var cache = StaticAssetCache{
@@ -4514,6 +5145,10 @@ const StaticAssetCache = struct {
             .icon_192_png = makeStaticEntry("image/png", "public, max-age=86400", asset_icon_192_png, false),
             .icon_512_png = makeStaticEntry("image/png", "public, max-age=86400", asset_icon_512_png, false),
             .icon_maskable_512_png = makeStaticEntry("image/png", "public, max-age=86400", asset_icon_maskable_512_png, false),
+            .terminal_ghostty_wasm = makeStaticEntry("application/wasm", "public, max-age=86400", asset_terminal_ghostty_wasm, true),
+            .terminal_ghostty_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_terminal_ghostty_js, true),
+            .terminal_utils_mjs = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_terminal_utils_mjs, true),
+            .terminal_panel_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_terminal_panel_js, true),
         };
         errdefer cache.deinit(allocator);
 
@@ -4536,6 +5171,10 @@ const StaticAssetCache = struct {
             &cache.manifest,
             &cache.sw_js,
             &cache.icon_svg,
+            &cache.terminal_ghostty_wasm,
+            &cache.terminal_ghostty_js,
+            &cache.terminal_utils_mjs,
+            &cache.terminal_panel_js,
         };
         for (compressible_entries) |entry| {
             if (gzipCompressWithScratch(allocator, comp, window, entry.raw_body)) |gz| {
@@ -4567,6 +5206,10 @@ const StaticAssetCache = struct {
             &self.icon_192_png,
             &self.icon_512_png,
             &self.icon_maskable_512_png,
+            &self.terminal_ghostty_wasm,
+            &self.terminal_ghostty_js,
+            &self.terminal_utils_mjs,
+            &self.terminal_panel_js,
         };
         for (entries) |entry| {
             if (entry.gzip_body) |gz| {
@@ -4593,6 +5236,10 @@ const StaticAssetCache = struct {
         if (std.mem.eql(u8, path, "/icon-192.png")) return &self.icon_192_png;
         if (std.mem.eql(u8, path, "/icon-512.png")) return &self.icon_512_png;
         if (std.mem.eql(u8, path, "/icon-maskable-512.png")) return &self.icon_maskable_512_png;
+        if (std.mem.eql(u8, path, "/terminal/ghostty-vt.wasm")) return &self.terminal_ghostty_wasm;
+        if (std.mem.eql(u8, path, "/terminal/ghostty-web.js")) return &self.terminal_ghostty_js;
+        if (std.mem.eql(u8, path, "/terminal/terminal-utils.mjs")) return &self.terminal_utils_mjs;
+        if (std.mem.eql(u8, path, "/terminal/terminal-panel.js")) return &self.terminal_panel_js;
         return null;
     }
 };
@@ -9087,7 +9734,11 @@ test "WebServer serves /api/prototypes, /prototypes/* with WASM+SAMEORIGIN, enfo
         defer resp.deinit(allocator);
         try std.testing.expectEqual(@as(u16, 200), resp.status);
         try std.testing.expectEqualStrings("DENY", resp.headerValue("X-Frame-Options").?);
-        try std.testing.expect(std.mem.indexOf(u8, resp.headerValue("Content-Security-Policy").?, "wasm-unsafe-eval") == null);
+        const root_csp = resp.headerValue("Content-Security-Policy").?;
+        try std.testing.expect(std.mem.indexOf(u8, root_csp, "frame-ancestors 'none'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, root_csp, "'wasm-unsafe-eval'") != null);
+        try std.testing.expect(std.mem.indexOf(u8, root_csp, "'unsafe-eval'") == null);
+        try std.testing.expect(std.mem.indexOf(u8, root_csp, "'unsafe-inline'") == null);
     }
     {
         const req = try std.fmt.allocPrint(allocator, "GET /ade/bridge.js HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept-Encoding: gzip\r\n\r\n", .{port});
@@ -9170,4 +9821,204 @@ test "WebServer GET /api/skills enforces auth and returns discovered global and 
         try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"name\":\"deploy-check\"") != null);
         try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"scope\":\"project\"") != null);
     }
+}
+
+test "web server serves ghostty-vt.wasm with application/wasm, gzip, ETag, and wasm-unsafe-eval CSP" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+    const ctrl = runner.controlServer().?;
+
+    const token = "wasm-asset-token-0123456789abcdef";
+    const srv = try WebServer.start(allocator, io, ctrl, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    const req = try std.fmt.allocPrint(
+        allocator,
+        "GET /terminal/ghostty-vt.wasm HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept-Encoding: gzip\r\n\r\n",
+        .{port},
+    );
+    defer allocator.free(req);
+    const resp = try testHttpRequest(allocator, io, port, req);
+    defer resp.deinit(allocator);
+
+    try std.testing.expectEqual(@as(u16, 200), resp.status);
+    try std.testing.expectEqualStrings("application/wasm", resp.headerValue("Content-Type").?);
+    try std.testing.expectEqualStrings("gzip", resp.headerValue("Content-Encoding").?);
+    const etag = resp.headerValue("ETag").?;
+    try std.testing.expect(etag.len > 4);
+    const csp = resp.headerValue("Content-Security-Policy").?;
+    try std.testing.expect(std.mem.indexOf(u8, csp, "script-src 'self' 'wasm-unsafe-eval'") != null);
+    try std.testing.expect(std.mem.indexOf(u8, csp, "style-src 'self'") != null);
+    try std.testing.expect(resp.body.len > 10000 and resp.body.len < asset_terminal_ghostty_wasm.len);
+
+    const cond_req = try std.fmt.allocPrint(
+        allocator,
+        "GET /terminal/ghostty-vt.wasm HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nIf-None-Match: {s}\r\n\r\n",
+        .{ port, etag },
+    );
+    defer allocator.free(cond_req);
+    const cond_resp = try testHttpRequest(allocator, io, port, cond_req);
+    defer cond_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 304), cond_resp.status);
+}
+
+test "web server /api/terminal/* and /ws/terminal enforce auth, origin, cwd containment, PTY I/O, and scrollback replay" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var ws_tmp = std.testing.tmpDir(.{});
+    defer ws_tmp.cleanup();
+    const dir_path = try ws_tmp.dir.realPathFileAlloc(io, ".", allocator);
+    defer allocator.free(dir_path);
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+    const ctrl = runner.controlServer().?;
+
+    const token = "terminal-auth-token-0123456789abcdef";
+    const roots = [_][]const u8{dir_path};
+    const srv = try WebServer.start(allocator, io, ctrl, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+        .dock_workspace_roots = &roots,
+    });
+    defer srv.stop();
+    const port = srv.boundPort();
+
+    {
+        const unauth_req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/terminal/sessions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\n\r\n",
+            .{port},
+        );
+        defer allocator.free(unauth_req);
+        const unauth_resp = try testHttpRequest(allocator, io, port, unauth_req);
+        defer unauth_resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), unauth_resp.status);
+    }
+
+    {
+        const bad_origin_req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/terminal/sessions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nCookie: simplex_session={s}\r\nOrigin: https://evil.example\r\nContent-Length: 2\r\n\r\n{{}}",
+            .{ port, token },
+        );
+        defer allocator.free(bad_origin_req);
+        const bad_origin_resp = try testHttpRequest(allocator, io, port, bad_origin_req);
+        defer bad_origin_resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), bad_origin_resp.status);
+    }
+
+    {
+        const escape_body = "{\"cwd\":\"/etc\"}";
+        const escape_req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/terminal/sessions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, escape_body.len, escape_body },
+        );
+        defer allocator.free(escape_req);
+        const escape_resp = try testHttpRequest(allocator, io, port, escape_req);
+        defer escape_resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), escape_resp.status);
+    }
+
+    {
+        const ro_body = "{\"readonly\":true}";
+        const ro_req = try std.fmt.allocPrint(
+            allocator,
+            "POST /api/terminal/sessions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+            .{ port, token, ro_body.len, ro_body },
+        );
+        defer allocator.free(ro_req);
+        const ro_resp = try testHttpRequest(allocator, io, port, ro_req);
+        defer ro_resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 403), ro_resp.status);
+    }
+
+    const spawn_body = "{\"title\":\"shell-e2e\",\"cols\":100,\"rows\":30}";
+    const spawn_req = try std.fmt.allocPrint(
+        allocator,
+        "POST /api/terminal/sessions HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nContent-Length: {d}\r\n\r\n{s}",
+        .{ port, token, spawn_body.len, spawn_body },
+    );
+    defer allocator.free(spawn_req);
+    const spawn_resp = try testHttpRequest(allocator, io, port, spawn_req);
+    defer spawn_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 201), spawn_resp.status);
+
+    const spawn_parsed = try std.json.parseFromSlice(std.json.Value, allocator, spawn_resp.body, .{});
+    defer spawn_parsed.deinit();
+    const sess_id = spawn_parsed.value.object.get("session").?.object.get("id").?.string;
+
+    const bearer_hdr = try std.fmt.allocPrint(allocator, "Authorization: Bearer {s}\r\n", .{token});
+    defer allocator.free(bearer_hdr);
+    const ws_path = try std.fmt.allocPrint(allocator, "/ws/terminal?session={s}", .{sess_id});
+    defer allocator.free(ws_path);
+
+    {
+        var ws_client = try TestWsClient.connectPath(allocator, io, port, ws_path, bearer_hdr);
+        defer ws_client.close();
+
+        const hello = try ws_client.readFrame(3_000);
+        defer allocator.free(hello.payload);
+        try std.testing.expectEqual(@as(u8, 0x1), hello.opcode);
+        try std.testing.expect(std.mem.indexOf(u8, hello.payload, "\"type\":\"hello\"") != null);
+
+        try ws_client.sendMaskedFrame(true, 0x2, "echo WS_TERMINAL_ROUNDTRIP_OK\n");
+
+        var seen_ok = false;
+        var tries: usize = 0;
+        while (tries < 30 and !seen_ok) : (tries += 1) {
+            const frame = ws_client.readFrame(1_000) catch break;
+            defer allocator.free(frame.payload);
+            if (frame.opcode == 0x2 and std.mem.indexOf(u8, frame.payload, "WS_TERMINAL_ROUNDTRIP_OK") != null) {
+                seen_ok = true;
+            }
+        }
+        try std.testing.expect(seen_ok);
+    }
+
+    {
+        var ws_reconn = try TestWsClient.connectPath(allocator, io, port, ws_path, bearer_hdr);
+        defer ws_reconn.close();
+
+        var saw_replayed = false;
+        var tries: usize = 0;
+        while (tries < 20) : (tries += 1) {
+            const frame = ws_reconn.readFrame(1_500) catch break;
+            defer allocator.free(frame.payload);
+            if (frame.opcode == 0x2 and std.mem.indexOf(u8, frame.payload, "WS_TERMINAL_ROUNDTRIP_OK") != null) {
+                saw_replayed = true;
+            }
+            if (frame.opcode == 0x1 and std.mem.indexOf(u8, frame.payload, "\"type\":\"replay_end\"") != null) {
+                break;
+            }
+        }
+        try std.testing.expect(saw_replayed);
+    }
+
+    const del_req = try std.fmt.allocPrint(
+        allocator,
+        "DELETE /api/terminal/sessions?session={s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+        .{ sess_id, port, token },
+    );
+    defer allocator.free(del_req);
+    const del_resp = try testHttpRequest(allocator, io, port, del_req);
+    defer del_resp.deinit(allocator);
+    try std.testing.expectEqual(@as(u16, 200), del_resp.status);
 }
