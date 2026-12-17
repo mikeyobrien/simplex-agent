@@ -1604,13 +1604,57 @@ function createAppTestHarness(opts = {}) {
 
   const storage = new Map();
   const winListeners = new Map();
+  const initParsed = new URL(opts.initialUrl || "/", "https://example.test");
+  const historyEntries = [{ url: initParsed.pathname + initParsed.search, hash: initParsed.hash || "", state: null }];
+  let historyIndex = 0;
+  let pushCount = 0;
+  let replaceCount = 0;
+
+  function currentHistoryUrl() {
+    return new URL(historyEntries[historyIndex].url, "https://example.test");
+  }
+
   const win = {
     innerWidth: opts.innerWidth || 1280,
     innerHeight: opts.innerHeight || 800,
     navigator: opts.navigator || { onLine: true },
     WebSocket: opts.WebSocket,
-    location: { protocol: "https:", host: "example.test", pathname: "/", search: "", hash: "" },
-    history: { replaceState() {} },
+    location: {
+      protocol: "https:",
+      host: "example.test",
+      get pathname() { return currentHistoryUrl().pathname; },
+      get search() { return currentHistoryUrl().search; },
+      get hash() { return historyEntries[historyIndex].hash; },
+      set hash(v) { historyEntries[historyIndex].hash = String(v || ""); }
+    },
+    history: {
+      get length() { return historyEntries.length; },
+      get state() { return historyEntries[historyIndex].state; },
+      pushState(state, _title, url) {
+        pushCount += 1;
+        const u = new URL(url, "https://example.test");
+        historyEntries.splice(historyIndex + 1);
+        historyEntries.push({ url: u.pathname + u.search, hash: u.hash || "", state: state ?? null });
+        historyIndex = historyEntries.length - 1;
+      },
+      replaceState(state, _title, url) {
+        replaceCount += 1;
+        const u = new URL(url, "https://example.test");
+        historyEntries[historyIndex] = { url: u.pathname + u.search, hash: u.hash || "", state: state ?? null };
+      },
+      back() {
+        if (historyIndex <= 0) return false;
+        historyIndex -= 1;
+        win.dispatchEvent({ type: "popstate", state: historyEntries[historyIndex].state });
+        return true;
+      },
+      forward() {
+        if (historyIndex >= historyEntries.length - 1) return false;
+        historyIndex += 1;
+        win.dispatchEvent({ type: "popstate", state: historyEntries[historyIndex].state });
+        return true;
+      }
+    },
     localStorage: {
       getItem(k) { return storage.has(k) ? storage.get(k) : null; },
       setItem(k, v) { storage.set(k, String(v)); },
@@ -1625,6 +1669,10 @@ function createAppTestHarness(opts = {}) {
       if (!winListeners.has(type)) winListeners.set(type, []);
       winListeners.get(type).push(fn);
     },
+    removeEventListener(type, fn) {
+      if (!winListeners.has(type)) return;
+      winListeners.set(type, winListeners.get(type).filter((x) => x !== fn));
+    },
     dispatchEvent(ev) {
       const list = winListeners.get(ev.type) || [];
       for (const fn of list) fn.call(win, ev);
@@ -1632,7 +1680,7 @@ function createAppTestHarness(opts = {}) {
   };
 
   const app = pwa.createApp(win, doc);
-  if (opts.WebSocket) {
+  if (opts.WebSocket || opts.boot) {
     app.boot();
   } else {
     app._setSocketForTest({
@@ -1647,6 +1695,14 @@ function createAppTestHarness(opts = {}) {
     doc,
     win,
     sentOps,
+    history: {
+      get entries() { return historyEntries.map((e) => e.url); },
+      get index() { return historyIndex; },
+      get pushCount() { return pushCount; },
+      get replaceCount() { return replaceCount; },
+      back() { return win.history.back(); },
+      forward() { return win.history.forward(); }
+    },
     setWsConnected(v) { wsConnected = v; }
   };
 }
@@ -4458,4 +4514,749 @@ test("Left sidebar resizer & Right sidepanel generous width enforce >=320px cent
   dockResizer.dispatchEvent({ type: "dblclick", preventDefault() {} });
   assert.equal(win.localStorage.getItem("simplex_dock_width"), null);
   assert.equal(app.getRightDockState().width, 720); // min(760, 1440 - 400 - 320)
+});
+
+/* =========================================================================
+ * CANONICAL ROUTER, IDIOMATIC SLUGS, COLD-RELOAD, BACK/FORWARD & RACE TESTS
+ * ========================================================================= */
+test("Router cold-boots Space-filtered Work Dashboard with query & selected preview without click choreography", async () => {
+  const fetched = [];
+  class BootSocket {
+    constructor() { this.readyState = 1; }
+    send() {}
+    close() {}
+  }
+  const { app, doc, history } = createAppTestHarness({
+    fullShell: true,
+    initialUrl: "/spaces/ALPHA/recent?q=auth&selected=old-auth-title--dlg_12",
+    WebSocket: BootSocket,
+    fetch: async (url) => {
+      fetched.push(url);
+      if (url === "/api/auth/check") {
+        return { ok: true, status: 200, async json() { return { authenticated: true, method: "cookie" }; } };
+      }
+      if (url === "/api/delegations/dlg_12") {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              delegation: {
+                id: "dlg_12",
+                title: "Fix OAuth login",
+                state: "ready",
+                space_slug: "alpha",
+                rev: 2,
+                outcome: "OAuth callback fixed"
+              }
+            };
+          }
+        };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    }
+  });
+
+  // Immediately on boot before snapshot arrives: Work Dashboard is active (no Assistant homepage flash!)
+  assert.equal(app.store.activeThread.type, "work");
+  assert.ok(!doc.getElementById("workDashboard").classList.contains("hidden"));
+  assert.equal(doc.getElementById("wdSearchInput").value, "auth");
+
+  await new Promise((r) => setTimeout(r, 10));
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: {
+      spaces: [{ slug: "alpha", label: "Alpha" }, { slug: "beta", label: "Beta" }],
+      jobs: [
+        { id: "dlg_12", title: "Fix OAuth login", state: "ready", space_slug: "alpha", rev: 2 },
+        { id: "dlg_13", title: "Beta unrelated", state: "ready", space_slug: "beta", rev: 1 }
+      ]
+    }
+  });
+  await new Promise((r) => setTimeout(r, 10));
+
+  // Space casing and stale selected slug canonicalized strictly via replaceState (zero pushState!)
+  assert.equal(app.getCurrentUrl(), "/spaces/alpha/recent?q=auth&selected=fix-oauth-login--dlg_12");
+  assert.equal(history.pushCount, 0, "cold-boot canonicalization must NEVER push history");
+  assert.equal(history.entries.length, 1);
+  assert.equal(doc.getElementById("headerTitle").textContent, "Work · Alpha");
+  assert.ok(doc.getElementById("wdDetailPane").textContent.includes("OAuth callback fixed"));
+  assert.ok(fetched.includes("/api/delegations/dlg_12"));
+});
+
+test("Router cold-boots nested delegation Review Sheet deep link directly onto Transcript tab and backs out cleanly", async () => {
+  let resolveDetail = null;
+  class BootSocket {
+    constructor() { this.readyState = 1; }
+    send() {}
+    close() {}
+  }
+  const { app, doc, history } = createAppTestHarness({
+    fullShell: true,
+    initialUrl: "/work/old-slug--dlg_42/review/transcript",
+    WebSocket: BootSocket,
+    fetch: async (url) => {
+      if (url === "/api/auth/check") {
+        return { ok: true, status: 200, async json() { return { authenticated: true, method: "cookie" }; } };
+      }
+      if (url === "/api/delegations/dlg_42") {
+        return await new Promise((resolve) => {
+          resolveDetail = () => resolve({
+            ok: true,
+            status: 200,
+            async json() {
+              return {
+                delegation: {
+                  id: "dlg_42",
+                  title: "Canonical Router",
+                  state: "ready",
+                  rev: 3,
+                  diff: "--- a/a.js\n+++ b/a.js\n@@ -1 +1 @@\n-a\n+b",
+                  outcome: "Implemented canonical router",
+                  events: [{ event_index: 0, kind: "progress", text: "Finished router migration" }]
+                }
+              };
+            }
+          });
+        });
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    }
+  });
+
+  await new Promise((r) => setTimeout(r, 10));
+  // Snapshot arrives while detail is still in flight -> must NOT overwrite /review/transcript!
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [{ id: "dlg_42", title: "Canonical Router", state: "ready", rev: 3 }] }
+  });
+  assert.equal(app.getCurrentUrl(), "/work/canonical-router--dlg_42/review/transcript");
+  assert.equal(app._getReviewStateForTest().open, true);
+  assert.equal(app._getReviewStateForTest().loading, true);
+  assert.equal(history.pushCount, 0);
+
+  // Detail resolves -> opens directly on Transcript tab, preserving URL and zero extra pushState!
+  resolveDetail();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(app._getReviewStateForTest().loading, false);
+  assert.equal(app._getReviewStateForTest().activeTabId, "tab_transcript");
+  assert.equal(app.getCurrentUrl(), "/work/canonical-router--dlg_42/review/transcript");
+  assert.ok(doc.getElementById("reviewStage").textContent.includes("Finished router migration"));
+
+  // Closing review from cold-booted deep link navigates to parent thread (never ejects tab!)
+  app.closeReviewSheet();
+  assert.equal(app.getCurrentUrl(), "/work/canonical-router--dlg_42");
+  assert.equal(app._getReviewStateForTest().open, false);
+  assert.equal(history.pushCount, 1);
+
+  // Browser Back returns to Review Sheet on Transcript tab!
+  history.back();
+  assert.equal(app.getCurrentUrl(), "/work/canonical-router--dlg_42/review/transcript");
+  assert.equal(app._getReviewStateForTest().open, true);
+  assert.equal(app._getReviewStateForTest().activeTabId, "tab_transcript");
+});
+
+test("Router preserves #token= on alias deep-link URLs and across unauthenticated Auth Gate sign-in", async () => {
+  const authBodies = [];
+  class BootSocket {
+    constructor() { this.readyState = 1; }
+    send() {}
+    close() {}
+  }
+  const { app, history } = createAppTestHarness({
+    fullShell: true,
+    initialUrl: "/work/now#token=super-secret-token",
+    WebSocket: BootSocket,
+    fetch: async (url, init) => {
+      if (url === "/api/auth") {
+        authBodies.push(JSON.parse(init.body));
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    }
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(authBodies.length, 1, "hash token must be extracted BEFORE alias canonicalization strips hash");
+  assert.equal(authBodies[0].token, "super-secret-token");
+  assert.equal(app.getCurrentUrl(), "/work");
+  assert.equal(history.pushCount, 0);
+
+  // Unauthenticated cold boot to delegation -> auth gate keeps URL -> sign in hydrates delegation
+  let authed = false;
+  let fetchedDelegation = false;
+  const h2 = createAppTestHarness({
+    fullShell: true,
+    initialUrl: "/work/fix-login--dlg_88",
+    WebSocket: BootSocket,
+    fetch: async (url) => {
+      if (url === "/api/auth/check") {
+        return { ok: authed, status: authed ? 200 : 401, async json() { return { authenticated: authed }; } };
+      }
+      if (url === "/api/auth") {
+        authed = true;
+        return { ok: true, status: 200, async json() { return { ok: true }; } };
+      }
+      if (url === "/api/delegations/dlg_88") {
+        fetchedDelegation = true;
+        return { ok: true, status: 200, async json() { return { delegation: { id: "dlg_88", title: "Fix login", state: "running" } }; } };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    }
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(h2.app.getCurrentUrl(), "/work/fix-login--dlg_88", "auth gate must preserve deep-link URL");
+  assert.equal(fetchedDelegation, false);
+
+  h2.doc.getElementById("authTokenInput").value = "valid-token";
+  h2.doc.getElementById("authForm").dispatchEvent({ type: "submit" });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(fetchedDelegation, true, "signing in must immediately hydrate the deep-linked delegation");
+  assert.equal(h2.app.getCurrentUrl(), "/work/fix-login--dlg_88");
+});
+
+test("Router canonicalizes stale/renamed slugs and live renames with replaceState ONLY — zero Back redirect loop", async () => {
+  const { app, history } = createAppTestHarness({
+    fullShell: true,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return { delegation: { id: "dlg_42", title: "Renamed OAuth Flow", state: "running", rev: 2, events: [] } };
+      }
+    })
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [{ id: "dlg_42", title: "Renamed OAuth Flow", state: "running", rev: 1 }] }
+  });
+
+  // Navigate from "/" to stale slug
+  app.router.navigate("/work/ancient-stale-slug--dlg_42");
+  assert.equal(app.getCurrentUrl(), "/work/renamed-oauth-flow--dlg_42");
+  assert.equal(history.pushCount, 1, "canonicalizing stale slug must NEVER pushState");
+  assert.deepEqual(history.entries, ["/", "/work/renamed-oauth-flow--dlg_42"]);
+
+  // Live title rename via work_update -> replaceState only!
+  app.handleIncomingEvent({
+    type: "work_update",
+    seq: 2,
+    jobs: [{ id: "dlg_42", title: "Final OAuth v2", state: "running", rev: 2 }]
+  });
+  assert.equal(app.getCurrentUrl(), "/work/final-oauth-v2--dlg_42");
+  assert.equal(history.pushCount, 1, "live title rename must NEVER pushState");
+  assert.deepEqual(history.entries, ["/", "/work/final-oauth-v2--dlg_42"]);
+
+  // Single browser Back press returns straight to "/" (ZERO loop!)
+  history.back();
+  assert.equal(app.getCurrentUrl(), "/");
+  assert.equal(app.store.activeThread.type, "assistant");
+
+  // Browser Forward returns cleanly to latest canonical URL
+  history.forward();
+  assert.equal(app.getCurrentUrl(), "/work/final-oauth-v2--dlg_42");
+  assert.equal(app.store.activeThread.id, "dlg_42");
+});
+
+test("Router prevents colliding titles from stealing slugs and renders Disambiguation View for bare colliding slugs", async () => {
+  const { app, doc, history } = createAppTestHarness({
+    fullShell: true,
+    initialUrl: "/work/deploy-staging",
+    fetch: async (url) => ({
+      ok: true,
+      status: 200,
+      async json() {
+        const id = url.split("/").pop();
+        return { delegation: { id, title: "Deploy staging", state: "running", rev: 1, events: [] } };
+      }
+    })
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: {
+      jobs: [
+        { id: "dlg_10", handle: "#10", title: "Deploy staging", state: "running", space_slug: "alpha" },
+        { id: "dlg_11", handle: "#11", title: "Deploy staging", state: "ready", space_slug: "beta" }
+      ]
+    }
+  });
+
+  const card = doc.getElementById("streamInner").querySelector('[data-route-recovery="ambiguous"]');
+  assert.ok(card, "ambiguous bare slug must render Disambiguation View instead of guessing or crashing");
+  const rows = card.querySelectorAll('[data-action="open-delegation"]');
+  assert.equal(rows.length, 2);
+
+  // Pick dlg_11 -> navigates to collision-free canonical URL
+  rows[1].dispatchEvent({ type: "click" });
+  assert.equal(app.getCurrentUrl(), "/work/deploy-staging--dlg_11");
+  assert.equal(app.store.activeThread.id, "dlg_11");
+
+  // Open dlg_10 -> distinct collision-free URL
+  app.openDelegationThread("dlg_10");
+  assert.equal(app.getCurrentUrl(), "/work/deploy-staging--dlg_10");
+  assert.equal(history.entries.slice(-2)[0], "/work/deploy-staging--dlg_11");
+});
+
+test("Router recovers cleanly from unknown routes, deleted delegations (404), missing spaces, and invalid review tabs without loops", async () => {
+  // 1. Unknown arbitrary route
+  const h1 = createAppTestHarness({ fullShell: true, initialUrl: "/totally/unknown/path" });
+  h1.app.router.navigate("/totally/unknown/path", { force: true, replace: true });
+  const card1 = h1.doc.getElementById("streamInner").querySelector('[data-route-recovery="unknown_route"]');
+  assert.ok(card1, "unknown route must render recovery card");
+  assert.ok(h1.doc.getElementById("composerDock").classList.contains("hidden"));
+  card1.querySelector('[data-action="route-go-assistant"]').dispatchEvent({ type: "click" });
+  assert.equal(h1.app.getCurrentUrl(), "/");
+  assert.equal(h1.app.store.activeThread.type, "assistant");
+
+  // 2. Deleted delegation returning 404
+  const h2 = createAppTestHarness({
+    fullShell: true,
+    fetch: async () => ({ ok: false, status: 404, async json() { return { error: "not_found" }; } })
+  });
+  h2.app.handleIncomingEvent({ type: "snapshot", seq: 1, entries: [], work: { jobs: [] } });
+  h2.app.router.navigate("/work/deleted-task--dlg_9999");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.ok(
+    h2.doc.getElementById("streamInner").querySelector('[data-route-recovery="unknown_delegation"]'),
+    "404 delegation must render Work item not found recovery card"
+  );
+  // Single Back press exits cleanly!
+  h2.history.back();
+  assert.equal(h2.app.getCurrentUrl(), "/");
+  assert.equal(h2.app.store.activeThread.type, "assistant");
+
+  // 3. Unknown Space after snapshot
+  const h3 = createAppTestHarness({ fullShell: true });
+  h3.app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { spaces: [{ slug: "alpha", label: "Alpha" }], jobs: [] }
+  });
+  h3.app.router.navigate("/spaces/ghost-space");
+  assert.ok(
+    h3.doc.getElementById("streamInner").querySelector('[data-route-recovery="unknown_space"]'),
+    "unknown space must render Space not found recovery card"
+  );
+  h3.history.back();
+  assert.equal(h3.app.getCurrentUrl(), "/");
+
+  // 4. Missing review tab falls back cleanly via replaceState without trapping Back
+  const h4 = createAppTestHarness({
+    fullShell: true,
+    fetch: async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return {
+          delegation: {
+            id: "dlg_5",
+            title: "Ship it",
+            state: "ready",
+            outcome: "All good",
+            diff: "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-1\n+2"
+          }
+        };
+      }
+    })
+  });
+  h4.app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [{ id: "dlg_5", title: "Ship it", state: "ready" }] }
+  });
+  h4.app.router.navigate("/work/ship-it--dlg_5/review/nonexistent-tab");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(h4.app.getCurrentUrl(), "/work/ship-it--dlg_5/review/code-diff");
+  assert.equal(h4.history.pushCount, 1, "missing review tab fallback must use replaceState");
+  h4.history.back();
+  assert.equal(h4.app.getCurrentUrl(), "/");
+});
+
+test("Rapid back-forward-back mid-load discards stale async responses and preserves nested review route on late resolution", async () => {
+  const resolvers = new Map();
+  const { app, doc, history } = createAppTestHarness({
+    fullShell: true,
+    fetch: async (url) => {
+      const id = url.split("/").pop();
+      return await new Promise((resolve) => {
+        resolvers.set(id, resolve);
+      });
+    }
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: {
+      jobs: [
+        { id: "dlg_a", title: "Alpha Task", state: "running", rev: 1 },
+        { id: "dlg_b", title: "Beta Task", state: "running", rev: 1 }
+      ]
+    }
+  });
+
+  // Mash navigation: / -> dlg_a -> dlg_b -> Back(dlg_a) -> Back(/) -> Forward(dlg_a) -> open Review(transcript)
+  app.openDelegationThread("dlg_a");
+  app.openDelegationThread("dlg_b");
+  history.back();
+  history.back();
+  assert.equal(app.getCurrentUrl(), "/");
+  history.forward();
+  assert.equal(app.getCurrentUrl(), "/work/alpha-task--dlg_a");
+  app.openReviewSheet("transcript");
+  assert.equal(app.getCurrentUrl(), "/work/alpha-task--dlg_a/review/transcript");
+
+  // Stale fetch for dlg_b now fails with 404 LATE while user is viewing dlg_a/review/transcript!
+  resolvers.get("dlg_b")({ ok: false, status: 404, async json() { return { error: "not_found" }; } });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(app.getCurrentUrl(), "/work/alpha-task--dlg_a/review/transcript", "late dlg_b 404 must NOT overwrite active URL");
+  assert.equal(app.store.activeThread.id, "dlg_a", "late dlg_b 404 must NOT flash Not Found over dlg_a");
+  assert.equal(app._getReviewStateForTest().open, true);
+
+  // Now dlg_a fetch resolves with a RENAMED title and transcript -> MUST preserve /review/transcript while canonicalizing slug!
+  resolvers.get("dlg_a")({
+    ok: true,
+    status: 200,
+    async json() {
+      return {
+        delegation: {
+          id: "dlg_a",
+          title: "Alpha Renamed",
+          state: "ready",
+          rev: 2,
+          diff: "--- a/a\n+++ b/a\n@@ -1 +1 @@\n-1\n+2",
+          events: [{ event_index: 0, kind: "progress", text: "Transcript line from dlg_a" }]
+        }
+      };
+    }
+  });
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(app.getCurrentUrl(), "/work/alpha-renamed--dlg_a/review/transcript", "canonicalizing renamed title must preserve nested /review/transcript");
+  assert.equal(app._getReviewStateForTest().activeTabId, "tab_transcript");
+  assert.ok(doc.getElementById("reviewStage").textContent.includes("Transcript line from dlg_a"));
+});
+
+test("Cold-boot bare unique slug + /review does not freeze on Summary before detail arrives with Code Diff", async () => {
+  let resolveDetail = null;
+  const { app, history } = createAppTestHarness({
+    fullShell: true,
+    initialUrl: "/work/cold-review/review",
+    fetch: async () => await new Promise((resolve) => {
+      resolveDetail = () => resolve({
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            delegation: {
+              id: "dlg_cold",
+              title: "Cold review",
+              state: "ready",
+              diff: "--- a/x.js\n+++ b/x.js\n@@ -1 +1 @@\n-old\n+new",
+              outcome: "Summary text"
+            }
+          };
+        }
+      });
+    })
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [{ id: "dlg_cold", title: "Cold review", state: "ready", outcome: "Summary text" }] }
+  });
+  // Before detail resolves: canonicalized delegation slug, kept /review (NOT locked to /review/outcome!)
+  assert.equal(app.getCurrentUrl(), "/work/cold-review--dlg_cold/review");
+  assert.equal(history.pushCount, 0);
+
+  resolveDetail();
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(app._getReviewStateForTest().activeTabId, "tab_diff");
+  assert.equal(app.getCurrentUrl(), "/work/cold-review--dlg_cold/review/code-diff");
+  assert.equal(history.pushCount, 0);
+});
+
+test("loadEarlierDelegationEvents refreshes open Review Sheet via canonical router without ReferenceError", async () => {
+  const { app, doc } = createAppTestHarness({
+    fullShell: true,
+    fetch: async (url) => {
+      if (url.includes("before=10")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              delegation: {
+                id: "dlg_hist",
+                title: "Paged job",
+                state: "ready",
+                has_more: false,
+                oldest_cursor: 0,
+                events: [{ event_index: 5, kind: "progress", text: "Earlier event 5" }]
+              }
+            };
+          }
+        };
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return {
+            delegation: {
+              id: "dlg_hist",
+              title: "Paged job",
+              state: "ready",
+              has_more: true,
+              oldest_cursor: 10,
+              events: [{ event_index: 10, kind: "progress", text: "Latest event 10" }]
+            }
+          };
+        }
+      };
+    }
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [{ id: "dlg_hist", title: "Paged job", state: "ready" }] }
+  });
+  app.openDelegationThread("dlg_hist");
+  await new Promise((r) => setTimeout(r, 10));
+  app.openReviewSheet("transcript");
+  await app.loadEarlierDelegationEvents("dlg_hist");
+  assert.ok(doc.getElementById("reviewStage").textContent.includes("Earlier event 5"));
+  assert.ok(doc.getElementById("reviewStage").textContent.includes("Latest event 10"));
+});
+
+test("Mobile Work Dashboard selection and search filter sync cleanly with URL history without keystroke spam", async () => {
+  const { app, doc, history } = createAppTestHarness({
+    fullShell: true,
+    innerWidth: 390,
+    innerHeight: 844,
+    fetch: async (url) => ({
+      ok: true,
+      status: 200,
+      async json() {
+        const id = url.split("/").pop();
+        return { delegation: { id, title: "Mobile job", state: "running", rev: 1, events: [] } };
+      }
+    })
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [{ id: "dlg_m1", title: "Mobile job", state: "running", rev: 1 }] }
+  });
+
+  app.openWorkDashboard();
+  assert.equal(app.getCurrentUrl(), "/work");
+  assert.equal(doc.getElementById("wdSplit").classList.contains("mobile-detail-open"), false);
+
+  // Typing search query uses replaceState only (zero extra history entries!)
+  const pushBeforeSearch = history.pushCount;
+  const searchInput = doc.getElementById("wdSearchInput");
+  searchInput.value = "mob";
+  searchInput.dispatchEvent({ type: "input" });
+  searchInput.value = "mobile";
+  searchInput.dispatchEvent({ type: "input" });
+  assert.equal(app.getCurrentUrl(), "/work?q=mobile");
+  assert.equal(history.pushCount, pushBeforeSearch, "typing search filter must use replaceState, never pushState");
+
+  // Tap row -> pushes ?selected= and opens mobile detail pane
+  const row = doc.getElementById("wdListPane").querySelector('[data-action="wd-select"]');
+  row.dispatchEvent({ type: "click" });
+  assert.equal(app.getCurrentUrl(), "/work?q=mobile&selected=mobile-job--dlg_m1");
+  assert.equal(doc.getElementById("wdSplit").classList.contains("mobile-detail-open"), true);
+
+  // Browser Back -> closes mobile detail pane cleanly back to /work?q=mobile
+  history.back();
+  assert.equal(app.getCurrentUrl(), "/work?q=mobile");
+  assert.equal(doc.getElementById("wdSplit").classList.contains("mobile-detail-open"), false);
+
+  // Browser Back again -> returns straight to "/" Assistant (skipping intermediate search keystrokes!)
+  history.back();
+  assert.equal(app.getCurrentUrl(), "/");
+  assert.equal(app.store.activeThread.type, "assistant");
+});
+
+test("Skeptic: clicking alias links or re-opening current review tab never pushes duplicate history entries", async () => {
+  const { app, doc, history } = createAppTestHarness({
+    fullShell: true,
+    fetch: async (url) => {
+      if (url.includes("/api/delegations/dlg_42")) {
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              delegation: {
+                id: "dlg_42",
+                title: "Ship Router",
+                state: "ready",
+                diff: "diff --git a/r.js b/r.js\n+ok\n",
+                outcome: "Done",
+                events: [{ event_index: 0, kind: "progress", text: "Finished", timestamp_ms: 1000 }]
+              }
+            };
+          }
+        };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    }
+  });
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [{ id: "dlg_42", handle: "#42", numeric_id: 42, title: "Ship Router", state: "ready" }] }
+  });
+
+  app.openDelegationThread("dlg_42");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.equal(app.getCurrentUrl(), "/work/ship-router--dlg_42");
+  const pushesAfterOpen = history.pushCount;
+
+  // Navigating to stale/alias URLs for the same delegation must NOT push duplicate history entries
+  app.router.navigate("/work/old-title--dlg_42");
+  app.router.navigate("/work/dlg_42");
+  app.router.navigate("/delegations/42");
+  assert.equal(history.pushCount, pushesAfterOpen, "alias links to current route must not push duplicates");
+
+  // Open review (resolves to code-diff), then re-calling openDelegationReview without tab must NOT push duplicate
+  app.openDelegationReview("dlg_42");
+  assert.equal(app.getCurrentUrl(), "/work/ship-router--dlg_42/review/code-diff");
+  const pushesAfterReview = history.pushCount;
+  app.openDelegationReview("dlg_42");
+  app.openReviewSheet();
+  assert.equal(history.pushCount, pushesAfterReview, "re-opening already-active review sheet must not duplicate history");
+
+  // Single Back closes review -> delegation; second Back -> Assistant "/"
+  history.back();
+  assert.equal(app.getCurrentUrl(), "/work/ship-router--dlg_42");
+  assert.equal(doc.getElementById("reviewBackdrop").classList.contains("open"), false);
+  history.back();
+  assert.equal(app.getCurrentUrl(), "/");
+  assert.equal(app.store.activeThread.type, "assistant");
+});
+
+test("Skeptic: Review Sheet closes cleanly on pending bare-slug boot and shows Retry on HTTP 500 instead of spinning forever", async () => {
+  let failOnce = true;
+  const { app, doc } = createAppTestHarness({
+    fullShell: true,
+    initialUrl: "/work/dlg_500/review/code-diff",
+    fetch: async (url) => {
+      if (url.includes("/api/delegations/dlg_500")) {
+        if (failOnce) {
+          failOnce = false;
+          return { ok: false, status: 500, async json() { return { error: "internal_error" }; } };
+        }
+        return {
+          ok: true,
+          status: 200,
+          async json() {
+            return {
+              delegation: {
+                id: "dlg_500",
+                title: "Recovered Task",
+                state: "ready",
+                diff: "diff --git a/x b/x\n+fixed\n",
+                events: []
+              }
+            };
+          }
+        };
+      }
+      return { ok: true, status: 200, async json() { return {}; } };
+    }
+  });
+
+  await app.loadDelegationDetail("dlg_500", false);
+  assert.equal(app._getReviewStateForTest().loading, false, "HTTP 500 must stop Review Sheet spinner");
+  const retryBtn = doc.getElementById("reviewStage").querySelector('[data-action="retry-delegation-detail"]');
+  assert.ok(retryBtn, "Review Sheet must render a Retry button on transient HTTP 500");
+
+  // Clicking Retry inside reviewStage recovers cleanly and canonicalizes URL
+  retryBtn.dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(app.getCurrentUrl(), "/work/recovered-task--dlg_500/review/code-diff");
+  assert.equal(app._getReviewStateForTest().activeTabId, "tab_diff");
+
+  // Also test closing review sheet on a pending bare-slug route before snapshot
+  const h2 = createAppTestHarness({
+    fullShell: true,
+    boot: true,
+    initialUrl: "/work/pending-bare-task/review",
+    fetch: async () => ({ ok: true, status: 200, async json() { return { authenticated: true, method: "cookie" }; } })
+  });
+  assert.equal(h2.doc.getElementById("reviewBackdrop").classList.contains("open"), true);
+  h2.app.closeReviewSheet();
+  assert.equal(h2.app.getCurrentUrl(), "/work/pending-bare-task");
+  assert.equal(h2.doc.getElementById("reviewBackdrop").classList.contains("open"), false);
+});
+
+test("Skeptic: sign-out discards in-flight delegation fetches and dead ?selected= on /work strips via replaceState after snapshot", async () => {
+  let resolveSlowFetch;
+  const { app, doc, history } = createAppTestHarness({
+    fullShell: true,
+    initialUrl: "/work?selected=dead-job--dlg_999",
+    fetch: (url) => {
+      if (url.includes("/api/logout")) {
+        return Promise.resolve({ ok: true, status: 200, async json() { return { ok: true }; } });
+      }
+      if (url.includes("/api/delegations/dlg_slow")) {
+        return new Promise((resolve) => { resolveSlowFetch = resolve; });
+      }
+      return Promise.resolve({ ok: true, status: 200, async json() { return {}; } });
+    }
+  });
+
+  // Dead ?selected=dlg_999 stays until snapshot, then strips via replaceState with zero pushes
+  assert.equal(app.getCurrentUrl(), "/work?selected=dead-job--dlg_999");
+  const pushesBeforeSnap = history.pushCount;
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [{ id: "dlg_slow", title: "Slow job", state: "running" }] }
+  });
+  assert.equal(app.getCurrentUrl(), "/work");
+  assert.equal(history.pushCount, pushesBeforeSnap, "stripping dead ?selected= must use replaceState only");
+
+  // Start slow delegation fetch, then sign out before it resolves
+  app.openDelegationThread("dlg_slow");
+  assert.equal(app.getCurrentUrl(), "/work/slow-job--dlg_slow");
+  doc.getElementById("signOutItem").dispatchEvent({ type: "click" });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(app.getCurrentUrl(), "/");
+
+  // Late HTTP response arrives AFTER signOut -> must be discarded!
+  resolveSlowFetch({
+    ok: true,
+    status: 200,
+    async json() {
+      return { delegation: { id: "dlg_slow", title: "Slow job", state: "running", events: [] } };
+    }
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.equal(app.store.delegationDetails.has("dlg_slow"), false, "in-flight fetch must not repopulate store after signOut");
+  assert.equal(app.getCurrentUrl(), "/");
 });

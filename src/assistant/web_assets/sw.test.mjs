@@ -114,8 +114,10 @@ test("service worker does not intercept API, websocket, cross-origin, or non-GET
   const ignored = [
     { url: "https://assistant.example/api/jobs", method: "GET" },
     { url: "https://assistant.example/api", method: "GET" },
+    { url: "https://assistant.example/api/uploads/abc123", method: "GET", mode: "navigate" },
     { url: "https://assistant.example/ws", method: "GET" },
     { url: "https://assistant.example/ws/session", method: "GET" },
+    { url: "https://assistant.example/missing.js", method: "GET", mode: "navigate" },
     { url: "https://other.example/app.js", method: "GET" },
     { url: "https://assistant.example/", method: "POST" },
   ];
@@ -169,20 +171,36 @@ test("query-bearing, redirected, and non-canonical shell responses are not cache
   assert.deepEqual(puts, []);
 });
 
-test("a clean shell response is stored only at its canonical URL", async () => {
+test("clean shell responses including router.js and terminal assets are stored only at their canonical URL", async () => {
   const { listeners, puts } = loadWorker(swSource);
-  const response = await handleFetch(listeners, {
+  const r1 = await handleFetch(listeners, {
     method: "GET",
     url: "https://assistant.example/app.js",
     mode: "same-origin",
   });
-  assert.equal(response.ok, true);
-  assert.deepEqual(puts, ["https://assistant.example/app.js"]);
+  const r2 = await handleFetch(listeners, {
+    method: "GET",
+    url: "https://assistant.example/router.js",
+    mode: "same-origin",
+  });
+  const r3 = await handleFetch(listeners, {
+    method: "GET",
+    url: "https://assistant.example/terminal/ghostty-vt.wasm",
+    mode: "same-origin",
+  });
+  assert.equal(r1.ok, true);
+  assert.equal(r2.ok, true);
+  assert.equal(r3.ok, true);
+  assert.deepEqual(puts, [
+    "https://assistant.example/app.js",
+    "https://assistant.example/router.js",
+    "https://assistant.example/terminal/ghostty-vt.wasm",
+  ]);
 });
 
 test("activate retires previous simplex-shell caches and keeps the current one", async () => {
   const { listeners, deleted, buckets } = loadWorker(swSource, {
-    cacheKeys: ["simplex-shell-v7", "simplex-shell-v10", "unrelated"],
+    cacheKeys: ["simplex-shell-v7", "simplex-shell-v11", "unrelated"],
   });
   let pending;
   listeners.get("activate")({
@@ -192,7 +210,7 @@ test("activate retires previous simplex-shell caches and keeps the current one",
   });
   await pending;
   assert.deepEqual(deleted, ["simplex-shell-v7"]);
-  assert.equal(buckets.has("simplex-shell-v10"), true);
+  assert.equal(buckets.has("simplex-shell-v11"), true);
   assert.equal(buckets.has("unrelated"), true);
 });
 
@@ -201,17 +219,24 @@ test("offline navigation serves the cached shell and other misses return 503", a
     fetchImpl: async () => {
       throw new Error("offline");
     },
-    cacheKeys: ["simplex-shell-v10"],
+    cacheKeys: ["simplex-shell-v11"],
   });
   const shell = basicResponse("https://assistant.example/index.html");
-  loaded.buckets.get("simplex-shell-v10").set(cacheUrl("/index.html"), shell);
+  loaded.buckets.get("simplex-shell-v11").set(cacheUrl("/index.html"), shell);
 
-  const navigated = await handleFetch(loaded.listeners, {
+  const deepLink = await handleFetch(loaded.listeners, {
     method: "GET",
-    url: "https://assistant.example/dashboard",
+    url: "https://assistant.example/work/fix-login--dlg_42/review/code-diff",
     mode: "navigate",
   });
-  assert.equal(navigated, shell);
+  assert.equal(deepLink, shell);
+
+  const wsLikeSpaRoute = await handleFetch(loaded.listeners, {
+    method: "GET",
+    url: "https://assistant.example/workspace",
+    mode: "navigate",
+  });
+  assert.equal(wsLikeSpaRoute, shell);
 
   const asset = await handleFetch(loaded.listeners, {
     method: "GET",

@@ -1,6 +1,10 @@
 (function () {
   "use strict";
 
+  const Router = (typeof globalThis !== "undefined" && globalThis.SimplexRouter)
+    ? globalThis.SimplexRouter
+    : (typeof require === "function" ? require("./router.js") : null);
+
   /* =====================================================================
    * CONSTANTS & UTILITIES
    * ===================================================================== */
@@ -6517,10 +6521,15 @@
     let reconnectTimer = null;
     let reconnectCountdownTimer = null;
     let reconnectNextAt = 0;
-    let wdTab = "now";
-    let wdSpaceSlug = "";
-    let wdSelectedId = "";
-    let wdMobileDetailOpen = false;
+    const router = Router.createRouter(win, {
+      resolveCanonicalUrl: function (parsed) {
+        const resolved = Router.resolveRoute(parsed, buildRouterContext());
+        return resolved && resolved.canonicalUrl ? resolved.canonicalUrl : null;
+      }
+    });
+    let currentRoute = null;
+    let routerSubscribed = false;
+    let lastMissingTabToastKey = "";
     const decisions = new Map();
     const submitting = new Set();
     const answered = new Map();
@@ -6550,13 +6559,8 @@
     let hasConnectedOnce = false;
     let currentSocketIsReconnect = false;
     let reviewTabs = [];
-    let activeReviewTabId = "";
     let activeNoteId = "";
     let editingAnchor = null;
-    let reviewSheetDelegationId = "";
-    let reviewSheetPreferredTabId = "";
-    let reviewSheetLoading = false;
-    let reviewSheetUserSelectedTab = false;
     let workModalSelectedIdx = 0;
     let recentRailExpanded = false;
     let mobileComposerFocused = false;
@@ -6933,6 +6937,276 @@
       els.toast.style.setProperty("--toast-left", leftVal);
     }
 
+    function buildRouterContext() {
+      return {
+        jobs: store.work.jobs,
+        spaces: store.spaces,
+        detailsMap: store.delegationDetails,
+        errorsMap: store.delegationErrors,
+        loadingSet: store.delegationLoading,
+        receivedSnapshot: receivedSnapshot,
+        buildReviewTabs: buildReviewTabsForDelegation
+      };
+    }
+
+    function getWorkTab() {
+      return currentRoute && currentRoute.kind === "work" ? currentRoute.tab : "now";
+    }
+
+    function getWorkSpaceSlug() {
+      return currentRoute && currentRoute.kind === "work" ? (currentRoute.spaceSlug || "") : "";
+    }
+
+    function getWorkQuery() {
+      return currentRoute && currentRoute.kind === "work" ? (currentRoute.query || "") : "";
+    }
+
+    function getEffectiveWorkSelection() {
+      if (!currentRoute || currentRoute.kind !== "work") {
+        return { filtered: { lanes: [], jobs: [] }, selectedId: "" };
+      }
+      const query = currentRoute.query || "";
+      const filtered = filterWorkDashboardJobs(store.work, {
+        tab: currentRoute.tab,
+        spaceSlug: currentRoute.spaceSlug,
+        query: query
+      });
+      let selectedId = "";
+      if (currentRoute.selectedId && filtered.jobs.some(function (j) { return j.id === currentRoute.selectedId; })) {
+        selectedId = currentRoute.selectedId;
+      } else if (filtered.jobs.length > 0) {
+        selectedId = filtered.jobs[0].id;
+      }
+      return { filtered: filtered, selectedId: selectedId };
+    }
+
+    function getActiveWorkSelectedId() {
+      return getEffectiveWorkSelection().selectedId;
+    }
+
+    function isReviewSheetOpen() {
+      if (!currentRoute || !currentRoute.review) return false;
+      if (currentRoute.kind === "assistant") return true;
+      if (currentRoute.kind === "delegation") {
+        return currentRoute.resolution !== "not_found" && currentRoute.resolution !== "ambiguous";
+      }
+      return false;
+    }
+
+    function isReviewSheetLoading() {
+      if (!currentRoute || currentRoute.kind !== "delegation" || !currentRoute.review) return false;
+      const id = currentRoute.delegationId;
+      if (id && store.delegationErrors.has(id) && !store.delegationLoading.has(id)) return false;
+      if (currentRoute.resolution === "pending") return true;
+      return Boolean(id && !store.delegationDetails.has(id) && store.delegationLoading.has(id));
+    }
+
+    function getReviewSheetDelegationId() {
+      if (!currentRoute || currentRoute.kind !== "delegation" || !currentRoute.review) return "";
+      return currentRoute.delegationId || "";
+    }
+
+    function getActiveReviewTabId() {
+      if (!isReviewSheetOpen() || isReviewSheetLoading()) return "";
+      if (currentRoute.review && currentRoute.review.tabId) return currentRoute.review.tabId;
+      return reviewTabs[0] ? reviewTabs[0].id : "";
+    }
+
+    function buildDelegationUrl(rawId, reviewTabSlug) {
+      const match = findWorkJob(rawId);
+      const id = match ? match.id : rawId;
+      const detail = store.delegationDetails.get(id);
+      const title = (detail && detail.title) || (match && match.title) || "";
+      const seg = Router.buildDelegationSlug(id, title);
+      if (reviewTabSlug === null || reviewTabSlug === undefined) {
+        return "/work/" + seg;
+      }
+      return reviewTabSlug ? ("/work/" + seg + "/review/" + encodeURIComponent(reviewTabSlug)) : ("/work/" + seg + "/review");
+    }
+
+    function buildWorkUrl(opts) {
+      const o = opts && typeof opts === "object" ? opts : {};
+      const tab = o.tab === "recent" ? "recent" : "now";
+      const spaceSlug = typeof o.spaceSlug === "string" ? o.spaceSlug.trim() : "";
+      const query = typeof o.query === "string" ? o.query.trim() : "";
+      const selectedId = typeof o.selectedId === "string" ? o.selectedId.trim() : "";
+      return Router.formatRouteUrl({
+        kind: "work",
+        tab: tab,
+        spaceSlug: spaceSlug,
+        query: query,
+        selectedId: selectedId,
+        selectedRef: null
+      }, buildRouterContext());
+    }
+
+    function projectActiveThread(route) {
+      if (!route || route.kind === "assistant") {
+        return { type: "assistant", id: "assistant" };
+      }
+      if (route.kind === "work") {
+        return { type: "work", id: "work" };
+      }
+      if (route.kind === "delegation") {
+        if (route.resolution === "not_found" || route.resolution === "ambiguous") {
+          return { type: "not_found", id: "not_found" };
+        }
+        return {
+          type: "delegation",
+          id: route.delegationId || (route.ref && (route.ref.id || route.ref.decoded)) || ""
+        };
+      }
+      return { type: "not_found", id: "not_found" };
+    }
+
+    function reconcileRoute(opts) {
+      const options = opts && typeof opts === "object" ? opts : {};
+      const parsed = router.getParsedRoute();
+      const resolved = Router.resolveRoute(parsed, buildRouterContext());
+      currentRoute = resolved;
+
+      if (resolved.canonicalUrl && resolved.canonicalUrl !== router.getUrl()) {
+        router.canonicalize(resolved.canonicalUrl);
+      }
+
+      store.activeThread = projectActiveThread(resolved);
+
+      if (doc && resolved.documentTitle && doc.title !== resolved.documentTitle) {
+        doc.title = resolved.documentTitle;
+      }
+
+      if (resolved.kind === "work" && els.wdSearchInput) {
+        if (!options.fromSearchInput && els.wdSearchInput.value !== resolved.query) {
+          els.wdSearchInput.value = resolved.query;
+        }
+      }
+
+      syncReviewSheetFromRoute();
+
+      if (resolved.review && resolved.review.fallbackUsed && resolved.review.rawTab) {
+        const toastKey = router.getSeq() + ":" + resolved.review.rawTab;
+        if (lastMissingTabToastKey !== toastKey) {
+          lastMissingTabToastKey = toastKey;
+          const activeTab = reviewTabs.find(function (t) { return t.id === resolved.review.tabId; }) || reviewTabs[0];
+          const shownLabel = activeTab ? activeTab.title : "default tab";
+          showToast('Review tab "' + resolved.review.rawTab + '" not found — showing ' + shownLabel);
+        }
+      }
+
+      return resolved;
+    }
+
+    function syncReviewSheetFromRoute() {
+      if (!isReviewSheetOpen()) {
+        editingAnchor = null;
+        reviewTabs = [];
+        if (els.reviewBackdrop) {
+          els.reviewBackdrop.classList.remove("open");
+          els.reviewBackdrop.setAttribute("aria-hidden", "true");
+        }
+        if (els.reviewTabs && els.reviewTabs.innerHTML) els.reviewTabs.innerHTML = "";
+        if (els.reviewStage && els.reviewStage.innerHTML) els.reviewStage.innerHTML = "";
+        return;
+      }
+
+      const loading = isReviewSheetLoading();
+      if (currentRoute.kind === "delegation") {
+        const id = currentRoute.delegationId;
+        if (loading || !id) {
+          reviewTabs = [];
+        } else {
+          const summary = findWorkJob(id);
+          const detail = store.delegationDetails.get(id);
+          if (!summary && !detail && store.delegationErrors.has(id)) {
+            reviewTabs = [];
+          } else {
+            const merged = mergeWorkSummaryAndDetail(summary, detail);
+            reviewTabs = buildReviewTabsForDelegation(merged || detail, summary);
+          }
+        }
+      } else {
+        const latestAssistant = store.entries.slice().reverse().find(function (e) { return e.role === "assistant"; });
+        reviewTabs = [{
+          id: "tab_latest",
+          title: "Latest Output",
+          kind: "doc",
+          path: "Assistant",
+          content: latestAssistant ? latestAssistant.text : "No output to review."
+        }];
+      }
+
+      if (els.reviewBackdrop) {
+        els.reviewBackdrop.classList.add("open");
+        els.reviewBackdrop.setAttribute("aria-hidden", "false");
+      }
+      renderReviewTabs();
+      renderReviewStage();
+      syncReviewFooter();
+    }
+
+    function hydrateActiveRouteAfterAuth() {
+      if (!currentRoute) reconcileRoute();
+      if (currentRoute.kind === "delegation") {
+        const id = currentRoute.delegationId;
+        if (id && !store.delegationDetails.has(id) && !store.delegationLoading.has(id)) {
+          loadDelegationDetail(id, false);
+        }
+      } else if (currentRoute.kind === "work") {
+        const selId = getActiveWorkSelectedId();
+        if (selId) maybeFetchWorkDashboardDetail(selId);
+      }
+    }
+
+    function onRouteChange(ev) {
+      const fromSearchInput = Boolean(ev && ev.meta && ev.meta.fromSearchInput);
+      const prevThread = store.activeThread ? { type: store.activeThread.type, id: store.activeThread.id } : null;
+      const prevRouteKind = currentRoute ? currentRoute.kind : "";
+      const prevDelegationId = currentRoute && currentRoute.kind === "delegation" ? currentRoute.delegationId : "";
+
+      if (!fromSearchInput) {
+        closeMenus();
+        closeWorkModal();
+        closeImageLightbox();
+        editingAnchor = null;
+      }
+
+      const prevThreadChanged = function () {
+        return !prevThread || prevThread.type !== store.activeThread.type || prevThread.id !== store.activeThread.id;
+      };
+      if (!fromSearchInput) saveCurrentThreadScrollState();
+      const resolved = reconcileRoute({ fromSearchInput: fromSearchInput });
+      renderAll();
+      if (!fromSearchInput && prevThreadChanged()) {
+        restoreThreadScrollState(store.activeThread);
+      }
+
+      if (resolved.kind === "assistant" && (!prevThread || prevThread.type !== "assistant")) {
+        syncComposerFromStore();
+      }
+
+      if (!signedOut && !fromSearchInput) {
+        if (resolved.kind === "delegation" && resolved.delegationId && resolved.resolution !== "not_found" && resolved.resolution !== "ambiguous") {
+          const sameDelegation = prevRouteKind === "delegation" && prevDelegationId === resolved.delegationId;
+          const alreadyLoading = store.delegationLoading.has(resolved.delegationId);
+          const alreadyLoaded = store.delegationDetails.has(resolved.delegationId);
+          if (!alreadyLoading && (!sameDelegation || !alreadyLoaded)) {
+            loadDelegationDetail(resolved.delegationId, Boolean(alreadyLoaded));
+          }
+        } else if (resolved.kind === "work") {
+          const selId = getActiveWorkSelectedId();
+          if (selId) maybeFetchWorkDashboardDetail(selId);
+        }
+      }
+
+      if (!fromSearchInput && win.innerWidth < MOBILE_BREAKPOINT) {
+        toggleRail(true);
+      }
+    }
+
+    currentRoute = Router.resolveRoute(router.getParsedRoute(), buildRouterContext());
+    store.activeThread = projectActiveThread(currentRoute);
+
+
     function showToast(message, opts) {
       if (!els.toast || !message) return;
       const options = opts && typeof opts === "object" ? opts : {};
@@ -7213,6 +7487,7 @@
           applyAuthIdentity(authInfo && authInfo.method, authInfo && authInfo.user);
           hideAuthGate();
           connectWebSocket();
+          hydrateActiveRouteAfterAuth();
           fetchArtifacts();
           fetchPrototypes();
           return;
@@ -7287,6 +7562,7 @@
           if (els.authTokenInput) els.authTokenInput.value = "";
           hideAuthGate();
           connectWebSocket();
+          hydrateActiveRouteAfterAuth();
           return true;
         }
         let errText = "Invalid or expired token.";
@@ -7312,8 +7588,10 @@
       }
     }
 
-    async function checkAuthAndBoot() {
-      const hashToken = extractAndClearHashToken(win);
+    async function checkAuthAndBoot(preExtractedHashToken) {
+      const hashToken = preExtractedHashToken && preExtractedHashToken.found
+        ? preExtractedHashToken
+        : extractAndClearHashToken(win);
       if (hashToken.found) {
         await submitTokenAuth(hashToken.token);
         return;
@@ -7332,6 +7610,7 @@
           applyAuthIdentity(authInfo && authInfo.method, authInfo && authInfo.user);
           hideAuthGate();
           connectWebSocket();
+          hydrateActiveRouteAfterAuth();
           fetchArtifacts();
           fetchPrototypes();
           return;
@@ -7394,6 +7673,7 @@
       store.transcriptGeneration = (store.transcriptGeneration || 0) + 1;
       store.pendingSubmissions.clear();
       store.failedSubmissions = [];
+      delegationFetchGen.clear();
       store.delegationDetails.clear();
       store.delegationLoading.clear();
       store.delegationErrors.clear();
@@ -7424,14 +7704,14 @@
         conflict: false
       };
       store.work = normalizeWork(null);
-      store.activeThread = { type: "assistant", id: "assistant" };
       if (els.composerInput) {
         els.composerInput.value = "";
         autoResizeComposer();
       }
       clearPendingAttachments();
       closeImageLightbox();
-      closeReviewSheet();
+      router.navigate("/", { replace: true, force: true });
+      reconcileRoute();
       renderAll({ forceRebuild: true });
       showAuthGate("");
       showToast("Signed out");
@@ -8022,10 +8302,13 @@
         syncComposerFromStore();
       }
       if (changed.includes("work")) {
+        const prevSelectedId = getActiveWorkSelectedId();
+        const prevResolvedDelegationId = currentRoute && currentRoute.kind === "delegation" ? currentRoute.delegationId : "";
         if (changed.includes("snapshot")) {
           receivedSnapshot = true;
           showReturnSummary();
         }
+        reconcileRoute();
         const activeIds = new Set(previousWork.active.map(function (job) { return job.id; }));
         const completed = store.work.recent.filter(function (job) {
           return job.state === "ready" && activeIds.has(job.id);
@@ -8044,33 +8327,42 @@
         renderAmbientPill();
         if (activityDrawerOpen) renderActivityDrawer();
         if (store.activeThread.type === "work") {
-          const prevSelectedId = wdSelectedId;
+          renderHeader();
           renderWorkDashboard();
-          if (wdSelectedId) {
-            if (wdSelectedId !== prevSelectedId) {
-              maybeFetchWorkDashboardDetail(wdSelectedId);
+          const nextSelectedId = getActiveWorkSelectedId();
+          if (nextSelectedId) {
+            if (nextSelectedId !== prevSelectedId) {
+              maybeFetchWorkDashboardDetail(nextSelectedId);
             } else {
               const selectedUpdated = Boolean(
-                res.updatedDelegationIds && res.updatedDelegationIds.includes(wdSelectedId)
+                res.updatedDelegationIds && res.updatedDelegationIds.includes(nextSelectedId)
               );
               if (selectedUpdated || changed.includes("snapshot")) {
-                maybeFetchWorkDashboardDetail(wdSelectedId, { onWorkUpdate: true });
+                maybeFetchWorkDashboardDetail(nextSelectedId, { onWorkUpdate: true });
               }
             }
           }
         } else if (store.activeThread.type === "assistant") {
           renderSurfacedNeedsYou();
           if (follow && !changed.includes("snapshot")) scrollToBottom(false);
+        } else if (store.activeThread.type === "not_found") {
+          renderWorkDashboard();
+          renderHeader();
+          renderRouteRecoveryView();
         } else if (
-          changed.includes("snapshot") || (res.updatedDelegationIds && res.updatedDelegationIds.includes(store.activeThread.id))
+          changed.includes("snapshot") ||
+          (currentRoute && currentRoute.kind === "delegation" && currentRoute.delegationId && currentRoute.delegationId !== prevResolvedDelegationId) ||
+          (res.updatedDelegationIds && res.updatedDelegationIds.includes(store.activeThread.id))
         ) {
           renderHeader();
           renderDelegationStream();
           renderComposerMeta();
-          loadDelegationDetail(store.activeThread.id, true);
+          if (store.activeThread.id && !store.delegationLoading.has(store.activeThread.id)) {
+            loadDelegationDetail(store.activeThread.id, true);
+          }
         }
-        if (els.reviewBackdrop && els.reviewBackdrop.classList.contains("open")) {
-          syncReviewFooter();
+        if (isReviewSheetOpen()) {
+          syncReviewSheetFromRoute();
         }
       }
       if (changed.includes("entries_clear")) {
@@ -8196,30 +8488,37 @@
       store.delegationErrors.delete(id);
       if (!quiet && store.activeThread.type === "delegation" && store.activeThread.id === id) {
         renderDelegationStream();
-      } else if (store.activeThread.type === "work" && wdSelectedId === id) {
+        if (isReviewSheetOpen()) syncReviewSheetFromRoute();
+      } else if (store.activeThread.type === "work" && getActiveWorkSelectedId() === id) {
         renderWorkDashboard();
       }
 
+      let resolvedCanonicalId = id;
       try {
         const resp = await apiFetch("/api/delegations/" + encodeURIComponent(id), {
           method: "GET"
         });
-        if (resp.status === 401) return;
+        if (resp.status === 401 || signedOut) return;
         if (delegationFetchGen.get(id) !== gen) return;
         if (resp.ok) {
           const data = await resp.json();
-          if (delegationFetchGen.get(id) !== gen) return;
+          if (signedOut || delegationFetchGen.get(id) !== gen) return;
           const rawDetail = data && data.delegation ? data.delegation : data;
           const normalized = normalizeDelegationDetail(rawDetail);
-          const existing = store.delegationDetails.get(id);
+          resolvedCanonicalId = (normalized && normalized.id) || id;
+          const existing = store.delegationDetails.get(resolvedCanonicalId) || store.delegationDetails.get(id);
           const existingRev = extractDelegationRev(existing);
           const nextRev = extractDelegationRev(normalized);
           if (existingRev != null && nextRev != null && nextRev < existingRev) {
             return;
           }
           const merged = mergeDelegationDetail(existing, normalized, { isOlderPage: false });
-          store.delegationDetails.set(id, merged);
+          store.delegationDetails.set(resolvedCanonicalId, merged);
+          if (resolvedCanonicalId !== id) {
+            store.delegationDetails.set(id, merged);
+          }
           store.delegationErrors.delete(id);
+          store.delegationErrors.delete(resolvedCanonicalId);
         } else {
           store.delegationErrors.set(id, {
             rev: startRev,
@@ -8229,7 +8528,7 @@
           });
         }
       } catch (_) {
-        if (delegationFetchGen.get(id) === gen) {
+        if (!signedOut && delegationFetchGen.get(id) === gen) {
           store.delegationErrors.set(id, {
             rev: startRev,
             state: startState,
@@ -8238,18 +8537,36 @@
           });
         }
       } finally {
-        if (delegationFetchGen.get(id) === gen) {
+        if (!signedOut && delegationFetchGen.get(id) === gen) {
           store.delegationLoading.delete(id);
-          if (store.activeThread.type === "delegation" && store.activeThread.id === id) {
+          const routeTargetsId = Boolean(
+            currentRoute &&
+            currentRoute.kind === "delegation" &&
+            (currentRoute.delegationId === id ||
+              currentRoute.delegationId === resolvedCanonicalId ||
+              (currentRoute.ref && (currentRoute.ref.id === id || currentRoute.ref.decoded === id)))
+          );
+          const workTargetsId = Boolean(
+            currentRoute &&
+            currentRoute.kind === "work" &&
+            (getActiveWorkSelectedId() === id || getActiveWorkSelectedId() === resolvedCanonicalId || currentRoute.selectedId === id)
+          );
+          if (routeTargetsId) {
+            reconcileRoute();
             renderHeader();
-            renderDelegationStream();
-            renderComposerMeta();
-          } else if (store.activeThread.type === "work" && wdSelectedId === id) {
+            renderRail();
+            if (store.activeThread.type === "not_found") {
+              renderRouteRecoveryView();
+            } else {
+              renderDelegationStream();
+              renderComposerMeta();
+            }
+          } else if (workTargetsId) {
+            reconcileRoute();
             renderWorkDashboard();
           } else if (store.activeThread.type === "assistant" && summaryAtStart?.state === "needs_you") {
             renderSurfacedNeedsYou();
           }
-          refreshOpenReviewSheetForDelegation(id);
         }
       }
     }
@@ -9538,11 +9855,20 @@
     function renderHeader() {
       const isDelegation = store.activeThread.type === "delegation";
       const isWork = store.activeThread.type === "work";
-      if (els.backToAssistantBtn) els.backToAssistantBtn.classList.toggle("hidden", !isDelegation && !isWork);
+      const isNotFound = store.activeThread.type === "not_found";
+      if (els.backToAssistantBtn) els.backToAssistantBtn.classList.toggle("hidden", !isDelegation && !isWork && !isNotFound);
       if (els.headerReviewBtn) els.headerReviewBtn.classList.toggle("hidden", !isDelegation);
 
+      if (isNotFound) {
+        const isAmbiguous = Boolean(currentRoute && currentRoute.kind === "delegation" && currentRoute.resolution === "ambiguous");
+        if (els.headerTitle) els.headerTitle.textContent = isAmbiguous ? "Choose Work Item" : "Not Found";
+        renderAmbientPill();
+        return;
+      }
+
       if (isWork) {
-        if (els.headerTitle) els.headerTitle.textContent = "Work";
+        const spaceLbl = currentRoute && currentRoute.kind === "work" && currentRoute.spaceLabel ? currentRoute.spaceLabel : "";
+        if (els.headerTitle) els.headerTitle.textContent = spaceLbl ? ("Work · " + spaceLbl) : "Work";
       } else if (!isDelegation) {
         if (els.headerTitle) els.headerTitle.textContent = "Assistant";
       } else {
@@ -9677,19 +10003,23 @@
     }
 
     function openWorkDashboard(opts) {
-      const options = opts || {};
-      if (store.activeThread.type !== "work") {
-        saveCurrentThreadScrollState();
-      }
-      if (options.tab === "now" || options.tab === "recent") wdTab = options.tab;
-      if (typeof options.spaceSlug === "string") wdSpaceSlug = options.spaceSlug;
-      if (options.selectedId) wdSelectedId = options.selectedId;
-      wdMobileDetailOpen = Boolean(options.openMobileDetail);
-      store.activeThread = { type: "work", id: "work" };
-      renderAll();
-      restoreThreadScrollState(store.activeThread);
-      if (wdSelectedId) {
-        maybeFetchWorkDashboardDetail(wdSelectedId);
+      const options = opts && typeof opts === "object" ? opts : {};
+      const hasExplicitTab = options.tab === "now" || options.tab === "recent";
+      const hasExplicitSpace = typeof options.spaceSlug === "string";
+      const hasExplicitQuery = typeof options.query === "string";
+      const hasExplicitSelected = typeof options.selectedId === "string";
+      const nextUrl = buildWorkUrl({
+        tab: hasExplicitTab ? options.tab : (currentRoute && currentRoute.kind === "work" ? currentRoute.tab : "now"),
+        spaceSlug: hasExplicitSpace ? options.spaceSlug : (currentRoute && currentRoute.kind === "work" ? currentRoute.spaceSlug : ""),
+        query: hasExplicitQuery ? options.query : (currentRoute && currentRoute.kind === "work" ? currentRoute.query : ""),
+        selectedId: hasExplicitSelected ? options.selectedId : ""
+      });
+      const nav = router.navigate(nextUrl, { replace: Boolean(options.replace) });
+      if (!nav.changed) {
+        reconcileRoute();
+        renderAll();
+        const selId = getActiveWorkSelectedId();
+        if (selId) maybeFetchWorkDashboardDetail(selId);
       }
       if (win.innerWidth < MOBILE_BREAKPOINT) toggleRail(true);
     }
@@ -9697,10 +10027,14 @@
     function renderWorkDashboard() {
       if (!els.workDashboard) return;
       const isWork = store.activeThread.type === "work";
+      const isNotFound = store.activeThread.type === "not_found";
       els.workDashboard.classList.toggle("hidden", !isWork);
       if (els.stream) els.stream.classList.toggle("hidden", isWork);
-      if (els.composerDock) els.composerDock.classList.toggle("hidden", isWork);
+      if (els.composerDock) els.composerDock.classList.toggle("hidden", isWork || isNotFound);
       if (!isWork) return;
+
+      const wdTab = getWorkTab();
+      const wdSpaceSlug = getWorkSpaceSlug();
 
       const w = store.work;
       const nowTotal = w.needs_you.length + w.active.length + w.waiting.length;
@@ -9739,18 +10073,13 @@
         }
       }
 
-      const query = els.wdSearchInput ? els.wdSearchInput.value : "";
-      const filtered = filterWorkDashboardJobs(w, { tab: wdTab, spaceSlug: wdSpaceSlug, query: query });
-
-      if (filtered.jobs.length > 0) {
-        const stillExists = filtered.jobs.some(function (j) { return j.id === wdSelectedId; });
-        if (!stillExists) wdSelectedId = filtered.jobs[0].id;
-      } else {
-        wdSelectedId = "";
-      }
+      const selection = getEffectiveWorkSelection();
+      const filtered = selection.filtered;
+      const wdSelectedId = selection.selectedId;
 
       if (els.wdSplit) {
-        els.wdSplit.classList.toggle("mobile-detail-open", Boolean(wdMobileDetailOpen && wdSelectedId));
+        const mobileDetailOpen = Boolean(currentRoute && currentRoute.kind === "work" && currentRoute.selectedRef && wdSelectedId);
+        els.wdSplit.classList.toggle("mobile-detail-open", mobileDetailOpen);
       }
 
       // Render left list pane (grouped status lanes)
@@ -11063,8 +11392,9 @@
       try {
         const url = "/api/delegations/" + encodeURIComponent(id) + "?before=" + encodeURIComponent(String(reqCursor)) + "&limit=50";
         const resp = await apiFetch(url, { method: "GET" });
-        if (!resp.ok) return;
+        if (!resp.ok || signedOut) return;
         const data = await resp.json();
+        if (signedOut) return;
         const raw = data && data.delegation ? data.delegation : data;
         const page = normalizeDelegationDetail(raw);
         const latest = store.delegationDetails.get(id);
@@ -11082,9 +11412,13 @@
             els.stream.scrollTop = prevTop + (els.stream.scrollHeight - prevHeight);
           }
         }
-        refreshOpenReviewSheetForDelegation(id);
+        if (isReviewSheetOpen() && getReviewSheetDelegationId() === id) {
+          syncReviewSheetFromRoute();
+        }
       } catch (_) {
-        showToast("Could not load earlier delegation events.");
+        if (!signedOut && store.activeThread.type === "delegation" && store.activeThread.id === id) {
+          showToast("Could not load earlier delegation events.");
+        }
       } finally {
         const cur = store.delegationDetails.get(id);
         if (cur && cur._loadingEarlier) {
@@ -11390,6 +11724,74 @@
       renderNeedsYouStrip();
     }
 
+    function renderRouteRecoveryView() {
+      if (!els.streamInner || store.activeThread.type !== "not_found") return;
+      cancelScheduledLiveStreamPatch();
+      els.streamInner.classList.remove("stream-assistant");
+      if (els.composerDock) els.composerDock.classList.add("hidden");
+
+      const urlDisplay = router.getUrl();
+      if (currentRoute && currentRoute.kind === "delegation" && currentRoute.resolution === "ambiguous") {
+        const matches = Array.isArray(currentRoute.ambiguousMatches) ? currentRoute.ambiguousMatches : [];
+        const rowsHtml = matches.map(function (job) {
+          const slug = Router.buildDelegationSlug(job.id, job.title);
+          const st = jobDisplayState(job);
+          const space = resolveJobSpaceSlug(job);
+          return (
+            '<button type="button" class="route-disambig-row" data-action="open-delegation" data-delegation-id="' + escapeHtml(job.id) + '">' +
+              '<span class="route-disambig-main">' +
+                '<span class="' + dotClassForState(job.state, job) + '" aria-hidden="true"></span>' +
+                '<span class="route-disambig-title">' + escapeHtml(job.title || job.id) + "</span>" +
+              "</span>" +
+              '<span class="route-disambig-meta">' + escapeHtml((job.handle || job.id) + " · " + space + (st ? " · " + stateLabel(st, job) : "") + " · /work/" + slug) + "</span>" +
+            "</button>"
+          );
+        }).join("");
+
+        els.streamInner.innerHTML =
+          '<div class="route-recovery-card" data-route-recovery="ambiguous">' +
+            '<div class="route-recovery-eyebrow">Multiple matches</div>' +
+            '<h1 class="route-recovery-title">More than one work item matches &ldquo;' + escapeHtml(currentRoute.ref ? currentRoute.ref.decoded : "") + '&rdquo;</h1>' +
+            '<p class="route-recovery-body">Choose the exact work item you meant. Canonical links include each item&#39;s stable ID so duplicate titles never collide.</p>' +
+            '<div class="route-disambig-list">' + rowsHtml + "</div>" +
+            '<div class="route-recovery-actions">' +
+              '<button type="button" class="btn-primary" data-action="route-go-work">Open Work Dashboard</button>' +
+              '<button type="button" class="quiet-btn" data-action="route-go-assistant">Go to Assistant</button>' +
+            "</div>" +
+          "</div>";
+        return;
+      }
+
+      let eyebrow = "Page not found";
+      let title = "We couldn&#39;t find that page";
+      let body = "This link does not match a Simplex surface or view.";
+      let recoveryKind = "unknown_route";
+
+      if (currentRoute && currentRoute.kind === "delegation" && currentRoute.resolution === "not_found") {
+        recoveryKind = "unknown_delegation";
+        eyebrow = "Work item not found";
+        title = "We couldn&#39;t find that work item";
+        body = "This delegation may have been deleted, pruned, or belong to another daemon session.";
+      } else if (currentRoute && currentRoute.kind === "not_found" && currentRoute.reason === "unknown_space") {
+        recoveryKind = "unknown_space";
+        eyebrow = "Space not found";
+        title = 'Space &ldquo;' + escapeHtml(currentRoute.missingSpace || "") + '&rdquo; wasn&#39;t found';
+        body = "No registered Space or active work item matches that slug.";
+      }
+
+      els.streamInner.innerHTML =
+        '<div class="route-recovery-card" data-route-recovery="' + escapeHtml(recoveryKind) + '">' +
+          '<div class="route-recovery-eyebrow">' + eyebrow + "</div>" +
+          '<h1 class="route-recovery-title">' + title + "</h1>" +
+          '<p class="route-recovery-body">' + body + "</p>" +
+          '<div class="route-recovery-path">' + escapeHtml(urlDisplay) + "</div>" +
+          '<div class="route-recovery-actions">' +
+            '<button type="button" class="btn-primary" data-action="route-go-assistant">Go to Assistant</button>' +
+            '<button type="button" class="quiet-btn" data-action="route-go-work">Open Work Dashboard</button>' +
+          "</div>" +
+        "</div>";
+    }
+
     function renderDelegationStream() {
       if (!els.streamInner || store.activeThread.type !== "delegation") return;
       cancelScheduledLiveStreamPatch();
@@ -11398,7 +11800,8 @@
       const summary = findWorkJob(id);
       const detail = store.delegationDetails.get(id);
       const data = mergeWorkSummaryAndDetail(summary, detail) || { id: id };
-      const loading = store.delegationLoading.has(id) && !detail;
+      const detailErr = store.delegationErrors.get(id);
+      const loading = (store.delegationLoading.has(id) || (currentRoute && currentRoute.kind === "delegation" && currentRoute.resolution === "pending")) && !detail && !detailErr;
       const state = data.state || data.own_state || "";
       const isActive = state === "running" || state === "queued" || state === "waiting" || state === "needs_you" || state === "paused" || state === "scheduled";
 
@@ -11478,10 +11881,16 @@
       }
 
       const detailChoices = (data.question && Array.isArray(data.question.choices)) ? data.question.choices : data.question_choices;
-      const errorHtml = (data.error && data.error !== data.outcome) ? (
+      const fetchErrHtml = (detailErr && detailErr.status !== 404 && !detail) ? (
+        '<div class="wd-detail-error" role="status">' +
+          "<span>" + escapeHtml(detailErr.message || "Could not load delegation details.") + "</span>" +
+          '<button type="button" class="quiet-inline-btn" data-action="retry-delegation-detail" data-delegation-id="' + escapeHtml(id) + '">Retry</button>' +
+        "</div>"
+      ) : "";
+      const errorHtml = fetchErrHtml + ((data.error && data.error !== data.outcome) ? (
         '<div class="delegation-section-heading">Error</div>' +
         '<div class="notice-row">' + escapeHtml(data.error) + "</div>"
-      ) : "";
+      ) : "");
 
       const outcomeHtml = data.outcome ? (
         '<div class="delegation-section-heading">Outcome</div>' +
@@ -12305,122 +12714,95 @@
           seqStr = seqVal != null ? String(seqVal) : "";
         }
         els.reviewApproveBtn.classList.toggle("hidden", !canApprove);
-        els.reviewApproveBtn.disabled = Boolean(reviewSheetLoading);
+        els.reviewApproveBtn.disabled = Boolean(isReviewSheetLoading());
         els.reviewApproveBtn.setAttribute("data-rev", revStr);
         els.reviewApproveBtn.setAttribute("data-decision-seq", seqStr);
       }
     }
 
-    function refreshOpenReviewSheetForDelegation(id) {
-      if (!id) return;
-      if (!els.reviewBackdrop || !els.reviewBackdrop.classList.contains("open")) return;
-      if (reviewSheetDelegationId !== id) return;
-      if (store.activeThread.type !== "delegation" || store.activeThread.id !== id) return;
-
-      const detail = store.delegationDetails.get(id);
-      const summary = findWorkJob(id);
-      const isStillLoading = !detail && store.delegationLoading.has(id);
-      reviewSheetLoading = isStillLoading;
-
-      if (isStillLoading) {
-        reviewTabs = [];
-        activeReviewTabId = "";
-      } else {
-        const merged = mergeWorkSummaryAndDetail(summary, detail);
-        reviewTabs = buildReviewTabsForDelegation(merged || detail, summary);
-        if (reviewSheetPreferredTabId && reviewTabs.some(function (t) { return t.id === reviewSheetPreferredTabId; })) {
-          activeReviewTabId = reviewSheetPreferredTabId;
-        } else if (reviewSheetUserSelectedTab && reviewTabs.some(function (t) { return t.id === activeReviewTabId; })) {
-          // Preserve user-selected tab across background refreshes
-        } else {
-          activeReviewTabId = reviewTabs[0] ? reviewTabs[0].id : "";
-        }
+    function openDelegationReview(rawId, preferredTabId, focusNoteId) {
+      if (!rawId) return;
+      activeNoteId = focusNoteId || "";
+      editingAnchor = null;
+      const match = findWorkJob(rawId);
+      const id = match ? match.id : rawId;
+      let tabSlug = "";
+      if (preferredTabId) {
+        const detail = store.delegationDetails.get(id);
+        const tabs = buildReviewTabsForDelegation(mergeWorkSummaryAndDetail(match, detail) || detail, match);
+        const found = tabs.find(function (t) { return t.id === preferredTabId; });
+        tabSlug = found ? Router.buildReviewTabSlug(found) : String(preferredTabId);
       }
-
-      renderReviewTabs();
-      renderReviewStage();
-      syncReviewFooter();
+      const url = buildDelegationUrl(id, tabSlug);
+      const nav = router.navigate(url);
+      if (!nav.changed) {
+        reconcileRoute();
+      }
     }
 
     function openReviewSheet(preferredTabId, focusNoteId) {
-      reviewSheetPreferredTabId = preferredTabId || "";
-      reviewSheetUserSelectedTab = Boolean(preferredTabId);
-
-      if (store.activeThread.type === "delegation") {
-        const id = store.activeThread.id;
-        reviewSheetDelegationId = id;
-        const detail = store.delegationDetails.get(id);
-        const summary = findWorkJob(id);
-        if (!detail && store.delegationLoading.has(id)) {
-          reviewSheetLoading = true;
-          reviewTabs = [];
-          activeReviewTabId = "";
-        } else {
-          reviewSheetLoading = false;
-          const merged = mergeWorkSummaryAndDetail(summary, detail);
-          reviewTabs = buildReviewTabsForDelegation(merged || detail, summary);
-        }
-      } else {
-        reviewSheetDelegationId = "";
-        reviewSheetLoading = false;
-        const latestAssistant = store.entries.slice().reverse().find(function (e) { return e.role === "assistant"; });
-        reviewTabs = [{
-          id: "tab_latest",
-          title: "Latest Output",
-          kind: "doc",
-          path: "Assistant",
-          content: latestAssistant ? latestAssistant.text : "No output to review."
-        }];
-      }
-
-      if (!reviewSheetLoading) {
-        if (preferredTabId && reviewTabs.some(function (t) { return t.id === preferredTabId; })) {
-          activeReviewTabId = preferredTabId;
-        } else {
-          activeReviewTabId = reviewTabs[0] ? reviewTabs[0].id : "";
-        }
-      }
-
       activeNoteId = focusNoteId || "";
       editingAnchor = null;
-
-      if (els.reviewBackdrop) {
-        els.reviewBackdrop.classList.add("open");
-        els.reviewBackdrop.setAttribute("aria-hidden", "false");
+      if (store.activeThread.type === "delegation" && store.activeThread.id) {
+        openDelegationReview(store.activeThread.id, preferredTabId, focusNoteId);
+        return;
       }
-      renderReviewTabs();
-      renderReviewStage();
-      syncReviewFooter();
+      const tabSlug = preferredTabId ? String(preferredTabId) : "latest";
+      const url = tabSlug ? ("/review/" + encodeURIComponent(tabSlug)) : "/review";
+      const nav = router.navigate(url);
+      if (!nav.changed) {
+        reconcileRoute();
+      }
     }
 
     function closeReviewSheet() {
       editingAnchor = null;
-      reviewSheetDelegationId = "";
-      reviewSheetPreferredTabId = "";
-      reviewSheetLoading = false;
-      reviewSheetUserSelectedTab = false;
-      if (els.reviewBackdrop) {
-        els.reviewBackdrop.classList.remove("open");
-        els.reviewBackdrop.setAttribute("aria-hidden", "true");
+      if (currentRoute && currentRoute.kind === "delegation" && currentRoute.review) {
+        const parentUrl = currentRoute.delegationId
+          ? buildDelegationUrl(currentRoute.delegationId, null)
+          : (currentRoute.ref && currentRoute.ref.raw ? ("/work/" + currentRoute.ref.raw) : "/work");
+        const nav = router.navigate(parentUrl);
+        if (!nav.changed) reconcileRoute();
+        return;
       }
+      if (currentRoute && currentRoute.kind === "assistant" && currentRoute.review) {
+        const nav = router.navigate("/");
+        if (!nav.changed) reconcileRoute();
+        return;
+      }
+      syncReviewSheetFromRoute();
       renderReviewNotesTray();
-      if (store.activeThread.type === "delegation") {
-        renderDelegationStream();
+    }
+
+    function selectReviewTab(tabId) {
+      if (!tabId) return;
+      editingAnchor = null;
+      const tab = reviewTabs.find(function (t) { return t.id === tabId; });
+      const tabSlug = tab ? Router.buildReviewTabSlug(tab) : String(tabId);
+      if (currentRoute && currentRoute.kind === "delegation" && currentRoute.delegationId) {
+        const url = buildDelegationUrl(currentRoute.delegationId, tabSlug);
+        const nav = router.navigate(url);
+        if (!nav.changed) reconcileRoute();
+        return;
       }
+      const url = tabSlug ? ("/review/" + encodeURIComponent(tabSlug)) : "/review";
+      const nav = router.navigate(url);
+      if (!nav.changed) reconcileRoute();
     }
 
     function renderReviewTabs() {
       if (!els.reviewTabs) return;
-      if (reviewSheetLoading) {
+      if (isReviewSheetLoading()) {
         els.reviewTabs.innerHTML = '<span class="review-tabs-loading" role="status">Loading artifacts…</span>';
         return;
       }
       const tid = currentThreadId();
+      const activeId = getActiveReviewTabId();
       els.reviewTabs.innerHTML = reviewTabs.map(function (tab) {
         const count = store.reviewNotes.filter(function (n) {
           return n.threadId === tid && n.tabId === tab.id;
         }).length;
-        const active = tab.id === activeReviewTabId;
+        const active = tab.id === activeId;
         return (
           '<button type="button" class="art-tab' + (active ? " active" : "") + '" role="tab" data-action="select-review-tab" data-tab-id="' +
           escapeHtml(tab.id) + '" aria-selected="' + (active ? "true" : "false") + '">' +
@@ -12476,7 +12858,7 @@
 
     function renderReviewStage() {
       if (!els.reviewStage) return;
-      if (reviewSheetLoading) {
+      if (isReviewSheetLoading()) {
         els.reviewStage.innerHTML =
           '<div class="review-loading" role="status">' +
             '<span class="dot pulse" aria-hidden="true"></span>' +
@@ -12484,8 +12866,19 @@
           "</div>";
         return;
       }
-      const tab = reviewTabs.find(function (t) { return t.id === activeReviewTabId; }) || reviewTabs[0];
+      const activeId = getActiveReviewTabId();
+      const tab = reviewTabs.find(function (t) { return t.id === activeId; }) || reviewTabs[0];
       if (!tab) {
+        const errId = getReviewSheetDelegationId();
+        const detailErr = errId ? store.delegationErrors.get(errId) : null;
+        if (detailErr && detailErr.status !== 404) {
+          els.reviewStage.innerHTML =
+            '<div class="wd-detail-error" role="status">' +
+              "<span>" + escapeHtml(detailErr.message || "Could not load delegation details.") + "</span>" +
+              '<button type="button" class="quiet-inline-btn" data-action="retry-delegation-detail" data-delegation-id="' + escapeHtml(errId) + '">Retry</button>' +
+            "</div>";
+          return;
+        }
         els.reviewStage.innerHTML = "";
         return;
       }
@@ -13213,7 +13606,7 @@
         }
         if (
           (store.activeThread.type === "delegation" && store.activeThread.id === delegationId) ||
-          (store.activeThread.type === "work" && wdSelectedId === delegationId)
+          (store.activeThread.type === "work" && getActiveWorkSelectedId() === delegationId)
         ) {
           loadDelegationDetail(delegationId, true);
         }
@@ -13227,34 +13620,28 @@
       }
     }
 
-    function selectAssistantThread() {
-      const wasAssistant = store.activeThread.type === "assistant";
-      if (!wasAssistant) saveCurrentThreadScrollState();
-      store.activeThread = { type: "assistant", id: "assistant" };
-      renderAll();
-      if (!wasAssistant) restoreThreadScrollState(store.activeThread);
-      syncComposerFromStore();
+    function selectAssistantThread(opts) {
+      const nav = router.navigate("/", { replace: Boolean(opts && opts.replace) });
+      if (!nav.changed) {
+        reconcileRoute();
+        renderAll();
+        syncComposerFromStore();
+      }
       if (win.innerWidth < MOBILE_BREAKPOINT) toggleRail(true);
     }
 
-    function openDelegationThread(rawId) {
+    function openDelegationThread(rawId, opts) {
       if (!rawId) return;
-      const match = findWorkJob(rawId);
-      const id = match ? match.id : rawId;
-      const isSame = store.activeThread.type === "delegation" && store.activeThread.id === id;
-      if (!isSame) saveCurrentThreadScrollState();
-      store.activeThread = { type: "delegation", id: id };
-      renderWorkDashboard();
-      renderHeader();
-      renderRail();
-      renderAmbientPill();
-      renderDraftConflictBar();
-      renderFailedQueueDock();
-      renderDelegationStream();
-      if (!isSame) restoreThreadScrollState(store.activeThread);
-      renderReviewNotesTray();
-      renderComposerMeta();
-      loadDelegationDetail(id, false);
+      const url = buildDelegationUrl(rawId, null);
+      const nav = router.navigate(url, { replace: Boolean(opts && opts.replace) });
+      if (!nav.changed) {
+        reconcileRoute();
+        renderAll();
+        const id = store.activeThread.type === "delegation" ? store.activeThread.id : rawId;
+        if (id && !store.delegationLoading.has(id)) {
+          loadDelegationDetail(id, Boolean(store.delegationDetails.has(id)));
+        }
+      }
       if (win.innerWidth < MOBILE_BREAKPOINT) toggleRail(true);
     }
 
@@ -13534,6 +13921,8 @@
         renderAssistantStream(false, opts);
       } else if (store.activeThread.type === "delegation") {
         renderDelegationStream();
+      } else if (store.activeThread.type === "not_found") {
+        renderRouteRecoveryView();
       }
       if (ade) ade.onRender();
       if (els.toast && els.toast.classList.contains("show")) {
@@ -16056,6 +16445,29 @@
     }
 
     function bindEvents() {
+      router.start();
+      if (!routerSubscribed) {
+        routerSubscribed = true;
+        router.subscribe(onRouteChange);
+      }
+      if (doc && typeof doc.addEventListener === "function") {
+        doc.addEventListener("click", function (e) {
+          if (e.defaultPrevented || e.button !== 0 || e.metaKey || e.ctrlKey || e.shiftKey || e.altKey) return;
+          const link = e.target && typeof e.target.closest === "function" ? e.target.closest("a[href]") : null;
+          if (!link) return;
+          if (link.hasAttribute("download")) return;
+          const targetAttr = (link.getAttribute("target") || "").trim().toLowerCase();
+          if (targetAttr && targetAttr !== "_self") return;
+          const href = link.getAttribute("href");
+          if (!href || href.startsWith("#")) return;
+          const origin = win && win.location && win.location.protocol && win.location.host
+            ? (win.location.protocol + "//" + win.location.host)
+            : "";
+          if (!Router.isSpaNavigableUrl(href, origin)) return;
+          e.preventDefault();
+          router.navigate(href);
+        });
+      }
       ensureAdeInitialized();
       bindDockEvents();
       if (els.railCloseBtn) {
@@ -16140,7 +16552,7 @@
         els.railBackdrop.addEventListener("click", function () { toggleRail(true); });
       }
       if (els.navAssistant) {
-        els.navAssistant.addEventListener("click", selectAssistantThread);
+        els.navAssistant.addEventListener("click", function () { selectAssistantThread(); });
       }
       if (els.navWork) {
         els.navWork.addEventListener("click", function () { openWorkDashboard(); });
@@ -16149,7 +16561,7 @@
         els.railGroupToggleBtn.addEventListener("click", toggleRailGroupMode);
       }
       if (els.backToAssistantBtn) {
-        els.backToAssistantBtn.addEventListener("click", selectAssistantThread);
+        els.backToAssistantBtn.addEventListener("click", function () { selectAssistantThread(); });
       }
       if (els.headerReviewBtn) {
         els.headerReviewBtn.addEventListener("click", function () { closeMenus(); openReviewSheet(); });
@@ -16219,27 +16631,44 @@
       }
       if (els.wdTabNow) {
         els.wdTabNow.addEventListener("click", function () {
-          const prevId = wdSelectedId;
-          wdTab = "now";
-          wdMobileDetailOpen = false;
-          renderWorkDashboard();
-          if (wdSelectedId && wdSelectedId !== prevId) maybeFetchWorkDashboardDetail(wdSelectedId);
+          const nextUrl = buildWorkUrl({
+            tab: "now",
+            spaceSlug: getWorkSpaceSlug(),
+            query: getWorkQuery(),
+            selectedId: ""
+          });
+          router.navigate(nextUrl);
         });
       }
       if (els.wdTabRecent) {
         els.wdTabRecent.addEventListener("click", function () {
-          const prevId = wdSelectedId;
-          wdTab = "recent";
-          wdMobileDetailOpen = false;
-          renderWorkDashboard();
-          if (wdSelectedId && wdSelectedId !== prevId) maybeFetchWorkDashboardDetail(wdSelectedId);
+          const nextUrl = buildWorkUrl({
+            tab: "recent",
+            spaceSlug: getWorkSpaceSlug(),
+            query: getWorkQuery(),
+            selectedId: ""
+          });
+          router.navigate(nextUrl);
         });
       }
       if (els.wdSearchInput) {
         els.wdSearchInput.addEventListener("input", function () {
-          const prevId = wdSelectedId;
-          renderWorkDashboard();
-          if (wdSelectedId && wdSelectedId !== prevId) maybeFetchWorkDashboardDetail(wdSelectedId);
+          const prevSelectedId = getActiveWorkSelectedId();
+          const rawVal = els.wdSearchInput.value || "";
+          const nextUrl = buildWorkUrl({
+            tab: getWorkTab(),
+            spaceSlug: getWorkSpaceSlug(),
+            query: rawVal,
+            selectedId: currentRoute && currentRoute.kind === "work" && currentRoute.selectedRef ? (currentRoute.selectedId || "") : ""
+          });
+          const nav = router.navigate(nextUrl, { replace: true, meta: { fromSearchInput: true } });
+          if (!nav.changed) {
+            renderWorkDashboard();
+          }
+          const nextSelectedId = getActiveWorkSelectedId();
+          if (nextSelectedId && nextSelectedId !== prevSelectedId) {
+            maybeFetchWorkDashboardDetail(nextSelectedId);
+          }
         });
       }
       if (els.workDashboard) {
@@ -16260,25 +16689,37 @@
           if (!btn) return;
           const act = btn.getAttribute("data-action");
           if (act === "wd-space") {
-            const prevId = wdSelectedId;
-            wdSpaceSlug = btn.getAttribute("data-space-slug") || "";
-            renderWorkDashboard();
-            if (wdSelectedId && wdSelectedId !== prevId) maybeFetchWorkDashboardDetail(wdSelectedId);
+            const nextSpace = btn.getAttribute("data-space-slug") || "";
+            const nextUrl = buildWorkUrl({
+              tab: getWorkTab(),
+              spaceSlug: nextSpace,
+              query: getWorkQuery(),
+              selectedId: ""
+            });
+            router.navigate(nextUrl);
           } else if (act === "wd-select") {
             const nextId = btn.getAttribute("data-delegation-id") || "";
-            const changed = nextId !== wdSelectedId;
-            wdSelectedId = nextId;
-            if (win.innerWidth < MOBILE_BREAKPOINT) wdMobileDetailOpen = true;
-            renderWorkDashboard();
-            if (wdSelectedId && (changed || !store.delegationDetails.has(wdSelectedId))) {
-              maybeFetchWorkDashboardDetail(wdSelectedId);
+            const nextUrl = buildWorkUrl({
+              tab: getWorkTab(),
+              spaceSlug: getWorkSpaceSlug(),
+              query: getWorkQuery(),
+              selectedId: nextId
+            });
+            const nav = router.navigate(nextUrl);
+            if (!nav.changed && nextId && !store.delegationDetails.has(nextId)) {
+              maybeFetchWorkDashboardDetail(nextId);
             }
           } else if (act === "wd-retry-detail") {
-            const did = btn.getAttribute("data-delegation-id") || wdSelectedId;
+            const did = btn.getAttribute("data-delegation-id") || getActiveWorkSelectedId();
             if (did) maybeFetchWorkDashboardDetail(did, { force: true });
           } else if (act === "wd-mobile-back") {
-            wdMobileDetailOpen = false;
-            renderWorkDashboard();
+            const nextUrl = buildWorkUrl({
+              tab: getWorkTab(),
+              spaceSlug: getWorkSpaceSlug(),
+              query: getWorkQuery(),
+              selectedId: ""
+            });
+            router.navigate(nextUrl);
           } else if (act === "wd-done") {
             const did = btn.getAttribute("data-delegation-id");
             markDelegationDone(did, btn.getAttribute("data-rev"), btn);
@@ -16287,8 +16728,7 @@
             postDelegationMutation("/api/delegations/" + encodeURIComponent(did) + "/cancel", { client_id: store.clientId }, did);
           } else if (act === "wd-review") {
             const did = btn.getAttribute("data-delegation-id");
-            openDelegationThread(did);
-            openReviewSheet();
+            openDelegationReview(did);
           } else if (act === "open-delegation") {
             openDelegationThread(btn.getAttribute("data-delegation-id"));
           }
@@ -16318,7 +16758,7 @@
       }
       if (els.reviewApproveBtn) {
         els.reviewApproveBtn.addEventListener("click", function () {
-          if (store.activeThread.type !== "delegation" || reviewSheetLoading) return;
+          if (store.activeThread.type !== "delegation" || isReviewSheetLoading()) return;
           closeReviewSheet();
           focusQuestion(els.streamInner.querySelector(".approval-entry"));
         });
@@ -16860,6 +17300,22 @@
             return;
           }
 
+          if (action === "route-go-assistant") {
+            selectAssistantThread();
+            return;
+          }
+
+          if (action === "route-go-work") {
+            openWorkDashboard();
+            return;
+          }
+
+          if (action === "retry-delegation-detail") {
+            const did = actionEl.getAttribute("data-delegation-id") || store.activeThread.id;
+            if (did) loadDelegationDetail(did, false);
+            return;
+          }
+
           if (action === "open-review") {
             openReviewSheet(actionEl.getAttribute("data-tab-id") || "");
             return;
@@ -17252,20 +17708,14 @@
           const curIdx = notes.findIndex(function (n) { return n.id === activeNoteId; });
           const next = notes[(curIdx + 1) % notes.length];
           activeNoteId = next.id;
-          activeReviewTabId = next.tabId;
-          renderReviewTabs();
-          renderReviewStage();
+          selectReviewTab(next.tabId);
         });
       }
       if (els.reviewTabs) {
         els.reviewTabs.addEventListener("click", function (e) {
           const btn = e.target.closest('[data-action="select-review-tab"]');
           if (!btn) return;
-          activeReviewTabId = btn.getAttribute("data-tab-id");
-          reviewSheetUserSelectedTab = true;
-          editingAnchor = null;
-          renderReviewTabs();
-          renderReviewStage();
+          selectReviewTab(btn.getAttribute("data-tab-id"));
         });
       }
       if (els.reviewStage) {
@@ -17290,6 +17740,12 @@
             return;
           }
           const action = actionEl.getAttribute("data-action");
+
+          if (action === "retry-delegation-detail") {
+            const did = actionEl.getAttribute("data-delegation-id") || getReviewSheetDelegationId();
+            if (did) loadDelegationDetail(did, false);
+            return;
+          }
 
           if (action === "start-note") {
             editingAnchor = {
@@ -17669,11 +18125,13 @@
           }
         });
       }
+      const initialHashToken = extractAndClearHashToken(win);
       bindEvents();
+      reconcileRoute();
       syncMobileViewportState();
       renderAll({ forceRebuild: true });
       registerServiceWorker();
-      checkAuthAndBoot();
+      checkAuthAndBoot(initialHashToken);
     }
 
     return {
@@ -17702,7 +18160,12 @@
       submitComposerMessage: submitComposerMessage,
       retryFailedSubmission: retryFailedSubmission,
       openReviewSheet: openReviewSheet,
+      openDelegationReview: openDelegationReview,
       closeReviewSheet: closeReviewSheet,
+      selectReviewTab: selectReviewTab,
+      router: router,
+      getCurrentRoute: function () { return currentRoute; },
+      getCurrentUrl: function () { return router.getUrl(); },
       probeAuthAndReconnect: probeAuthAndReconnect,
       showToast: showToast,
       openActivityDrawer: openActivityDrawer,
@@ -17745,9 +18208,10 @@
       _setSocketForTest: function (sock) { ws = sock; },
       _getReviewStateForTest: function () {
         return {
-          loading: reviewSheetLoading,
-          delegationId: reviewSheetDelegationId,
-          activeTabId: activeReviewTabId,
+          open: isReviewSheetOpen(),
+          loading: isReviewSheetLoading(),
+          delegationId: getReviewSheetDelegationId(),
+          activeTabId: getActiveReviewTabId(),
           tabs: reviewTabs.slice()
         };
       }
@@ -17847,6 +18311,7 @@
       parseBtwCommand: parseBtwCommand,
       normalizeSideChat: normalizeSideChat,
       getActiveSideChat: getActiveSideChat,
+      Router: Router,
       createApp: createApp
     };
   } else if (typeof window !== "undefined" && typeof document !== "undefined") {

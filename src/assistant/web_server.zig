@@ -61,6 +61,7 @@ const security_headers =
 
 const asset_index_html = @embedFile("web_assets/index.html");
 const asset_app_css = @embedFile("web_assets/app.css");
+const asset_router_js = @embedFile("web_assets/router.js");
 const asset_app_js = @embedFile("web_assets/app.js");
 const asset_ade_css = @embedFile("web_assets/ade.css");
 const asset_ade_context_js = @embedFile("web_assets/ade/context.js");
@@ -1682,6 +1683,11 @@ pub const WebServer = struct {
                 return;
             }
             self.dispatchAuthenticatedApi(conn, req);
+            return;
+        }
+
+        if (shouldServeSpaShell(req)) {
+            self.serveStaticAsset(conn, req, &self.static_assets.index_html);
             return;
         }
 
@@ -5108,6 +5114,7 @@ const StaticAssetEntry = struct {
 const StaticAssetCache = struct {
     index_html: StaticAssetEntry,
     app_css: StaticAssetEntry,
+    router_js: StaticAssetEntry,
     app_js: StaticAssetEntry,
     ade_css: StaticAssetEntry,
     ade_context_js: StaticAssetEntry,
@@ -5131,6 +5138,7 @@ const StaticAssetCache = struct {
         var cache = StaticAssetCache{
             .index_html = makeStaticEntry("text/html; charset=utf-8", "no-cache", asset_index_html, true),
             .app_css = makeStaticEntry("text/css; charset=utf-8", "public, max-age=0, must-revalidate", asset_app_css, true),
+            .router_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_router_js, true),
             .app_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_app_js, true),
             .ade_css = makeStaticEntry("text/css; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_css, true),
             .ade_context_js = makeStaticEntry("application/javascript; charset=utf-8", "public, max-age=0, must-revalidate", asset_ade_context_js, true),
@@ -5160,6 +5168,7 @@ const StaticAssetCache = struct {
         const compressible_entries = [_]*StaticAssetEntry{
             &cache.index_html,
             &cache.app_css,
+            &cache.router_js,
             &cache.app_js,
             &cache.ade_css,
             &cache.ade_context_js,
@@ -5192,6 +5201,7 @@ const StaticAssetCache = struct {
         const entries = [_]*StaticAssetEntry{
             &self.index_html,
             &self.app_css,
+            &self.router_js,
             &self.app_js,
             &self.ade_css,
             &self.ade_context_js,
@@ -5222,6 +5232,7 @@ const StaticAssetCache = struct {
     fn match(self: *const StaticAssetCache, path: []const u8) ?*const StaticAssetEntry {
         if (std.mem.eql(u8, path, "/") or std.mem.eql(u8, path, "/index.html")) return &self.index_html;
         if (std.mem.eql(u8, path, "/app.css")) return &self.app_css;
+        if (std.mem.eql(u8, path, "/router.js")) return &self.router_js;
         if (std.mem.eql(u8, path, "/app.js")) return &self.app_js;
         if (std.mem.eql(u8, path, "/ade.css")) return &self.ade_css;
         if (std.mem.eql(u8, path, "/ade/context.js")) return &self.ade_context_js;
@@ -5362,6 +5373,69 @@ fn compactSliceHead(buf: *std.ArrayList(u8), consumed: usize) void {
     const rem = buf.items.len - consumed;
     std.mem.copyForwards(u8, buf.items[0..rem], buf.items[consumed..]);
     buf.items.len = rem;
+}
+
+fn isSafeSpaFallbackPath(path: []const u8) bool {
+    if (path.len == 0 or path[0] != '/') return false;
+    if (std.mem.startsWith(u8, path, "//")) return false;
+    if (std.mem.eql(u8, path, "/api") or std.mem.startsWith(u8, path, "/api/")) return false;
+    if (std.mem.eql(u8, path, "/ws") or std.mem.startsWith(u8, path, "/ws/")) return false;
+    if (std.mem.eql(u8, path, "/prototypes") or std.mem.startsWith(u8, path, "/prototypes/")) return false;
+    if (std.mem.eql(u8, path, "/__arena") or std.mem.startsWith(u8, path, "/__arena/")) return false;
+
+    for (path) |c| {
+        if (c == '\\' or c < 0x20 or c == 0x7f) return false;
+    }
+
+    var last_non_empty: []const u8 = "";
+    var seg_it = std.mem.splitScalar(u8, path[1..], '/');
+    while (seg_it.next()) |seg| {
+        if (seg.len == 0) continue;
+        if (std.mem.eql(u8, seg, ".") or std.mem.eql(u8, seg, "..")) return false;
+        if (std.mem.indexOf(u8, seg, "%2e") != null or
+            std.mem.indexOf(u8, seg, "%2E") != null or
+            std.mem.indexOf(u8, seg, "%5c") != null or
+            std.mem.indexOf(u8, seg, "%5C") != null)
+        {
+            return false;
+        }
+        last_non_empty = seg;
+    }
+
+    if (last_non_empty.len > 0 and std.mem.indexOfScalar(u8, last_non_empty, '.') != null) {
+        return false;
+    }
+    return true;
+}
+
+fn asciiContainsIgnoreCase(haystack: []const u8, needle: []const u8) bool {
+    if (needle.len == 0) return true;
+    if (needle.len > haystack.len) return false;
+    var i: usize = 0;
+    while (i + needle.len <= haystack.len) : (i += 1) {
+        if (std.ascii.eqlIgnoreCase(haystack[i .. i + needle.len], needle)) return true;
+    }
+    return false;
+}
+
+fn acceptsHtmlResponse(req: *const HttpRequest) bool {
+    if (req.getHeader("Sec-Fetch-Dest")) |dest| {
+        const d = std.mem.trim(u8, dest, " \t");
+        if (d.len > 0 and !std.ascii.eqlIgnoreCase(d, "document") and !std.ascii.eqlIgnoreCase(d, "empty")) {
+            return false;
+        }
+    }
+    const accept = req.getHeader("Accept") orelse return true;
+    const trimmed = std.mem.trim(u8, accept, " \t");
+    if (trimmed.len == 0) return true;
+    return asciiContainsIgnoreCase(trimmed, "text/html") or
+        std.mem.indexOf(u8, trimmed, "*/*") != null;
+}
+
+fn shouldServeSpaShell(req: *const HttpRequest) bool {
+    if (!std.mem.eql(u8, req.method, "GET") and !std.mem.eql(u8, req.method, "HEAD")) return false;
+    if (!isSafeSpaFallbackPath(req.path)) return false;
+    return acceptsHtmlResponse(req);
 }
 
 const ParseOutcome = union(enum) {
@@ -6294,6 +6368,7 @@ test "web server serves public PWA shell assets with strict security headers and
         .{ .path = "/", .mime = "text/html; charset=utf-8" },
         .{ .path = "/index.html", .mime = "text/html; charset=utf-8" },
         .{ .path = "/app.css", .mime = "text/css; charset=utf-8" },
+        .{ .path = "/router.js", .mime = "application/javascript; charset=utf-8" },
         .{ .path = "/app.js", .mime = "application/javascript; charset=utf-8" },
         .{ .path = "/manifest.webmanifest", .mime = "application/manifest+json" },
         .{ .path = "/sw.js", .mime = "application/javascript; charset=utf-8" },
@@ -10021,4 +10096,168 @@ test "web server /api/terminal/* and /ws/terminal enforce auth, origin, cwd cont
     const del_resp = try testHttpRequest(allocator, io, port, del_req);
     defer del_resp.deinit(allocator);
     try std.testing.expectEqual(@as(u16, 200), del_resp.status);
+}
+
+test "web server SPA deep-link fallback serves index.html with security headers while preserving API, WS, and asset 404s" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const ctrl = runner.controlServer().?;
+    const token = "spa-fallback-token-0123456789abcdef";
+    const web = try WebServer.start(allocator, io, ctrl, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = token,
+    });
+    defer web.stop();
+    const port = web.boundPort();
+
+    const spa_paths = [_][]const u8{
+        "/work",
+        "/work/recent",
+        "/spaces/alpha",
+        "/spaces/alpha/recent?q=auth&selected=fix-login--dlg_42",
+        "/work/fix-login--dlg_42",
+        "/work/fix-login--dlg_42/review/code-diff",
+        "/review/latest",
+        "/unknown/deep/route",
+    };
+    for (spa_paths) |p| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept: text/html,application/xhtml+xml,*/*;q=0.8\r\nSec-Fetch-Dest: document\r\n\r\n",
+            .{ p, port },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("text/html; charset=utf-8", resp.headerValue("Content-Type").?);
+        try std.testing.expectEqualStrings("no-cache", resp.headerValue("Cache-Control").?);
+        try std.testing.expectEqualStrings("nosniff", resp.headerValue("X-Content-Type-Options").?);
+        try std.testing.expectEqualStrings("DENY", resp.headerValue("X-Frame-Options").?);
+        try std.testing.expect(std.mem.indexOf(u8, resp.headerValue("Content-Security-Policy").?, "default-src 'self'") != null);
+        try std.testing.expectEqualStrings(asset_index_html, resp.body);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "HEAD /work/fix-login--dlg_42 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept: text/html\r\n\r\n",
+            .{port},
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 200), resp.status);
+        try std.testing.expectEqualStrings("text/html; charset=utf-8", resp.headerValue("Content-Type").?);
+        try std.testing.expectEqual(@as(usize, 0), resp.body.len);
+        const cl = try std.fmt.allocPrint(allocator, "{d}", .{asset_index_html.len});
+        defer allocator.free(cl);
+        try std.testing.expectEqualStrings(cl, resp.headerValue("Content-Length").?);
+    }
+
+    const not_found_paths = [_][]const u8{
+        "/api",
+        "/ws/extra",
+        "/missing.js",
+        "/missing.css",
+        "/favicon.ico",
+        "/robots.txt",
+        "/assets/logo.png",
+        "/work/data.json",
+        "/work/../secret",
+        "/work/%2e%2e/secret",
+        "//evil.example/work",
+    };
+    for (not_found_paths) |p| {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET {s} HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept: text/html,*/*\r\n\r\n",
+            .{ p, port },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 404), resp.status);
+        try std.testing.expectEqualStrings("application/json; charset=utf-8", resp.headerValue("Content-Type").?);
+    }
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/nonexistent HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nAccept: text/html,*/*\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 404), resp.status);
+        try std.testing.expectEqualStrings("application/json; charset=utf-8", resp.headerValue("Content-Type").?);
+    }
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/uploads/missingfile HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\nAccept: text/html,*/*\r\n\r\n",
+            .{ port, token },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 404), resp.status);
+        try std.testing.expectEqualStrings("application/json; charset=utf-8", resp.headerValue("Content-Type").?);
+    }
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/nonexistent HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept: text/html,*/*\r\n\r\n",
+            .{port},
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+        try std.testing.expectEqualStrings("application/json; charset=utf-8", resp.headerValue("Content-Type").?);
+    }
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /work HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept: application/json\r\n\r\n",
+            .{port},
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 404), resp.status);
+    }
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /work HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept: */*\r\nSec-Fetch-Dest: script\r\n\r\n",
+            .{port},
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 404), resp.status);
+    }
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "POST /work/fix-login--dlg_42 HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAccept: text/html\r\nContent-Length: 0\r\n\r\n",
+            .{port},
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 404), resp.status);
+    }
 }
