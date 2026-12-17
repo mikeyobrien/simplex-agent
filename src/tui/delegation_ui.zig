@@ -212,6 +212,22 @@ pub const WorkPaneFocus = enum {
     }
 };
 
+pub const WorkModal = enum {
+    none,
+    confirm_cancel,
+    draft_input,
+    place_picker,
+    filter,
+    help,
+
+    pub fn blocksNavigation(self: WorkModal) bool {
+        return switch (self) {
+            .confirm_cancel, .draft_input, .place_picker, .filter => true,
+            .none, .help => false,
+        };
+    }
+};
+
 pub const WorkListState = struct {
     wall_ms: ?i64 = null,
     tab: WorkTab = .now,
@@ -250,12 +266,24 @@ pub const WorkListState = struct {
         return &self.marks[@backingInt(self.tab)];
     }
 
+    pub fn activeModal(self: WorkListState) WorkModal {
+        if (self.confirm_cancel_id != null) return .confirm_cancel;
+        if (self.input_mode != .none) return .draft_input;
+        if (self.place_picker_active) return .place_picker;
+        if (self.filter_active) return .filter;
+        if (self.show_help) return .help;
+        return .none;
+    }
+
     pub fn isEditing(self: WorkListState) bool {
-        return self.input_mode != .none or self.filter_active or self.place_picker_active;
+        return switch (self.activeModal()) {
+            .draft_input, .filter, .place_picker => true,
+            else => false,
+        };
     }
 
     pub fn hasModalPrompt(self: WorkListState) bool {
-        return self.isEditing() or self.confirm_cancel_id != null;
+        return self.activeModal().blocksNavigation();
     }
 
     pub fn hasLockedFilterOrScope(self: WorkListState) bool {

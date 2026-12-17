@@ -134,6 +134,91 @@ pub fn buildSafeEnviron(
     return env;
 }
 
+const ConnState = enum {
+    disconnected,
+    handshaking,
+    ready,
+};
+
+const CodexTurn = union(enum) {
+    awaiting_id: struct {
+        req_id: u64,
+        cancel_deadline_ms: ?i64 = null,
+        cancel_is_timeout: bool = false,
+    },
+    running: struct {
+        turn_id: []u8,
+        steer_id: ?u64 = null,
+    },
+    interrupting: struct {
+        turn_id: []u8,
+        req_id: u64,
+        deadline_ms: i64,
+        is_timeout: bool = false,
+    },
+
+    fn deinit(self: *CodexTurn, allocator: Allocator) void {
+        switch (self.*) {
+            .awaiting_id => {},
+            .running => |r| allocator.free(r.turn_id),
+            .interrupting => |i| allocator.free(i.turn_id),
+        }
+    }
+
+    fn turnId(self: CodexTurn) ?[]const u8 {
+        return switch (self) {
+            .awaiting_id => null,
+            .running => |r| r.turn_id,
+            .interrupting => |i| i.turn_id,
+        };
+    }
+
+    fn isInterruptingOrQueued(self: CodexTurn) bool {
+        return switch (self) {
+            .awaiting_id => |a| a.cancel_deadline_ms != null,
+            .running => false,
+            .interrupting => true,
+        };
+    }
+
+    fn interruptDeadlineMs(self: CodexTurn) ?i64 {
+        return switch (self) {
+            .awaiting_id => |a| a.cancel_deadline_ms,
+            .running => null,
+            .interrupting => |i| i.deadline_ms,
+        };
+    }
+
+    fn interruptIsTimeout(self: CodexTurn) bool {
+        return switch (self) {
+            .awaiting_id => |a| a.cancel_is_timeout,
+            .running => false,
+            .interrupting => |i| i.is_timeout,
+        };
+    }
+
+    fn steerId(self: CodexTurn) ?u64 {
+        return switch (self) {
+            .running => |r| r.steer_id,
+            else => null,
+        };
+    }
+
+    fn clearSteer(self: *CodexTurn) void {
+        switch (self.*) {
+            .running => |*r| r.steer_id = null,
+            else => {},
+        }
+    }
+
+    fn interruptReqId(self: CodexTurn) ?u64 {
+        return switch (self) {
+            .interrupting => |i| i.req_id,
+            else => null,
+        };
+    }
+};
+
 pub const Client = struct {
     allocator: Allocator,
     io: Io,
@@ -152,6 +237,7 @@ pub const Client = struct {
     config_observer: ?ConfigObserver = null,
     worker: ?Worker = null,
     next_id: u64 = 1,
+    conn_state: ConnState = .disconnected,
     thread_id: ?[]u8 = null,
     current_model: []u8,
     session_default_model: ?[]u8 = null,
@@ -286,7 +372,7 @@ pub const Client = struct {
     }
 
     pub fn isConnected(self: *const Client) bool {
-        return self.stdio.isOpen() and self.thread_id != null;
+        return self.conn_state == .ready and self.stdio.isOpen() and self.thread_id != null;
     }
 
     pub fn beginShellTurn(self: *Client, scope: *bash_mod.JobScope) void {
@@ -401,24 +487,26 @@ pub const Client = struct {
 
         const is_default = std.mem.eql(u8, new_model, "default");
         const desired_copy = try self.allocator.dupe(u8, new_model);
+        errdefer self.allocator.free(desired_copy);
+
+        if (self.isConnected()) {
+            const target: []const u8 = if (is_default)
+                (self.session_default_model orelse self.current_model)
+            else
+                new_model;
+
+            const info = self.findModelInfo(target) orelse {
+                try self.setLastErrorFmt("Model \"{s}\" is not advertised by Codex app-server.", .{new_model});
+                return error.InvalidModel;
+            };
+
+            try self.replaceCurrentModel(info.id);
+            try self.syncModelEffortsLocked(info);
+            try self.notifyConfigObserver();
+        }
+
         if (self.desired_model) |old| self.allocator.free(old);
         self.desired_model = desired_copy;
-
-        if (!self.isConnected()) return;
-
-        const target: []const u8 = if (is_default)
-            (self.session_default_model orelse self.current_model)
-        else
-            new_model;
-
-        const info = self.findModelInfo(target) orelse {
-            try self.setLastErrorFmt("Model \"{s}\" is not advertised by Codex app-server.", .{new_model});
-            return error.InvalidModel;
-        };
-
-        try self.replaceCurrentModel(info.id);
-        try self.syncModelEffortsLocked(info);
-        try self.notifyConfigObserver();
     }
 
     pub fn setEffort(self: *Client, new_effort: []const u8) ClientError!void {
@@ -505,17 +593,13 @@ pub const Client = struct {
         defer text_buf.deinit(self.allocator);
         var reasoning_buf: std.ArrayList(u8) = .empty;
         defer reasoning_buf.deinit(self.allocator);
-        var active_turn_id: ?[]u8 = null;
-        defer if (active_turn_id) |tid| self.allocator.free(tid);
+        var turn: CodexTurn = .{ .awaiting_id = .{ .req_id = req_id } };
+        defer turn.deinit(self.allocator);
 
         var ttft_ms: ?u64 = null;
         var latest_total = turn_start_total;
         var latest_last: protocol.TokenTotals = .{};
         var saw_usage = false;
-        var interrupt_sent = false;
-        var interrupt_deadline_ms: ?i64 = null;
-        var steer_id: ?u64 = null;
-        var interrupt_req_id: ?u64 = null;
         var stop_reason: []const u8 = "end_turn";
 
         while (true) {
@@ -527,39 +611,34 @@ pub const Client = struct {
             else
                 false;
 
-            if ((cancelled.load(.acquire) or worker_expired) and !interrupt_sent) {
-                interrupt_sent = true;
-                interrupt_deadline_ms = now_ms + cancel_grace_ms;
-                if (active_turn_id) |tid| {
-                    const int_id = self.allocRequestId();
-                    interrupt_req_id = int_id;
-                    const int_line = try protocol.buildTurnInterruptRequest(self.allocator, int_id, thread_id, tid);
-                    defer self.allocator.free(int_line);
-                    self.stdio.writeAll(self.io, int_line) catch {};
-                }
+            if ((cancelled.load(.acquire) or worker_expired) and !turn.isInterruptingOrQueued()) {
+                try self.beginTurnInterruptLocked(&turn, thread_id, now_ms + cancel_grace_ms, worker_expired);
             }
-            if (interrupt_deadline_ms) |dl| {
+            if (turn.interruptDeadlineMs()) |dl| {
                 if (now_ms >= dl) {
+                    const is_timeout = worker_expired or turn.interruptIsTimeout();
                     self.disconnectLocked();
-                    return if (worker_expired) error.Timeout else error.Cancelled;
+                    return if (is_timeout) error.Timeout else error.Cancelled;
                 }
             }
 
-            if (!interrupt_sent and steer_id == null) {
-                if (active_turn_id) |tid| {
+            switch (turn) {
+                .running => |*running| if (running.steer_id == null) {
                     if (observer) |obs| {
                         if (obs.pollSteerMessage) |poll_cb| {
                             if (try poll_cb(obs.ctx, self.allocator)) |steer_text| {
                                 defer self.allocator.free(steer_text);
                                 const sid = self.allocRequestId();
-                                steer_id = sid;
-                                const steer_line = try protocol.buildTurnSteerRequest(self.allocator, sid, thread_id, tid, steer_text);
+                                const steer_line = try protocol.buildTurnSteerRequest(self.allocator, sid, thread_id, running.turn_id, steer_text);
                                 defer self.allocator.free(steer_line);
-                                self.stdio.writeAll(self.io, steer_line) catch {};
+                                if (self.stdio.writeAll(self.io, steer_line)) |_| {
+                                    running.steer_id = sid;
+                                } else |_| {}
                             }
                         }
                     }
-                }
+                },
+                else => {},
             }
 
             const maybe_line = self.readLineSlice(poll_slice_ms) catch |err| {
@@ -590,11 +669,11 @@ pub const Client = struct {
                 const resp_id = jsonUint(obj.get("id").?);
                 if (try protocol.extractRpcError(self.allocator, parsed.value)) |err_msg| {
                     defer self.allocator.free(err_msg);
-                    if (resp_id != null and steer_id != null and resp_id.? == steer_id.?) {
-                        steer_id = null;
+                    if (resp_id != null and turn.steerId() != null and resp_id.? == turn.steerId().?) {
+                        turn.clearSteer();
                         continue;
                     }
-                    if (resp_id != null and interrupt_req_id != null and resp_id.? == interrupt_req_id.?) {
+                    if (resp_id != null and turn.interruptReqId() != null and resp_id.? == turn.interruptReqId().?) {
                         continue;
                     }
                     try self.setLastError(err_msg);
@@ -603,19 +682,11 @@ pub const Client = struct {
                 if (resp_id != null and resp_id.? == req_id) {
                     if (obj.get("result")) |res| {
                         if (protocol.parseTurnStartResult(self.allocator, res)) |tid| {
-                            if (active_turn_id) |old| self.allocator.free(old);
-                            active_turn_id = tid;
-                            if (interrupt_sent and interrupt_req_id == null) {
-                                const int_id = self.allocRequestId();
-                                interrupt_req_id = int_id;
-                                const int_line = try protocol.buildTurnInterruptRequest(self.allocator, int_id, thread_id, tid);
-                                defer self.allocator.free(int_line);
-                                self.stdio.writeAll(self.io, int_line) catch {};
-                            }
+                            try self.adoptTurnIdLocked(&turn, tid, thread_id);
                         } else |_| {}
                     }
-                } else if (resp_id != null and steer_id != null and resp_id.? == steer_id.?) {
-                    steer_id = null;
+                } else if (resp_id != null and turn.steerId() != null and resp_id.? == turn.steerId().?) {
+                    turn.clearSteer();
                 }
                 continue;
             }
@@ -626,8 +697,9 @@ pub const Client = struct {
 
             switch (notif) {
                 .turn_started => |tid| {
-                    if (active_turn_id == null) {
-                        active_turn_id = try self.allocator.dupe(u8, tid);
+                    if (turn == .awaiting_id) {
+                        const tid_copy = try self.allocator.dupe(u8, tid);
+                        try self.adoptTurnIdLocked(&turn, tid_copy, thread_id);
                     }
                 },
                 .agent_message_delta => |delta| {
@@ -712,9 +784,14 @@ pub const Client = struct {
                     if (tu.total.context_window) |cw| self.context_window_tokens = cw;
                 },
                 .server_error => |se| {
-                    try self.setLastError(se.message);
+                    if (!se.will_retry) {
+                        try self.setLastError(se.message);
+                    }
                 },
                 .turn_completed => |comp| {
+                    if (turn.turnId()) |tid| {
+                        if (comp.turn_id.len > 0 and !std.mem.eql(u8, comp.turn_id, tid)) continue;
+                    }
                     if (std.mem.eql(u8, comp.status, "failed")) {
                         if (comp.error_message) |msg| {
                             try self.setLastError(msg);
@@ -756,6 +833,67 @@ pub const Client = struct {
             .ttft_ms = ttft_ms,
             .elapsed_ms = elapsedMsSince(self.io, started_at),
         };
+    }
+
+    fn beginTurnInterruptLocked(
+        self: *Client,
+        turn: *CodexTurn,
+        thread_id: []const u8,
+        deadline_ms: i64,
+        is_timeout: bool,
+    ) ClientError!void {
+        switch (turn.*) {
+            .awaiting_id => |*a| {
+                a.cancel_deadline_ms = deadline_ms;
+                a.cancel_is_timeout = is_timeout;
+            },
+            .running => |r| {
+                const int_id = self.allocRequestId();
+                const int_line = try protocol.buildTurnInterruptRequest(self.allocator, int_id, thread_id, r.turn_id);
+                defer self.allocator.free(int_line);
+                self.stdio.writeAll(self.io, int_line) catch {};
+                turn.* = .{ .interrupting = .{
+                    .turn_id = r.turn_id,
+                    .req_id = int_id,
+                    .deadline_ms = deadline_ms,
+                    .is_timeout = is_timeout,
+                } };
+            },
+            .interrupting => {},
+        }
+    }
+
+    fn adoptTurnIdLocked(
+        self: *Client,
+        turn: *CodexTurn,
+        tid: []u8,
+        thread_id: []const u8,
+    ) ClientError!void {
+        switch (turn.*) {
+            .awaiting_id => |a| {
+                if (a.cancel_deadline_ms) |dl| {
+                    errdefer self.allocator.free(tid);
+                    const int_id = self.allocRequestId();
+                    const int_line = try protocol.buildTurnInterruptRequest(self.allocator, int_id, thread_id, tid);
+                    defer self.allocator.free(int_line);
+                    self.stdio.writeAll(self.io, int_line) catch {};
+                    turn.* = .{ .interrupting = .{
+                        .turn_id = tid,
+                        .req_id = int_id,
+                        .deadline_ms = dl,
+                        .is_timeout = a.cancel_is_timeout,
+                    } };
+                } else {
+                    turn.* = .{ .running = .{
+                        .turn_id = tid,
+                        .steer_id = null,
+                    } };
+                }
+            },
+            .running, .interrupting => {
+                self.allocator.free(tid);
+            },
+        }
     }
 
     fn handleServerRequestLocked(
@@ -805,6 +943,8 @@ pub const Client = struct {
         if (self.isConnected()) return;
         self.disconnectLocked();
         self.clearLastError();
+        self.conn_state = .handshaking;
+        errdefer self.disconnectLocked();
 
         const bin_path = resolveBinaryAlloc(self.allocator, self.io, self.explicit_binary, self.host_environ) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -967,6 +1107,7 @@ pub const Client = struct {
             }
         }
         try self.notifyConfigObserver();
+        self.conn_state = .ready;
     }
 
     fn fetchModelCatalogLocked(self: *Client, cancelled: ?*const std.atomic.Value(bool)) ClientError!void {
@@ -1040,7 +1181,11 @@ pub const Client = struct {
         timeout_ms: i64,
         cancelled: ?*const std.atomic.Value(bool),
     ) ClientError!std.json.Parsed(std.json.Value) {
-        const deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + timeout_ms;
+        const rpc_deadline_ms = Io.Clock.awake.now(self.io).toMilliseconds() + timeout_ms;
+        const deadline_ms = if (self.worker) |w|
+            if (w.deadline_ms) |limit| @min(limit, rpc_deadline_ms) else rpc_deadline_ms
+        else
+            rpc_deadline_ms;
         while (true) {
             if (cancelled) |flag| {
                 if (flag.load(.acquire)) return error.Cancelled;
@@ -1109,6 +1254,13 @@ pub const Client = struct {
             self.allocator.free(tid);
             self.thread_id = null;
         }
+        if (self.current_effort) |eff| {
+            self.allocator.free(eff);
+            self.current_effort = null;
+        }
+        self.last_token_total = .{};
+        self.context_window_tokens = null;
+        self.conn_state = .disconnected;
     }
 
     fn allocRequestId(self: *Client) u64 {
@@ -1604,4 +1756,199 @@ test "codex app-server client reaps hung cancel and resolves binary from SIMPLEX
         }));
         try std.testing.expect(!client.isConnected());
     }
+}
+
+test "codex app-server setModel validates before mutating desired_model and disconnectLocked clears thread metrics" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try writeFakeAppServer(tmp.dir, io);
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = cwd_buf[0..try tmp.dir.realPath(io, &cwd_buf)];
+    const script_path = try std.fs.path.join(allocator, &.{ cwd, "fake_codex_appserver.py" });
+    defer allocator.free(script_path);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin");
+    try env.put("HOME", cwd);
+
+    var client = try Client.init(allocator, io, .{
+        .binary = "python3",
+        .extra_args = &.{script_path},
+        .cwd = cwd,
+        .host_environ = &env,
+    });
+    defer client.deinit();
+
+    try client.connect();
+    try std.testing.expectEqual(ConnState.ready, client.conn_state);
+    const models = (try client.listModels(allocator)).?;
+    defer {
+        for (models) |m| allocator.free(m);
+        allocator.free(models);
+    }
+    const chosen = models[models.len - 1];
+    try client.setModel(chosen);
+    try std.testing.expectEqualStrings(chosen, client.desired_model.?);
+
+    try std.testing.expectError(error.InvalidModel, client.setModel("nonexistent-model-typo"));
+    try std.testing.expectEqualStrings(chosen, client.desired_model.?);
+    try std.testing.expectEqualStrings(chosen, client.modelName());
+
+    var never_cancel = std.atomic.Value(bool).init(false);
+    const outcome = try client.prompt(allocator, "hello", &never_cancel, null);
+    defer outcome.deinit(allocator);
+    try std.testing.expect(client.last_token_total.total_tokens > 0);
+    try std.testing.expect(client.context_window_tokens != null);
+    try std.testing.expect(client.current_effort != null);
+
+    client.disconnectLocked();
+    try std.testing.expectEqual(ConnState.disconnected, client.conn_state);
+    try std.testing.expect(client.thread_id == null);
+    try std.testing.expect(client.current_effort == null);
+    try std.testing.expectEqual(@as(u64, 0), client.last_token_total.total_tokens);
+    try std.testing.expect(client.context_window_tokens == null);
+
+    try client.connect();
+    try std.testing.expectEqualStrings(chosen, client.modelName());
+}
+
+test "codex app-server waitForResponseLocked honors worker.deadline_ms" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "hang_handshake.py",
+        .data =
+        \\#!/usr/bin/env python3
+        \\import sys, time
+        \\for _ in sys.stdin:
+        \\    time.sleep(5)
+        \\
+        ,
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = cwd_buf[0..try tmp.dir.realPath(io, &cwd_buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "hang_handshake.py" });
+    defer allocator.free(script);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin");
+
+    const RejectBridge = struct {
+        fn call(_: *anyopaque, a: Allocator, _: []const u8, _: []const std.json.Value) Allocator.Error!codemode_mod.DelegationCallResult {
+            return .{ .err = .{ .message = try a.dupe(u8, "unused") } };
+        }
+    };
+    var dummy_ctx: u8 = 0;
+    const now_ms = Io.Clock.awake.now(io).toMilliseconds();
+
+    var client = try Client.init(allocator, io, .{
+        .binary = script,
+        .cwd = cwd,
+        .host_environ = &env,
+        .mcp_recall_exe = "/bin/true",
+        .worker = .{
+            .bridge = .{ .ctx = &dummy_ctx, .onCall = RejectBridge.call },
+            .deadline_ms = now_ms + 120,
+        },
+    });
+    defer client.deinit();
+
+    const started = Io.Clock.awake.now(io);
+    try std.testing.expectError(error.Timeout, client.connect());
+    const elapsed_ms = elapsedMsSince(io, started);
+    try std.testing.expect(elapsed_ms < 2000);
+}
+
+test "codex app-server CodexTurn dispatches queued interrupt from turn_started and ignores mismatched turn_completed" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "fake_codex_turn_fsm.py",
+        .data =
+        \\#!/usr/bin/env python3
+        \\import json, sys, time
+        \\def send(obj):
+        \\    print(json.dumps(obj), flush=True)
+        \\for line in sys.stdin:
+        \\    msg = json.loads(line)
+        \\    mid = msg.get("id")
+        \\    method = msg.get("method")
+        \\    if method == "initialize":
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"userAgent": "fake"}})
+        \\    elif method == "model/list":
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"data": [{"id": "m1", "isDefault": True, "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [{"reasoningEffort": "medium"}]}], "nextCursor": None}})
+        \\    elif method == "thread/start":
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {"thread": {"id": "th-1"}, "model": "m1", "reasoningEffort": "medium"}})
+        \\    elif method == "turn/start":
+        \\        text = msg["params"]["input"][0]["text"]
+        \\        if text == "cancel-before-turn-started":
+        \\            time.sleep(0.05)
+        \\            send({"jsonrpc": "2.0", "method": "turn/started", "params": {"turn": {"id": "turn-early"}}})
+        \\        else:
+        \\            send({"jsonrpc": "2.0", "id": mid, "result": {"turn": {"id": "turn-real"}}})
+        \\            send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": "turn-stale", "status": "failed", "error": {"message": "stale"}}}})
+        \\            send({"jsonrpc": "2.0", "method": "item/agentMessage/delta", "params": {"delta": "matched-ok"}})
+        \\            send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": "turn-real", "status": "completed"}}})
+        \\    elif method == "turn/interrupt":
+        \\        tid = msg["params"]["turnId"]
+        \\        send({"jsonrpc": "2.0", "id": mid, "result": {}})
+        \\        send({"jsonrpc": "2.0", "method": "turn/completed", "params": {"turn": {"id": tid, "status": "interrupted"}}})
+        \\
+        ,
+        .flags = .{ .permissions = .fromMode(0o700) },
+    });
+
+    var cwd_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const cwd = cwd_buf[0..try tmp.dir.realPath(io, &cwd_buf)];
+    const script = try std.fs.path.join(allocator, &.{ cwd, "fake_codex_turn_fsm.py" });
+    defer allocator.free(script);
+
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin");
+
+    var client = try Client.init(allocator, io, .{
+        .binary = script,
+        .cwd = cwd,
+        .host_environ = &env,
+    });
+    defer client.deinit();
+
+    var never_cancel = std.atomic.Value(bool).init(false);
+    const matched = try client.prompt(allocator, "stale-check", &never_cancel, null);
+    defer matched.deinit(allocator);
+    try std.testing.expectEqualStrings("matched-ok", matched.text);
+    try std.testing.expectEqualStrings("end_turn", matched.stop_reason);
+
+    const CancelOnSend = struct {
+        flag: *std.atomic.Value(bool),
+        fn onSent(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.flag.store(true, .release);
+        }
+    };
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var cancel_obs = CancelOnSend{ .flag = &cancel_flag };
+    const started = Io.Clock.awake.now(io);
+    const interrupted = try client.prompt(allocator, "cancel-before-turn-started", &cancel_flag, .{
+        .ctx = &cancel_obs,
+        .onPromptSent = CancelOnSend.onSent,
+    });
+    defer interrupted.deinit(allocator);
+    try std.testing.expectEqualStrings("cancelled", interrupted.stop_reason);
+    try std.testing.expect(elapsedMsSince(io, started) < 1500);
 }

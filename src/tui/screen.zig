@@ -88,13 +88,37 @@ const Placement = struct {
     size: kitty.Size,
 };
 
+pub const CursorMode = union(enum) {
+    unknown,
+    hidden,
+    visible: CursorPosition,
+
+    pub fn isKnown(self: CursorMode) bool {
+        return self != .unknown;
+    }
+
+    pub fn isHidden(self: CursorMode) bool {
+        return self == .hidden;
+    }
+
+    pub fn eql(self: CursorMode, other: CursorMode) bool {
+        return switch (self) {
+            .unknown => other == .unknown,
+            .hidden => other == .hidden,
+            .visible => |a| switch (other) {
+                .visible => |b| a.eql(b),
+                else => false,
+            },
+        };
+    }
+};
+
 pub const Screen = struct {
     allocator: std.mem.Allocator,
     cached_rows: std.ArrayList(CachedRow) = .empty,
     frame_buffer: std.ArrayList(u8) = .empty,
     needs_clear: bool = true,
-    cursor: ?CursorPosition = null,
-    cursor_hidden: bool = false,
+    cursor_mode: CursorMode = .unknown,
     last_window: ?Window = null,
     last_geom: ?app_mod.FrameGeometry = null,
     last_state_key: ?app_mod.FrameStateKey = null,
@@ -123,8 +147,7 @@ pub const Screen = struct {
         for (self.cached_rows.items) |*row| {
             row.valid = false;
         }
-        self.cursor = null;
-        self.cursor_hidden = false;
+        self.cursor_mode = .unknown;
         self.last_window = null;
         self.last_geom = null;
         self.last_state_key = null;
@@ -181,14 +204,14 @@ pub const Screen = struct {
 
         const current_key = app.frameStateKey();
         if (!self.needs_clear and
-            self.cursor != null and
+            self.cursor_mode.isKnown() and
             self.last_window != null and std.meta.eql(self.last_window.?, window) and
             self.last_state_key != null and std.meta.eql(self.last_state_key.?, current_key) and
             self.last_geom != null and
             app.rendered_entry_count == app.entries.items.len and
             app.workProjectionCurrent() and
             !app.activeThreadNeedsLayout(window.cols) and
-            self.cursor_hidden == app.shouldHideCursor() and
+            self.cursor_mode.isHidden() == app.shouldHideCursor() and
             (app.hasActiveThread() or app.rendered_width == @max(window.cols -| app.workDock(window.cols).chatOffset(), 1)) and
             !app.needs_full_layout)
         {
@@ -211,8 +234,7 @@ pub const Screen = struct {
                     try self.beginFrame(&frame_started);
                     try appendRow(self.allocator, &self.frame_buffer, sep_row, composed, window.cols);
                     try cached.store(self.allocator, composed);
-                    try appendCursorMove(self.allocator, &self.frame_buffer, self.cursor.?);
-                    try self.frame_buffer.appendSlice(self.allocator, ansi.show_cursor ++ ansi.end_sync_update);
+                    try self.finishFrameCursor(self.cursor_mode);
                 }
                 return self.frame_buffer.items;
             }
@@ -264,23 +286,28 @@ pub const Screen = struct {
         self.last_state_key = app.frameStateKey();
         self.last_spinner_revision = app.spinner_revision;
 
-        const hide_cursor = app.shouldHideCursor();
-        const cursor_changed = self.cursor == null or !self.cursor.?.eql(target_cursor) or self.cursor_hidden != hide_cursor;
+        const target_mode: CursorMode = if (app.shouldHideCursor()) .hidden else .{ .visible = target_cursor };
+        const cursor_changed = !self.cursor_mode.eql(target_mode);
         if (!frame_started and !cursor_changed) {
             return self.frame_buffer.items;
         }
 
         try self.beginFrame(&frame_started);
-        if (hide_cursor) {
-            try self.frame_buffer.appendSlice(self.allocator, ansi.end_sync_update);
-        } else {
-            try appendCursorMove(self.allocator, &self.frame_buffer, target_cursor);
-            try self.frame_buffer.appendSlice(self.allocator, ansi.show_cursor ++ ansi.end_sync_update);
-        }
-        self.cursor = target_cursor;
-        self.cursor_hidden = hide_cursor;
+        try self.finishFrameCursor(target_mode);
+        self.cursor_mode = target_mode;
 
         return self.frame_buffer.items;
+    }
+
+    fn finishFrameCursor(self: *Screen, mode: CursorMode) !void {
+        switch (mode) {
+            .hidden => try self.frame_buffer.appendSlice(self.allocator, ansi.end_sync_update),
+            .visible => |pos| {
+                try appendCursorMove(self.allocator, &self.frame_buffer, pos);
+                try self.frame_buffer.appendSlice(self.allocator, ansi.show_cursor ++ ansi.end_sync_update);
+            },
+            .unknown => unreachable,
+        }
     }
 
     fn updateImages(self: *Screen, app: *const App, geom: app_mod.FrameGeometry, redraw_all: bool, frame_started: *bool) !void {
@@ -819,7 +846,7 @@ test "spinner-only render visits only the separator, matches normal frame output
     const fast_bytes = try screen_fast.renderFrame(&app_fast, window);
     try std.testing.expectEqual(@as(u64, 1), metrics.frame_rows_visited);
     try std.testing.expectEqualStrings(ref_bytes, fast_bytes);
-    try std.testing.expectEqual(screen_ref.cursor, screen_fast.cursor);
+    try std.testing.expectEqual(screen_ref.cursor_mode, screen_fast.cursor_mode);
 
     metrics.reset();
     app_fast.advanceSpinner();
@@ -1137,7 +1164,7 @@ test "Assistant Work composes three breakpoints without leaking text past either
         }
         const prompt = screen.cached_rows.items[geom.layout.prompt_start_row].bytes.items;
         try std.testing.expect(std.mem.find(u8, prompt, "Composer draft") != null);
-        try std.testing.expectEqual(@as(usize, if (rail_cols == 0) 17 else rail_cols + 18), screen.cursor.?.col);
+        try std.testing.expectEqual(@as(usize, if (rail_cols == 0) 17 else rail_cols + 18), screen.cursor_mode.visible.col);
         try std.testing.expectEqualStrings("", try screen.renderFrame(&app, window));
     }
     app.rail.selected = job.numeric_id;
@@ -1227,7 +1254,7 @@ test "dragging the Work rail divider highlights the divider, expands rail titles
     const initial = try screen.renderFrame(&app, window);
     try std.testing.expect(std.mem.find(u8, initial, "\x1b[2m│\x1b[0m") != null);
     try std.testing.expect(std.mem.find(u8, initial, long_title) == null);
-    try std.testing.expectEqual(@as(usize, 33 + 9), screen.cursor.?.col);
+    try std.testing.expectEqual(@as(usize, 33 + 9), screen.cursor_mode.visible.col);
 
     try std.testing.expect(app.handleMouseAt(window, .press, 4, 33, 1000));
     const highlighted = try screen.renderFrame(&app, window);
@@ -1237,7 +1264,7 @@ test "dragging the Work rail divider highlights the divider, expands rail titles
     const widened = try screen.renderFrame(&app, window);
     try std.testing.expect(std.mem.find(u8, widened, long_title) != null);
     try std.testing.expectEqual(@as(usize, 64), screen.last_geom.?.dock.cols);
-    try std.testing.expectEqual(@as(usize, 64 + 9), screen.cursor.?.col);
+    try std.testing.expectEqual(@as(usize, 64 + 9), screen.cursor_mode.visible.col);
     for (screen.cached_rows.items[0..window.rows]) |row| {
         const plain = try codeshape.stripAnsi(allocator, row.bytes.items);
         defer allocator.free(plain);
@@ -1259,7 +1286,7 @@ test "dragging the Work rail divider highlights the divider, expands rail titles
     try std.testing.expect(app.handleMouseAt(window, .press, 4, 64, 1350));
     _ = try screen.renderFrame(&app, window);
     try std.testing.expectEqual(@as(usize, 33), screen.last_geom.?.dock.cols);
-    try std.testing.expectEqual(@as(usize, 33 + 9), screen.cursor.?.col);
+    try std.testing.expectEqual(@as(usize, 33 + 9), screen.cursor_mode.visible.col);
 }
 
 test "appendClippedAnsi and appendPaneCells clip keycap emoji as 2-cell graphemes" {
@@ -1377,4 +1404,34 @@ test "partial write error closes synchronized output and restores cursor, and al
     const end_sync_pos = std.mem.indexOf(u8, alt_screen_teardown, ansi.end_sync_update) orelse return error.TestUnexpectedResult;
     const leave_pos = std.mem.indexOf(u8, alt_screen_teardown, ansi.leave_alt_screen) orelse return error.TestUnexpectedResult;
     try std.testing.expect(end_sync_pos < leave_pos);
+}
+
+test "Screen spinner fast-path never emits show_cursor while cursor_mode is hidden" {
+    const allocator = std.testing.allocator;
+    var app = App.init(allocator);
+    defer app.deinit();
+
+    app.setBusy(true);
+    app.answer_panel.focused = true;
+
+    var screen = Screen.init(allocator);
+    defer screen.deinit();
+
+    const window = Window{ .rows = 16, .cols = 60 };
+    const first = try screen.renderFrame(&app, window);
+    try std.testing.expect(first.len > 0);
+    try std.testing.expectEqual(CursorMode.hidden, screen.cursor_mode);
+    try std.testing.expect(std.mem.indexOf(u8, first, ansi.show_cursor) == null);
+
+    app.advanceSpinner();
+    const fast = try screen.renderFrame(&app, window);
+    try std.testing.expect(fast.len > 0);
+    try std.testing.expectEqual(CursorMode.hidden, screen.cursor_mode);
+    try std.testing.expect(std.mem.indexOf(u8, fast, ansi.show_cursor) == null);
+    try std.testing.expect(std.mem.indexOf(u8, fast, ansi.end_sync_update) != null);
+
+    app.answer_panel.focused = false;
+    const shown = try screen.renderFrame(&app, window);
+    try std.testing.expect(screen.cursor_mode == .visible);
+    try std.testing.expect(std.mem.indexOf(u8, shown, ansi.show_cursor) != null);
 }
