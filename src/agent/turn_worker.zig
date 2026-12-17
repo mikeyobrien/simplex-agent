@@ -164,6 +164,8 @@ const ActiveTurn = struct {
     tools: []const ToolDefinition,
     provider_name: ?[]const u8 = null,
     model_name: ?[]const u8 = null,
+    guardrail_profile: turn_policy.GuardrailProfile = .assisted,
+    explicit_context_window_tokens: ?usize = null,
     proactive_compact_bytes: usize = turn_policy.proactiveCompactBytes(null),
     has_explicit_compact_budget: bool = false,
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
@@ -996,7 +998,7 @@ const ActiveTurn = struct {
         output_json: []const u8,
         maybe_nudge: ?[]const u8,
     ) TurnError!void {
-        const message = try turn_policy.makeToolResultMessage(self.allocator, call, output_json, maybe_nudge);
+        const message = try turn_policy.makeToolResultMessageForProfile(self.guardrail_profile, self.allocator, call, output_json, maybe_nudge);
         try self.appendTurnMessage(working, message);
     }
 
@@ -1055,7 +1057,7 @@ const ActiveTurn = struct {
         });
         if (!self.pushUiUpdate(.{ .tool_finished = done_card })) return error.OutOfMemory;
 
-        const action = loop_guard.recordToolStep(call.name, code, output_json, exec_res.failed);
+        const action = loop_guard.recordToolStepForProfile(self.guardrail_profile, call.name, code, output_json, exec_res.failed);
         try self.appendToolResultMessage(working, call, output_json, action.nudgeText());
         return action;
     }
@@ -1066,7 +1068,7 @@ const ActiveTurn = struct {
         response: ChatResponse,
         loop_guard: *LoopGuard,
     ) TurnError!turn_policy.TruncationAction {
-        const action = loop_guard.recordTruncatedReply();
+        const action = loop_guard.recordTruncatedReplyForProfile(self.guardrail_profile);
         const err_json = try provider_mod.formatTruncatedToolCallError(self.allocator, response.usage);
         defer self.allocator.free(err_json);
         for (response.tool_calls, 0..) |call, index| {
@@ -1087,7 +1089,7 @@ const ActiveTurn = struct {
         const first_call = calls[0];
         if (try codemodeValidationError(self.allocator, calls)) |err_json| {
             defer self.allocator.free(err_json);
-            const action = loop_guard.recordInvalidCall(first_call.name, first_call.arguments, err_json);
+            const action = loop_guard.recordInvalidCallForProfile(self.guardrail_profile, first_call.name, first_call.arguments, err_json);
             try self.appendToolResultMessage(working, first_call, err_json, action.nudgeText());
             for (calls[1..]) |call| {
                 try self.appendToolResultMessage(working, call, err_json, null);
@@ -1283,6 +1285,15 @@ const ActiveTurn = struct {
         var step: TurnStepState = .{};
         var compact_threshold_bytes = self.proactive_compact_bytes;
         var has_known_compact_budget = self.has_explicit_compact_budget;
+        var endpoint_context_probed = false;
+        if (!has_known_compact_budget) {
+            if (self.provider.cachedContextWindowTokens(self.io)) |tokens| {
+                if (tokens > 0) {
+                    compact_threshold_bytes = turn_policy.proactiveCompactBytes(tokens);
+                    has_known_compact_budget = true;
+                }
+            }
+        }
         var used_call_ids: std.StringHashMapUnmanaged(void) = .empty;
         defer freeUsedCallIds(self.allocator, &used_call_ids);
 
@@ -1301,7 +1312,22 @@ const ActiveTurn = struct {
                 }
             }
 
-            const wire = try turn_policy.prepareWireMessages(self.allocator, self.system_prompt, &working, compact_threshold_bytes);
+            if (!has_known_compact_budget and self.guardrail_profile.enableProactiveCompaction()) {
+                if (self.provider.cachedContextWindowTokens(self.io)) |tokens| {
+                    if (tokens > 0) {
+                        compact_threshold_bytes = turn_policy.proactiveCompactBytes(tokens);
+                        has_known_compact_budget = true;
+                    }
+                } else if (!endpoint_context_probed and turn_policy.totalWorkingBytes(working.items) >= turn_policy.min_proactive_compact_bytes) {
+                    endpoint_context_probed = true;
+                    const endpoint_tokens = self.provider.contextWindowTokens(self.allocator, self.io);
+                    if (turn_policy.resolveContextWindowTokens(self.explicit_context_window_tokens, endpoint_tokens, self.model_name)) |tokens| {
+                        compact_threshold_bytes = turn_policy.proactiveCompactBytes(tokens);
+                        has_known_compact_budget = true;
+                    }
+                }
+            }
+            const wire = try turn_policy.prepareWireMessagesForProfile(self.guardrail_profile, self.allocator, self.system_prompt, &working, compact_threshold_bytes);
             defer self.allocator.free(wire);
             const call_started = self.beginModelCall(model_calls);
 
@@ -1329,7 +1355,7 @@ const ActiveTurn = struct {
             defer if (!keep_response) response.deinit(self.allocator);
             if (self.cancelled.load(.acquire)) return error.Cancelled;
 
-            if (!has_known_compact_budget) {
+            if (endpoint_context_probed and !has_known_compact_budget) {
                 if (turn_policy.modelContextWindowTokens(response.model)) |tokens| {
                     compact_threshold_bytes = turn_policy.proactiveCompactBytes(tokens);
                     has_known_compact_budget = true;
@@ -1338,7 +1364,8 @@ const ActiveTurn = struct {
 
             const has_parked_items = parking_lot.count() > 0;
             const has_tools = self.tools.len > 0 and !self.scheduled_wake;
-            const kind = NativeReplyKind.classify(
+            const kind = NativeReplyKind.classifyForProfile(
+                self.guardrail_profile,
                 response,
                 has_parked_items,
                 has_tools,
@@ -1537,6 +1564,7 @@ pub const TurnWorker = struct {
     active: ?*ActiveTurn = null,
     retired: std.ArrayList(*ActiveTurn) = .empty,
     collect_acp_prose: bool = false,
+    guardrail_profile: turn_policy.GuardrailProfileSetting = .auto,
     test_closing_gate: if (builtin.is_test) ?TestClosingGate else void = if (builtin.is_test) null else {},
 
     pub fn init(allocator: std.mem.Allocator) TurnWorker {
@@ -1689,7 +1717,15 @@ pub const TurnWorker = struct {
         const turn = try self.allocator.create(ActiveTurn);
         errdefer self.allocator.destroy(turn);
 
-        const resolved_context_tokens = session.context_window_tokens orelse turn_policy.modelContextWindowTokens(session.model_name);
+        const resolved_profile = turn_policy.GuardrailProfile.resolve(
+            self.guardrail_profile,
+            session.provider_name,
+            provider.endpointUrl(),
+        );
+        const explicit_context_tokens = if (session.context_window_tokens) |tokens|
+            (if (tokens > 0) tokens else null)
+        else
+            null;
         turn.* = .{
             .allocator = self.allocator,
             .io = io,
@@ -1699,8 +1735,10 @@ pub const TurnWorker = struct {
             .tools = if (scheduled) &.{} else session.tools,
             .provider_name = session.provider_name,
             .model_name = session.model_name,
-            .proactive_compact_bytes = turn_policy.proactiveCompactBytes(resolved_context_tokens),
-            .has_explicit_compact_budget = resolved_context_tokens != null,
+            .guardrail_profile = resolved_profile,
+            .explicit_context_window_tokens = explicit_context_tokens,
+            .proactive_compact_bytes = turn_policy.proactiveCompactBytes(explicit_context_tokens),
+            .has_explicit_compact_budget = explicit_context_tokens != null,
             .reasoning_effort = session.reasoning_effort,
             .max_steps = session.max_steps,
             .environ_map = session.environ_map,
@@ -6416,4 +6454,242 @@ test "draining fresh user steering while items are parked resets parking_nudges 
 
     try std.testing.expect(provider_impl.saw_steer.load(.acquire));
     try std.testing.expectEqualStrings("Steered and cleared cleanly.", app.copyLatest().?);
+}
+
+test "TurnWorker minimal profile skips leaked-tag scanning and loop nudges while keeping hard overflow and max-step bounds" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const LeakedProseProvider = struct {
+        calls: usize = 0,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            _: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            return .{
+                .model = try alloc.dupe(u8, "claude-opus-4-6"),
+                .text = try alloc.dupe(u8, "Literal tag: <tool_call><function=bash><parameter=cmd>ls</parameter></function></tool_call>"),
+            };
+        }
+    };
+
+    var leaked_prov = LeakedProseProvider{};
+    const leaked_chat = ChatProvider{ .ptr = &leaked_prov, .vtable = &.{ .complete = LeakedProseProvider.complete } };
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.provider_name = "bedrock";
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "show literal tag");
+    try std.testing.expect(try worker.start(io, &session, &app, leaked_chat));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 1), leaked_prov.calls);
+    try std.testing.expectEqualStrings(
+        "Literal tag: <tool_call><function=bash><parameter=cmd>ls</parameter></function></tool_call>",
+        app.copyLatest().?,
+    );
+
+    const RepeatMinimalProvider = struct {
+        calls: usize = 0,
+        saw_loop_guard_nudge: bool = false,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            req: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            for (req.messages) |msg| {
+                if (std.mem.indexOf(u8, msg.content, "[loop-guard]") != null) {
+                    self.saw_loop_guard_nudge = true;
+                }
+            }
+            const call_id = try std.fmt.allocPrint(alloc, "min_{d}", .{self.calls});
+            errdefer alloc.free(call_id);
+            const name = try alloc.dupe(u8, "codemode");
+            errdefer alloc.free(name);
+            const args = try alloc.dupe(u8, "{\"code\":\"return 'same';\"}");
+            errdefer alloc.free(args);
+            const calls = try alloc.alloc(ToolCall, 1);
+            calls[0] = .{ .id = call_id, .name = name, .arguments = args };
+            return .{
+                .model = try alloc.dupe(u8, "gpt-5"),
+                .text = try alloc.dupe(u8, ""),
+                .tool_calls = calls,
+            };
+        }
+    };
+
+    var repeat_prov = RepeatMinimalProvider{};
+    const repeat_chat = ChatProvider{ .ptr = &repeat_prov, .vtable = &.{ .complete = RepeatMinimalProvider.complete } };
+
+    var app2 = App.init(allocator);
+    defer app2.deinit();
+    var session2 = Session.init(allocator);
+    defer session2.deinit();
+    session2.provider_name = "openai";
+    session2.max_steps = 4;
+    var worker2 = TurnWorker.init(allocator);
+    defer worker2.deinit();
+
+    typeText(&app2, "repeat test");
+    try std.testing.expect(try worker2.start(io, &session2, &app2, repeat_chat));
+    try runWorkerToCompletion(&worker2, &session2, &app2);
+
+    try std.testing.expectEqual(@as(usize, 4), repeat_prov.calls);
+    try std.testing.expect(!repeat_prov.saw_loop_guard_nudge);
+    try std.testing.expectEqualStrings("Stopped after reaching --max-steps (4).", app2.copyLatest().?);
+
+    const OverflowMinimalProvider = struct {
+        calls: usize = 0,
+        saw_compacted: bool = false,
+
+        fn complete(
+            ctx: *anyopaque,
+            alloc: std.mem.Allocator,
+            _: std.Io,
+            req: provider_mod.ChatRequest,
+        ) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            self.calls += 1;
+            if (self.calls == 1) {
+                if (req.error_detail) |detail| {
+                    detail.set("maximum context length exceeded");
+                }
+                return error.InvalidResponse;
+            }
+            for (req.messages) |msg| {
+                if (std.mem.indexOf(u8, msg.content, "compacted") != null) {
+                    self.saw_compacted = true;
+                }
+            }
+            return .{
+                .model = try alloc.dupe(u8, "claude-opus-4-6"),
+                .text = try alloc.dupe(u8, "Recovered minimal overflow."),
+            };
+        }
+    };
+
+    var overflow_prov = OverflowMinimalProvider{};
+    const overflow_chat = ChatProvider{ .ptr = &overflow_prov, .vtable = &.{ .complete = OverflowMinimalProvider.complete } };
+
+    var app3 = App.init(allocator);
+    defer app3.deinit();
+    var session3 = Session.init(allocator);
+    defer session3.deinit();
+    session3.provider_name = "anthropic";
+    const big = try allocator.alloc(u8, 4096);
+    defer allocator.free(big);
+    @memset(big, 'x');
+    try session3.history.ensureUnusedCapacity(allocator, 3);
+    session3.history.appendAssumeCapacity(try OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "initial"), &.{}, null, null));
+    session3.history.appendAssumeCapacity(try OwnedMessage.create(allocator, .tool, try allocator.dupe(u8, big), &.{}, try allocator.dupe(u8, "t1"), try allocator.dupe(u8, "codemode")));
+    session3.history.appendAssumeCapacity(try OwnedMessage.create(allocator, .assistant, try allocator.dupe(u8, "ack"), &.{}, null, null));
+    var worker3 = TurnWorker.init(allocator);
+    defer worker3.deinit();
+
+    typeText(&app3, "continue");
+    try std.testing.expect(try worker3.start(io, &session3, &app3, overflow_chat));
+    try runWorkerToCompletion(&worker3, &session3, &app3);
+
+    try std.testing.expectEqual(@as(usize, 2), overflow_prov.calls);
+    try std.testing.expect(overflow_prov.saw_compacted);
+    try std.testing.expectEqualStrings("Recovered minimal overflow.", app3.copyLatest().?);
+}
+
+test "TurnWorker uses endpoint-reported context window before static model heuristic for assisted proactive compaction" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Done." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "qwen3-coder", &steps);
+    defer scripted.deinit();
+    scripted.context_window_tokens = 24_000;
+    scripted.endpoint_url = "http://127.0.0.1:8000/v1";
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.provider_name = "openai";
+    session.model_name = "openai/qwen3-coder";
+
+    const big = try allocator.alloc(u8, 100 * 1024);
+    defer allocator.free(big);
+    @memset(big, 'z');
+    try session.history.ensureUnusedCapacity(allocator, 3);
+    session.history.appendAssumeCapacity(try OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "initial"), &.{}, null, null));
+    session.history.appendAssumeCapacity(try OwnedMessage.create(allocator, .tool, try allocator.dupe(u8, big), &.{}, try allocator.dupe(u8, "t1"), try allocator.dupe(u8, "codemode")));
+    session.history.appendAssumeCapacity(try OwnedMessage.create(allocator, .assistant, try allocator.dupe(u8, "step"), &.{}, null, null));
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "finish");
+    try std.testing.expect(try worker.start(io, &session, &app, scripted.chatProvider()));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 1), scripted.recordedCount());
+    const sent = scripted.recordedMessages(0);
+    var saw_compacted = false;
+    for (sent) |msg| {
+        if (std.mem.indexOf(u8, msg.content, "compacted") != null) {
+            saw_compacted = true;
+        }
+    }
+    try std.testing.expect(saw_compacted);
+
+    const large_steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Kept full context." },
+    };
+    var large_scripted = provider_mod.ScriptedChatProvider.init(allocator, "qwen3-coder", &large_steps);
+    defer large_scripted.deinit();
+    large_scripted.context_window_tokens = 262_144;
+    large_scripted.endpoint_url = "http://100.88.1.2:8000/v1";
+
+    var app2 = App.init(allocator);
+    defer app2.deinit();
+    var session2 = Session.init(allocator);
+    defer session2.deinit();
+    session2.provider_name = "reef-qwen4";
+    session2.model_name = "openai/qwen3-coder";
+
+    const medium = try allocator.alloc(u8, 400 * 1024);
+    defer allocator.free(medium);
+    @memset(medium, 'm');
+    try session2.history.ensureUnusedCapacity(allocator, 3);
+    session2.history.appendAssumeCapacity(try OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "initial"), &.{}, null, null));
+    session2.history.appendAssumeCapacity(try OwnedMessage.create(allocator, .tool, try allocator.dupe(u8, medium), &.{}, try allocator.dupe(u8, "t2"), try allocator.dupe(u8, "codemode")));
+    session2.history.appendAssumeCapacity(try OwnedMessage.create(allocator, .assistant, try allocator.dupe(u8, "step"), &.{}, null, null));
+
+    var worker2 = TurnWorker.init(allocator);
+    defer worker2.deinit();
+
+    typeText(&app2, "continue");
+    try std.testing.expect(try worker2.start(io, &session2, &app2, large_scripted.chatProvider()));
+    try runWorkerToCompletion(&worker2, &session2, &app2);
+
+    try std.testing.expectEqual(@as(usize, 1), large_scripted.recordedCount());
+    const large_sent = large_scripted.recordedMessages(0);
+    var large_compacted = false;
+    for (large_sent) |msg| {
+        if (std.mem.indexOf(u8, msg.content, "compacted") != null) {
+            large_compacted = true;
+        }
+    }
+    try std.testing.expect(!large_compacted);
 }

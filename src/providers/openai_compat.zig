@@ -58,8 +58,40 @@ pub const Config = struct {
     reasoning_mode: ReasoningMode = .reasoning_effort,
 };
 
+pub const ModelInfo = provider_mod.ModelInfo;
+
+const ContextWindowCache = struct {
+    mutex: std.Io.Mutex = .init,
+    valid: bool = false,
+    model_buf: [256]u8 = undefined,
+    model_len: usize = 0,
+    context_window_tokens: ?usize = null,
+
+    fn get(self: *ContextWindowCache, io: std.Io, model: []const u8) struct { hit: bool, value: ?usize } {
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        if (!self.valid) return .{ .hit = false, .value = null };
+        if (model.len > self.model_buf.len) return .{ .hit = false, .value = null };
+        if (!std.mem.eql(u8, self.model_buf[0..self.model_len], model)) {
+            return .{ .hit = false, .value = null };
+        }
+        return .{ .hit = true, .value = self.context_window_tokens };
+    }
+
+    fn put(self: *ContextWindowCache, io: std.Io, model: []const u8, value: ?usize) void {
+        if (model.len > self.model_buf.len) return;
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        @memcpy(self.model_buf[0..model.len], model);
+        self.model_len = model.len;
+        self.context_window_tokens = value;
+        self.valid = true;
+    }
+};
+
 pub const OpenAiCompatProvider = struct {
     config: Config,
+    context_cache: ContextWindowCache = .{},
 
     pub fn init(config: Config) OpenAiCompatProvider {
         return .{ .config = config };
@@ -70,6 +102,9 @@ pub const OpenAiCompatProvider = struct {
             .ptr = self,
             .vtable = &.{
                 .complete = completeErased,
+                .cachedContextWindowTokens = cachedContextWindowTokensErased,
+                .contextWindowTokens = contextWindowTokensErased,
+                .endpointUrl = endpointUrlErased,
             },
         };
     }
@@ -211,11 +246,11 @@ pub const OpenAiCompatProvider = struct {
         return response;
     }
 
-    pub fn fetchModels(
+    pub fn fetchModelInfos(
         self: *const OpenAiCompatProvider,
         allocator: std.mem.Allocator,
         io: std.Io,
-    ) ChatProvider.Error![][]u8 {
+    ) ChatProvider.Error![]ModelInfo {
         if (self.config.base_url.len == 0) return error.InvalidResponse;
         const url = try modelsUrl(allocator, self.config.base_url);
         defer allocator.free(url);
@@ -251,7 +286,52 @@ pub const OpenAiCompatProvider = struct {
         }) catch |err| return http_stream.mapClientError(err);
 
         try http_stream.mapHttpStatus(fetch_result.status);
-        return parseModelsResponse(allocator, response_body.written());
+        return parseModelsInfoResponse(allocator, response_body.written());
+    }
+
+    pub fn fetchModels(
+        self: *OpenAiCompatProvider,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+    ) ChatProvider.Error![][]u8 {
+        const infos = try self.fetchModelInfos(allocator, io);
+        var moved: usize = 0;
+        errdefer {
+            for (infos[moved..]) |info| info.deinit(allocator);
+            allocator.free(infos);
+        }
+        if (self.config.model.len > 0) {
+            self.context_cache.put(io, self.config.model, lookupModelContextWindow(infos, self.config.model));
+        }
+        const ids = try allocator.alloc([]u8, infos.len);
+        for (infos, 0..) |info, idx| {
+            ids[idx] = info.id;
+            moved += 1;
+        }
+        allocator.free(infos);
+        return ids;
+    }
+
+    pub fn discoverContextWindowTokens(
+        self: *OpenAiCompatProvider,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+    ) ?usize {
+        if (self.config.base_url.len == 0) return null;
+        const cached = self.context_cache.get(io, self.config.model);
+        if (cached.hit) return cached.value;
+
+        const infos = self.fetchModelInfos(allocator, io) catch |err| {
+            if (err != error.OutOfMemory) {
+                self.context_cache.put(io, self.config.model, null);
+            }
+            return null;
+        };
+        defer provider_mod.freeModelInfos(allocator, infos);
+
+        const resolved = lookupModelContextWindow(infos, self.config.model);
+        self.context_cache.put(io, self.config.model, resolved);
+        return resolved;
     }
 
     fn completeErased(
@@ -263,6 +343,30 @@ pub const OpenAiCompatProvider = struct {
         const self: *const OpenAiCompatProvider = @ptrCast(@alignCast(ptr));
         return self.complete(allocator, io, request);
     }
+
+    pub fn cachedContextWindowTokens(self: *OpenAiCompatProvider, io: std.Io) ?usize {
+        const cached = self.context_cache.get(io, self.config.model);
+        return if (cached.hit) cached.value else null;
+    }
+
+    fn cachedContextWindowTokensErased(ptr: *anyopaque, io: std.Io) ?usize {
+        const self: *OpenAiCompatProvider = @ptrCast(@alignCast(ptr));
+        return self.cachedContextWindowTokens(io);
+    }
+
+    fn contextWindowTokensErased(
+        ptr: *anyopaque,
+        allocator: std.mem.Allocator,
+        io: std.Io,
+    ) ?usize {
+        const self: *OpenAiCompatProvider = @ptrCast(@alignCast(ptr));
+        return self.discoverContextWindowTokens(allocator, io);
+    }
+
+    fn endpointUrlErased(ptr: *anyopaque) ?[]const u8 {
+        const self: *const OpenAiCompatProvider = @ptrCast(@alignCast(ptr));
+        return if (self.config.base_url.len > 0) self.config.base_url else null;
+    }
 };
 
 pub fn chatCompletionsUrl(allocator: std.mem.Allocator, base_url: []const u8) error{OutOfMemory}![]u8 {
@@ -273,6 +377,37 @@ pub fn chatCompletionsUrl(allocator: std.mem.Allocator, base_url: []const u8) er
 pub fn modelsUrl(allocator: std.mem.Allocator, base_url: []const u8) error{OutOfMemory}![]u8 {
     const trimmed = std.mem.trimEnd(u8, base_url, "/");
     return std.fmt.allocPrint(allocator, "{s}/models", .{trimmed});
+}
+
+pub fn parseModelsInfoResponse(allocator: std.mem.Allocator, body: []const u8) ChatProvider.Error![]ModelInfo {
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return error.InvalidResponse;
+    defer parsed.deinit();
+    return model_catalog.collectModelInfos(allocator, parsed.value, "data", &.{"id"});
+}
+
+pub fn lookupModelContextWindow(infos: []const ModelInfo, model_name: []const u8) ?usize {
+    const trimmed = std.mem.trim(u8, model_name, " \t\r\n");
+    if (trimmed.len == 0) {
+        return if (infos.len == 1) infos[0].context_window_tokens else null;
+    }
+    for (infos) |info| {
+        if (std.mem.eql(u8, info.id, trimmed)) return info.context_window_tokens;
+    }
+    for (infos) |info| {
+        if (std.ascii.eqlIgnoreCase(info.id, trimmed)) return info.context_window_tokens;
+    }
+    if (std.mem.indexOfScalar(u8, trimmed, '/')) |slash| {
+        const bare = trimmed[slash + 1 ..];
+        if (bare.len > 0) {
+            for (infos) |info| {
+                if (std.mem.eql(u8, info.id, bare)) return info.context_window_tokens;
+            }
+            for (infos) |info| {
+                if (std.ascii.eqlIgnoreCase(info.id, bare)) return info.context_window_tokens;
+            }
+        }
+    }
+    return null;
 }
 
 pub fn parseModelsResponse(allocator: std.mem.Allocator, body: []const u8) ChatProvider.Error![][]u8 {
@@ -1486,4 +1621,93 @@ test "encodeChatRequestWithMode adapts reasoning payload per dialect hint" {
     defer allocator.free(omit_body);
     try std.testing.expect(std.mem.indexOf(u8, omit_body, "reasoning") == null);
     try std.testing.expect(std.mem.indexOf(u8, omit_body, "enable_thinking") == null);
+}
+
+test "parseModelsInfoResponse extracts vLLM, llama.cpp, and OpenRouter context-window limits" {
+    const allocator = std.testing.allocator;
+    const body =
+        \\{
+        \\  "object": "list",
+        \\  "data": [
+        \\    {"id": "qwen4-35b-a3b", "object": "model", "max_model_len": 262144},
+        \\    {"id": "llama-runtime-capped", "max_model_len": 65536, "meta": {"n_ctx_train": 262144}},
+        \\    {"id": "llama-train-only", "max_model_len": 0, "meta": {"n_ctx_train": 131072}},
+        \\    {"id": "openrouter/qwen3-coder", "context_length": 262144, "top_provider": {"context_length": 131072}},
+        \\    {"id": "generic-ctx-window", "context_window": 98304},
+        \\    {"id": "no-limit-model"}
+        \\  ]
+        \\}
+    ;
+
+    const infos = try parseModelsInfoResponse(allocator, body);
+    defer provider_mod.freeModelInfos(allocator, infos);
+
+    try std.testing.expectEqual(@as(usize, 6), infos.len);
+    try std.testing.expectEqual(@as(?usize, 262_144), lookupModelContextWindow(infos, "qwen4-35b-a3b"));
+    try std.testing.expectEqual(@as(?usize, 262_144), lookupModelContextWindow(infos, "reef/qwen4-35b-a3b"));
+    try std.testing.expectEqual(@as(?usize, 65_536), lookupModelContextWindow(infos, "llama-runtime-capped"));
+    try std.testing.expectEqual(@as(?usize, 131_072), lookupModelContextWindow(infos, "llama-train-only"));
+    try std.testing.expectEqual(@as(?usize, 131_072), lookupModelContextWindow(infos, "openrouter/qwen3-coder"));
+    try std.testing.expectEqual(@as(?usize, 98_304), lookupModelContextWindow(infos, "generic-ctx-window"));
+    try std.testing.expectEqual(@as(?usize, null), lookupModelContextWindow(infos, "no-limit-model"));
+    try std.testing.expectEqual(@as(?usize, null), lookupModelContextWindow(infos, "missing-model"));
+}
+
+test "OpenAiCompatProvider discovers and caches context_window_tokens from /v1/models" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const ModelsServer = struct {
+        server: std.Io.net.Server,
+        hits: std.atomic.Value(usize) = std.atomic.Value(usize).init(0),
+        expected_hits: usize = 1,
+
+        fn serve(self: *@This()) void {
+            var served: usize = 0;
+            while (served < self.expected_hits) : (served += 1) {
+                var stream = self.server.accept(io) catch return;
+                defer stream.close(io);
+                var read_buf: [2048]u8 = undefined;
+                var write_buf: [2048]u8 = undefined;
+                var net_reader = stream.reader(io, &read_buf);
+                var net_writer = stream.writer(io, &write_buf);
+                var http_server = std.http.Server.init(&net_reader.interface, &net_writer.interface);
+                var req = http_server.receiveHead() catch return;
+                _ = self.hits.fetchAdd(1, .acq_rel);
+                const payload = "{\"object\":\"list\",\"data\":[{\"id\":\"qwen4-35b-a3b\",\"max_model_len\":262144},{\"id\":\"small-model\",\"context_window\":32768}]}";
+                req.respond(payload, .{
+                    .status = .ok,
+                    .extra_headers = &.{.{ .name = "content-type", .value = "application/json" }},
+                }) catch return;
+            }
+        }
+    };
+
+    const addr = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    var srv = ModelsServer{
+        .server = try addr.listen(io, .{}),
+        .expected_hits = 2,
+    };
+    defer srv.server.deinit(io);
+    const port = srv.server.socket.address.getPort();
+    const thread = try std.Thread.spawn(.{}, ModelsServer.serve, .{&srv});
+    defer thread.join();
+
+    const base_url = try std.fmt.allocPrint(allocator, "http://127.0.0.1:{d}/v1", .{port});
+    defer allocator.free(base_url);
+
+    var concrete = OpenAiCompatProvider.init(.{
+        .base_url = base_url,
+        .model = "qwen4-35b-a3b",
+    });
+    const chat = concrete.chatProvider();
+
+    try std.testing.expectEqualStrings(base_url, chat.endpointUrl().?);
+    try std.testing.expectEqual(@as(?usize, 262_144), chat.contextWindowTokens(allocator, io));
+    try std.testing.expectEqual(@as(?usize, 262_144), chat.contextWindowTokens(allocator, io));
+    try std.testing.expectEqual(@as(usize, 1), srv.hits.load(.acquire));
+
+    concrete.config.model = "small-model";
+    try std.testing.expectEqual(@as(?usize, 32_768), chat.contextWindowTokens(allocator, io));
+    try std.testing.expectEqual(@as(usize, 2), srv.hits.load(.acquire));
 }

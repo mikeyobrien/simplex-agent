@@ -251,8 +251,27 @@ pub const BedrockProvider = struct {
             .ptr = self,
             .vtable = &.{
                 .complete = completeErased,
+                .cachedContextWindowTokens = cachedContextWindowTokensErased,
+                .contextWindowTokens = contextWindowTokensErased,
             },
         };
+    }
+
+    fn cachedContextWindowTokensErased(
+        ptr: *anyopaque,
+        _: std.Io,
+    ) ?usize {
+        const self: *const BedrockProvider = @ptrCast(@alignCast(ptr));
+        const limits = converseModelLimits(self.config.model) orelse return null;
+        return @as(usize, limits.context_window_tokens);
+    }
+
+    fn contextWindowTokensErased(
+        ptr: *anyopaque,
+        _: std.mem.Allocator,
+        io: std.Io,
+    ) ?usize {
+        return cachedContextWindowTokensErased(ptr, io);
     }
 
     fn isKnownMantleModel(self: *BedrockProvider, io: std.Io, model: []const u8) bool {

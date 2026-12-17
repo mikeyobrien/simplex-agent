@@ -1874,6 +1874,14 @@ const Runtime = struct {
             activateAcp(self.session, self.app, self.assistant_runner, acp);
         } else {
             const active = self.active_provider orelse return error.Unavailable;
+            var effective_context = if (self.loaded_config) |cfg|
+                cfg.effectiveContextWindowOverride(active.max_context_tokens)
+            else
+                active.max_context_tokens;
+            var effective_guardrail = if (self.loaded_config) |cfg|
+                cfg.effectiveGuardrailProfileSetting(active.providerName())
+            else
+                .auto;
             if (std.mem.eql(u8, active.providerName(), model.providerName())) {
                 try active.setModel(model.model);
             } else {
@@ -1889,8 +1897,11 @@ const Runtime = struct {
                 if (active.default_effort) |profile_effort| {
                     self.session.reasoning_effort = profile_effort;
                 }
+                effective_context = cfg.effectiveContextWindowOverride(active.max_context_tokens);
+                effective_guardrail = cfg.effectiveGuardrailProfileSetting(active.providerName());
             }
-            self.session.context_window_tokens = active.max_context_tokens;
+            self.session.context_window_tokens = effective_context;
+            self.worker.guardrail_profile = effective_guardrail;
             if (self.assistant_runner) |runner| try runner.publishNativeSelection(model, self.session.reasoning_effort);
             deactivateAcp(self.session, self.acp_client);
             self.session.provider_name = active.providerName();
@@ -1927,7 +1938,8 @@ const Runtime = struct {
             if (active.default_effort) |profile_effort| {
                 self.session.reasoning_effort = profile_effort;
             }
-            self.session.context_window_tokens = active.max_context_tokens;
+            self.session.context_window_tokens = cfg.effectiveContextWindowOverride(active.max_context_tokens);
+            self.worker.guardrail_profile = cfg.effectiveGuardrailProfileSetting(active.providerName());
             if (self.assistant_runner) |runner| try runner.publishNativeSelection(active.modelRef(), self.session.reasoning_effort);
             deactivateAcp(self.session, self.acp_client);
             self.session.provider_name = active.providerName();
@@ -3226,6 +3238,8 @@ const DaemonRuntimeBridge = struct {
             activateAcp(self.session, self.app, self.runner, self.acp_client);
         } else {
             var effort = self.session.reasoning_effort;
+            var effective_context = self.loaded_config.effectiveContextWindowOverride(self.active_provider.max_context_tokens);
+            var effective_guardrail = self.loaded_config.effectiveGuardrailProfileSetting(self.active_provider.providerName());
             if (std.mem.eql(u8, self.active_provider.providerName(), model.providerName())) {
                 const owned_model = try self.active_provider.allocator.dupe(u8, model.model);
                 errdefer self.active_provider.allocator.free(owned_model);
@@ -3249,10 +3263,13 @@ const DaemonRuntimeBridge = struct {
                 try self.runner.publishNativeSelection(model, effort);
                 self.active_provider.deinit();
                 self.active_provider.* = replacement;
+                effective_context = cfg.effectiveContextWindowOverride(self.active_provider.max_context_tokens);
+                effective_guardrail = cfg.effectiveGuardrailProfileSetting(self.active_provider.providerName());
             }
             provider_out.* = self.active_provider.chatProvider();
             self.session.reasoning_effort = effort;
-            self.session.context_window_tokens = self.active_provider.max_context_tokens;
+            self.session.context_window_tokens = effective_context;
+            self.worker.guardrail_profile = effective_guardrail;
             deactivateAcp(self.session, self.acp_client);
             self.session.provider_name = self.active_provider.providerName();
             self.session.model_name = self.currentModelName();
@@ -3773,7 +3790,7 @@ fn runAssistantDaemonCommand(
     session.system_prompt = user_profile.currentNative();
     session.provider_name = initial_provider_name;
     session.model_name = initial_model_name;
-    session.context_window_tokens = if (wants_agy) null else active_provider.max_context_tokens;
+    session.context_window_tokens = if (wants_agy) loaded_config.context_window else loaded_config.effectiveContextWindowOverride(active_provider.max_context_tokens);
     session.reasoning_effort = opts.effort;
     session.max_steps = opts.max_steps;
     session.environ_map = environ_map;
@@ -3819,6 +3836,7 @@ fn runAssistantDaemonCommand(
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
+    worker.guardrail_profile = loaded_config.effectiveGuardrailProfileSetting(session.provider_name);
 
     var config_store = ConfigStore{
         .io = io,
@@ -5709,7 +5727,7 @@ pub fn main(init: std.process.Init) !u8 {
     session.system_prompt = user_profile.currentNative();
     session.provider_name = initial_provider_name;
     session.model_name = initial_model_name;
-    session.context_window_tokens = if (wants_acp) null else active_provider.max_context_tokens;
+    session.context_window_tokens = if (wants_acp) loaded_config.context_window else loaded_config.effectiveContextWindowOverride(active_provider.max_context_tokens);
     session.reasoning_effort = opts.effort;
     session.max_steps = opts.max_steps;
     session.environ_map = init.environ_map;
@@ -5760,6 +5778,7 @@ pub fn main(init: std.process.Init) !u8 {
 
     var worker = TurnWorker.init(allocator);
     defer worker.deinit();
+    worker.guardrail_profile = loaded_config.effectiveGuardrailProfileSetting(session.provider_name);
 
     if (try hooks_mod.formatUntrustedRepoHooksNotice(allocator, loaded_config.repo_hook_statuses)) |repo_notice| {
         defer allocator.free(repo_notice);
