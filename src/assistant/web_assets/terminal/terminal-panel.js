@@ -78,6 +78,30 @@ export function shouldReconnectTermClose(
   return true;
 }
 
+export function describeGhosttyWasmError(err) {
+  const name = err && typeof err.name === "string" ? err.name : "";
+  const rawMsg =
+    err && typeof err.message === "string" ? err.message : typeof err === "string" ? err : "";
+  const msg = rawMsg.replace(/\s+/g, " ").trim();
+  if (
+    /Content Security Policy|wasm-unsafe-eval|unsafe-eval|Wasm code generation disallowed/i.test(
+      msg
+    )
+  ) {
+    return "Ghostty WASM blocked by CSP ('wasm-unsafe-eval' missing)";
+  }
+  if (/Failed to fetch WASM|WASM file is empty/i.test(msg)) {
+    return "Ghostty WASM load failed: " + msg.slice(0, 140);
+  }
+  if (name === "CompileError" && msg) {
+    return "Ghostty WASM compile failed: " + msg.slice(0, 140);
+  }
+  if (msg) {
+    return "Ghostty WASM load failed: " + msg.slice(0, 140);
+  }
+  return "Ghostty WASM load failed";
+}
+
 export function initGhosttyTerminal(deps = {}) {
   const doc = deps.document || (typeof document !== "undefined" ? document : null);
   const win = deps.window || (typeof window !== "undefined" ? window : null);
@@ -889,8 +913,12 @@ export function initGhosttyTerminal(deps = {}) {
   async function ensureTerminalReady() {
     try {
       await ensureGhosttyTerminalMounted();
-    } catch (_) {
-      setTermOverlay("Ghostty WASM load failed");
+    } catch (err) {
+      const msg = describeGhosttyWasmError(err);
+      setTermOverlay(msg);
+      if (typeof console !== "undefined" && typeof console.error === "function") {
+        console.error("[SimplexTerminal] " + msg, err);
+      }
       return;
     }
     // ISM-20: re-check state.active after async WASM mount before fetching/spawning PTYs
@@ -1167,6 +1195,8 @@ export function initGhosttyTerminal(deps = {}) {
       sessionsCount: state.sessions.length,
       termConnState: state.termConn.tag,
       wasmMountState: state.wasmMount.tag,
+      wasmMountError:
+        state.wasmMount.tag === "failed" ? describeGhosttyWasmError(state.wasmMount.error) : null,
       termReconnectAttempt: state.termReconnectAttempt,
       killInFlight: state.killInFlight,
       hasPendingRttWaiter: Boolean(state.rttWaiter),

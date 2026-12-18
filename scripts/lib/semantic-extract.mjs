@@ -6,10 +6,11 @@
  * Works identically on live filesystem directories and pinned git tree refs
  * (via git ls-tree / git show) without mutating any branch or worktree.
  */
+
+import { spawnSync } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 
 /**
  * Explicit, audited server-only / HTTP-fallback / CLI / E2E routes in web_server.zig.
@@ -1189,6 +1190,22 @@ function isHotReloadPassthroughSw(text) {
   );
 }
 
+export function cspAllowsWasm(cspHeader) {
+  if (!cspHeader || typeof cspHeader !== "string") return false;
+  const directives = new Map();
+  for (const rawPart of cspHeader.split(";")) {
+    const part = rawPart.trim();
+    if (!part) continue;
+    const tokens = part.split(/\s+/);
+    const name = tokens[0].toLowerCase();
+    if (!directives.has(name)) {
+      directives.set(name, tokens.slice(1));
+    }
+  }
+  const effective = directives.get("script-src") || directives.get("default-src") || [];
+  return effective.some((t) => t.toLowerCase() === "'wasm-unsafe-eval'");
+}
+
 export async function auditLiveProxyParity(liveUrl, repoRoot, assetRelPaths, opts = {}) {
   const baseUrl = String(liveUrl || "").replace(/\/+$/, "");
   const webAssetsDir = path.join(repoRoot, "src", "assistant", "web_assets");
@@ -1246,6 +1263,19 @@ export async function auditLiveProxyParity(liveUrl, repoRoot, assetRelPaths, opt
         }
       }
 
+      const cspHeader = resp.headers.get("content-security-policy") || "";
+      const contentType = resp.headers.get("content-type") || "";
+      const requiresWasmCsp = relAsset === "index.html" || relAsset.startsWith("terminal/");
+      const cspViolated =
+        resp.status === 200 && requiresWasmCsp && Boolean(cspHeader) && !cspAllowsWasm(cspHeader);
+      const mimeViolated =
+        resp.status === 200 &&
+        relAsset.endsWith(".wasm") &&
+        Boolean(contentType) &&
+        !contentType.toLowerCase().includes("application/wasm");
+
+      const assetMatched = ok && !cspViolated && !mimeViolated;
+
       checked.push({
         asset: relAsset,
         urlPath,
@@ -1256,7 +1286,9 @@ export async function auditLiveProxyParity(liveUrl, repoRoot, assetRelPaths, opt
         liveSha256,
         hotReload: isHotReload,
         parityMode,
-        matched: ok,
+        contentType,
+        cspOk: !cspViolated,
+        matched: assetMatched,
       });
       if (!ok) {
         mismatches.push({
@@ -1271,6 +1303,22 @@ export async function auditLiveProxyParity(liveUrl, repoRoot, assetRelPaths, opt
             resp.status !== 200
               ? `Live target returned HTTP ${resp.status} for ${urlPath}`
               : `Franken-UI parity mismatch on ${relAsset}: disk=${diskSha256.slice(0, 12)} (${diskBuf.length}B) != live=${liveSha256.slice(0, 12)} (${liveBuf.length}B)`,
+        });
+      }
+      if (cspViolated) {
+        mismatches.push({
+          asset: relAsset,
+          urlPath,
+          reason: "csp_missing_wasm_unsafe_eval",
+          detail: `Live target stripped 'wasm-unsafe-eval' from Content-Security-Policy on ${urlPath}: ${cspHeader}`,
+        });
+      }
+      if (mimeViolated) {
+        mismatches.push({
+          asset: relAsset,
+          urlPath,
+          reason: "wasm_mime_mismatch",
+          detail: `Live target served ${urlPath} with Content-Type "${contentType}" instead of application/wasm`,
         });
       }
     } catch (err) {

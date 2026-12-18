@@ -7,8 +7,8 @@
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import path from "node:path";
 import { createRequire } from "node:module";
+import path from "node:path";
 
 const ROOT = process.cwd();
 const APP_JS_PATH = path.join(ROOT, "src", "assistant", "web_assets", "app.js");
@@ -253,6 +253,10 @@ check(
     const csp = cspMatch[1];
     assert.ok(csp.includes("default-src 'self'"), `CSP missing default-src 'self': ${csp}`);
     assert.ok(csp.includes("script-src 'self'"), `CSP missing script-src 'self': ${csp}`);
+    assert.ok(
+      csp.includes("'wasm-unsafe-eval'"),
+      `CSP missing 'wasm-unsafe-eval' required by Ghostty VT WASM: ${csp}`
+    );
     assert.ok(csp.includes("frame-ancestors 'none'"), `CSP missing frame-ancestors 'none': ${csp}`);
     assert.ok(
       !/(?:^|[\s'])unsafe-inline\b|(?:^|[\s'])unsafe-eval\b/i.test(csp),

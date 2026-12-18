@@ -1,21 +1,22 @@
 #!/usr/bin/env node
-import fs from "node:fs";
-import path from "node:path";
-import os from "node:os";
-import net from "node:net";
-import http from "node:http";
-import crypto from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { diffPngFiles, diffLayoutBounds } from "./lib/png-diff.mjs";
+import crypto from "node:crypto";
+import fs from "node:fs";
+import http from "node:http";
+import net from "node:net";
+import os from "node:os";
+import path from "node:path";
 import {
-  FACTORY_INIT_SCRIPT,
   buildViewportAuditExpression,
-  POPULATE_SCROLL_STREAM_EXPR,
-  SCROLL_UP_EXPR,
-  INJECT_MALFORMED_AND_STREAM_EXPR,
-  READ_SCROLL_ANCHOR_EXPR,
+  FACTORY_INIT_SCRIPT,
   INJECT_CORRUPT_SNAPSHOT_EXPR,
+  INJECT_MALFORMED_AND_STREAM_EXPR,
+  POPULATE_SCROLL_STREAM_EXPR,
+  READ_SCROLL_ANCHOR_EXPR,
+  SCROLL_UP_EXPR,
 } from "./lib/dom-audits.mjs";
+import { diffLayoutBounds, diffPngFiles } from "./lib/png-diff.mjs";
+import { cspAllowsWasm } from "./lib/semantic-extract.mjs";
 
 function parseArgs(argv) {
   const opts = {
@@ -265,6 +266,15 @@ async function runSecurityAndAssetProbes(baseUrl, assetsBaseUrl, token) {
     { path: "/app.css", mimeRe: /text\/css/i },
     { path: "/app.js", mimeRe: /javascript/i },
     { path: "/sw.js", mimeRe: /javascript/i },
+    {
+      path: "/terminal/ghostty-vt.wasm",
+      mimeRe: /application\/wasm/i,
+      wasmMagic: true,
+      requireWasmCsp: true,
+    },
+    { path: "/terminal/ghostty-web.js", mimeRe: /javascript/i, requireWasmCsp: true },
+    { path: "/terminal/terminal-utils.mjs", mimeRe: /javascript/i, requireWasmCsp: true },
+    { path: "/terminal/terminal-panel.js", mimeRe: /javascript/i, requireWasmCsp: true },
   ];
   for (const icon of manifestJson?.icons || []) {
     if (icon && typeof icon.src === "string") {
@@ -275,8 +285,15 @@ async function runSecurityAndAssetProbes(baseUrl, assetsBaseUrl, token) {
   for (const asset of expectedStaticAssets) {
     const r = await fetch(`${assetsBaseUrl}${asset.path}`);
     const mime = r.headers.get("content-type") || "";
+    const csp = r.headers.get("content-security-policy") || "";
     const buf = Buffer.from(await r.arrayBuffer());
-    assetChecks.push({ path: asset.path, status: r.status, mime, bytes: buf.length });
+    assetChecks.push({
+      path: asset.path,
+      status: r.status,
+      mime,
+      bytes: buf.length,
+      cspOk: !asset.requireWasmCsp || !csp || cspAllowsWasm(csp),
+    });
     if (r.status !== 200) {
       failures.push(`Static asset ${asset.path} returned HTTP ${r.status}`);
     } else if (buf.length === 0) {
@@ -284,6 +301,34 @@ async function runSecurityAndAssetProbes(baseUrl, assetsBaseUrl, token) {
     } else if (!asset.mimeRe.test(mime)) {
       failures.push(`Static asset ${asset.path} invalid MIME type: ${mime}`);
     }
+    if (asset.wasmMagic && r.status === 200) {
+      if (
+        buf.length < 4 ||
+        buf[0] !== 0x00 ||
+        buf[1] !== 0x61 ||
+        buf[2] !== 0x73 ||
+        buf[3] !== 0x6d
+      ) {
+        failures.push(`Static asset ${asset.path} is missing valid WASM magic header (\\0asm)`);
+      }
+    }
+    if (asset.requireWasmCsp && r.status === 200 && csp && !cspAllowsWasm(csp)) {
+      failures.push(`Static asset ${asset.path} CSP missing 'wasm-unsafe-eval': ${csp}`);
+    }
+  }
+
+  // Verify BOTH unauthenticated and authenticated GET / preserve 'wasm-unsafe-eval' in CSP
+  const unauthShellResp = await fetch(`${assetsBaseUrl}/`);
+  const unauthShellCsp = unauthShellResp.headers.get("content-security-policy") || "";
+  if (unauthShellResp.status === 200 && unauthShellCsp && !cspAllowsWasm(unauthShellCsp)) {
+    failures.push(`Unauthenticated GET / CSP missing 'wasm-unsafe-eval': ${unauthShellCsp}`);
+  }
+  const authShellResp = await fetch(`${assetsBaseUrl}/`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  const authShellCsp = authShellResp.headers.get("content-security-policy") || "";
+  if (authShellResp.status === 200 && authShellCsp && !cspAllowsWasm(authShellCsp)) {
+    failures.push(`Authenticated GET / CSP missing 'wasm-unsafe-eval': ${authShellCsp}`);
   }
 
   return {
@@ -877,6 +922,25 @@ async function main() {
       sessionId,
       `JSON.stringify({ errors: window.__factoryErrors || [], consoleErrors: window.__factoryConsoleErrors || [] })`
     );
+
+    // Reload authenticated / before opening Ghostty Terminal so any proxy that strips
+    // 'wasm-unsafe-eval' only on authenticated document responses is caught immediately.
+    runAgentBrowser(abPath, sessionId, ["open", `${baseUrl}/`]);
+    for (let i = 0; i < 30; i++) {
+      await sleep(200);
+      const reloadedShell = evalJson(
+        abPath,
+        sessionId,
+        `JSON.stringify({
+          gateHidden: Boolean(document.getElementById("authGate")?.classList.contains("hidden")),
+          hasDock: Boolean(window.SimplexDock && typeof window.SimplexDock.open === "function"),
+          hasTerm: Boolean(window.SimplexTerminal && typeof window.SimplexTerminal.getState === "function")
+        })`
+      );
+      if (reloadedShell.gateHidden && reloadedShell.hasDock && reloadedShell.hasTerm) {
+        break;
+      }
+    }
 
     // 3F-2a. Open Ghostty VT WASM Terminal inside unified Right-Dock and verify live PTY echo
     const dockOpenState = evalJson(
