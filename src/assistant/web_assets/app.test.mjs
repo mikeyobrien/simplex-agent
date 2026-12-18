@@ -7794,3 +7794,515 @@ test("ISM-51: Artifact drawer never caches error responses, bumps fetchGen on cl
   );
   assert.equal(app.getDockFilesStateForTest().error, "File not found");
 });
+
+/* =========================================================================
+ * JUMP-TO-LATEST / SCROLL-TO-BOTTOM CONVERGENCE & USER INTERRUPTION TESTS
+ * ========================================================================= */
+
+function installDeterministicScrollEnv(win) {
+  let nextRafId = 1;
+  const rafQueue = new Map();
+  let now = 1000;
+  const resizeObservers = [];
+
+  win.performance = {
+    now() {
+      return now;
+    },
+  };
+  win.requestAnimationFrame = function (cb) {
+    const id = nextRafId++;
+    rafQueue.set(id, cb);
+    return id;
+  };
+  win.cancelAnimationFrame = function (id) {
+    rafQueue.delete(id);
+  };
+  win.ResizeObserver = class MockResizeObserver {
+    constructor(cb) {
+      this.cb = cb;
+      this.observed = [];
+      this.disconnected = false;
+      resizeObservers.push(this);
+    }
+    observe(target) {
+      this.observed.push(target);
+    }
+    disconnect() {
+      this.disconnected = true;
+    }
+    trigger() {
+      if (!this.disconnected) this.cb([]);
+    }
+  };
+
+  function flushOneFrame(stepMs = 16) {
+    now += stepMs;
+    const entries = Array.from(rafQueue.entries());
+    rafQueue.clear();
+    for (const [, cb] of entries) {
+      cb(now);
+    }
+    return entries.length;
+  }
+
+  function flushAllFrames(maxFrames = 40, stepMs = 16) {
+    let ran = 0;
+    while (rafQueue.size > 0 && ran < maxFrames) {
+      flushOneFrame(stepMs);
+      ran += 1;
+    }
+    return ran;
+  }
+
+  return {
+    rafQueue,
+    resizeObservers,
+    flushOneFrame,
+    flushAllFrames,
+    advanceTime(ms) {
+      now += ms;
+    },
+  };
+}
+
+test("Single click on #jumpLatestBtn converges across multi-wave content-visibility:auto scrollHeight growth", () => {
+  const { app, doc, win } = createAppTestHarness({ fullShell: true });
+  const env = installDeterministicScrollEnv(win);
+  const stream = doc.getElementById("stream");
+  const jumpBtn = doc.getElementById("jumpLatestBtn");
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: Array.from({ length: 120 }, (_, i) => ({
+      id: i + 1,
+      role: i % 2 === 0 ? "user" : "assistant",
+      text: "Long message #" + (i + 1),
+    })),
+    work: { jobs: [] },
+  });
+  env.flushAllFrames();
+
+  // Simulate user scrolled to the top where offscreen content-visibility:auto rows
+  // are estimated at 72px each (total scrollHeight initially heavily underestimated).
+  stream.clientHeight = 700;
+  stream.scrollHeight = 4200;
+  stream.scrollTop = 0;
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushAllFrames();
+
+  assert.equal(jumpBtn.classList.contains("visible"), true, "jump pill must show when scrolled to top");
+  assert.equal(app.getScrollState().pinnedToBottom, false);
+
+  const scrollCalls = [];
+  let expansionWave = 0;
+  stream.scrollTo = function (opts) {
+    scrollCalls.push({ top: opts.top, behavior: opts.behavior });
+    const maxTop = Math.max(0, stream.scrollHeight - stream.clientHeight);
+    stream.scrollTop = Math.min(opts.top, maxTop);
+    stream.dispatchEvent({ type: "scroll" });
+  };
+
+  // Single click on ↓ Latest
+  jumpBtn.dispatchEvent({ type: "click" });
+
+  assert.equal(scrollCalls.length, 1);
+  assert.equal(
+    scrollCalls[0].behavior,
+    "auto",
+    "far jump across unmeasured rows must jump directly instead of stalling in smooth scroll"
+  );
+  assert.equal(jumpBtn.classList.contains("visible"), false, "jump pill hides immediately on click");
+  assert.equal(app.getScrollState().pinnedToBottom, true);
+  assert.equal(app.getScrollState().bottomScrollActive, true);
+  const activeObserver = env.resizeObservers[env.resizeObservers.length - 1];
+  assert.ok(activeObserver && !activeObserver.disconnected, "ResizeObserver attached during convergence");
+
+  // Wave 1: bottom rows lay out from 72px to true height -> scrollHeight grows by +5300px
+  stream.scrollHeight = 9500;
+  expansionWave += 1;
+  env.flushOneFrame();
+  assert.equal(stream.scrollTop, 9500 - 700, "wave 1 rAF snaps to new bottom");
+  assert.equal(app.getScrollState().pinnedToBottom, true);
+
+  // Wave 2: another set of bottom rows expands via ResizeObserver -> +4700px
+  stream.scrollHeight = 14200;
+  expansionWave += 1;
+  activeObserver.trigger();
+  assert.equal(stream.scrollTop, 14200 - 700, "ResizeObserver immediately snaps to expanded bottom");
+  assert.equal(jumpBtn.classList.contains("visible"), false);
+
+  // Wave 3: final async layout tweak -> +600px
+  stream.scrollHeight = 14800;
+  expansionWave += 1;
+  env.flushOneFrame();
+  assert.equal(stream.scrollTop, 14800 - 700, "wave 3 rAF snaps to final true bottom");
+
+  // Drain quiet settle frames
+  env.flushAllFrames();
+
+  const finalDist = stream.scrollHeight - stream.scrollTop - stream.clientHeight;
+  assert.equal(expansionWave, 3);
+  assert.ok(finalDist <= 2, "must land at true bottom after single click, got dist=" + finalDist);
+  assert.equal(jumpBtn.classList.contains("visible"), false, "jump pill remains hidden at bottom");
+  assert.equal(app.getScrollState().pinnedToBottom, true);
+  assert.equal(app.getScrollState().bottomScrollActive, false, "convergence cleanly finishes");
+  assert.equal(activeObserver.disconnected, true, "ResizeObserver disconnected after settle");
+});
+
+test("Programmatic smooth scroll near bottom never unpins mid-flight and settles when height grows", () => {
+  const { app, doc, win } = createAppTestHarness({ fullShell: true });
+  const env = installDeterministicScrollEnv(win);
+  const stream = doc.getElementById("stream");
+  const jumpBtn = doc.getElementById("jumpLatestBtn");
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [{ id: 1, role: "assistant", text: "Hello" }],
+    work: { jobs: [] },
+  });
+  env.flushAllFrames();
+
+  stream.clientHeight = 700;
+  stream.scrollHeight = 2000;
+  stream.scrollTop = 900; // 400px from bottom -> within smooth threshold
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushAllFrames();
+
+  assert.equal(jumpBtn.classList.contains("visible"), true);
+
+  const behaviors = [];
+  stream.scrollTo = function (opts) {
+    behaviors.push(opts.behavior);
+    if (opts.behavior === "auto") {
+      stream.scrollTop = Math.min(opts.top, Math.max(0, stream.scrollHeight - stream.clientHeight));
+      stream.dispatchEvent({ type: "scroll" });
+    }
+    // For smooth scroll, browser animates across frames (does not move scrollTop synchronously)
+  };
+
+  jumpBtn.dispatchEvent({ type: "click" });
+  assert.equal(behaviors[0], "smooth", "near-bottom click uses smooth scroll");
+  assert.equal(app.getScrollState().bottomScrollMode, "smooth");
+  assert.equal(app.getScrollState().pinnedToBottom, true);
+  assert.equal(jumpBtn.classList.contains("visible"), false);
+
+  // Intermediate smooth-scroll frames (still > 96px away from bottom!) must NOT unpin or show pill
+  stream.scrollTop = 1020;
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushOneFrame();
+  assert.equal(app.getScrollState().pinnedToBottom, true, "intermediate frame must not unpin");
+  assert.equal(jumpBtn.classList.contains("visible"), false, "pill must not flash mid-smooth-scroll");
+
+  stream.scrollTop = 1140;
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushOneFrame();
+  assert.equal(app.getScrollState().pinnedToBottom, true);
+
+  // Suppose scrollHeight grew by 80px during smooth scroll, so scrollend fires short of true bottom
+  stream.scrollHeight = 2080;
+  stream.scrollTop = 1300; // 80px short of 1380
+  stream.dispatchEvent({ type: "scroll" });
+  stream.dispatchEvent({ type: "scrollend" });
+  env.flushAllFrames();
+
+  assert.equal(
+    stream.scrollHeight - stream.scrollTop - stream.clientHeight,
+    0,
+    "scrollend promotes to converge and closes remaining 80px gap"
+  );
+  assert.equal(app.getScrollState().pinnedToBottom, true);
+  assert.equal(app.getScrollState().bottomScrollActive, false);
+  assert.equal(jumpBtn.classList.contains("visible"), false);
+});
+
+test("Smooth scroll promotes immediately to instant convergence when offscreen rows expand mid-flight", () => {
+  const { app, doc, win } = createAppTestHarness({ fullShell: true });
+  const env = installDeterministicScrollEnv(win);
+  const stream = doc.getElementById("stream");
+  const jumpBtn = doc.getElementById("jumpLatestBtn");
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [{ id: 1, role: "assistant", text: "Hello" }],
+    work: { jobs: [] },
+  });
+  env.flushAllFrames();
+
+  stream.clientHeight = 700;
+  stream.scrollHeight = 2000;
+  stream.scrollTop = 900; // 400px estimated -> starts in smooth mode
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushAllFrames();
+
+  stream.scrollTo = function (opts) {
+    if (opts.behavior === "auto") {
+      stream.scrollTop = Math.min(opts.top, Math.max(0, stream.scrollHeight - stream.clientHeight));
+      stream.dispatchEvent({ type: "scroll" });
+    }
+  };
+
+  jumpBtn.dispatchEvent({ type: "click" });
+  assert.equal(app.getScrollState().bottomScrollMode, "smooth");
+
+  // Unmeasured content-visibility:auto rows below suddenly expand by +3000px
+  stream.scrollHeight = 5000;
+  env.flushOneFrame();
+  assert.equal(
+    app.getScrollState().bottomScrollMode,
+    "converge",
+    "large mid-smooth height growth must immediately promote to instant convergence"
+  );
+  assert.equal(stream.scrollTop, 4300);
+
+  env.flushAllFrames();
+  assert.equal(stream.scrollHeight - stream.scrollTop - stream.clientHeight, 0);
+  assert.equal(jumpBtn.classList.contains("visible"), false);
+});
+
+test("User upward scrolling (wheel, touch, pointerdown, keydown, upward scroll delta) immediately cancels bottom-scroll convergence", () => {
+  const { app, doc, win } = createAppTestHarness({ fullShell: true });
+  const env = installDeterministicScrollEnv(win);
+  const stream = doc.getElementById("stream");
+  const jumpBtn = doc.getElementById("jumpLatestBtn");
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [{ id: 1, role: "assistant", text: "Hello" }],
+    work: { jobs: [] },
+  });
+  env.flushAllFrames();
+
+  stream.clientHeight = 700;
+  stream.scrollHeight = 6000;
+  let scrollCalls = [];
+  stream.scrollTo = function (opts) {
+    scrollCalls.push(opts);
+    if (opts.behavior === "auto") {
+      stream.scrollTop = Math.min(opts.top, Math.max(0, stream.scrollHeight - stream.clientHeight));
+    }
+  };
+
+  // 1. Upward wheel cancels active smooth scroll and halts compositor animation
+  stream.scrollTop = 4900; // 400px from bottom -> smooth mode
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushAllFrames();
+  scrollCalls = [];
+  jumpBtn.dispatchEvent({ type: "click" });
+  assert.equal(app.getScrollState().bottomScrollActive, true);
+  assert.equal(app.getScrollState().bottomScrollMode, "smooth");
+
+  stream.dispatchEvent({ type: "wheel", deltaY: -120 });
+  assert.equal(app.getScrollState().bottomScrollActive, false, "wheel up cancels immediately");
+  assert.equal(app.getScrollState().pinnedToBottom, false);
+  assert.equal(jumpBtn.classList.contains("visible"), true, "jump pill returns after user wheel up");
+  assert.ok(
+    scrollCalls.some((c) => c.behavior === "auto" && c.top === 4900),
+    "cancelling smooth scroll must halt browser smooth animation at current scrollTop"
+  );
+  // Subsequent layout growth + rAF must NOT yank scrollTop back down
+  stream.scrollHeight = 9000;
+  env.flushAllFrames();
+  assert.equal(stream.scrollTop, 4900, "cancelled convergence must never fight user scroll");
+
+  // 2. touchstart cancels convergence immediately
+  stream.scrollTop = 0;
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushAllFrames();
+  jumpBtn.dispatchEvent({ type: "click" });
+  assert.equal(app.getScrollState().bottomScrollActive, true);
+  stream.scrollTop = 1200;
+  stream.dispatchEvent({ type: "touchstart" });
+  assert.equal(app.getScrollState().bottomScrollActive, false);
+  stream.scrollHeight = 11000;
+  env.flushAllFrames();
+  assert.equal(stream.scrollTop, 1200, "touchstart cancel prevents further snaps");
+
+  // 3. pointerdown cancels convergence immediately
+  stream.scrollTop = 0;
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushAllFrames();
+  jumpBtn.dispatchEvent({ type: "click" });
+  assert.equal(app.getScrollState().bottomScrollActive, true);
+  stream.scrollTop = 2000;
+  stream.dispatchEvent({ type: "pointerdown" });
+  assert.equal(app.getScrollState().bottomScrollActive, false);
+  stream.scrollHeight = 13000;
+  env.flushAllFrames();
+  assert.equal(stream.scrollTop, 2000);
+
+  // 4. PageUp keydown cancels convergence when focus is not in editable field
+  stream.scrollTop = 0;
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushAllFrames();
+  jumpBtn.dispatchEvent({ type: "click" });
+  assert.equal(app.getScrollState().bottomScrollActive, true);
+  stream.scrollTop = 3000;
+  doc.body.dispatchEvent({ type: "keydown", key: "PageUp", preventDefault() {} });
+  assert.equal(app.getScrollState().bottomScrollActive, false);
+  stream.scrollHeight = 15000;
+  env.flushAllFrames();
+  assert.equal(stream.scrollTop, 3000);
+
+  // 5. Upward scroll delta (e.g. scrollbar drag) cancels convergence immediately
+  stream.scrollTop = 0;
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushAllFrames();
+  jumpBtn.dispatchEvent({ type: "click" });
+  assert.equal(app.getScrollState().bottomScrollActive, true);
+  stream.scrollTop = 4000; // moved up dramatically from 14300 -> 4000 while distance increased
+  stream.dispatchEvent({ type: "scroll" });
+  assert.equal(app.getScrollState().bottomScrollActive, false, "upward scroll delta cancels immediately");
+  assert.equal(jumpBtn.classList.contains("visible"), true);
+  stream.scrollHeight = 18000;
+  env.flushAllFrames();
+  assert.equal(stream.scrollTop, 4000);
+
+  // 6. Offscreen row shrinkage above viewport (scrollTop and scrollHeight drop equally, dist stays 0)
+  // must NOT falsely cancel convergence
+  stream.scrollTop = 0;
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushAllFrames();
+  jumpBtn.dispatchEvent({ type: "click" });
+  assert.equal(app.getScrollState().bottomScrollActive, true);
+  stream.scrollHeight = 17940; // shrank by 60px
+  stream.scrollTop = 17940 - 700; // clamped down by 60px, dist still 0
+  stream.dispatchEvent({ type: "scroll" });
+  assert.equal(
+    app.getScrollState().bottomScrollActive,
+    true,
+    "height shrinkage with dist=0 must not falsely cancel convergence"
+  );
+  env.flushAllFrames();
+  assert.equal(app.getScrollState().pinnedToBottom, true);
+});
+
+test("Jump-to-bottom from scrollTop=0 does not accidentally trigger loadEarlierTranscript, and thread restore cancels active convergence", () => {
+  let earlierFetches = 0;
+  const { app, doc, win } = createAppTestHarness({
+    fullShell: true,
+    fetch: async (url) => {
+      if (String(url).includes("/api/transcript?before=")) {
+        earlierFetches += 1;
+      }
+      return {
+        ok: true,
+        status: 200,
+        async json() {
+          return { entries: [], has_more: false };
+        },
+      };
+    },
+  });
+  const env = installDeterministicScrollEnv(win);
+  const stream = doc.getElementById("stream");
+  const jumpBtn = doc.getElementById("jumpLatestBtn");
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [
+      { id: 10, role: "user", text: "Older" },
+      { id: 11, role: "assistant", text: "Newer" },
+    ],
+    has_more: true,
+    oldest_cursor: "10",
+    work: { jobs: [{ id: "dlg_99", title: "Background work", state: "running" }] },
+  });
+  env.flushAllFrames();
+
+  stream.clientHeight = 600;
+  stream.scrollHeight = 1000;
+  stream.scrollTop = 20; // near top, within smooth threshold (380px)
+  stream.scrollTo = function (opts) {
+    if (opts.behavior === "auto") {
+      stream.scrollTop = Math.min(opts.top, Math.max(0, stream.scrollHeight - stream.clientHeight));
+    }
+  };
+
+  // Click ↓ Latest while at scrollTop=20 -> intermediate scroll at scrollTop=30 must NOT loadEarlierTranscript
+  jumpBtn.dispatchEvent({ type: "click" });
+  stream.scrollTop = 30;
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushOneFrame();
+  assert.equal(
+    earlierFetches,
+    0,
+    "active jump-to-bottom must not trigger loadEarlierTranscript on early frames"
+  );
+
+  // Switching thread to delegation must cancel active bottom-scroll convergence
+  app.openDelegationThread("dlg_99");
+  assert.equal(app.getScrollState().bottomScrollActive, false);
+  assert.equal(stream.scrollTop, 0);
+  env.flushAllFrames();
+  assert.equal(stream.scrollTop, 0, "cancelled convergence must not yank delegation thread to bottom");
+});
+
+test("Command palette 'Jump to Live / Latest' converges to true bottom and editable ArrowUp does not cancel convergence", () => {
+  const { app, doc, win } = createAppTestHarness({ fullShell: true });
+  const env = installDeterministicScrollEnv(win);
+  const stream = doc.getElementById("stream");
+  const jumpBtn = doc.getElementById("jumpLatestBtn");
+  const composer = doc.getElementById("composerInput");
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [
+      { id: 1, role: "user", text: "First" },
+      { id: 2, role: "assistant", text: "Latest" },
+    ],
+    work: { jobs: [] },
+  });
+  env.flushAllFrames();
+
+  stream.clientHeight = 600;
+  stream.scrollHeight = 4000;
+  stream.scrollTop = 0;
+  stream.dispatchEvent({ type: "scroll" });
+  env.flushAllFrames();
+
+  stream.scrollTo = function (opts) {
+    stream.scrollTop = Math.min(opts.top, Math.max(0, stream.scrollHeight - stream.clientHeight));
+    stream.dispatchEvent({ type: "scroll" });
+  };
+
+  // Open Command Palette via Cmd+K, search "Jump to Live", press Enter
+  doc.body.dispatchEvent({
+    type: "keydown",
+    key: "k",
+    metaKey: true,
+    ctrlKey: false,
+    preventDefault() {},
+  });
+  const searchInput = doc.getElementById("workSearchInput");
+  searchInput.value = "Jump to Live";
+  searchInput.dispatchEvent({ type: "input" });
+  searchInput.dispatchEvent({ type: "keydown", key: "Enter", preventDefault() {} });
+
+  assert.equal(app.getScrollState().bottomScrollActive, true);
+  assert.equal(stream.scrollTop, 3400);
+
+  // Focusing composer and pressing ArrowUp must NOT cancel bottom-scroll convergence
+  composer.focus();
+  doc.body.dispatchEvent({ type: "keydown", key: "ArrowUp", preventDefault() {} });
+  assert.equal(
+    app.getScrollState().bottomScrollActive,
+    true,
+    "ArrowUp inside editable composer must not cancel bottom scroll"
+  );
+
+  // Offscreen rows expand while converging
+  stream.scrollHeight = 7600;
+  env.flushAllFrames();
+
+  assert.equal(stream.scrollHeight - stream.scrollTop - stream.clientHeight, 0);
+  assert.equal(jumpBtn.classList.contains("visible"), false);
+  assert.equal(app.getScrollState().pinnedToBottom, true);
+  assert.equal(app.getScrollState().bottomScrollActive, false);
+});

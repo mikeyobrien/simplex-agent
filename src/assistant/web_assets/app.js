@@ -7814,6 +7814,30 @@
     let mobileScrollTimer = null;
     let liveStreamRaf = null;
     let streamPinnedToBottom = true;
+    const BOTTOM_SCROLL_SETTLE_PX = 2;
+    const BOTTOM_SCROLL_STABLE_FRAMES = 3;
+    const BOTTOM_SCROLL_MAX_FRAMES = 36;
+    const BOTTOM_SCROLL_MAX_MS = 900;
+    const BOTTOM_SCROLL_SMOOTH_MAX_DIST_MULTIPLIER = 1.5;
+    const BOTTOM_SCROLL_SMOOTH_MIN_DIST_PX = 600;
+    const BOTTOM_SCROLL_SMOOTH_GROWTH_SNAP_PX = 120;
+    const BOTTOM_SCROLL_SMOOTH_STALL_FRAMES = 4;
+    const bottomScroll = {
+      active: false,
+      mode: "idle",
+      token: 0,
+      rafId: null,
+      resizeObserver: null,
+      startedAt: 0,
+      frames: 0,
+      stableFrames: 0,
+      stallFrames: 0,
+      startScrollHeight: 0,
+      lastScrollHeight: 0,
+      lastScrollTop: 0,
+      lastDistance: 0,
+      lastObservedScrollTop: 0,
+    };
     let railTriggerEl = null;
     const delegationFetchGen = new Map();
 
@@ -10061,7 +10085,7 @@
       const follow =
         store.activeThread.type === "assistant" &&
         (msg?.type === "snapshot" || msg?.type === "work_update") &&
-        isNearBottom();
+        isFollowingBottom();
       const anchor =
         msg?.type === "snapshot" && currentSocketIsReconnect ? readingPosition() : null;
       const hadDraftConflict = store.draft.conflict;
@@ -10207,7 +10231,7 @@
           const entryRole = res.entry.role;
           if (
             store.activeThread.type === "assistant" &&
-            !isNearBottom() &&
+            !isFollowingBottom() &&
             (entryRole === "assistant" || entryRole === "user") &&
             res.entry.id != null
           ) {
@@ -12053,6 +12077,7 @@
 
     function focusQuestion(card) {
       if (!card) return;
+      cancelBottomScroll();
       card.scrollIntoView({ block: "center" });
       card.querySelector(".btn-choice").focus({ preventScroll: true });
     }
@@ -12091,6 +12116,7 @@
       const key = threadScrollKey(thread);
       const saved = threadScrollState.get(key);
       if (thread.type === "work") {
+        cancelBottomScroll();
         if (els.wdListPane && saved) {
           els.wdListPane.scrollTop = saved.scrollTop;
         }
@@ -12101,13 +12127,16 @@
         if (!saved || saved.pinnedToBottom) {
           scrollToBottom(false);
         } else {
+          cancelBottomScroll();
           streamPinnedToBottom = false;
           els.stream.scrollTop = saved.scrollTop;
           updateJumpLatestPill();
         }
       } else if (saved) {
+        cancelBottomScroll();
         els.stream.scrollTop = saved.scrollTop;
       } else {
+        cancelBottomScroll();
         els.stream.scrollTop = 0;
       }
     }
@@ -12551,7 +12580,7 @@
       if (
         store.activeThread.type !== "assistant" ||
         !els.stream?.getBoundingClientRect ||
-        isNearBottom()
+        isFollowingBottom()
       )
         return null;
       const bounds = els.stream.getBoundingClientRect();
@@ -12564,20 +12593,291 @@
       return null;
     }
 
+    function getStreamDistanceFromBottom() {
+      if (!els.stream) return 0;
+      const sh = Number(els.stream.scrollHeight) || 0;
+      const st = Number(els.stream.scrollTop) || 0;
+      const ch = Number(els.stream.clientHeight) || 0;
+      return Math.max(0, sh - st - ch);
+    }
+
     function isNearBottom() {
       if (!els.stream) return true;
       return els.stream.scrollHeight - els.stream.scrollTop - els.stream.clientHeight < 96;
     }
 
+    function isFollowingBottom() {
+      return isNearBottom() || bottomScroll.active;
+    }
+
+    function prefersReducedMotion() {
+      try {
+        return Boolean(
+          typeof win.matchMedia === "function" &&
+            win.matchMedia("(prefers-reduced-motion: reduce)").matches
+        );
+      } catch (_) {
+        return false;
+      }
+    }
+
+    function bottomScrollNowMs() {
+      if (win.performance && typeof win.performance.now === "function") {
+        return win.performance.now();
+      }
+      return Date.now();
+    }
+
+    function detachBottomScrollWatchers() {
+      if (bottomScroll.rafId !== null) {
+        if (typeof win.cancelAnimationFrame === "function") {
+          win.cancelAnimationFrame(bottomScroll.rafId);
+        }
+        bottomScroll.rafId = null;
+      }
+      if (bottomScroll.resizeObserver) {
+        try {
+          bottomScroll.resizeObserver.disconnect();
+        } catch (_) {}
+        bottomScroll.resizeObserver = null;
+      }
+    }
+
+    function recordBottomScrollSnapshot() {
+      if (!els.stream) return;
+      const curSh = Number(els.stream.scrollHeight) || 0;
+      const curSt = Number(els.stream.scrollTop) || 0;
+      const curDist = getStreamDistanceFromBottom();
+      bottomScroll.lastScrollHeight = curSh;
+      bottomScroll.lastScrollTop = curSt;
+      bottomScroll.lastDistance = curDist;
+      bottomScroll.lastObservedScrollTop = curSt;
+    }
+
+    function snapStreamToBottom() {
+      if (!els.stream) return;
+      if (typeof els.stream.scrollTo === "function") {
+        els.stream.scrollTo({
+          top: els.stream.scrollHeight,
+          behavior: "auto",
+        });
+      } else {
+        els.stream.scrollTop = els.stream.scrollHeight;
+      }
+    }
+
+    function finishBottomScroll() {
+      detachBottomScrollWatchers();
+      bottomScroll.active = false;
+      bottomScroll.mode = "idle";
+      bottomScroll.token += 1;
+      streamPinnedToBottom = isNearBottom();
+      updateJumpLatestPill();
+    }
+
+    function cancelBottomScroll(opts) {
+      if (!bottomScroll.active && bottomScroll.rafId === null && !bottomScroll.resizeObserver) {
+        return false;
+      }
+      const wasSmooth = bottomScroll.mode === "smooth";
+      detachBottomScrollWatchers();
+      bottomScroll.active = false;
+      bottomScroll.mode = "idle";
+      bottomScroll.token += 1;
+      const options = opts || {};
+      if (options.userInitiated) {
+        cancelPendingMobileScroll();
+        if (wasSmooth && els.stream && typeof els.stream.scrollTo === "function") {
+          els.stream.scrollTo({
+            top: els.stream.scrollTop,
+            behavior: "auto",
+          });
+        }
+        streamPinnedToBottom = isNearBottom();
+        updateJumpLatestPill();
+      }
+      return true;
+    }
+
+    function ensureBottomScrollTick(token) {
+      if (bottomScroll.rafId !== null || typeof win.requestAnimationFrame !== "function") return;
+      bottomScroll.rafId = win.requestAnimationFrame(function () {
+        tickBottomScroll(token);
+      });
+    }
+
+    function promoteSmoothBottomScrollToConverge() {
+      if (!bottomScroll.active || bottomScroll.mode !== "smooth") return;
+      bottomScroll.mode = "converge";
+      bottomScroll.stableFrames = 0;
+      bottomScroll.stallFrames = 0;
+      bottomScroll.frames = 0;
+      bottomScroll.startedAt = bottomScrollNowMs();
+      if (getStreamDistanceFromBottom() > BOTTOM_SCROLL_SETTLE_PX) {
+        snapStreamToBottom();
+      }
+      recordBottomScrollSnapshot();
+      ensureBottomScrollTick(bottomScroll.token);
+    }
+
+    function attachBottomScrollResizeObserver(token) {
+      if (bottomScroll.resizeObserver) return;
+      if (typeof win.ResizeObserver !== "function" || !els.streamInner) return;
+      try {
+        const observer = new win.ResizeObserver(function () {
+          if (!bottomScroll.active || bottomScroll.token !== token || !els.stream) return;
+          const curSh = Number(els.stream.scrollHeight) || 0;
+          if (bottomScroll.mode === "smooth") {
+            if (curSh > bottomScroll.startScrollHeight + BOTTOM_SCROLL_SMOOTH_GROWTH_SNAP_PX) {
+              promoteSmoothBottomScrollToConverge();
+            }
+            return;
+          }
+          if (
+            getStreamDistanceFromBottom() > BOTTOM_SCROLL_SETTLE_PX ||
+            curSh !== bottomScroll.lastScrollHeight
+          ) {
+            bottomScroll.stableFrames = 0;
+            snapStreamToBottom();
+            recordBottomScrollSnapshot();
+            ensureBottomScrollTick(token);
+          }
+        });
+        observer.observe(els.streamInner);
+        bottomScroll.resizeObserver = observer;
+      } catch (_) {
+        bottomScroll.resizeObserver = null;
+      }
+    }
+
+    function tickBottomScroll(token) {
+      bottomScroll.rafId = null;
+      if (!bottomScroll.active || bottomScroll.token !== token || !els.stream) return;
+
+      bottomScroll.frames += 1;
+      const elapsed = bottomScrollNowMs() - bottomScroll.startedAt;
+      const curSh = Number(els.stream.scrollHeight) || 0;
+      const curSt = Number(els.stream.scrollTop) || 0;
+      const curDist = getStreamDistanceFromBottom();
+
+      if (bottomScroll.mode === "smooth") {
+        if (curSh > bottomScroll.startScrollHeight + BOTTOM_SCROLL_SMOOTH_GROWTH_SNAP_PX) {
+          promoteSmoothBottomScrollToConverge();
+          return;
+        }
+        if (curDist <= BOTTOM_SCROLL_SETTLE_PX) {
+          promoteSmoothBottomScrollToConverge();
+          return;
+        }
+        if (Math.abs(curSt - bottomScroll.lastObservedScrollTop) < 0.5) {
+          bottomScroll.stallFrames += 1;
+          if (bottomScroll.stallFrames >= BOTTOM_SCROLL_SMOOTH_STALL_FRAMES) {
+            promoteSmoothBottomScrollToConverge();
+            return;
+          }
+        } else {
+          bottomScroll.stallFrames = 0;
+        }
+        bottomScroll.lastObservedScrollTop = curSt;
+        bottomScroll.lastScrollHeight = curSh;
+        if (curSt >= bottomScroll.lastScrollTop || curDist <= bottomScroll.lastDistance) {
+          bottomScroll.lastScrollTop = curSt;
+          bottomScroll.lastDistance = curDist;
+        }
+        if (bottomScroll.frames >= BOTTOM_SCROLL_MAX_FRAMES || elapsed >= BOTTOM_SCROLL_MAX_MS) {
+          promoteSmoothBottomScrollToConverge();
+          return;
+        }
+        ensureBottomScrollTick(token);
+        return;
+      }
+
+      if (curDist > BOTTOM_SCROLL_SETTLE_PX || curSh !== bottomScroll.lastScrollHeight) {
+        bottomScroll.stableFrames = 0;
+        snapStreamToBottom();
+        recordBottomScrollSnapshot();
+      } else {
+        bottomScroll.stableFrames += 1;
+      }
+
+      if (bottomScroll.stableFrames >= BOTTOM_SCROLL_STABLE_FRAMES) {
+        finishBottomScroll();
+        return;
+      }
+      if (bottomScroll.frames >= BOTTOM_SCROLL_MAX_FRAMES || elapsed >= BOTTOM_SCROLL_MAX_MS) {
+        if (getStreamDistanceFromBottom() > BOTTOM_SCROLL_SETTLE_PX) {
+          snapStreamToBottom();
+        }
+        finishBottomScroll();
+        return;
+      }
+      ensureBottomScrollTick(token);
+    }
+
     function scrollToBottom(smooth) {
       if (!els.stream || typeof els.stream.scrollTo !== "function") return;
+      const dist = getStreamDistanceFromBottom();
+      const ch = Number(els.stream.clientHeight) || 0;
+      const smoothThreshold = Math.max(
+        ch * BOTTOM_SCROLL_SMOOTH_MAX_DIST_MULTIPLIER,
+        BOTTOM_SCROLL_SMOOTH_MIN_DIST_PX
+      );
+      const useSmooth = Boolean(
+        smooth &&
+          !prefersReducedMotion() &&
+          dist > 0 &&
+          dist <= smoothThreshold &&
+          typeof win.requestAnimationFrame === "function"
+      );
+
       streamPinnedToBottom = true;
       store.unreadNewCount = 0;
-      els.stream.scrollTo({
-        top: els.stream.scrollHeight,
-        behavior: smooth ? "smooth" : "auto",
-      });
+
+      if (!useSmooth && bottomScroll.active && bottomScroll.mode === "converge") {
+        bottomScroll.startedAt = bottomScrollNowMs();
+        bottomScroll.frames = 0;
+        bottomScroll.stableFrames = 0;
+        snapStreamToBottom();
+        recordBottomScrollSnapshot();
+        updateJumpLatestPill();
+        ensureBottomScrollTick(bottomScroll.token);
+        return;
+      }
+
+      detachBottomScrollWatchers();
+      const token = bottomScroll.token + 1;
+      bottomScroll.token = token;
+      bottomScroll.active = true;
+      bottomScroll.mode = useSmooth ? "smooth" : "converge";
+      bottomScroll.startedAt = bottomScrollNowMs();
+      bottomScroll.frames = 0;
+      bottomScroll.stableFrames = 0;
+      bottomScroll.stallFrames = 0;
+      bottomScroll.startScrollHeight = Number(els.stream.scrollHeight) || 0;
+
+      if (useSmooth) {
+        recordBottomScrollSnapshot();
+        els.stream.scrollTo({
+          top: els.stream.scrollHeight,
+          behavior: "smooth",
+        });
+        updateJumpLatestPill();
+        attachBottomScrollResizeObserver(token);
+        ensureBottomScrollTick(token);
+        return;
+      }
+
+      snapStreamToBottom();
+      recordBottomScrollSnapshot();
       updateJumpLatestPill();
+
+      if (typeof win.requestAnimationFrame !== "function") {
+        finishBottomScroll();
+        return;
+      }
+
+      attachBottomScrollResizeObserver(token);
+      ensureBottomScrollTick(token);
     }
 
     function resolveDelegationLabel(cleanId) {
@@ -13578,7 +13878,7 @@
 
     function patchLiveStreamingNodes() {
       if (!els.streamInner || store.activeThread.type !== "assistant") return;
-      const stick = isNearBottom();
+      const stick = isFollowingBottom();
       let liveHost = doc.getElementById("liveStreamHost");
       const hasReasoning = store.turn.streaming_reasoning.length > 0;
       const hasText = store.turn.streaming_text.length > 0;
@@ -13766,7 +14066,7 @@
 
     function updateJumpLatestPill() {
       if (!els.jumpLatestBtn) return;
-      const nearBottom = isNearBottom();
+      const nearBottom = isFollowingBottom();
       const count = store.unreadNewCount || 0;
       const isLiveStreaming = Boolean(
         store.activeThread.type === "assistant" &&
@@ -13800,6 +14100,7 @@
         !store.transcriptOldestCursor
       )
         return;
+      cancelBottomScroll();
       const reqGen = store.transcriptGeneration || 0;
       const reqCursor = store.transcriptOldestCursor;
       store.transcriptLoadingEarlier = true;
@@ -13850,6 +14151,7 @@
       const detail = store.delegationDetails.get(id);
       if (!detail || !detail.has_more || detail.oldest_cursor == null || detail._loadingEarlier)
         return;
+      cancelBottomScroll();
       const reqCursor = detail.oldest_cursor;
       detail._loadingEarlier = true;
       renderDelegationStream();
@@ -13940,7 +14242,7 @@
     function renderAssistantStream(autoScroll, opts) {
       if (!els.streamInner) return;
       const options = opts || {};
-      const stick = autoScroll && isNearBottom();
+      const stick = autoScroll && isFollowingBottom();
       const wasAssistant = els.streamInner.classList.contains("stream-assistant");
       els.streamInner.classList.add("stream-assistant");
 
@@ -13953,6 +14255,7 @@
         !store.transcriptHasMore;
 
       if (isEmpty) {
+        cancelBottomScroll();
         cancelScheduledLiveStreamPatch();
         els.streamInner.innerHTML = "";
         const empty = doc.createElement("div");
@@ -21022,13 +21325,20 @@
 
       if (els.stream) {
         let streamScrollRaf = null;
+        const cancelBottomScrollFromUser = function () {
+          if (!bottomScroll.active) return;
+          cancelBottomScroll({ userInitiated: true });
+        };
         const flushStreamScrollUi = function () {
           streamScrollRaf = null;
-          const nearBottom = isNearBottom();
-          streamPinnedToBottom = nearBottom;
+          if (!bottomScroll.active) {
+            const nearBottom = isNearBottom();
+            streamPinnedToBottom = nearBottom;
+          }
           renderNeedsYouStrip();
           updateJumpLatestPill();
           if (
+            !bottomScroll.active &&
             store.activeThread.type === "assistant" &&
             els.stream.scrollTop <= 48 &&
             store.transcriptHasMore &&
@@ -21038,11 +21348,69 @@
           }
         };
         els.stream.addEventListener(
+          "wheel",
+          function (e) {
+            if (e && typeof e.deltaY === "number" && e.deltaY < 0) {
+              cancelBottomScrollFromUser();
+            }
+          },
+          { passive: true }
+        );
+        els.stream.addEventListener(
+          "touchstart",
+          function () {
+            cancelBottomScrollFromUser();
+          },
+          { passive: true }
+        );
+        els.stream.addEventListener(
+          "touchmove",
+          function () {
+            cancelBottomScrollFromUser();
+          },
+          { passive: true }
+        );
+        els.stream.addEventListener(
+          "pointerdown",
+          function () {
+            cancelBottomScrollFromUser();
+          },
+          { passive: true }
+        );
+        els.stream.addEventListener(
+          "scrollend",
+          function () {
+            if (bottomScroll.active && bottomScroll.mode === "smooth") {
+              promoteSmoothBottomScrollToConverge();
+            }
+          },
+          { passive: true }
+        );
+        els.stream.addEventListener(
           "scroll",
           function () {
-            streamPinnedToBottom = isNearBottom();
+            if (bottomScroll.active) {
+              const curSt = Number(els.stream.scrollTop) || 0;
+              const curSh = Number(els.stream.scrollHeight) || 0;
+              const curDist = getStreamDistanceFromBottom();
+              const movedUp =
+                curSt < bottomScroll.lastScrollTop - 2 &&
+                curDist > bottomScroll.lastDistance + 2;
+              if (movedUp) {
+                cancelBottomScrollFromUser();
+              } else {
+                if (curSt >= bottomScroll.lastScrollTop || curDist <= bottomScroll.lastDistance) {
+                  bottomScroll.lastScrollTop = curSt;
+                  bottomScroll.lastDistance = curDist;
+                }
+                bottomScroll.lastScrollHeight = curSh;
+                streamPinnedToBottom = true;
+              }
+            } else {
+              streamPinnedToBottom = isNearBottom();
+            }
             if (typeof win.requestAnimationFrame === "function") {
-              if (streamScrollRaf == null) {
+              if (streamScrollRaf === null) {
                 streamScrollRaf = win.requestAnimationFrame(flushStreamScrollUi);
               }
             } else {
@@ -21384,7 +21752,7 @@
             mobileBlurTimer = null;
           }
           if (win.innerWidth < MOBILE_BREAKPOINT) {
-            streamPinnedToBottom = isNearBottom();
+            streamPinnedToBottom = isFollowingBottom();
             mobileComposerFocused = true;
             scheduleMobileViewportSync({ keepBottom: true });
           }
@@ -21880,6 +22248,30 @@
 
       doc.addEventListener("keydown", function (e) {
         const mod = e.metaKey || e.ctrlKey;
+        if (
+          bottomScroll.active &&
+          !mod &&
+          !e.altKey &&
+          (e.key === "ArrowUp" ||
+            e.key === "PageUp" ||
+            e.key === "Home" ||
+            (e.key === " " && e.shiftKey))
+        ) {
+          const keyTag =
+            doc.activeElement && doc.activeElement.tagName
+              ? doc.activeElement.tagName.toLowerCase()
+              : "";
+          const keyEditable =
+            keyTag === "input" ||
+            keyTag === "textarea" ||
+            keyTag === "select" ||
+            (doc.activeElement &&
+              doc.activeElement.getAttribute &&
+              doc.activeElement.getAttribute("contenteditable") === "true");
+          if (!keyEditable) {
+            cancelBottomScroll({ userInitiated: true });
+          }
+        }
         if (mod && e.shiftKey && e.key.toLowerCase() === "a") {
           e.preventDefault();
           if (activityDrawerOpen) closeActivityDrawer();
@@ -22093,6 +22485,15 @@
       toggleInlineWorkSteps: toggleInlineWorkSteps,
       clearAwayChanges: clearAwayChanges,
       threadScrollState: threadScrollState,
+      scrollToBottom: scrollToBottom,
+      isNearBottom: isNearBottom,
+      getScrollState: function () {
+        return {
+          pinnedToBottom: streamPinnedToBottom,
+          bottomScrollActive: bottomScroll.active,
+          bottomScrollMode: bottomScroll.mode,
+        };
+      },
       getAde: function () {
         return ade;
       },
