@@ -374,8 +374,24 @@ async function runBrowserScenario(browser, baseUrl, token, opts) {
 
     let echoed = false;
     if (echoMarker) {
+      // Wait for initial fit/resize debounce to settle and shell prompt to appear
+      // so SIGWINCH/reflow cannot overwrite the first command's output line.
+      await page
+        .waitForFunction(
+          () => {
+            const st = window.SimplexTerminal ? window.SimplexTerminal.getState() : null;
+            return Boolean(
+              st &&
+                !st.hasPendingResizeTimer &&
+                window.SimplexTerminal.readScreenText().trim().length > 0
+            );
+          },
+          null,
+          { timeout: 5000 }
+        )
+        .catch(() => {});
       await page.evaluate((marker) => {
-        window.SimplexTerminal.sendInput(`printf '${marker}\\n'\n`);
+        window.SimplexTerminal.sendInput(`printf '${marker}\\n'\r`);
       }, echoMarker);
       for (let i = 0; i < 30; i++) {
         await sleep(150);
@@ -385,7 +401,17 @@ async function runBrowserScenario(browser, baseUrl, token, opts) {
           break;
         }
       }
-      assert.equal(echoed, true, `[${name}] PTY echo marker ${echoMarker} not rendered in Ghostty`);
+      if (!echoed) {
+        const lastScreen = await page.evaluate(() => ({
+          state: window.SimplexTerminal.getState(),
+          text: window.SimplexTerminal.readScreenText().replace(/\n+$/, ""),
+        }));
+        assert.equal(
+          echoed,
+          true,
+          `[${name}] PTY echo marker ${echoMarker} not rendered in Ghostty: ${JSON.stringify(lastScreen)}`
+        );
+      }
     }
 
     const finalState = await page.evaluate(() => ({
