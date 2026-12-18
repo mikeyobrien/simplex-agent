@@ -15,7 +15,7 @@ pub const default_snapshot_entries: usize = 50;
 pub const max_transcript_page_limit: usize = 100;
 pub const max_surface_label_bytes: usize = 64;
 pub const journal_entry_id_base: u64 = 1_000_000_000_000;
-const max_journal_chain_depth: usize = 16;
+const max_journal_chain_depth: usize = 1024;
 pub const max_streaming_text_bytes: usize = 256 * 1024;
 pub const max_streaming_reasoning_bytes: usize = 64 * 1024;
 pub const max_draft_bytes: usize = 64 * 1024;
@@ -3911,7 +3911,18 @@ const JournalScan = struct {
                     try self.advisory_turns.put(self.allocator, offset, {});
                     return;
                 }
-                try self.appendUser(offset, rec.timestamp_ms, req.text);
+                if (std.mem.trim(u8, req.text, " \t\r\n").len > 0) {
+                    try self.appendUser(offset, rec.timestamp_ms, req.text);
+                } else if (req.images.len > 0) {
+                    try self.items.ensureUnusedCapacity(self.allocator, 1);
+                    self.items.appendAssumeCapacity(.{
+                        .session_id = self.session_id,
+                        .record_offset = offset,
+                        .role = "user",
+                        .text = try self.allocator.dupe(u8, ""),
+                        .ts_ms = rec.timestamp_ms,
+                    });
+                }
             },
             .external_trigger_goal => |goal| try self.appendUser(offset, rec.timestamp_ms, goal.text),
             .model_reply => |reply| {
@@ -3925,13 +3936,13 @@ const JournalScan = struct {
             .handback_report => |report| try self.appendAssistant(offset, rec.timestamp_ms, report.text, report.keys),
             .delegation_queued => |ev| {
                 try self.items.ensureUnusedCapacity(self.allocator, 1);
-                const text = try std.fmt.allocPrint(self.allocator, "Delegation #{d} queued: {s}", .{ ev.queued.numeric_id, ev.queued.title });
+                const text = try ev.queued.formatLabel(self.allocator);
                 errdefer self.allocator.free(text);
                 const delegation_id = try self.allocator.dupe(u8, ev.queued.id);
                 self.items.appendAssumeCapacity(.{
                     .session_id = self.session_id,
                     .record_offset = offset,
-                    .role = "notice",
+                    .role = "delegation_queued",
                     .text = text,
                     .ts_ms = rec.timestamp_ms,
                     .delegation_id = delegation_id,
@@ -4040,6 +4051,7 @@ fn scanJournalChain(allocator: Allocator, io: Io, assistant_dir_path: []const u8
 fn isJournalableRole(role: []const u8, delegation_id: ?[]const u8) bool {
     return std.mem.eql(u8, role, "user") or
         std.mem.eql(u8, role, "assistant") or
+        std.mem.eql(u8, role, "delegation_queued") or
         (std.mem.eql(u8, role, "notice") and delegation_id != null);
 }
 
@@ -4101,7 +4113,10 @@ fn computeJournalSeam(
                         const candidate = anchor_idx +| delta;
                         if (candidate <= journal.len) {
                             const overlap = @min(mem_journalable.len, journal.len - candidate);
-                            if (overlap == 0 or journalMatchesMemSlice(journal, candidate, mem_journalable, overlap)) {
+                            if (overlap == 0 or
+                                journalMatchesMemSlice(journal, candidate, mem_journalable, overlap) or
+                                journalMatchesMemSlice(journal, candidate, mem_journalable, 1))
+                            {
                                 return candidate;
                             }
                         }
@@ -4120,7 +4135,10 @@ fn computeJournalSeam(
         if (evicted_journalable_count > 0 and evicted_journalable_count <= journal.len) {
             const evicted_pos: usize = @intCast(evicted_journalable_count);
             const overlap = @min(mem_journalable.len, journal.len - evicted_pos);
-            if (overlap > 0 and journalMatchesMemSlice(journal, evicted_pos, mem_journalable, overlap)) {
+            if (overlap > 0 and
+                (journalMatchesMemSlice(journal, evicted_pos, mem_journalable, overlap) or
+                    (overlap >= 2 and journalMatchesMemSlice(journal, evicted_pos, mem_journalable, 2))))
+            {
                 return evicted_pos;
             }
         }
@@ -4141,6 +4159,28 @@ fn computeJournalSeam(
             const pos = journal.len - overlap;
             if (journalMatchesMemSlice(journal, pos, mem_journalable, overlap)) {
                 return pos;
+            }
+        }
+
+        if (mem_journalable.len >= 2) {
+            var best_pos: usize = 0;
+            var best_len: usize = 0;
+            var pos = journal.len;
+            while (pos > 0) {
+                pos -= 1;
+                if (!journalMatchesMemSlice(journal, pos, mem_journalable, 1)) continue;
+                const limit = @min(journal.len - pos, mem_journalable.len);
+                var matched: usize = 1;
+                while (matched < limit and journalMatchesMemSlice(journal, pos + matched, mem_journalable[matched..], 1)) {
+                    matched += 1;
+                }
+                if (matched > best_len) {
+                    best_len = matched;
+                    best_pos = pos;
+                }
+            }
+            if (best_len >= 2) {
+                return best_pos;
             }
         }
     }
@@ -5228,4 +5268,167 @@ test "surface hub journal seam resolves exact ordinals for alternating repeated-
         try std.testing.expectEqual(@as(i64, @intCast(journal_entry_id_base + 1)), entries[0].object.get("id").?.integer);
         try std.testing.expect(!obj.get("has_more").?.bool);
     }
+}
+
+test "surface hub journal seam matches hydrated multi-session history with delegation_queued and divergent live turns without duplicating entries" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
+    const dir_path = dir_buf[0..try tmp.dir.realPath(io, &dir_buf)];
+
+    var expected_all: std.ArrayList([]u8) = .empty;
+    defer {
+        for (expected_all.items) |item| allocator.free(item);
+        expected_all.deinit(allocator);
+    }
+
+    var prev_sid: ?[]u8 = null;
+    defer if (prev_sid) |s| allocator.free(s);
+
+    var sess_idx: usize = 1;
+    while (sess_idx <= 20) : (sess_idx += 1) {
+        var sid_buf: [36]u8 = undefined;
+        const sid = try std.fmt.bufPrint(&sid_buf, "01900000-0000-7000-8000-{d:0>12}", .{sess_idx});
+        var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .session_id = sid,
+            .forked_from = prev_sid,
+            .provider = "test",
+            .model = "test-model",
+        });
+        defer writer.close();
+
+        var u_buf: [64]u8 = undefined;
+        const u_text = try std.fmt.bufPrint(&u_buf, "user turn {d}", .{sess_idx});
+        const req_off = try writer.appendUserRequest(allocator, u_text, .prompt, &.{});
+        try expected_all.ensureUnusedCapacity(allocator, 1);
+        expected_all.appendAssumeCapacity(try allocator.dupe(u8, u_text));
+
+        if (sess_idx == 18) {
+            const rep_call = try writer.append(.{
+                .model_reply = .{
+                    .model = "test-model",
+                    .kind = .codemode,
+                    .text = "delegate()",
+                    .request = req_off,
+                },
+            });
+            const exec_off = try writer.append(.{
+                .execution = .{ .reply = rep_call },
+            });
+            const queued = @import("queued.zig").Queued{
+                .id = "dlg_18",
+                .numeric_id = 18,
+                .title = "Deep seam audit",
+            };
+            _ = try writer.append(.{
+                .delegation_queued = .{
+                    .execution = exec_off,
+                    .queued = queued,
+                },
+            });
+            try expected_all.ensureUnusedCapacity(allocator, 1);
+            expected_all.appendAssumeCapacity(try queued.formatLabel(allocator));
+        }
+
+        var a_buf: [64]u8 = undefined;
+        const a_text = try std.fmt.bufPrint(&a_buf, "assistant turn {d}", .{sess_idx});
+        _ = try writer.append(.{
+            .model_reply = .{
+                .model = "test-model",
+                .kind = .answer,
+                .text = a_text,
+                .request = req_off,
+                .final = true,
+            },
+        });
+        try expected_all.ensureUnusedCapacity(allocator, 1);
+        expected_all.appendAssumeCapacity(try allocator.dupe(u8, a_text));
+
+        if (prev_sid) |old| allocator.free(old);
+        prev_sid = try allocator.dupe(u8, sid);
+    }
+
+    var live_writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+        .session_id = "01900000-0000-7000-8000-000000000021",
+        .forked_from = prev_sid,
+        .provider = "test",
+        .model = "test-model",
+    });
+    defer live_writer.close();
+
+    const hub = try SurfaceHub.start(allocator, io, dir_path);
+    defer hub.stop();
+
+    _ = try hub.appendEntry("notice", "Startup config notice");
+
+    const hydrate_start = expected_all.items.len - 20;
+    for (expected_all.items[hydrate_start..]) |text| {
+        if (std.mem.startsWith(u8, text, "user turn ")) {
+            _ = try hub.appendEntry("user", text);
+        } else if (std.mem.startsWith(u8, text, "Queued #")) {
+            _ = try hub.appendEntryWithDelegation("delegation_queued", text, "dlg_18");
+        } else {
+            _ = try hub.appendEntry("assistant", text);
+        }
+    }
+
+    _ = try live_writer.appendUserRequest(allocator, "check screenshot\n\n[Attached image: shot.png (image/png)]", .prompt, &.{});
+    _ = try hub.appendEntry("user", "check screenshot");
+    _ = try hub.appendEntry("assistant", "intermediate tool call prose not in journal scan");
+    _ = try live_writer.append(.{
+        .model_reply = .{
+            .model = "test-model",
+            .kind = .answer,
+            .text = "final live answer",
+            .final = true,
+        },
+    });
+    _ = try hub.appendEntry("assistant", "final live answer");
+
+    var seen_texts: std.ArrayList([]u8) = .empty;
+    defer {
+        for (seen_texts.items) |t| allocator.free(t);
+        seen_texts.deinit(allocator);
+    }
+
+    var cursor: ?[]u8 = null;
+    defer if (cursor) |c| allocator.free(c);
+
+    var pages: usize = 0;
+    while (pages < 20) : (pages += 1) {
+        const page_json = try hub.encodeTranscriptPageJson(allocator, cursor, 10);
+        defer allocator.free(page_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, page_json, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        const entries = obj.get("entries").?.array.items;
+
+        var rev = entries.len;
+        while (rev > 0) {
+            rev -= 1;
+            const role = entries[rev].object.get("role").?.string;
+            const text = entries[rev].object.get("text").?.string;
+            if (std.mem.eql(u8, role, "notice")) continue;
+            try seen_texts.ensureUnusedCapacity(allocator, 1);
+            seen_texts.appendAssumeCapacity(try allocator.dupe(u8, text));
+        }
+
+        if (!obj.get("has_more").?.bool) break;
+        const next_cur = obj.get("oldest_cursor").?.string;
+        if (cursor) |old| allocator.free(old);
+        cursor = try allocator.dupe(u8, next_cur);
+    }
+
+    std.mem.reverse([]u8, seen_texts.items);
+
+    try std.testing.expectEqual(expected_all.items.len + 3, seen_texts.items.len);
+    for (expected_all.items, 0..) |want, idx| {
+        try std.testing.expectEqualStrings(want, seen_texts.items[idx]);
+    }
+    try std.testing.expectEqualStrings("check screenshot", seen_texts.items[expected_all.items.len]);
+    try std.testing.expectEqualStrings("intermediate tool call prose not in journal scan", seen_texts.items[expected_all.items.len + 1]);
+    try std.testing.expectEqualStrings("final live answer", seen_texts.items[expected_all.items.len + 2]);
 }

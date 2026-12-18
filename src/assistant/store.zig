@@ -4179,6 +4179,13 @@ pub const Store = struct {
         return false;
     }
 
+    pub fn isReadyReportPending(self: *Store, id: []const u8, rev: u64) bool {
+        self.mutex.lockUncancelable(self.io);
+        defer self.mutex.unlock(self.io);
+        const j = &self.jobs.items[self.findJobIndexLocked(id) orelse return false];
+        return j.authorized and j.rev == rev and j.state == .ready and routesReadyToMainThread(j);
+    }
+
     pub fn hasReportReceiptsToRestore(self: *Store) bool {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);

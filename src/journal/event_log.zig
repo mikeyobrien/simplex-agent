@@ -563,6 +563,62 @@ pub fn freeSessionIds(allocator: Allocator, ids: [][]u8) void {
     allocator.free(ids);
 }
 
+fn hasNonStartRecords(session_log: *const Log) bool {
+    for (session_log.entries.items) |entry| {
+        if (entry.kind != .session_start) return true;
+    }
+    return false;
+}
+
+fn appendUnknownBashCallsFromLog(
+    allocator: Allocator,
+    results: *std.ArrayList(UnknownBashCall),
+    sid: []const u8,
+    session_log: *const Log,
+) !void {
+    const unresolved = try session_log.unknownBashCalls(allocator);
+    defer allocator.free(unresolved);
+    for (unresolved) |off| {
+        const rec = try session_log.read(allocator, off);
+        defer rec.deinit();
+        const cmd_copy = try allocator.dupe(u8, rec.value.event.bash_call.command);
+        errdefer allocator.free(cmd_copy);
+        const sid_copy = try allocator.dupe(u8, sid);
+        errdefer allocator.free(sid_copy);
+        try results.append(allocator, .{
+            .session_id = sid_copy,
+            .offset = off,
+            .command = cmd_copy,
+        });
+    }
+}
+
+fn appendUnknownMcpCallsFromLog(
+    allocator: Allocator,
+    results: *std.ArrayList(UnknownMcpCall),
+    sid: []const u8,
+    session_log: *const Log,
+) !void {
+    const unresolved = try session_log.unknownMcpCalls(allocator);
+    defer allocator.free(unresolved);
+    for (unresolved) |off| {
+        const rec = try session_log.read(allocator, off);
+        defer rec.deinit();
+        const srv_copy = try allocator.dupe(u8, rec.value.event.mcp_call.server);
+        errdefer allocator.free(srv_copy);
+        const tool_copy = try allocator.dupe(u8, rec.value.event.mcp_call.tool);
+        errdefer allocator.free(tool_copy);
+        const sid_copy = try allocator.dupe(u8, sid);
+        errdefer allocator.free(sid_copy);
+        try results.append(allocator, .{
+            .session_id = sid_copy,
+            .offset = off,
+            .server = srv_copy,
+            .tool = tool_copy,
+        });
+    }
+}
+
 pub fn workspaceUnknownBashCalls(
     allocator: Allocator,
     io: Io,
@@ -587,22 +643,59 @@ pub fn workspaceUnknownBashCalls(
             else => return err,
         };
         defer session_log.close();
+        try appendUnknownBashCallsFromLog(allocator, &results, sid, &session_log);
+    }
 
-        const unresolved = try session_log.unknownBashCalls(allocator);
-        defer allocator.free(unresolved);
-        for (unresolved) |off| {
-            const rec = try session_log.read(allocator, off);
-            defer rec.deinit();
-            const cmd_copy = try allocator.dupe(u8, rec.value.event.bash_call.command);
-            errdefer allocator.free(cmd_copy);
-            const sid_copy = try allocator.dupe(u8, sid);
-            errdefer allocator.free(sid_copy);
-            try results.append(allocator, .{
-                .session_id = sid_copy,
-                .offset = off,
-                .command = cmd_copy,
-            });
+    return results.toOwnedSlice(allocator);
+}
+
+pub fn workspaceRecentUnknownBashCalls(
+    allocator: Allocator,
+    io: Io,
+    workspace: Dir,
+    skip_session_id: ?[]const u8,
+    forked_from: ?[]const u8,
+) ![]UnknownBashCall {
+    const ids = try listSessionIds(allocator, io, workspace);
+    defer freeSessionIds(allocator, ids);
+
+    var results: std.ArrayList(UnknownBashCall) = .empty;
+    errdefer {
+        for (results.items) |item| item.deinit(allocator);
+        results.deinit(allocator);
+    }
+
+    if (forked_from) |parent| {
+        for (ids) |sid| {
+            if (skip_session_id) |skip| {
+                if (std.mem.eql(u8, sid, skip)) continue;
+            }
+            if (std.mem.order(u8, sid, parent) == .lt) continue;
+            var session_log = Log.openSharedReadOnly(allocator, io, workspace, sid) catch |err| switch (err) {
+                error.WouldBlock, error.FileNotFound => continue,
+                else => return err,
+            };
+            defer session_log.close();
+            try appendUnknownBashCallsFromLog(allocator, &results, sid, &session_log);
         }
+        return results.toOwnedSlice(allocator);
+    }
+
+    var idx = ids.len;
+    while (idx > 0) {
+        idx -= 1;
+        const sid = ids[idx];
+        if (skip_session_id) |skip| {
+            if (std.mem.eql(u8, sid, skip)) continue;
+        }
+        var session_log = Log.openSharedReadOnly(allocator, io, workspace, sid) catch |err| switch (err) {
+            error.WouldBlock, error.FileNotFound => continue,
+            else => return err,
+        };
+        defer session_log.close();
+        if (!hasNonStartRecords(&session_log)) continue;
+        try appendUnknownBashCallsFromLog(allocator, &results, sid, &session_log);
+        break;
     }
 
     return results.toOwnedSlice(allocator);
@@ -632,25 +725,59 @@ pub fn workspaceUnknownMcpCalls(
             else => return err,
         };
         defer session_log.close();
+        try appendUnknownMcpCallsFromLog(allocator, &results, sid, &session_log);
+    }
 
-        const unresolved = try session_log.unknownMcpCalls(allocator);
-        defer allocator.free(unresolved);
-        for (unresolved) |off| {
-            const rec = try session_log.read(allocator, off);
-            defer rec.deinit();
-            const srv_copy = try allocator.dupe(u8, rec.value.event.mcp_call.server);
-            errdefer allocator.free(srv_copy);
-            const tool_copy = try allocator.dupe(u8, rec.value.event.mcp_call.tool);
-            errdefer allocator.free(tool_copy);
-            const sid_copy = try allocator.dupe(u8, sid);
-            errdefer allocator.free(sid_copy);
-            try results.append(allocator, .{
-                .session_id = sid_copy,
-                .offset = off,
-                .server = srv_copy,
-                .tool = tool_copy,
-            });
+    return results.toOwnedSlice(allocator);
+}
+
+pub fn workspaceRecentUnknownMcpCalls(
+    allocator: Allocator,
+    io: Io,
+    workspace: Dir,
+    skip_session_id: ?[]const u8,
+    forked_from: ?[]const u8,
+) ![]UnknownMcpCall {
+    const ids = try listSessionIds(allocator, io, workspace);
+    defer freeSessionIds(allocator, ids);
+
+    var results: std.ArrayList(UnknownMcpCall) = .empty;
+    errdefer {
+        for (results.items) |item| item.deinit(allocator);
+        results.deinit(allocator);
+    }
+
+    if (forked_from) |parent| {
+        for (ids) |sid| {
+            if (skip_session_id) |skip| {
+                if (std.mem.eql(u8, sid, skip)) continue;
+            }
+            if (std.mem.order(u8, sid, parent) == .lt) continue;
+            var session_log = Log.openSharedReadOnly(allocator, io, workspace, sid) catch |err| switch (err) {
+                error.WouldBlock, error.FileNotFound => continue,
+                else => return err,
+            };
+            defer session_log.close();
+            try appendUnknownMcpCallsFromLog(allocator, &results, sid, &session_log);
         }
+        return results.toOwnedSlice(allocator);
+    }
+
+    var idx = ids.len;
+    while (idx > 0) {
+        idx -= 1;
+        const sid = ids[idx];
+        if (skip_session_id) |skip| {
+            if (std.mem.eql(u8, sid, skip)) continue;
+        }
+        var session_log = Log.openSharedReadOnly(allocator, io, workspace, sid) catch |err| switch (err) {
+            error.WouldBlock, error.FileNotFound => continue,
+            else => return err,
+        };
+        defer session_log.close();
+        if (!hasNonStartRecords(&session_log)) continue;
+        try appendUnknownMcpCallsFromLog(allocator, &results, sid, &session_log);
+        break;
     }
 
     return results.toOwnedSlice(allocator);
@@ -1140,6 +1267,7 @@ pub const HandbackReceipt = struct {
     offset: Offset,
     text: []const u8,
     keys: []const HandbackKey,
+    superseded: bool = false,
 
     pub fn deinit(self: HandbackReceipt, allocator: Allocator) void {
         for (self.keys) |key| allocator.free(key.id);
@@ -1161,9 +1289,45 @@ pub fn loadHandbackReceipts(allocator: Allocator, io: Io, storage: Dir, store: a
         store: @TypeOf(store),
         receipts: std.ArrayList(HandbackReceipt) = .empty,
         seen: std.ArrayList(HandbackKey) = .empty,
+        forked_parents: std.ArrayList([]u8) = .empty,
         session_id: []const u8 = "",
+        session_receipt_start: usize = 0,
+
+        fn markSessionReceiptsSuperseded(self: *@This()) void {
+            for (self.receipts.items[self.session_receipt_start..]) |*receipt| {
+                receipt.superseded = true;
+            }
+        }
+
+        fn recordForkedParent(self: *@This(), parent: []const u8) !void {
+            if (!isValidSessionId(parent)) return;
+            for (self.forked_parents.items) |existing| {
+                if (std.mem.eql(u8, existing, parent)) return;
+            }
+            try self.forked_parents.ensureUnusedCapacity(self.allocator, 1);
+            self.forked_parents.appendAssumeCapacity(try self.allocator.dupe(u8, parent));
+        }
 
         fn onRecord(self: *@This(), offset: Offset, record: Record) !void {
+            switch (record.event) {
+                .session_start => |meta| {
+                    if (meta.forked_from) |parent| try self.recordForkedParent(parent);
+                    return;
+                },
+                .user_request => |req| {
+                    if (req.source != .scheduled_wake and
+                        (std.mem.trim(u8, req.text, " \t\r\n").len > 0 or req.images.len != 0))
+                    {
+                        self.markSessionReceiptsSuperseded();
+                    }
+                    return;
+                },
+                .external_trigger_goal => {
+                    self.markSessionReceiptsSuperseded();
+                    return;
+                },
+                else => {},
+            }
             const report: struct { []const u8, []const HandbackKey } = switch (record.event) {
                 .model_reply => |reply| .{ reply.fork_text orelse reply.text, reply.handback_keys },
                 .handback_report => |report| .{ report.text, report.keys },
@@ -1197,7 +1361,11 @@ pub fn loadHandbackReceipts(allocator: Allocator, io: Io, storage: Dir, store: a
         }
     };
     var scan: Scan = .{ .allocator = allocator, .store = store };
-    defer scan.seen.deinit(allocator);
+    defer {
+        scan.seen.deinit(allocator);
+        for (scan.forked_parents.items) |parent| allocator.free(parent);
+        scan.forked_parents.deinit(allocator);
+    }
     errdefer {
         for (scan.receipts.items) |receipt| receipt.deinit(allocator);
         scan.receipts.deinit(allocator);
@@ -1208,7 +1376,17 @@ pub fn loadHandbackReceipts(allocator: Allocator, io: Io, storage: Dir, store: a
     defer arena.deinit();
     for (ids) |id| {
         scan.session_id = id;
+        scan.session_receipt_start = scan.receipts.items.len;
         try Log.scanSessionFile(allocator, io, sessions, id, &read_buf, &arena, &scan, Scan.onRecord);
+    }
+    for (scan.receipts.items) |*receipt| {
+        if (receipt.superseded) continue;
+        for (scan.forked_parents.items) |parent| {
+            if (std.mem.eql(u8, parent, receipt.session_id)) {
+                receipt.superseded = true;
+                break;
+            }
+        }
     }
     return scan.receipts.toOwnedSlice(allocator);
 }
@@ -1412,14 +1590,14 @@ pub const SessionWriter = struct {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const exclude: ?[]const u8 = if (self.log) |l| l.session_id else null;
-        return workspaceUnknownBashCalls(allocator, self.io, self.workspace, exclude);
+        return workspaceRecentUnknownBashCalls(allocator, self.io, self.workspace, exclude, self.pending_meta.forked_from);
     }
 
     pub fn unknownMcpCalls(self: *SessionWriter, allocator: Allocator) ![]UnknownMcpCall {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const exclude: ?[]const u8 = if (self.log) |l| l.session_id else null;
-        return workspaceUnknownMcpCalls(allocator, self.io, self.workspace, exclude);
+        return workspaceRecentUnknownMcpCalls(allocator, self.io, self.workspace, exclude, self.pending_meta.forked_from);
     }
 
     pub fn entriesSnapshot(self: *SessionWriter, allocator: Allocator) ![]Entry {
@@ -2387,6 +2565,135 @@ test "hook_event records round-trip on reopen and legacy journals without hook_e
     try std.testing.expectEqualStrings("01900000-0000-7000-8000-000000000102", snap.parent_session_id);
     try std.testing.expectEqualStrings("legacy hello", snap.entries[0].user);
     try std.testing.expectEqualStrings("legacy world", snap.entries[1].assistant);
+}
+
+test "SessionWriter unknownBashCalls and unknownMcpCalls scope to forked parent and newer sessions without replaying ancient crashes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const s1_id = "01900000-0000-7000-8000-000000000201";
+    const s2_id = "01900000-0000-7000-8000-000000000202";
+    const s4_id = "01900000-0000-7000-8000-000000000204";
+
+    {
+        var s1 = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .session_id = s1_id, .model = "stub" });
+        defer s1.close();
+        const req = try s1.append(.{ .user_request = .{ .text = "old crashed turn" } });
+        const rep = try s1.append(.{ .model_reply = .{ .model = "stub", .kind = .codemode, .text = "run()", .request = req } });
+        const exec = try s1.append(.{ .execution = .{ .reply = rep } });
+        _ = try s1.append(.{ .bash_call = .{ .execution = exec, .command = "systemctl restart old" } });
+        _ = try s1.append(.{ .mcp_call = .{ .execution = exec, .server = "srv", .tool = "old_tool", .arguments_json = "{}" } });
+    }
+
+    {
+        var s2 = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .session_id = s2_id,
+            .forked_from = s1_id,
+            .model = "stub",
+        });
+        defer s2.close();
+        const req = try s2.append(.{ .user_request = .{ .text = "later clean turn" } });
+        _ = try s2.append(.{ .model_reply = .{ .model = "stub", .kind = .answer, .text = "all good", .request = req, .final = true } });
+    }
+
+    {
+        var s3 = try SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{
+            .forked_from = s2_id,
+            .model = "stub",
+        });
+        defer s3.close();
+        const unk_bash = try s3.unknownBashCalls(allocator);
+        defer {
+            for (unk_bash) |item| item.deinit(allocator);
+            allocator.free(unk_bash);
+        }
+        const unk_mcp = try s3.unknownMcpCalls(allocator);
+        defer {
+            for (unk_mcp) |item| item.deinit(allocator);
+            allocator.free(unk_mcp);
+        }
+        try std.testing.expectEqual(@as(usize, 0), unk_bash.len);
+        try std.testing.expectEqual(@as(usize, 0), unk_mcp.len);
+    }
+
+    var s4_bash_off: Offset = 0;
+    var s4_mcp_off: Offset = 0;
+    {
+        var s4 = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .session_id = s4_id,
+            .forked_from = s2_id,
+            .model = "stub",
+        });
+        defer s4.close();
+        const req = try s4.append(.{ .user_request = .{ .text = "recent crashed turn" } });
+        const rep = try s4.append(.{ .model_reply = .{ .model = "stub", .kind = .codemode, .text = "run()", .request = req } });
+        const exec = try s4.append(.{ .execution = .{ .reply = rep } });
+        s4_bash_off = try s4.append(.{ .bash_call = .{ .execution = exec, .command = "recent cmd" } });
+        s4_mcp_off = try s4.append(.{ .mcp_call = .{ .execution = exec, .server = "srv", .tool = "recent_tool", .arguments_json = "{}" } });
+    }
+
+    {
+        var s5 = try SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{
+            .forked_from = s4_id,
+            .model = "stub",
+        });
+        defer s5.close();
+        const unk_bash = try s5.unknownBashCalls(allocator);
+        defer {
+            for (unk_bash) |item| item.deinit(allocator);
+            allocator.free(unk_bash);
+        }
+        const unk_mcp = try s5.unknownMcpCalls(allocator);
+        defer {
+            for (unk_mcp) |item| item.deinit(allocator);
+            allocator.free(unk_mcp);
+        }
+        try std.testing.expectEqual(@as(usize, 1), unk_bash.len);
+        try std.testing.expectEqualStrings(s4_id, unk_bash[0].session_id);
+        try std.testing.expectEqual(s4_bash_off, unk_bash[0].offset);
+        try std.testing.expectEqual(@as(usize, 1), unk_mcp.len);
+        try std.testing.expectEqualStrings(s4_id, unk_mcp[0].session_id);
+        try std.testing.expectEqual(s4_mcp_off, unk_mcp[0].offset);
+    }
+}
+
+test "loadLatestSessionFork walks fork chains deeper than 16 sessions and populates chain_session_ids" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var prev: ?[]u8 = null;
+    defer if (prev) |p| allocator.free(p);
+
+    var i: usize = 1;
+    while (i <= 20) : (i += 1) {
+        var sid_buf: [36]u8 = undefined;
+        const sid = try std.fmt.bufPrint(&sid_buf, "01900000-0000-7000-8000-{d:0>12}", .{300 + i});
+        var writer = try SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .session_id = sid,
+            .forked_from = prev,
+            .model = "stub",
+        });
+        defer writer.close();
+        var msg_buf: [32]u8 = undefined;
+        const msg = try std.fmt.bufPrint(&msg_buf, "turn {d}", .{i});
+        _ = try writer.append(.{ .user_request = .{ .text = msg } });
+        if (prev) |old| allocator.free(old);
+        prev = try allocator.dupe(u8, sid);
+    }
+
+    const snap = (try loadLatestSessionFork(allocator, io, tmp.dir)).?;
+    defer snap.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 20), snap.entries.len);
+    try std.testing.expectEqualStrings("turn 1", snap.entries[0].user);
+    try std.testing.expectEqualStrings("turn 20", snap.entries[19].user);
+    try std.testing.expectEqual(@as(usize, 20), snap.chain_session_ids.len);
+    try std.testing.expect(snap.containsSession("01900000-0000-7000-8000-000000000301"));
+    try std.testing.expect(snap.containsSession("01900000-0000-7000-8000-000000000320"));
+    try std.testing.expect(!snap.containsSession("01900000-0000-7000-8000-000000000999"));
 }
 
 test {

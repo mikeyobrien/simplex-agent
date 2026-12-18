@@ -398,11 +398,22 @@ pub const Session = struct {
             self.allocator.free(receipts);
         }
         for (receipts) |receipt| {
-            const visible = if (fork) |snapshot| for (snapshot.entries) |entry| {
-                if (entry == .handback_report and entry.handback_report.offset == receipt.offset and
-                    std.mem.eql(u8, entry.handback_report.session_id, receipt.session_id)) break true;
-            } else false else false;
-            if (!visible) try app.appendEntry(.assistant_prose, receipt.text);
+            const visible = if (fork) |snapshot|
+                snapshot.containsSession(receipt.session_id) or for (snapshot.entries) |entry| {
+                    if (entry == .handback_report and entry.handback_report.offset == receipt.offset and
+                        std.mem.eql(u8, entry.handback_report.session_id, receipt.session_id)) break true;
+                } else false
+            else
+                false;
+            const has_pending_ready = blk: {
+                for (receipt.keys) |key| {
+                    if (store.isReadyReportPending(key.id, key.rev)) break :blk true;
+                }
+                break :blk false;
+            };
+            if (!visible and (has_pending_ready or !receipt.superseded)) {
+                try app.appendEntry(.assistant_prose, receipt.text);
+            }
             for (receipt.keys) |key| try store.recoverReadyReport(key.id, key.rev);
         }
     }

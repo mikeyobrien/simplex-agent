@@ -39,15 +39,28 @@ pub const ForkedEntry = union(enum) {
 pub const ForkSnapshot = struct {
     parent_session_id: []u8,
     entries: []ForkedEntry,
+    chain_session_ids: [][]u8 = &.{},
+
+    pub fn containsSession(self: ForkSnapshot, session_id: []const u8) bool {
+        if (std.mem.eql(u8, self.parent_session_id, session_id)) return true;
+        for (self.chain_session_ids) |id| {
+            if (std.mem.eql(u8, id, session_id)) return true;
+        }
+        return false;
+    }
 
     pub fn deinit(self: ForkSnapshot, allocator: Allocator) void {
         allocator.free(self.parent_session_id);
         for (self.entries) |entry| entry.deinit(allocator);
         allocator.free(self.entries);
+        if (self.chain_session_ids.len > 0) {
+            for (self.chain_session_ids) |id| allocator.free(id);
+            allocator.free(self.chain_session_ids);
+        }
     }
 };
 
-const max_fork_chain_depth: usize = 16;
+const max_fork_chain_depth: usize = 1024;
 const max_fork_messages: usize = 40;
 
 const SessionTranscriptScan = struct {
@@ -227,6 +240,17 @@ fn deinitSegments(allocator: Allocator, segments: *std.ArrayList(std.ArrayList(F
     segments.deinit(allocator);
 }
 
+const ForkChainCollection = struct {
+    segments: std.ArrayList(std.ArrayList(ForkedEntry)),
+    visited: std.ArrayList([]u8),
+
+    fn deinit(self: *ForkChainCollection, allocator: Allocator) void {
+        deinitSegments(allocator, &self.segments);
+        for (self.visited.items) |v| allocator.free(v);
+        self.visited.deinit(allocator);
+    }
+};
+
 fn collectForkChainSegments(
     allocator: Allocator,
     io: Io,
@@ -234,12 +258,12 @@ fn collectForkChainSegments(
     latest: *LatestUserSession,
     read_buf: *std.ArrayList(u8),
     line_arena: *std.heap.ArenaAllocator,
-) !std.ArrayList(std.ArrayList(ForkedEntry)) {
+) !ForkChainCollection {
     var segments: std.ArrayList(std.ArrayList(ForkedEntry)) = .empty;
     errdefer deinitSegments(allocator, &segments);
 
     var visited: std.ArrayList([]u8) = .empty;
-    defer {
+    errdefer {
         for (visited.items) |v| allocator.free(v);
         visited.deinit(allocator);
     }
@@ -276,7 +300,10 @@ fn collectForkChainSegments(
         next_parent = older_parent;
     }
 
-    return segments;
+    return .{
+        .segments = segments,
+        .visited = visited,
+    };
 }
 
 fn flattenSegmentsChronologically(
@@ -385,10 +412,10 @@ pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?For
     var latest = (try findLatestConversationSession(allocator, io, sessions_dir, ids, &read_buf, &line_arena)) orelse return null;
     defer latest.scan.deinit();
 
-    var segments = try collectForkChainSegments(allocator, io, sessions_dir, &latest, &read_buf, &line_arena);
-    defer deinitSegments(allocator, &segments);
+    var collected = try collectForkChainSegments(allocator, io, sessions_dir, &latest, &read_buf, &line_arena);
+    defer collected.deinit(allocator);
 
-    var combined = try flattenSegmentsChronologically(allocator, &segments);
+    var combined = try flattenSegmentsChronologically(allocator, &collected.segments);
     errdefer {
         for (combined.items) |entry| entry.deinit(allocator);
         combined.deinit(allocator);
@@ -399,9 +426,16 @@ pub fn loadLatestSessionFork(allocator: Allocator, io: Io, workspace: Dir) !?For
 
     const owned_parent = try allocator.dupe(u8, latest.session_id);
     errdefer allocator.free(owned_parent);
+    const owned_entries = try combined.toOwnedSlice(allocator);
+    errdefer {
+        for (owned_entries) |entry| entry.deinit(allocator);
+        allocator.free(owned_entries);
+    }
+    const owned_chain = try collected.visited.toOwnedSlice(allocator);
     return .{
         .parent_session_id = owned_parent,
-        .entries = try combined.toOwnedSlice(allocator),
+        .entries = owned_entries,
+        .chain_session_ids = owned_chain,
     };
 }
 
