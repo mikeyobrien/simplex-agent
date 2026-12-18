@@ -25,7 +25,8 @@ pub const max_http_header_bytes: usize = 16 * 1024;
 pub const max_http_body_bytes: usize = 256 * 1024;
 pub const max_upload_body_bytes: usize = daemon_hub.max_upload_bytes;
 pub const max_ws_message_bytes: usize = 256 * 1024;
-pub const max_ws_write_bytes: usize = 2 * 1024 * 1024;
+pub const max_ws_write_bytes: usize = 4 * 1024 * 1024;
+pub const ws_hub_read_high_water_bytes: usize = 1 * 1024 * 1024;
 pub const max_hub_write_bytes: usize = 512 * 1024;
 pub const max_proxy_client_write_bytes: usize = 8 * 1024 * 1024;
 pub const max_proxy_upstream_write_bytes: usize = 1 * 1024 * 1024;
@@ -57,7 +58,7 @@ const security_headers =
     "X-Content-Type-Options: nosniff\r\n" ++
     "Referrer-Policy: no-referrer\r\n" ++
     "X-Frame-Options: DENY\r\n" ++
-    "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'\r\n";
+    "Content-Security-Policy: default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self' ws: wss:; frame-ancestors 'none'\r\n";
 
 const asset_index_html = @embedFile("web_assets/index.html");
 const asset_app_css = @embedFile("web_assets/app.css");
@@ -351,6 +352,14 @@ const HttpRequest = struct {
     fn getHeader(self: *const HttpRequest, name: []const u8) ?[]const u8 {
         for (self.headers[0..self.header_count]) |h| {
             if (std.ascii.eqlIgnoreCase(h.name, name)) return h.value;
+        }
+        return null;
+    }
+
+    fn getCookie(self: *const HttpRequest, wanted_name: []const u8) ?[]const u8 {
+        for (self.headers[0..self.header_count]) |h| {
+            if (!std.ascii.eqlIgnoreCase(h.name, "Cookie")) continue;
+            if (extractCookieValue(h.value, wanted_name)) |val| return val;
         }
         return null;
     }
@@ -709,6 +718,10 @@ const ClientConn = struct {
 
     fn isClosed(self: *const ClientConn) bool {
         return self.state == .closed;
+    }
+
+    fn pendingWriteBytes(self: *const ClientConn) usize {
+        return self.write_buf.items.len - self.write_offset;
     }
 
     fn hasPendingWrite(self: *const ClientConn) bool {
@@ -1192,14 +1205,19 @@ pub const WebServer = struct {
                 var proxy_pfd: ?usize = null;
                 switch (conn.state) {
                     .ws_hub => |*ws_hub| {
-                        var hub_events: i16 = std.posix.POLL.IN;
+                        var hub_events: i16 = 0;
+                        if (conn.pendingWriteBytes() < ws_hub_read_high_water_bytes) {
+                            hub_events |= std.posix.POLL.IN;
+                        }
                         if (ws_hub.hasPendingHubWrite()) hub_events |= std.posix.POLL.OUT;
-                        hub_pfd = pfds.items.len;
-                        pfds.append(self.allocator, .{
-                            .fd = ws_hub.hub_fd,
-                            .events = hub_events,
-                            .revents = 0,
-                        }) catch break;
+                        if (hub_events != 0) {
+                            hub_pfd = pfds.items.len;
+                            pfds.append(self.allocator, .{
+                                .fd = ws_hub.hub_fd,
+                                .events = hub_events,
+                                .revents = 0,
+                            }) catch break;
+                        }
                     },
                     .ws_proxy => |*ws_proxy| {
                         var proxy_events: i16 = std.posix.POLL.IN;
@@ -1803,6 +1821,15 @@ pub const WebServer = struct {
         var tmp: [16384]u8 = undefined;
         var enqueued_any = false;
         while (conn.state == .ws_hub) {
+            if (conn.pendingWriteBytes() >= ws_hub_read_high_water_bytes) {
+                if (enqueued_any) {
+                    self.flushClientWrite(conn);
+                    enqueued_any = false;
+                }
+                if (conn.state != .ws_hub or conn.pendingWriteBytes() >= ws_hub_read_high_water_bytes) {
+                    break;
+                }
+            }
             const hub_fd = conn.state.ws_hub.hub_fd;
             const rc = std.c.recv(hub_fd, &tmp, tmp.len, std.posix.MSG.DONTWAIT);
             if (rc > 0) {
@@ -1817,6 +1844,8 @@ pub const WebServer = struct {
                 };
                 if (self.drainHubLinesToWs(conn, now)) {
                     enqueued_any = true;
+                    self.flushClientWrite(conn);
+                    enqueued_any = false;
                 }
                 continue;
             }
@@ -5356,10 +5385,8 @@ pub const WebServer = struct {
                 if (self.tokenMatches(token)) return .{ .kind = .bearer };
             }
         }
-        if (req.getHeader("Cookie")) |cookie_hdr| {
-            if (extractCookieValue(cookie_hdr, "simplex_session")) |cookie_tok| {
-                if (self.tokenMatches(cookie_tok)) return .{ .kind = .cookie };
-            }
+        if (req.getCookie("simplex_session")) |cookie_tok| {
+            if (self.tokenMatches(cookie_tok)) return .{ .kind = .cookie };
         }
         if (self.authenticateTailscaleRequest(conn, req, now)) |ts_auth| {
             return ts_auth;
@@ -6234,7 +6261,13 @@ fn isForwardedHttps(req: *const HttpRequest) bool {
     const val = req.getHeader("X-Forwarded-Proto") orelse return false;
     var it = std.mem.splitScalar(u8, val, ',');
     const first = std.mem.trim(u8, it.next() orelse "", " \t");
-    return std.ascii.eqlIgnoreCase(first, "https");
+    if (std.ascii.eqlIgnoreCase(first, "https")) return true;
+    if (std.ascii.eqlIgnoreCase(first, "wss")) {
+        if (req.getHeader("Upgrade")) |upg| {
+            return std.ascii.eqlIgnoreCase(std.mem.trim(u8, upg, " \t"), "websocket");
+        }
+    }
+    return false;
 }
 
 const Authority = struct {
@@ -6396,11 +6429,9 @@ fn extractCloudflareAccessJwt(req: *const HttpRequest) ?[]const u8 {
         const trimmed = std.mem.trim(u8, raw_hdr, " \t");
         if (trimmed.len > 0) return trimmed;
     }
-    if (req.getHeader("Cookie")) |cookie_hdr| {
-        if (extractCookieValue(cookie_hdr, "CF_Authorization")) |raw_cookie| {
-            const trimmed = std.mem.trim(u8, raw_cookie, " \t");
-            if (trimmed.len > 0) return trimmed;
-        }
+    if (req.getCookie("CF_Authorization")) |raw_cookie| {
+        const trimmed = std.mem.trim(u8, raw_cookie, " \t");
+        if (trimmed.len > 0) return trimmed;
     }
     return null;
 }
@@ -12139,4 +12170,129 @@ test "web server cloudflare access JWT SSO verifies RS256, claims, cookies, webs
             try std.testing.expectEqual(@as(usize, 1), jwks.calls.load(.monotonic));
         }
     }
+}
+
+test "cloudflare access WS upgrade accepts X-Forwarded-Proto wss, split Cookie headers, and streams live tool cards and deltas" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const test_team_domain = "macaroni-yo.cloudflareaccess.com";
+    const test_issuer = "https://macaroni-yo.cloudflareaccess.com";
+    const test_aud = "6415a399e3dfcbcfc8721ec258817e4f4d7c9b10e37e88522b1a5d584b3ef370";
+    const fixed_now_sec: i64 = 1_750_000_000;
+
+    const FakeClock = struct {
+        fn read(_: ?*anyopaque, _: Io) i64 {
+            return fixed_now_sec;
+        }
+    };
+    const FakeJwks = struct {
+        fn fetch(_: ?*anyopaque, alloc: Allocator, _: Io, _: []const u8) ?[]u8 {
+            return std.fmt.allocPrint(
+                alloc,
+                "{{\"keys\":[{{\"kid\":\"{s}\",\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"e\":\"{s}\",\"n\":\"{s}\"}}]}}",
+                .{ test_cf_rsa_key_1.kid, test_cf_rsa_key_1.e_b64, test_cf_rsa_key_1.n_b64 },
+            ) catch null;
+        }
+    };
+
+    const valid_hdr = "{\"alg\":\"RS256\",\"kid\":\"cf-test-key-1\",\"typ\":\"JWT\"}";
+    const valid_payload = try std.fmt.allocPrint(
+        allocator,
+        "{{\"aud\":[\"{s}\"],\"email\":\"alice@example.com\",\"exp\":{d},\"iss\":\"{s}\"}}",
+        .{ test_aud, fixed_now_sec + 3600, test_issuer },
+    );
+    defer allocator.free(valid_payload);
+    const valid_jwt = try testSignRs256Jwt(allocator, test_cf_rsa_key_1, valid_hdr, valid_payload);
+    defer allocator.free(valid_jwt);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+    const ctrl = runner.controlServer().?;
+
+    const web = try WebServer.start(allocator, io, ctrl, .{
+        .bind = "127.0.0.1",
+        .port = 0,
+        .token = "cf-ws-live-stream-token-0123456789abcdef0123456789abcdef",
+        .cf_access_team_domain = test_team_domain,
+        .cf_access_aud = test_aud,
+        .cf_access_jwks_fetch_fn = FakeJwks.fetch,
+        .cf_access_now_sec_fn = FakeClock.read,
+    });
+    defer web.stop();
+    const port = web.boundPort();
+
+    {
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/auth/check HTTP/1.1\r\nHost: agent.example.com\r\nX-Forwarded-Proto: wss\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+            .{valid_jwt},
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+    }
+
+    const extra_hdrs = try std.fmt.allocPrint(
+        allocator,
+        "X-Forwarded-Host: agent.example.com\r\n" ++
+            "X-Forwarded-Proto: wss\r\n" ++
+            "Origin: https://agent.example.com\r\n" ++
+            "Cookie: theme=dark\r\n" ++
+            "Cookie: CF_Authorization={s}\r\n",
+        .{valid_jwt},
+    );
+    defer allocator.free(extra_hdrs);
+
+    var ws = try TestWsClient.connect(allocator, io, port, extra_hdrs);
+    defer ws.close();
+
+    const snap = try ws.readUntilEventType("snapshot", 8);
+    defer allocator.free(snap);
+
+    const hub = ctrl.surfaceHub();
+    try hub.setTurnState(true, "thinking");
+    const ts_ev = try ws.readUntilEventType("turn_state", 8);
+    defer allocator.free(ts_ev);
+    try std.testing.expect(std.mem.indexOf(u8, ts_ev, "\"busy\":true") != null);
+
+    try hub.publishStreamDelta(.reasoning, "Checking transport...", true);
+    const reason_ev = try ws.readUntilEventType("stream_delta", 8);
+    defer allocator.free(reason_ev);
+    try std.testing.expect(std.mem.indexOf(u8, reason_ev, "\"channel\":\"reasoning\"") != null);
+
+    const card_id = try hub.appendToolCard(.{
+        .tool_name = "codemode",
+        .command = "git status",
+        .reasoning = "Inspect repo",
+        .output = "",
+        .state = "running",
+    });
+    const tool_start = try ws.readUntilEventType("entry_append", 8);
+    defer allocator.free(tool_start);
+    try std.testing.expect(std.mem.indexOf(u8, tool_start, "\"role\":\"tool\"") != null);
+    try std.testing.expect(std.mem.indexOf(u8, tool_start, "\"state\":\"running\"") != null);
+
+    try hub.updateToolCard(card_id, .{
+        .tool_name = "codemode",
+        .command = "git status",
+        .reasoning = "Inspect repo",
+        .output = "clean",
+        .state = "success",
+        .elapsed_ms = 42,
+    });
+    const tool_done = try ws.readUntilEventType("entry_update", 8);
+    defer allocator.free(tool_done);
+    try std.testing.expect(std.mem.indexOf(u8, tool_done, "\"state\":\"success\"") != null);
+
+    try hub.publishStreamDelta(.text, "First streamed chunk.", true);
+    const text_delta = try ws.readUntilEventType("stream_delta", 8);
+    defer allocator.free(text_delta);
+    try std.testing.expect(std.mem.indexOf(u8, text_delta, "First streamed chunk.") != null);
 }

@@ -8306,3 +8306,59 @@ test("Command palette 'Jump to Live / Latest' converges to true bottom and edita
   assert.equal(app.getScrollState().pinnedToBottom, true);
   assert.equal(app.getScrollState().bottomScrollActive, false);
 });
+
+test("turn_state busy/phase transitions trigger live stream indicator before first delta and preserve live tool updates", async () => {
+  const store = pwa.createStore("web-stream-test");
+  const r1 = pwa.applyServerEvent(store, { type: "turn_state", busy: true, phase: "thinking" });
+  assert.ok(r1.changed.includes("turn"));
+  assert.ok(r1.changed.includes("stream"), "busy=true transition must trigger live stream patch");
+
+  const rSame = pwa.applyServerEvent(store, { type: "turn_state", busy: true, phase: "thinking" });
+  assert.ok(rSame.changed.includes("turn"));
+  assert.ok(!rSame.changed.includes("stream"));
+
+  const rPhase = pwa.applyServerEvent(store, { type: "turn_state", busy: true, phase: "running_tools" });
+  assert.ok(rPhase.changed.includes("stream"));
+
+  const { app, doc, win } = createAppTestHarness({ fullShell: true });
+  const env = installDeterministicScrollEnv(win);
+
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    turn: { busy: false, phase: "idle", streaming_text: "", streaming_reasoning: "" },
+    work: { counts: {}, jobs: [] },
+  });
+  env.flushAllFrames();
+  assert.equal(doc.getElementById("liveStreamHost"), null);
+
+  app.handleIncomingEvent({ type: "turn_state", seq: 2, busy: true, phase: "thinking" });
+  env.flushAllFrames();
+  const liveHost = doc.getElementById("liveStreamHost");
+  assert.ok(liveHost, "turn_state busy=true must render #liveStreamHost immediately");
+  assert.match(liveHost.textContent, /Thinking/);
+
+  app.handleIncomingEvent({
+    type: "entry_append",
+    seq: 3,
+    entry: {
+      id: 101,
+      role: "tool",
+      text: "git status",
+      tool_card: { tool_name: "codemode", command: "git status", state: "running" },
+    },
+  });
+  env.flushAllFrames();
+  assert.ok(doc.getElementById("calmLiveToolStatus"), "running tool card must surface live status in calm mode");
+
+  app.handleIncomingEvent({
+    type: "stream_delta",
+    seq: 4,
+    channel: "text",
+    delta: "Streaming live now",
+    reset: true,
+  });
+  env.flushAllFrames();
+  assert.match(doc.getElementById("liveStreamHost").textContent, /Streaming live now/);
+});

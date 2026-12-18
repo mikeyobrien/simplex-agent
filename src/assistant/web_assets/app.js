@@ -7178,12 +7178,16 @@
         }
       }
       if (displayChanged) changed.push("display");
+      const prevBusy = store.turn.busy;
+      const prevPhase = store.turn.phase;
       store.turn.busy = Boolean(msg.busy);
       store.turn.phase =
         typeof msg.phase === "string" ? msg.phase : store.turn.busy ? "working" : "idle";
       if (!store.turn.busy) {
         store.turn.streaming_text = "";
         store.turn.streaming_reasoning = "";
+        changed.push("stream");
+      } else if (prevBusy !== store.turn.busy || prevPhase !== store.turn.phase) {
         changed.push("stream");
       }
       changed.push("turn");
