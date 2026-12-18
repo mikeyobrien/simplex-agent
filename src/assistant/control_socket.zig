@@ -4,6 +4,7 @@ const daemon_hub = @import("daemon_hub.zig");
 const places_mod = @import("places.zig");
 const runner_mod = @import("runner.zig");
 const store_mod = @import("store.zig");
+const instructions_mod = @import("../instructions.zig");
 const provider_mod = @import("../providers/provider.zig");
 const event_log = @import("../journal/event_log.zig");
 const stdio_rpc = @import("../stdio_rpc.zig");
@@ -18,6 +19,20 @@ pub const socket_file_name = "control.sock";
 pub const max_request_bytes: usize = 256 * 1024;
 pub const max_response_bytes: usize = 1024 * 1024;
 pub const max_goal_bytes: usize = 8 * 1024;
+pub const max_summary_outcome_bytes: usize = 512;
+pub const max_summary_progress_bytes: usize = 320;
+pub const max_summary_blocker_bytes: usize = 512;
+pub const max_summary_next_action_bytes: usize = 256;
+
+fn sanitizeTruncatedSummaryText(allocator: Allocator, raw: []const u8, max_bytes: usize) Allocator.Error![]u8 {
+    const clean = try store_mod.sanitizePublicText(allocator, raw);
+    if (clean.len <= max_bytes) return clean;
+    defer allocator.free(clean);
+    const ellipsis = "…";
+    const keep_cap = if (max_bytes > ellipsis.len) max_bytes - ellipsis.len else 0;
+    const prefix = std.mem.trimEnd(u8, instructions_mod.truncateUtf8(clean, keep_cap), " \t\r\n");
+    return std.fmt.allocPrint(allocator, "{s}{s}", .{ prefix, ellipsis });
+}
 pub const server_read_timeout_ms: i64 = 5_000;
 pub const server_write_timeout_ms: i32 = 5_000;
 pub const client_timeout_ms: i64 = 10_000;
@@ -341,6 +356,8 @@ pub const Server = struct {
     thread: ?std.Thread = null,
     web_url_mutex: Io.Mutex = .init,
     web_url: ?[]u8 = null,
+    work_notify_mutex: Io.Mutex = .init,
+    last_notified_work_version: u64 = 0,
 
     pub fn start(allocator: Allocator, io: Io, runner: *AssistantRunner, assistant_dir: std.Io.Dir) !*Server {
         const self = try initDeferred(allocator, io, runner, assistant_dir);
@@ -641,9 +658,17 @@ pub const Server = struct {
 
     pub fn notifyWorkUpdateWithResolution(self: *Server, resolution: ?daemon_hub.ResolutionMetadata) void {
         if (self.hub.subscriberCount() == 0) return;
+        self.work_notify_mutex.lockUncancelable(self.io);
+        defer self.work_notify_mutex.unlock(self.io);
+        if (self.hub.subscriberCount() == 0) return;
+        const current_version = self.runner.store.currentVersion();
+        if (resolution == null and current_version <= self.last_notified_work_version) return;
         const parts = self.encodeWorkParts(false) catch return;
         defer parts.deinit(self.allocator);
-        self.hub.publishWorkUpdateWithMeta(parts.counts_json, parts.jobs_json, parts.spaces_json, resolution) catch {};
+        self.hub.publishWorkUpdateWithMeta(parts.counts_json, parts.jobs_json, parts.spaces_json, resolution) catch return;
+        if (current_version > self.last_notified_work_version) {
+            self.last_notified_work_version = current_version;
+        }
     }
 
     pub fn resolveSpaceSlugForTarget(
@@ -1799,11 +1824,11 @@ pub const Server = struct {
                 .isolation = if (entry) |e| @tagName(e.isolation) else "shared",
                 .authority = if (entry) |e| @tagName(e.workflow.authority) else "advisory",
                 .reasoning_effort = req.reasoning_effort,
-                .blocker = try store_mod.sanitizePublicText(aa, req.blocker_text),
+                .blocker = try sanitizeTruncatedSummaryText(aa, req.blocker_text, max_summary_blocker_bytes),
                 .question_choices = if (entry) |e| e.question_choices else &.{},
-                .progress = try store_mod.sanitizePublicText(aa, raw_progress),
-                .outcome = try store_mod.sanitizePublicText(aa, req.outcome),
-                .next_action = try store_mod.sanitizePublicText(aa, req.next_action),
+                .progress = try sanitizeTruncatedSummaryText(aa, raw_progress, max_summary_progress_bytes),
+                .outcome = try sanitizeTruncatedSummaryText(aa, req.outcome, max_summary_outcome_bytes),
+                .next_action = try sanitizeTruncatedSummaryText(aa, req.next_action, max_summary_next_action_bytes),
                 .children_total = req.children_total,
                 .children_done = req.children_done,
                 .children_needs_you = req.children_needs_you,
@@ -4521,4 +4546,78 @@ test "control socket status and work JSON surface lineage_root_id on root and ch
     }
     try std.testing.expect(saw_parent);
     try std.testing.expect(saw_child);
+}
+
+test "control socket bounds summary work_update payloads and deduplicates broadcasts per store version" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{ .workspace = tmp.dir });
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+
+    const job_ref = try runner.store.createJob(.{
+        .title = "Large report job",
+        .goal = "Produce huge markdown report",
+    });
+    defer job_ref.deinit(allocator);
+    const claimed = (try runner.store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+
+    const huge_outcome = try allocator.alloc(u8, 16 * 1024);
+    defer allocator.free(huge_outcome);
+    @memset(huge_outcome, 'A');
+    try std.testing.expectEqual(
+        .applied,
+        try runner.store.applyStepOutcome(claimed.id, claimed.rev, .{ .finish = huge_outcome }),
+    );
+
+    const ctrl = runner.controlServer().?;
+    const work_json = try ctrl.encodeWorkJson(allocator);
+    defer allocator.free(work_json);
+    try std.testing.expect(work_json.len < 4 * 1024);
+
+    const parsed_work = try std.json.parseFromSlice(std.json.Value, allocator, work_json, .{});
+    defer parsed_work.deinit();
+    const job_obj = parsed_work.value.object.get("jobs").?.array.items[0].object;
+    const summary_outcome = job_obj.get("outcome").?.string;
+    try std.testing.expect(summary_outcome.len <= max_summary_outcome_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, summary_outcome, "…"));
+
+    const full_tr = (try runner.store.snapshotTranscript(job_ref.id)).?;
+    defer full_tr.deinit(allocator);
+    try std.testing.expectEqual(huge_outcome.len, full_tr.outcome.len);
+
+    var pair: [2]std.posix.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.socketpair(std.posix.AF.UNIX, std.posix.SOCK.STREAM, 0, &pair));
+    defer _ = std.c.close(pair[1]);
+    setNonBlocking(pair[0]);
+    setNonBlocking(pair[1]);
+
+    _ = try ctrl.attachWebSubscriber(pair[0], "dedup-client");
+    var buf: [8192]u8 = undefined;
+    var drained: std.ArrayList(u8) = .empty;
+    defer drained.deinit(allocator);
+    var waits: usize = 0;
+    while (waits < 40) : (waits += 1) {
+        const rc = std.c.recv(pair[1], &buf, buf.len, std.posix.MSG.DONTWAIT);
+        if (rc > 0) {
+            try drained.appendSlice(allocator, buf[0..@intCast(rc)]);
+            if (std.mem.indexOfScalar(u8, drained.items, '\n') != null) break;
+        }
+        io.sleep(.fromMilliseconds(10), .awake) catch {};
+    }
+    try std.testing.expect(std.mem.indexOf(u8, drained.items, "\"type\":\"snapshot\"") != null);
+
+    const seq_before = ctrl.surfaceHub().statusSnapshot(allocator) catch unreachable;
+    defer seq_before.deinit(allocator);
+    ctrl.notifyWorkUpdate();
+    ctrl.notifyWorkUpdate();
+    const seq_after = ctrl.surfaceHub().statusSnapshot(allocator) catch unreachable;
+    defer seq_after.deinit(allocator);
+    try std.testing.expectEqual(seq_before.seq + 1, seq_after.seq);
 }

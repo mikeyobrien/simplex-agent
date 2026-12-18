@@ -2909,13 +2909,17 @@ pub const Store = struct {
         const now_ms = self.nowMs();
         j.last_contact_ms = now_ms;
         j.updated_at_ms = now_ms;
+        var progress_changed = false;
         if (progress_text) |pt| {
             const clean = try sanitizePublicText(self.allocator, pt);
             defer self.allocator.free(clean);
-            try replaceOwned(self.allocator, &j.last_progress, clean);
+            if (!std.mem.eql(u8, j.last_progress, clean)) {
+                try replaceOwned(self.allocator, &j.last_progress, clean);
+                progress_changed = true;
+            }
         }
         try self.persistHeartbeatLocked(j.id, now_ms, if (progress_text != null) j.last_progress else null);
-        self.bumpVersion();
+        if (progress_changed) self.bumpVersion();
         return true;
     }
 
@@ -2949,7 +2953,6 @@ pub const Store = struct {
             .rev = j.rev,
             .reply = reply,
         });
-        self.bumpVersion();
         return true;
     }
 
@@ -8466,4 +8469,48 @@ test "JobRecord NeedsYouReason classifies question, overdue wake, and cap blocke
     try std.testing.expect(store.jobs.items[h_idx].handled_at_ms != null);
     try std.testing.expect(store.jobs.items[h_idx].announced);
     try std.testing.expect(store.jobs.items[h_idx].phase() == .handled);
+}
+
+test "silent keepalive heartbeats and model reply records do not bump store work version" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var store = try Store.open(allocator, io, tmp.dir);
+    defer store.deinit();
+    store.now_ms_override = 1000;
+
+    const ref = try store.createJob(.{ .title = "Heartbeat version test", .goal = "Keepalive should not spam work_update" });
+    defer ref.deinit(allocator);
+    const claimed = (try store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+
+    const v0 = store.currentVersion();
+    store.now_ms_override = 2000;
+    try std.testing.expect(try store.heartbeat(ref.id, null));
+    try std.testing.expectEqual(v0, store.currentVersion());
+
+    store.now_ms_override = 3000;
+    try std.testing.expect(try store.recordModelReply(ref.id, .{
+        .model = "gemini-4-neon",
+        .stop_reason = "tool_calls",
+        .prompt_tokens = 1200,
+        .completion_tokens = 200,
+        .reasoning_tokens = null,
+        .text_bytes = 0,
+        .reasoning_bytes = 0,
+        .tool_calls = 1,
+        .duration_ms = 500,
+    }));
+    try std.testing.expectEqual(v0, store.currentVersion());
+
+    store.now_ms_override = 4000;
+    try std.testing.expect(try store.heartbeat(ref.id, "Running unit tests"));
+    const v1 = store.currentVersion();
+    try std.testing.expect(v1 > v0);
+
+    store.now_ms_override = 5000;
+    try std.testing.expect(try store.heartbeat(ref.id, "Running unit tests"));
+    try std.testing.expectEqual(v1, store.currentVersion());
 }
