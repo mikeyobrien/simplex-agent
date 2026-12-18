@@ -211,7 +211,11 @@ test("Right-Dock HTML, CSS, and vendored Ghostty assets uphold CSP and touch tar
   );
 });
 
-import { initGhosttyTerminal, shouldReconnectTermClose } from "./terminal/terminal-panel.js";
+import {
+  describeGhosttyWasmError,
+  initGhosttyTerminal,
+  shouldReconnectTermClose,
+} from "./terminal/terminal-panel.js";
 
 function createTerminalDomHarness(overrides = {}) {
   const elements = new Map();
@@ -641,4 +645,61 @@ test("ISM-20: WasmMount resets ghosttyLoading on rejection, serializes concurren
   resolveSlowWasm({ ok: true });
   await readyPromise;
   assert.equal(postSpawnCalls, 0, "deactivated panel must not spawn an orphan backend PTY");
+});
+
+test("Ghostty WASM failure surfaces explicit CSP diagnostics, logs error, exposes wasmMountError, and recovers on retry", async () => {
+  const cspErr = new WebAssembly.CompileError(
+    "WebAssembly.compile(): Compiling or instantiating WebAssembly module violates the following Content Security policy directive because 'unsafe-eval' is not an allowed source of script in the following Content Security Policy directive: \"script-src 'self'\"."
+  );
+  assert.equal(
+    describeGhosttyWasmError(cspErr),
+    "Ghostty WASM blocked by CSP ('wasm-unsafe-eval' missing)"
+  );
+  assert.equal(
+    describeGhosttyWasmError(new Error("Failed to fetch WASM: 404 Not Found")),
+    "Ghostty WASM load failed: Failed to fetch WASM: 404 Not Found"
+  );
+  assert.equal(describeGhosttyWasmError(null), "Ghostty WASM load failed");
+
+  let attempt = 0;
+  const logged = [];
+  const origConsoleError = console.error;
+  console.error = (...args) => logged.push(args);
+
+  try {
+    const harness = createTerminalDomHarness({
+      Ghostty: {
+        load: async () => {
+          attempt += 1;
+          if (attempt === 1) throw cspErr;
+          return { loaded: true };
+        },
+      },
+      fetch: async () => ({ ok: true, status: 200, json: async () => ({ sessions: [] }) }),
+    });
+
+    harness.api.activate();
+    await harness.api.ensureTerminalReady();
+
+    assert.equal(harness.api.getState().wasmMountState, "failed");
+    assert.equal(
+      harness.api.getState().wasmMountError,
+      "Ghostty WASM blocked by CSP ('wasm-unsafe-eval' missing)"
+    );
+    assert.equal(
+      harness.elements.get("termOverlayStatus").textContent,
+      "Ghostty WASM blocked by CSP ('wasm-unsafe-eval' missing)"
+    );
+    assert.ok(
+      logged.some((args) => String(args[0] || "").includes("blocked by CSP")),
+      "ensureTerminalReady must log Ghostty WASM load failures to console.error"
+    );
+
+    // Retry succeeds cleanly once CSP/WASM is healthy
+    await harness.api.ensureTerminalReady();
+    assert.equal(harness.api.getState().wasmMountState, "mounted");
+    assert.equal(harness.api.getState().wasmMountError, null);
+  } finally {
+    console.error = origConsoleError;
+  }
 });

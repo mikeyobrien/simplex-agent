@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { auditLiveProxyParity, cspAllowsWasm } from "./lib/semantic-extract.mjs";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const MERGE_TRAIN_BIN = path.join(THIS_DIR, "merge-train.mjs");
@@ -971,6 +972,100 @@ test("(f) dev-hot-reload proxy (?dev= cache-bust + passthrough sw.js) verifies e
     assert.strictEqual(passRun.verdict.verdict, "PASS");
     assert.strictEqual(passRun.verdict.liveProxyParity.passed, true);
     assert.strictEqual(passRun.verdict.liveProxyParity.mismatchCount, 0);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+    fs.rmSync(repoDir, { recursive: true, force: true });
+  }
+});
+
+test("(g) live proxy parity catches CSP stripping 'wasm-unsafe-eval' and wrong WASM MIME on index.html and terminal assets", async () => {
+  const { repoDir } = createFixtureRepo();
+  const webRoot = path.join(repoDir, "src/assistant/web_assets");
+  writeRel(repoDir, "src/assistant/web_assets/terminal/ghostty-vt.wasm", "\x00asm\x01\x00\x00\x00");
+  writeRel(
+    repoDir,
+    "src/assistant/web_assets/terminal/terminal-panel.js",
+    "export const ok = 1;\n"
+  );
+
+  assert.equal(
+    cspAllowsWasm(
+      "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; frame-ancestors 'none'"
+    ),
+    true
+  );
+  assert.equal(
+    cspAllowsWasm("default-src 'self'; script-src 'self'; frame-ancestors 'none'"),
+    false
+  );
+  assert.equal(
+    cspAllowsWasm("default-src 'self'; script-src 'self' 'unsafe-eval'; frame-ancestors 'none'"),
+    false
+  );
+
+  let mode = "strip_csp";
+  const server = http.createServer((req, res) => {
+    const reqPath = (req.url || "/").split("?")[0];
+    const relAsset = reqPath === "/" ? "index.html" : reqPath.replace(/^\/+/, "");
+    const diskPath = path.join(webRoot, relAsset);
+    if (!fs.existsSync(diskPath)) {
+      res.writeHead(404);
+      res.end("not found");
+      return;
+    }
+    const csp =
+      mode === "strip_csp"
+        ? "default-src 'self'; script-src 'self'; style-src 'self'; frame-ancestors 'none'"
+        : "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; frame-ancestors 'none'";
+    const ct = relAsset.endsWith(".wasm")
+      ? mode === "bad_mime"
+        ? "application/octet-stream"
+        : "application/wasm"
+      : relAsset.endsWith(".html")
+        ? "text/html; charset=utf-8"
+        : "application/javascript; charset=utf-8";
+    res.writeHead(200, {
+      "Content-Type": ct,
+      "Content-Security-Policy": csp,
+      "X-Simplex-Hot-Reload": "1",
+    });
+    res.end(fs.readFileSync(diskPath));
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const liveUrl = `http://127.0.0.1:${server.address().port}`;
+  const assets = ["index.html", "terminal/ghostty-vt.wasm", "terminal/terminal-panel.js"];
+
+  try {
+    // 1. Proxy stripping 'wasm-unsafe-eval' MUST fail
+    const stripped = await auditLiveProxyParity(liveUrl, repoDir, assets);
+    assert.equal(stripped.passed, false);
+    assert.ok(
+      stripped.mismatches.some(
+        (m) => m.asset === "index.html" && m.reason === "csp_missing_wasm_unsafe_eval"
+      )
+    );
+    assert.ok(
+      stripped.mismatches.some(
+        (m) => m.asset === "terminal/ghostty-vt.wasm" && m.reason === "csp_missing_wasm_unsafe_eval"
+      )
+    );
+
+    // 2. Proxy serving .wasm with non-application/wasm MIME MUST fail
+    mode = "bad_mime";
+    const badMime = await auditLiveProxyParity(liveUrl, repoDir, assets);
+    assert.equal(badMime.passed, false);
+    assert.ok(
+      badMime.mismatches.some(
+        (m) => m.asset === "terminal/ghostty-vt.wasm" && m.reason === "wasm_mime_mismatch"
+      )
+    );
+
+    // 3. Healthy proxy preserving 'wasm-unsafe-eval' and application/wasm PASSES
+    mode = "healthy";
+    const healthy = await auditLiveProxyParity(liveUrl, repoDir, assets);
+    assert.equal(healthy.passed, true, JSON.stringify(healthy.mismatches, null, 2));
+    assert.equal(healthy.mismatchCount, 0);
   } finally {
     await new Promise((resolve) => server.close(resolve));
     fs.rmSync(repoDir, { recursive: true, force: true });
