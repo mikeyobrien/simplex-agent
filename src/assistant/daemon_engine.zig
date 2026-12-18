@@ -499,7 +499,12 @@ pub const DaemonEngine = struct {
     fork_cache_mutex: Io.Mutex = .init,
     fork_cache_system_prompt: ?[]u8 = null,
     fork_cache_history: []chat_mod.OwnedMessage = &.{},
-    fork_cache_synced_len: usize = 0,
+    fork_cache_tools: []const provider_mod.ToolDefinition = &.{},
+    fork_cache_reasoning_effort: ?provider_mod.ReasoningEffort = null,
+    fork_cache_context_window_tokens: ?usize = null,
+    fork_cache_prompt_cache_key: ?[]u8 = null,
+    fork_cache_synced_version: u64 = 0,
+    fork_cache_initialized: bool = false,
 
     pub const InitOptions = struct {
         runner: *AssistantRunner,
@@ -1516,6 +1521,7 @@ pub const DaemonEngine = struct {
             .chat = self.provider,
             .model_label = model_label,
             .provider_name = provider_name,
+            .context_window_tokens = self.session.context_window_tokens,
         };
     }
 
@@ -1531,36 +1537,61 @@ pub const DaemonEngine = struct {
             self.allocator.free(sp);
             self.fork_cache_system_prompt = null;
         }
+        if (self.fork_cache_prompt_cache_key) |key| {
+            self.allocator.free(key);
+            self.fork_cache_prompt_cache_key = null;
+        }
         chat_mod.freeOwnedMessages(self.allocator, self.fork_cache_history);
         self.fork_cache_history = &.{};
-        self.fork_cache_synced_len = 0;
+        self.fork_cache_tools = &.{};
+        self.fork_cache_reasoning_effort = null;
+        self.fork_cache_context_window_tokens = null;
+        self.fork_cache_synced_version = 0;
+        self.fork_cache_initialized = false;
     }
 
     fn refreshForkCache(self: *DaemonEngine) Allocator.Error!void {
-        const sys_same = blk: {
+        const cur_key = try self.session.ensurePromptCacheKey(self.io);
+        const up_to_date = blk: {
             self.fork_cache_mutex.lockUncancelable(self.io);
             defer self.fork_cache_mutex.unlock(self.io);
-            const cur = self.session.system_prompt;
-            const cached = self.fork_cache_system_prompt;
-            if (cur == null and cached == null) break :blk true;
-            if (cur != null and cached != null) break :blk std.mem.eql(u8, cur.?, cached.?);
-            break :blk false;
+            if (!self.fork_cache_initialized) break :blk false;
+            if (self.session.history_version != self.fork_cache_synced_version) break :blk false;
+            if (self.session.tools.ptr != self.fork_cache_tools.ptr or self.session.tools.len != self.fork_cache_tools.len) break :blk false;
+            if (self.session.reasoning_effort != self.fork_cache_reasoning_effort) break :blk false;
+            if (self.session.context_window_tokens != self.fork_cache_context_window_tokens) break :blk false;
+            const cur_sys = self.session.system_prompt;
+            const cached_sys = self.fork_cache_system_prompt;
+            const sys_same = (cur_sys == null and cached_sys == null) or
+                (cur_sys != null and cached_sys != null and std.mem.eql(u8, cur_sys.?, cached_sys.?));
+            if (!sys_same) break :blk false;
+            const key_same = self.fork_cache_prompt_cache_key != null and std.mem.eql(u8, cur_key, self.fork_cache_prompt_cache_key.?);
+            break :blk key_same;
         };
-        if (sys_same and self.session.history.items.len == self.fork_cache_synced_len) return;
+        if (up_to_date) return;
 
         const next_history = try self.session.snapshotHistory(self.allocator);
         errdefer chat_mod.freeOwnedMessages(self.allocator, next_history);
         const next_sys = if (self.session.system_prompt) |sp| try self.allocator.dupe(u8, sp) else null;
+        errdefer if (next_sys) |sp| self.allocator.free(sp);
+        const next_key = try self.allocator.dupe(u8, cur_key);
 
         self.fork_cache_mutex.lockUncancelable(self.io);
         const old_sys = self.fork_cache_system_prompt;
         const old_history = self.fork_cache_history;
+        const old_key = self.fork_cache_prompt_cache_key;
         self.fork_cache_system_prompt = next_sys;
         self.fork_cache_history = next_history;
-        self.fork_cache_synced_len = next_history.len;
+        self.fork_cache_tools = self.session.tools;
+        self.fork_cache_reasoning_effort = self.session.reasoning_effort;
+        self.fork_cache_context_window_tokens = self.session.context_window_tokens;
+        self.fork_cache_prompt_cache_key = next_key;
+        self.fork_cache_synced_version = self.session.history_version;
+        self.fork_cache_initialized = true;
         self.fork_cache_mutex.unlock(self.io);
 
         if (old_sys) |sp| self.allocator.free(sp);
+        if (old_key) |key| self.allocator.free(key);
         chat_mod.freeOwnedMessages(self.allocator, old_history);
     }
 
@@ -1569,6 +1600,8 @@ pub const DaemonEngine = struct {
         defer self.fork_cache_mutex.unlock(self.io);
         const sys_copy = if (self.fork_cache_system_prompt) |sp| try allocator.dupe(u8, sp) else null;
         errdefer if (sys_copy) |sp| allocator.free(sp);
+        const key_copy = if (self.fork_cache_prompt_cache_key) |key| try allocator.dupe(u8, key) else null;
+        errdefer if (key_copy) |key| allocator.free(key);
         const hist_copy = if (self.fork_cache_history.len == 0)
             @as([]chat_mod.OwnedMessage, &.{})
         else blk: {
@@ -1587,6 +1620,10 @@ pub const DaemonEngine = struct {
         return .{
             .system_prompt = sys_copy,
             .history = hist_copy,
+            .tools = self.fork_cache_tools,
+            .reasoning_effort = self.fork_cache_reasoning_effort,
+            .context_window_tokens = self.fork_cache_context_window_tokens,
+            .prompt_cache_key = key_copy,
         };
     }
 
@@ -1638,6 +1675,7 @@ pub const DaemonEngine = struct {
         defer {
             if (snap_opt) |*snap| {
                 if (snap.system_prompt) |sp| allocator.free(sp);
+                if (snap.prompt_cache_key) |key| allocator.free(key);
                 snap.deinit(allocator);
             }
         }

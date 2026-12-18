@@ -170,6 +170,7 @@ pub const ChatRequest = struct {
     messages: []const Message,
     tools: []const ToolDefinition = &.{},
     reasoning_effort: ?ReasoningEffort = null,
+    prompt_cache_key: ?[]const u8 = null,
     include_reasoning_summary: bool = false,
     stream_sink: ?StreamSink = null,
     reasoning_sink: ?StreamSink = null,
@@ -449,6 +450,16 @@ pub const ScriptedChatProvider = struct {
         }
     };
 
+    pub const RecordedMeta = struct {
+        tools: []const ToolDefinition = &.{},
+        reasoning_effort: ?ReasoningEffort = null,
+        prompt_cache_key: ?[]u8 = null,
+
+        fn deinit(self: RecordedMeta, allocator: std.mem.Allocator) void {
+            if (self.prompt_cache_key) |key| allocator.free(key);
+        }
+    };
+
     allocator: std.mem.Allocator,
     model: []const u8,
     steps: []const Step,
@@ -456,6 +467,7 @@ pub const ScriptedChatProvider = struct {
     context_window_tokens: ?usize = null,
     endpoint_url: ?[]const u8 = null,
     recorded_requests: std.ArrayList([]RecordedMessage) = .empty,
+    recorded_meta: std.ArrayList(RecordedMeta) = .empty,
 
     pub fn init(allocator: std.mem.Allocator, model: []const u8, steps: []const Step) ScriptedChatProvider {
         return .{
@@ -471,6 +483,8 @@ pub const ScriptedChatProvider = struct {
             self.allocator.free(messages);
         }
         self.recorded_requests.deinit(self.allocator);
+        for (self.recorded_meta.items) |meta| meta.deinit(self.allocator);
+        self.recorded_meta.deinit(self.allocator);
     }
 
     pub fn chatProvider(self: *ScriptedChatProvider) ChatProvider {
@@ -513,6 +527,10 @@ pub const ScriptedChatProvider = struct {
 
     pub fn recordedMessages(self: *const ScriptedChatProvider, call_index: usize) []const RecordedMessage {
         return self.recorded_requests.items[call_index];
+    }
+
+    pub fn recordedMeta(self: *const ScriptedChatProvider, call_index: usize) RecordedMeta {
+        return self.recorded_meta.items[call_index];
     }
 
     fn completeErased(
@@ -633,7 +651,15 @@ pub const ScriptedChatProvider = struct {
             copied += 1;
         }
 
+        const key_copy = if (request.prompt_cache_key) |key| try self.allocator.dupe(u8, key) else null;
+        errdefer if (key_copy) |key| self.allocator.free(key);
+        try self.recorded_meta.ensureUnusedCapacity(self.allocator, 1);
         try self.recorded_requests.append(self.allocator, copies);
+        self.recorded_meta.appendAssumeCapacity(.{
+            .tools = request.tools,
+            .reasoning_effort = request.reasoning_effort,
+            .prompt_cache_key = key_copy,
+        });
     }
 
     fn cloneRecordedImages(allocator: std.mem.Allocator, images: []const image.Attachment) error{OutOfMemory}![]const image.Attachment {

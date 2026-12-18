@@ -3449,7 +3449,11 @@ const DaemonRuntimeBridge = struct {
         allocator.destroy(boxed);
     }
 
-    fn wrapActiveProvider(allocator: std.mem.Allocator, active: ActiveProvider) error{OutOfMemory}!side_chat_mod.OwnedProvider {
+    fn wrapActiveProvider(
+        allocator: std.mem.Allocator,
+        active: ActiveProvider,
+        context_window_tokens: ?usize,
+    ) error{OutOfMemory}!side_chat_mod.OwnedProvider {
         const boxed = try allocator.create(ActiveProvider);
         errdefer allocator.destroy(boxed);
         boxed.* = active;
@@ -3465,6 +3469,7 @@ const DaemonRuntimeBridge = struct {
             .chat = boxed.chatProvider(),
             .model_label = full_label,
             .provider_name = prov_name,
+            .context_window_tokens = context_window_tokens,
             .ctx = boxed,
             .deinit_fn = destroyOwnedActiveProvider,
         };
@@ -3485,7 +3490,8 @@ const DaemonRuntimeBridge = struct {
             ref,
             self.region_override,
         ) catch return null;
-        return wrapActiveProvider(allocator, active) catch {
+        const effective_context = cfg.effectiveContextWindowOverride(active.max_context_tokens);
+        return wrapActiveProvider(allocator, active, effective_context) catch {
             var tmp = active;
             tmp.deinit();
             return null;

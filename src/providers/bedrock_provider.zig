@@ -1154,6 +1154,47 @@ fn signRequest(
     };
 }
 
+pub const ConverseCacheSupport = struct {
+    system_and_messages: bool = false,
+    tools: bool = false,
+    tool_result_messages: bool = false,
+};
+
+pub fn converseCacheSupport(model: []const u8) ConverseCacheSupport {
+    if (provider_mod.containsAsciiIgnoreCase(model, "anthropic.claude-")) {
+        if (provider_mod.containsAsciiIgnoreCase(model, "claude-3-sonnet") or
+            provider_mod.containsAsciiIgnoreCase(model, "claude-3-opus") or
+            provider_mod.containsAsciiIgnoreCase(model, "claude-3-haiku") or
+            provider_mod.containsAsciiIgnoreCase(model, "claude-2") or
+            provider_mod.containsAsciiIgnoreCase(model, "claude-instant"))
+        {
+            return .{};
+        }
+        return .{
+            .system_and_messages = true,
+            .tools = true,
+            .tool_result_messages = true,
+        };
+    }
+    if (provider_mod.containsAsciiIgnoreCase(model, "amazon.nova-micro") or
+        provider_mod.containsAsciiIgnoreCase(model, "amazon.nova-lite") or
+        provider_mod.containsAsciiIgnoreCase(model, "amazon.nova-pro") or
+        provider_mod.containsAsciiIgnoreCase(model, "amazon.nova-premier") or
+        provider_mod.containsAsciiIgnoreCase(model, "amazon.nova-2-"))
+    {
+        return .{
+            .system_and_messages = true,
+            .tools = false,
+            .tool_result_messages = false,
+        };
+    }
+    return .{};
+}
+
+fn writeCachePoint(jw: *std.json.Stringify) error{OutOfMemory}!void {
+    jw.write(.{ .cachePoint = .{ .type = "default" } }) catch return error.OutOfMemory;
+}
+
 pub fn encodeConverseRequest(
     allocator: std.mem.Allocator,
     model: []const u8,
@@ -1163,13 +1204,15 @@ pub fn encodeConverseRequest(
     var out: std.Io.Writer.Allocating = .init(allocator);
     defer out.deinit();
 
+    const cache = converseCacheSupport(model);
+
     var jw: std.json.Stringify = .{ .writer = &out.writer };
     jw.beginObject() catch return error.OutOfMemory;
-    try writeConverseSystem(&jw, request.messages);
-    try writeConverseMessages(allocator, &jw, request.messages);
+    try writeConverseSystem(&jw, request.messages, cache.system_and_messages);
+    try writeConverseMessages(allocator, &jw, request.messages, cache);
     jw.objectField("inferenceConfig") catch return error.OutOfMemory;
     jw.write(.{ .maxTokens = max_tokens }) catch return error.OutOfMemory;
-    if (request.tools.len > 0) try writeConverseTools(&jw, request.tools);
+    if (request.tools.len > 0) try writeConverseTools(&jw, request.tools, cache.tools);
     if (std.mem.indexOf(u8, model, "anthropic.") != null) {
         jw.objectField("additionalModelRequestFields") catch return error.OutOfMemory;
         jw.write(.{ .anthropic_beta = .{"fine-grained-tool-streaming-2025-05-14"} }) catch return error.OutOfMemory;
@@ -1178,7 +1221,11 @@ pub fn encodeConverseRequest(
     return try allocator.dupe(u8, out.written());
 }
 
-fn writeConverseSystem(jw: *std.json.Stringify, messages: []const Message) error{OutOfMemory}!void {
+fn writeConverseSystem(
+    jw: *std.json.Stringify,
+    messages: []const Message,
+    add_cache_point: bool,
+) error{OutOfMemory}!void {
     var opened = false;
     for (messages) |message| {
         if (message.role != .system or message.content.len == 0) continue;
@@ -1189,14 +1236,50 @@ fn writeConverseSystem(jw: *std.json.Stringify, messages: []const Message) error
         }
         jw.write(.{ .text = message.content }) catch return error.OutOfMemory;
     }
-    if (opened) jw.endArray() catch return error.OutOfMemory;
+    if (opened) {
+        if (add_cache_point) try writeCachePoint(jw);
+        jw.endArray() catch return error.OutOfMemory;
+    }
+}
+
+fn runSupportsCachePoint(run: []const Message, cache: ConverseCacheSupport) bool {
+    if (!cache.system_and_messages) return false;
+    if (cache.tool_result_messages) return true;
+    for (run) |message| {
+        if (message.role == .tool) return false;
+    }
+    return true;
 }
 
 fn writeConverseMessages(
     allocator: std.mem.Allocator,
     jw: *std.json.Stringify,
     messages: []const Message,
+    cache: ConverseCacheSupport,
 ) error{OutOfMemory}!void {
+    var prev_cache_run_start: ?usize = null;
+    var last_cache_run_start: ?usize = null;
+    if (cache.system_and_messages) {
+        var scan: usize = 0;
+        while (scan < messages.len) {
+            switch (messages[scan].role) {
+                .system, .assistant => scan += 1,
+                .user, .tool => {
+                    var end = scan + 1;
+                    while (end < messages.len) : (end += 1) {
+                        const role = messages[end].role;
+                        if (role != .user and role != .tool) break;
+                    }
+                    if (runSupportsCachePoint(messages[scan..end], cache)) {
+                        prev_cache_run_start = last_cache_run_start;
+                        last_cache_run_start = scan;
+                    }
+                    scan = end;
+                },
+            }
+        }
+    }
+
     jw.objectField("messages") catch return error.OutOfMemory;
     jw.beginArray() catch return error.OutOfMemory;
     var index: usize = 0;
@@ -1213,7 +1296,9 @@ fn writeConverseMessages(
                     const role = messages[end].role;
                     if (role != .user and role != .tool) break;
                 }
-                try writeConverseUserRun(allocator, jw, messages[index..end]);
+                const add_cache_point = (last_cache_run_start != null and last_cache_run_start.? == index) or
+                    (prev_cache_run_start != null and prev_cache_run_start.? == index);
+                try writeConverseUserRun(allocator, jw, messages[index..end], add_cache_point);
                 index = end;
             },
         }
@@ -1225,6 +1310,7 @@ fn writeConverseUserRun(
     allocator: std.mem.Allocator,
     jw: *std.json.Stringify,
     messages: []const Message,
+    add_cache_point: bool,
 ) error{OutOfMemory}!void {
     jw.beginObject() catch return error.OutOfMemory;
     jw.objectField("role") catch return error.OutOfMemory;
@@ -1254,6 +1340,7 @@ fn writeConverseUserRun(
             } }) catch return error.OutOfMemory;
         }
     }
+    if (add_cache_point) try writeCachePoint(jw);
     jw.endArray() catch return error.OutOfMemory;
     jw.endObject() catch return error.OutOfMemory;
 }
@@ -1289,7 +1376,11 @@ fn writeConverseAssistant(
     jw.endObject() catch return error.OutOfMemory;
 }
 
-fn writeConverseTools(jw: *std.json.Stringify, tools: []const provider_mod.ToolDefinition) error{OutOfMemory}!void {
+fn writeConverseTools(
+    jw: *std.json.Stringify,
+    tools: []const provider_mod.ToolDefinition,
+    add_cache_point: bool,
+) error{OutOfMemory}!void {
     jw.objectField("toolConfig") catch return error.OutOfMemory;
     jw.beginObject() catch return error.OutOfMemory;
     jw.objectField("tools") catch return error.OutOfMemory;
@@ -1310,6 +1401,7 @@ fn writeConverseTools(jw: *std.json.Stringify, tools: []const provider_mod.ToolD
         jw.endObject() catch return error.OutOfMemory;
         jw.endObject() catch return error.OutOfMemory;
     }
+    if (add_cache_point) try writeCachePoint(jw);
     jw.endArray() catch return error.OutOfMemory;
     jw.endObject() catch return error.OutOfMemory;
 }
@@ -2808,12 +2900,114 @@ test "Converse keeps system boundaries between user runs and preserves raw tool 
     }, 1024);
     defer allocator.free(body);
     try std.testing.expectEqualStrings(
-        "{\"system\":[{\"text\":\"rules\"}],\"messages\":[" ++
-            "{\"role\":\"user\",\"content\":[{\"text\":\" \"}]}," ++
+        "{\"system\":[{\"text\":\"rules\"},{\"cachePoint\":{\"type\":\"default\"}}],\"messages\":[" ++
+            "{\"role\":\"user\",\"content\":[{\"text\":\" \"},{\"cachePoint\":{\"type\":\"default\"}}]}," ++
             "{\"role\":\"user\",\"content\":[{\"toolResult\":{\"toolUseId\":\"\",\"content\":[{\"text\":\"ok\"}]}}]}," ++
             "{\"role\":\"assistant\",\"content\":[{\"toolUse\":{\"toolUseId\":\"call\",\"name\":\"tool\",\"input\":{ \"key\": true }}}]}," ++
             "{\"role\":\"assistant\",\"content\":[{\"text\":\" \"}]}],\"inferenceConfig\":{\"maxTokens\":1024}," ++
             "\"toolConfig\":{\"tools\":[{\"toolSpec\":{\"name\":\"tool\",\"description\":\"desc\",\"inputSchema\":{\"json\":{ \"type\": \"object\" }}}}]}}",
         body,
     );
+}
+
+test "encodeConverseRequest emits up to 4 cachePoint checkpoints for Claude across system, tools, and sliding user/tool runs" {
+    const allocator = std.testing.allocator;
+    const calls_1 = [_]ToolCall{.{
+        .id = @constCast("tu_1"),
+        .name = @constCast("codemode"),
+        .arguments = @constCast("{}"),
+    }};
+    const calls_2 = [_]ToolCall{.{
+        .id = @constCast("tu_2"),
+        .name = @constCast("codemode"),
+        .arguments = @constCast("{}"),
+    }};
+    const messages = [_]Message{
+        .{ .role = .system, .content = "System instructions." },
+        .{ .role = .user, .content = "Turn 1" },
+        .{ .role = .assistant, .content = "", .tool_calls = &calls_1 },
+        .{ .role = .tool, .content = "result 1", .tool_call_id = "tu_1", .tool_name = "codemode" },
+        .{ .role = .assistant, .content = "", .tool_calls = &calls_2 },
+        .{ .role = .tool, .content = "result 2", .tool_call_id = "tu_2", .tool_name = "codemode" },
+    };
+    const tools = [_]provider_mod.ToolDefinition{.{
+        .name = "codemode",
+        .description = "Run JS",
+        .parameters_json = "{\"type\":\"object\"}",
+    }};
+
+    const body = try encodeConverseRequest(allocator, "us.anthropic.claude-sonnet-4-6", .{
+        .messages = &messages,
+        .tools = &tools,
+    }, 4096);
+    defer allocator.free(body);
+
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, body, .{});
+    defer parsed.deinit();
+    const root = parsed.value.object;
+
+    const sys = root.get("system").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), sys.len);
+    try std.testing.expectEqualStrings("default", sys[1].object.get("cachePoint").?.object.get("type").?.string);
+
+    const wire_tools = root.get("toolConfig").?.object.get("tools").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), wire_tools.len);
+    try std.testing.expectEqualStrings("default", wire_tools[1].object.get("cachePoint").?.object.get("type").?.string);
+
+    const msgs = root.get("messages").?.array.items;
+    try std.testing.expectEqual(@as(usize, 5), msgs.len);
+    const run0_content = msgs[0].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 1), run0_content.len);
+    try std.testing.expect(run0_content[0].object.get("cachePoint") == null);
+
+    const run2_content = msgs[2].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), run2_content.len);
+    try std.testing.expectEqualStrings("default", run2_content[1].object.get("cachePoint").?.object.get("type").?.string);
+
+    const run4_content = msgs[4].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 2), run4_content.len);
+    try std.testing.expectEqualStrings("default", run4_content[1].object.get("cachePoint").?.object.get("type").?.string);
+
+    try std.testing.expectEqual(@as(usize, 4), std.mem.count(u8, body, "\"cachePoint\""));
+}
+
+test "encodeConverseRequest skips tools/toolResult cachePoints for Nova and emits zero cachePoints for unsupported models" {
+    const allocator = std.testing.allocator;
+    const calls = [_]ToolCall{.{
+        .id = @constCast("tu_1"),
+        .name = @constCast("codemode"),
+        .arguments = @constCast("{}"),
+    }};
+    const messages = [_]Message{
+        .{ .role = .system, .content = "System." },
+        .{ .role = .user, .content = "Hello" },
+        .{ .role = .assistant, .content = "", .tool_calls = &calls },
+        .{ .role = .tool, .content = "ok", .tool_call_id = "tu_1", .tool_name = "codemode" },
+    };
+    const tools = [_]provider_mod.ToolDefinition{.{
+        .name = "codemode",
+        .description = "Run JS",
+        .parameters_json = "{\"type\":\"object\"}",
+    }};
+
+    const nova_body = try encodeConverseRequest(allocator, "us.amazon.nova-pro-v1:0", .{
+        .messages = &messages,
+        .tools = &tools,
+    }, 1024);
+    defer allocator.free(nova_body);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, nova_body, "\"cachePoint\""));
+
+    const llama_body = try encodeConverseRequest(allocator, "meta.llama3-3-70b-instruct-v1:0", .{
+        .messages = &messages,
+        .tools = &tools,
+    }, 1024);
+    defer allocator.free(llama_body);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, llama_body, "\"cachePoint\""));
+
+    const legacy_claude = try encodeConverseRequest(allocator, "anthropic.claude-3-haiku-20240307-v1:0", .{
+        .messages = &messages,
+        .tools = &tools,
+    }, 1024);
+    defer allocator.free(legacy_claude);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, legacy_claude, "\"cachePoint\""));
 }

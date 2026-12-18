@@ -2494,9 +2494,18 @@ pub const AssistantRunner = struct {
         } else null;
         defer if (native) |*active| active.deinit();
         const provider = if (native) |*active| active.chatProvider() else self.opts.provider orelse return error.NoWorkerModel;
-        const worker_context_tokens = (if (native) |active| active.max_context_tokens else null) orelse
-            turn_policy.modelContextWindowTokens(snap.model_name);
-        const worker_compact_bytes = turn_policy.proactiveCompactBytes(worker_context_tokens);
+        const explicit_worker_context = provider_cfg.effectiveContextWindowOverride(
+            if (native) |active| active.max_context_tokens else null,
+        );
+        const cached_worker_context = if (explicit_worker_context == null)
+            provider.cachedContextWindowTokens(self.io)
+        else
+            null;
+        var has_known_worker_budget = explicit_worker_context != null or (cached_worker_context != null and cached_worker_context.? > 0);
+        var worker_endpoint_probed = false;
+        var worker_compact_bytes = turn_policy.proactiveCompactBytes(
+            turn_policy.resolveContextWindowTokens(explicit_worker_context, cached_worker_context, snap.model_name),
+        );
 
         const system_prompt = try worker_context.loadSystemPrompt(self.allocator, &tool_context, workerSystemPrompt(tool_context.disable_recall), snap);
         defer self.allocator.free(system_prompt);
@@ -2540,6 +2549,21 @@ pub const AssistantRunner = struct {
                 return;
             }
 
+            if (!has_known_worker_budget) {
+                if (provider.cachedContextWindowTokens(self.io)) |tokens| {
+                    if (tokens > 0) {
+                        worker_compact_bytes = turn_policy.proactiveCompactBytes(tokens);
+                        has_known_worker_budget = true;
+                    }
+                } else if (!worker_endpoint_probed and turn_policy.totalWorkingBytes(messages.items) >= turn_policy.min_proactive_compact_bytes) {
+                    worker_endpoint_probed = true;
+                    const endpoint_tokens = provider.contextWindowTokens(self.allocator, self.io);
+                    if (turn_policy.resolveContextWindowTokens(explicit_worker_context, endpoint_tokens, snap.model_name)) |tokens| {
+                        worker_compact_bytes = turn_policy.proactiveCompactBytes(tokens);
+                        has_known_worker_budget = true;
+                    }
+                }
+            }
             const wire = try turn_policy.prepareWireMessages(self.allocator, system_prompt, &messages, worker_compact_bytes);
             defer self.allocator.free(wire);
 
@@ -2568,6 +2592,7 @@ pub const AssistantRunner = struct {
                 .messages = wire,
                 .tools = if (tool_context.disable_recall) tools_mod.worker_tools_no_recall else tools_mod.worker_tools,
                 .reasoning_effort = step_effort,
+                .prompt_cache_key = snap.id,
                 .error_detail = &err_detail,
             }) catch |err| {
                 const retry = try self.handleProviderAttemptError(

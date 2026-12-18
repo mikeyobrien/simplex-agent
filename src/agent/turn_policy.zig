@@ -27,6 +27,21 @@ pub const default_context_window_tokens: usize = 200_000;
 pub const proactive_compact_bytes_per_token: usize = 3;
 pub const min_proactive_compact_bytes: usize = 64 * 1024;
 
+fn isOneMillionClaudeModel(id: []const u8) bool {
+    return provider_mod.containsAsciiIgnoreCase(id, "claude-opus-4-6") or
+        provider_mod.containsAsciiIgnoreCase(id, "claude-opus-4.6") or
+        provider_mod.containsAsciiIgnoreCase(id, "claude-opus-4-7") or
+        provider_mod.containsAsciiIgnoreCase(id, "claude-opus-4.7") or
+        provider_mod.containsAsciiIgnoreCase(id, "claude-opus-4-8") or
+        provider_mod.containsAsciiIgnoreCase(id, "claude-opus-4.8") or
+        provider_mod.containsAsciiIgnoreCase(id, "claude-opus-5") or
+        provider_mod.containsAsciiIgnoreCase(id, "claude-sonnet-4-6") or
+        provider_mod.containsAsciiIgnoreCase(id, "claude-sonnet-4.6") or
+        provider_mod.containsAsciiIgnoreCase(id, "claude-sonnet-5") or
+        provider_mod.containsAsciiIgnoreCase(id, "claude-haiku-5") or
+        provider_mod.containsAsciiIgnoreCase(id, "claude-fable-5");
+}
+
 pub fn modelContextWindowTokens(model_name: ?[]const u8) ?usize {
     const raw = model_name orelse return null;
     const trimmed = std.mem.trim(u8, raw, " \t\r\n");
@@ -42,6 +57,7 @@ pub fn modelContextWindowTokens(model_name: ?[]const u8) ?usize {
     }
     if (provider_mod.containsAsciiIgnoreCase(id, "gemini-")) return 1_000_000;
     if (provider_mod.containsAsciiIgnoreCase(id, "gpt-4.1")) return 1_000_000;
+    if (isOneMillionClaudeModel(id)) return 1_000_000;
     if (provider_mod.containsAsciiIgnoreCase(id, "gpt-5") or provider_mod.containsAsciiIgnoreCase(id, "gpt-6")) return 400_000;
     if (provider_mod.containsAsciiIgnoreCase(id, "nova-pro") or provider_mod.containsAsciiIgnoreCase(id, "nova-lite")) return 300_000;
     if (provider_mod.containsAsciiIgnoreCase(id, "claude-")) return 200_000;
@@ -52,7 +68,14 @@ pub fn modelContextWindowTokens(model_name: ?[]const u8) ?usize {
     {
         return 200_000;
     }
-    if (provider_mod.containsAsciiIgnoreCase(id, "qwen4")) return 262_144;
+    if (provider_mod.containsAsciiIgnoreCase(id, "qwen4") or
+        provider_mod.containsAsciiIgnoreCase(id, "qwen3.5") or
+        provider_mod.containsAsciiIgnoreCase(id, "qwen3-5") or
+        provider_mod.containsAsciiIgnoreCase(id, "qwen3-coder") or
+        provider_mod.containsAsciiIgnoreCase(id, "qwen3-next"))
+    {
+        return 262_144;
+    }
     if (provider_mod.containsAsciiIgnoreCase(id, "llama") or
         provider_mod.containsAsciiIgnoreCase(id, "deepseek") or
         provider_mod.containsAsciiIgnoreCase(id, "qwen"))
@@ -1064,14 +1087,25 @@ fn dropMiddleHistory(
     return true;
 }
 
-pub fn compactWorkingHistory(
+pub const compact_hysteresis_percent: usize = 65;
+
+pub fn compactTargetBytes(threshold_bytes: usize) usize {
+    return threshold_bytes * compact_hysteresis_percent / 100;
+}
+
+pub fn compactWorkingHistoryToTarget(
     allocator: std.mem.Allocator,
     working: *std.ArrayList(OwnedMessage),
+    target_bytes: usize,
 ) error{OutOfMemory}!bool {
     if (working.items.len == 0) return false;
-    const before_bytes = totalWorkingBytes(working.items);
+    var compacted = false;
 
     const reasoning_saved = try stripOlderReasoning(allocator, working.items);
+    if (reasoning_saved > 0) compacted = true;
+
+    if (totalWorkingBytes(working.items) <= target_bytes) return compacted;
+
     const trim_end = working.items.len - @min(working.items.len, tool_trim_protect_tail);
     const tool_trim = try trimToolOutputs(
         allocator,
@@ -1081,12 +1115,17 @@ pub fn compactWorkingHistory(
         tool_trim_preview_bytes,
         "... [compacted {d} bytes; full output preserved in .simplex/sessions/ and .simplex/blobs/ — use recall() if needed]",
     );
-    const trimmed_bytes = reasoning_saved + tool_trim.saved_bytes;
-    if (trimmed_bytes > 0 and (trimmed_bytes * 5 >= before_bytes or trimmed_bytes >= 2048)) {
-        return true;
+    if (tool_trim.trimmed_count > 0) compacted = true;
+
+    if (totalWorkingBytes(working.items) <= target_bytes) return compacted;
+
+    var drops: usize = 0;
+    while (totalWorkingBytes(working.items) > target_bytes and drops < 4) : (drops += 1) {
+        if (!try dropMiddleHistory(allocator, working)) break;
+        compacted = true;
     }
 
-    if (try dropMiddleHistory(allocator, working)) return true;
+    if (totalWorkingBytes(working.items) <= target_bytes) return compacted;
 
     const tail_trim = try trimToolOutputs(
         allocator,
@@ -1096,7 +1135,18 @@ pub fn compactWorkingHistory(
         tail_tool_trim_preview_bytes,
         "... [compacted {d} bytes; full output preserved in .simplex/sessions/ and .simplex/blobs/]",
     );
-    return tail_trim.trimmed_count > 0 or trimmed_bytes > 0;
+    if (tail_trim.trimmed_count > 0) compacted = true;
+
+    return compacted;
+}
+
+pub fn compactWorkingHistory(
+    allocator: std.mem.Allocator,
+    working: *std.ArrayList(OwnedMessage),
+) error{OutOfMemory}!bool {
+    if (working.items.len == 0) return false;
+    const before_bytes = totalWorkingBytes(working.items);
+    return compactWorkingHistoryToTarget(allocator, working, compactTargetBytes(before_bytes));
 }
 
 pub fn prepareWireMessages(
@@ -1115,8 +1165,21 @@ pub fn prepareWireMessagesForProfile(
     working: *std.ArrayList(OwnedMessage),
     compact_threshold_bytes: usize,
 ) error{OutOfMemory}![]provider_mod.Message {
+    return prepareWireMessagesForProfileWithStatus(profile, allocator, system_prompt, working, compact_threshold_bytes, null);
+}
+
+pub fn prepareWireMessagesForProfileWithStatus(
+    profile: GuardrailProfile,
+    allocator: std.mem.Allocator,
+    system_prompt: ?[]const u8,
+    working: *std.ArrayList(OwnedMessage),
+    compact_threshold_bytes: usize,
+    compacted_out: ?*bool,
+) error{OutOfMemory}![]provider_mod.Message {
     if (profile.enableProactiveCompaction() and totalWorkingBytes(working.items) > compact_threshold_bytes) {
-        _ = try compactWorkingHistory(allocator, working);
+        if (try compactWorkingHistoryToTarget(allocator, working, compactTargetBytes(compact_threshold_bytes))) {
+            if (compacted_out) |flag| flag.* = true;
+        }
     }
     return chat_mod.toWireMessages(allocator, system_prompt, working.items);
 }
@@ -1245,8 +1308,14 @@ test "proactiveCompactBytes derives threshold from model context window with fal
     try std.testing.expectEqual(@as(?usize, 1_000_000), modelContextWindowTokens("agy/gemini-4-neon"));
     try std.testing.expectEqual(@as(?usize, 1_000_000), modelContextWindowTokens("bedrock/us.anthropic.claude-sonnet-4-6[1m]"));
     try std.testing.expectEqual(@as(?usize, 400_000), modelContextWindowTokens("chatgpt/gpt-5.3-codex"));
-    try std.testing.expectEqual(@as(?usize, 200_000), modelContextWindowTokens("bedrock/us.anthropic.claude-sonnet-4-6"));
-    try std.testing.expectEqual(@as(?usize, 128_000), modelContextWindowTokens("openai/qwen3-coder"));
+    try std.testing.expectEqual(@as(?usize, 1_000_000), modelContextWindowTokens("bedrock/us.anthropic.claude-sonnet-4-6"));
+    try std.testing.expectEqual(@as(?usize, 1_000_000), modelContextWindowTokens("bedrock/global.anthropic.claude-opus-4-6-v1"));
+    try std.testing.expectEqual(@as(?usize, 1_000_000), modelContextWindowTokens("openrouter/anthropic/claude-opus-4.6"));
+    try std.testing.expectEqual(@as(?usize, 1_000_000), modelContextWindowTokens("bedrock/us.anthropic.claude-sonnet-5-v1"));
+    try std.testing.expectEqual(@as(?usize, 200_000), modelContextWindowTokens("bedrock/us.anthropic.claude-sonnet-4-5"));
+    try std.testing.expectEqual(@as(?usize, 262_144), modelContextWindowTokens("openai/qwen3-coder"));
+    try std.testing.expectEqual(@as(?usize, 262_144), modelContextWindowTokens("reef/qwen4-35b-a3b"));
+    try std.testing.expectEqual(@as(?usize, 128_000), modelContextWindowTokens("openai/qwen2.5-72b"));
     try std.testing.expectEqual(@as(?usize, null), modelContextWindowTokens("custom/unknown-model"));
     try std.testing.expectEqual(@as(?usize, null), modelContextWindowTokens(null));
 
@@ -1503,7 +1572,8 @@ test "resolveContextWindowTokens prioritizes config override over endpoint metad
     try std.testing.expectEqual(@as(?usize, 356_864), resolveContextWindowTokens(356_864, 262_144, "openai/qwen3-coder"));
     try std.testing.expectEqual(@as(?usize, 262_144), resolveContextWindowTokens(null, 262_144, "openai/qwen3-coder"));
     try std.testing.expectEqual(@as(?usize, 262_144), resolveContextWindowTokens(0, 262_144, "openai/qwen3-coder"));
-    try std.testing.expectEqual(@as(?usize, 128_000), resolveContextWindowTokens(null, null, "openai/qwen3-coder"));
+    try std.testing.expectEqual(@as(?usize, 262_144), resolveContextWindowTokens(null, null, "openai/qwen3-coder"));
+    try std.testing.expectEqual(@as(?usize, 128_000), resolveContextWindowTokens(null, null, "openai/qwen2.5-72b"));
     try std.testing.expectEqual(@as(?usize, 262_144), resolveContextWindowTokens(null, null, "reef/qwen4-35b-a3b"));
     try std.testing.expectEqual(@as(?usize, null), resolveContextWindowTokens(null, null, "custom/unknown"));
 }
@@ -1600,4 +1670,80 @@ test "GuardrailProfile isolates leaked-tag scanning, chat-template stripping, lo
     const assisted_wire = try prepareWireMessagesForProfile(.assisted, allocator, null, &working, 256);
     defer allocator.free(assisted_wire);
     try std.testing.expect(working.items[1].contentSlice().len < 4096);
+}
+
+test "proactive compaction applies hysteresis down to low-water target so subsequent steps stay append-only" {
+    const allocator = std.testing.allocator;
+    var working: std.ArrayList(OwnedMessage) = .empty;
+    defer {
+        for (working.items) |msg| msg.deinit(allocator);
+        working.deinit(allocator);
+    }
+
+    const threshold: usize = 20_000;
+    try working.ensureUnusedCapacity(allocator, 9);
+    working.appendAssumeCapacity(try OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "root goal"), &.{}, null, null));
+
+    const chunk_3k = try allocator.alloc(u8, 3_000);
+    defer allocator.free(chunk_3k);
+    @memset(chunk_3k, 'r');
+    const tool_5k = try allocator.alloc(u8, 5_000);
+    defer allocator.free(tool_5k);
+    @memset(tool_5k, 't');
+
+    for (0..3) |i| {
+        const cid = try std.fmt.allocPrint(allocator, "c{d}", .{i});
+        const a_msg = try OwnedMessage.createWithReasoning(
+            allocator,
+            .assistant,
+            try allocator.dupe(u8, "calling tool"),
+            try allocator.dupe(u8, chunk_3k),
+            &.{},
+            null,
+            null,
+        );
+        working.appendAssumeCapacity(a_msg);
+        working.appendAssumeCapacity(try OwnedMessage.create(
+            allocator,
+            .tool,
+            try allocator.dupe(u8, tool_5k),
+            &.{},
+            cid,
+            try allocator.dupe(u8, "codemode"),
+        ));
+    }
+    working.appendAssumeCapacity(try OwnedMessage.create(allocator, .assistant, try allocator.dupe(u8, "latest reply"), &.{}, null, null));
+    working.appendAssumeCapacity(try OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "next step"), &.{}, null, null));
+
+    try std.testing.expect(totalWorkingBytes(working.items) > threshold);
+
+    var compacted_first = false;
+    const wire1 = try prepareWireMessagesForProfileWithStatus(.assisted, allocator, "sys", &working, threshold, &compacted_first);
+    defer allocator.free(wire1);
+    try std.testing.expect(compacted_first);
+    try std.testing.expect(totalWorkingBytes(working.items) <= compactTargetBytes(threshold));
+
+    const prefix_len = working.items.len;
+    const prefix_bytes = try allocator.alloc([]u8, prefix_len);
+    defer {
+        for (prefix_bytes) |p| allocator.free(p);
+        allocator.free(prefix_bytes);
+    }
+    for (working.items, 0..) |m, idx| {
+        prefix_bytes[idx] = try allocator.dupe(u8, m.contentSlice());
+    }
+
+    for (0..3) |step| {
+        try working.ensureUnusedCapacity(allocator, 2);
+        working.appendAssumeCapacity(try OwnedMessage.create(allocator, .assistant, try std.fmt.allocPrint(allocator, "step {d}", .{step}), &.{}, null, null));
+        working.appendAssumeCapacity(try OwnedMessage.create(allocator, .tool, try allocator.dupe(u8, "small tool output"), &.{}, try std.fmt.allocPrint(allocator, "s{d}", .{step}), try allocator.dupe(u8, "codemode")));
+
+        var compacted_next = false;
+        const wire_next = try prepareWireMessagesForProfileWithStatus(.assisted, allocator, "sys", &working, threshold, &compacted_next);
+        defer allocator.free(wire_next);
+        try std.testing.expect(!compacted_next);
+        for (0..prefix_len) |idx| {
+            try std.testing.expectEqualStrings(prefix_bytes[idx], working.items[idx].contentSlice());
+        }
+    }
 }

@@ -101,6 +101,7 @@ pub const OwnedProvider = struct {
     chat: ChatProvider,
     model_label: []u8,
     provider_name: []u8,
+    context_window_tokens: ?usize = null,
     ctx: ?*anyopaque = null,
     deinit_fn: ?*const fn (ctx: *anyopaque, allocator: Allocator) void = null,
 
@@ -125,6 +126,10 @@ pub const ProviderFactory = struct {
 pub const ParentSnapshot = struct {
     system_prompt: ?[]const u8 = null,
     history: []OwnedMessage = &.{},
+    tools: []const provider_mod.ToolDefinition = &.{},
+    reasoning_effort: ?provider_mod.ReasoningEffort = null,
+    context_window_tokens: ?usize = null,
+    prompt_cache_key: ?[]const u8 = null,
 
     pub fn deinit(self: *ParentSnapshot, allocator: Allocator) void {
         chat_mod.freeOwnedMessages(allocator, self.history);
@@ -452,6 +457,7 @@ pub const SideChatPool = struct {
         session.tools = tools_mod.default_tools[0..];
         session.provider_name = owned_provider.provider_name;
         session.model_name = owned_provider.model_label;
+        session.context_window_tokens = owned_provider.context_window_tokens;
         session.environ_map = opts.environ_map;
 
         var owned_prompt: ?[]u8 = null;
@@ -463,6 +469,16 @@ pub const SideChatPool = struct {
         switch (opts.mode) {
             .fork => {
                 if (opts.parent_snapshot) |snap| {
+                    if (snap.tools.len > 0) session.tools = snap.tools;
+                    session.reasoning_effort = snap.reasoning_effort;
+                    if (session.context_window_tokens == null) {
+                        session.context_window_tokens = snap.context_window_tokens;
+                    }
+                    if (snap.prompt_cache_key) |key| {
+                        if (key.len > 0) {
+                            session.prompt_cache_key = try self.allocator.dupe(u8, key);
+                        }
+                    }
                     if (snap.system_prompt) |sp| {
                         owned_prompt = try self.allocator.dupe(u8, sp);
                         session.system_prompt = owned_prompt;
@@ -478,6 +494,9 @@ pub const SideChatPool = struct {
                 owned_prompt = try self.allocator.dupe(u8, blank_system_prompt);
                 session.system_prompt = owned_prompt;
             },
+        }
+        if (session.prompt_cache_key == null) {
+            session.prompt_cache_key = try self.allocator.dupe(u8, id);
         }
 
         const now_ms = self.nowMs();
@@ -672,6 +691,7 @@ pub const SideChatPool = struct {
             swapped = true;
             chat.session.provider_name = chat.provider.provider_name;
             chat.session.model_name = chat.provider.model_label;
+            chat.session.context_window_tokens = chat.provider.context_window_tokens;
             chat.escalated = true;
             chat.last_active_ms = self.nowMs();
 
@@ -1399,4 +1419,109 @@ test "side chat lifecycle supports undo-close, TTL GC, immediate RAM erase (410)
     try std.testing.expect(try pool.pollOnce());
     try std.testing.expectError(error.SideChatGone, pool.encodeChatJson(allocator, c2.id));
     try std.testing.expectError(error.SideChatGone, pool.encodeChatJson(allocator, c3.id));
+}
+
+test "forked SideChat inherits parent tools, reasoning_effort, context_window_tokens, and prompt_cache_key on Turn 1" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Fork turn 1 hit." },
+        .{ .reply = "Blank turn 1." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "openai/qwen4-35b-a3b", &steps);
+    defer scripted.deinit();
+
+    const ScriptedFactory = struct {
+        scripted: *provider_mod.ScriptedChatProvider,
+        ctx_tokens: ?usize = null,
+
+        fn create(ctx: *anyopaque, alloc: Allocator, _: ?[]const u8, is_escalate: bool) anyerror!OwnedProvider {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            return .{
+                .chat = self.scripted.chatProvider(),
+                .model_label = try alloc.dupe(u8, if (is_escalate) "bedrock/us.anthropic.claude-sonnet-4-6" else "openai/qwen4-35b-a3b"),
+                .provider_name = try alloc.dupe(u8, if (is_escalate) "bedrock" else "openai"),
+                .context_window_tokens = if (is_escalate) 1_000_000 else self.ctx_tokens,
+            };
+        }
+    };
+
+    var factory_ctx = ScriptedFactory{ .scripted = &scripted, .ctx_tokens = null };
+    var pool = SideChatPool.init(allocator, io, .{
+        .provider_factory = .{ .ctx = &factory_ctx, .create = ScriptedFactory.create },
+    });
+    defer pool.deinit();
+
+    var parent = Session.init(allocator);
+    defer parent.deinit();
+    parent.system_prompt = "PARENT ASSISTANT SYSTEM PROMPT";
+    parent.tools = tools_mod.assistant_tools[0..];
+    parent.reasoning_effort = .high;
+    parent.context_window_tokens = 262_144;
+    try parent.appendHistory(.user, "Main question");
+    try parent.appendHistory(.assistant, "Main answer");
+
+    const hist_snap = try parent.snapshotHistory(allocator);
+    var snap = ParentSnapshot{
+        .system_prompt = parent.system_prompt,
+        .history = hist_snap,
+        .tools = parent.tools,
+        .reasoning_effort = parent.reasoning_effort,
+        .context_window_tokens = parent.context_window_tokens,
+        .prompt_cache_key = "parent_session_affinity_42",
+    };
+    defer snap.deinit(allocator);
+
+    const forked = try pool.startChat(.{
+        .mode = .fork,
+        .parent_snapshot = snap,
+        .initial_prompt = "Side question",
+    });
+    defer forked.deinit(allocator);
+    try waitForSideChatIdle(&pool, io, forked.id);
+
+    try std.testing.expectEqual(@as(usize, 1), scripted.recordedCount());
+    const fork_msgs = scripted.recordedMessages(0);
+    const fork_meta = scripted.recordedMeta(0);
+    try std.testing.expectEqualStrings("PARENT ASSISTANT SYSTEM PROMPT", fork_msgs[0].content);
+    try std.testing.expectEqualStrings("Main question", fork_msgs[1].content);
+    try std.testing.expectEqualStrings("Main answer", fork_msgs[2].content);
+    try std.testing.expectEqualStrings(fork_boundary_message, fork_msgs[3].content);
+    try std.testing.expectEqualStrings("Side question", fork_msgs[4].content);
+
+    try std.testing.expectEqual(tools_mod.assistant_tools[0..].ptr, fork_meta.tools.ptr);
+    try std.testing.expectEqual(tools_mod.assistant_tools[0..].len, fork_meta.tools.len);
+    try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, .high), fork_meta.reasoning_effort);
+    try std.testing.expectEqualStrings("parent_session_affinity_42", fork_meta.prompt_cache_key.?);
+
+    {
+        pool.mutex.lockUncancelable(io);
+        defer pool.mutex.unlock(io);
+        const chat = try pool.getChatLocked(forked.id);
+        try std.testing.expect(chat.session.readonly_hat);
+        try std.testing.expectEqual(@as(?usize, 262_144), chat.session.context_window_tokens);
+    }
+
+    const esc = try pool.escalate(forked.id, "bedrock/us.anthropic.claude-sonnet-4-6");
+    defer allocator.free(esc);
+    {
+        pool.mutex.lockUncancelable(io);
+        defer pool.mutex.unlock(io);
+        const chat = try pool.getChatLocked(forked.id);
+        try std.testing.expectEqual(@as(?usize, 1_000_000), chat.session.context_window_tokens);
+    }
+
+    const blank = try pool.startChat(.{
+        .mode = .blank,
+        .initial_prompt = "Blank question",
+    });
+    defer blank.deinit(allocator);
+    try waitForSideChatIdle(&pool, io, blank.id);
+
+    try std.testing.expectEqual(@as(usize, 2), scripted.recordedCount());
+    const blank_meta = scripted.recordedMeta(1);
+    try std.testing.expectEqual(tools_mod.default_tools[0..].ptr, blank_meta.tools.ptr);
+    try std.testing.expectEqual(@as(?provider_mod.ReasoningEffort, null), blank_meta.reasoning_effort);
+    try std.testing.expectEqualStrings(blank.id, blank_meta.prompt_cache_key.?);
 }

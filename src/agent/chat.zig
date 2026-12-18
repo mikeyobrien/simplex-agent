@@ -301,6 +301,8 @@ pub const ActiveUiPhase = union(enum) {
 pub const Session = struct {
     allocator: std.mem.Allocator,
     history: std.ArrayList(OwnedMessage) = .empty,
+    history_version: u64 = 0,
+    prompt_cache_key: ?[]u8 = null,
     journal: ?*event_log.SessionWriter = null,
     mcp: ?*mcp_manager.Manager = null,
     delegation: ?codemode_mod.DelegationBridge = null,
@@ -409,6 +411,10 @@ pub const Session = struct {
 
     pub fn deinit(self: *Session) void {
         self.active_ui_phase.deinit(self.allocator);
+        if (self.prompt_cache_key) |key| {
+            self.allocator.free(key);
+            self.prompt_cache_key = null;
+        }
         for (self.history.items) |message| {
             message.deinit(self.allocator);
         }
@@ -420,8 +426,32 @@ pub const Session = struct {
             message.deinit(self.allocator);
         }
         self.history.clearRetainingCapacity();
+        self.history_version +%= 1;
+        if (self.prompt_cache_key) |key| {
+            self.allocator.free(key);
+            self.prompt_cache_key = null;
+        }
         if (self.acp) |acp| acp.resetSession();
         self.resetTurnEntries();
+    }
+
+    pub fn currentPromptCacheKey(self: *const Session) ?[]const u8 {
+        if (self.journal) |journal| {
+            const sid = journal.currentSessionId();
+            if (sid.len > 0) return sid;
+        }
+        if (self.prompt_cache_key) |key| {
+            if (key.len > 0) return key;
+        }
+        return null;
+    }
+
+    pub fn ensurePromptCacheKey(self: *Session, io: std.Io) error{OutOfMemory}![]const u8 {
+        if (self.currentPromptCacheKey()) |key| return key;
+        var buf: [36]u8 = undefined;
+        const generated = try self.allocator.dupe(u8, event_log.generateSessionId(io, &buf));
+        self.prompt_cache_key = generated;
+        return generated;
     }
 
     pub fn beginTurn(self: *Session, app: *App) error{OutOfMemory}!bool {
@@ -728,6 +758,7 @@ pub const Session = struct {
         const message = try OwnedMessage.createUser(self.allocator, text, attachments);
         errdefer message.deinit(self.allocator);
         try self.history.append(self.allocator, message);
+        self.history_version +%= 1;
     }
 
     pub fn appendHistory(self: *Session, role: Role, content: []const u8) error{OutOfMemory}!void {
@@ -735,6 +766,7 @@ pub const Session = struct {
         const msg = try OwnedMessage.create(self.allocator, role, owned, &.{}, null, null);
         errdefer msg.deinit(self.allocator);
         try self.history.append(self.allocator, msg);
+        self.history_version +%= 1;
     }
 
     pub fn appendOwnedMessages(self: *Session, items: []const OwnedMessage) error{OutOfMemory}!void {
@@ -743,6 +775,25 @@ pub const Session = struct {
             errdefer copy.deinit(self.allocator);
             try self.history.append(self.allocator, copy);
         }
+        if (items.len > 0) self.history_version +%= 1;
+    }
+
+    pub fn replaceHistory(self: *Session, items: []const OwnedMessage) error{OutOfMemory}!void {
+        var next: std.ArrayList(OwnedMessage) = .empty;
+        errdefer {
+            for (next.items) |msg| msg.deinit(self.allocator);
+            next.deinit(self.allocator);
+        }
+        try next.ensureUnusedCapacity(self.allocator, items.len);
+        for (items) |item| {
+            next.appendAssumeCapacity(try item.clone(self.allocator));
+        }
+        for (self.history.items) |message| {
+            message.deinit(self.allocator);
+        }
+        self.history.deinit(self.allocator);
+        self.history = next;
+        self.history_version +%= 1;
     }
 
     pub fn discardLastHistoryMessage(self: *Session) void {
@@ -752,6 +803,7 @@ pub const Session = struct {
     fn popLastMessage(self: *Session) void {
         if (self.history.pop()) |removed| {
             removed.deinit(self.allocator);
+            self.history_version +%= 1;
         }
     }
 };
