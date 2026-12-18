@@ -169,10 +169,12 @@ const ActiveTurn = struct {
     proactive_compact_bytes: usize = turn_policy.proactiveCompactBytes(null),
     has_explicit_compact_budget: bool = false,
     reasoning_effort: ?provider_mod.ReasoningEffort = null,
+    prompt_cache_key: ?[]u8 = null,
     max_steps: ?usize = null,
     environ_map: ?*const std.process.Environ.Map = null,
     messages: []OwnedMessage,
     produced_messages: std.ArrayList(OwnedMessage) = .empty,
+    compacted_history: ?[]OwnedMessage = null,
     journal: ?*event_log.SessionWriter,
     mcp: ?*mcp_manager.Manager = null,
     delegation: ?codemode_mod.DelegationBridge = null,
@@ -392,7 +394,10 @@ const ActiveTurn = struct {
                     const evidence = (try self.claimHandoff(ready)) orelse continue;
                     defer self.allocator.free(evidence);
                     if (ready.event.scheduled_wake) {
-                        const data = try scheduledWakeData(self.allocator, evidence);
+                        const data = if (ready.event.fresh_context)
+                            try scheduledWakeData(self.allocator, evidence)
+                        else
+                            try formatAcpHandoffPrompt(self.allocator, true, evidence);
                         try self.appendTurnMessage(working, try OwnedMessage.create(self.allocator, .user, data, &.{}, null, null));
                     } else try self.appendHandoffEvidence(working, ready.event, evidence);
                 },
@@ -1186,6 +1191,7 @@ const ActiveTurn = struct {
             .messages = wire,
             .tools = self.tools,
             .reasoning_effort = self.reasoning_effort,
+            .prompt_cache_key = self.prompt_cache_key,
             .include_reasoning_summary = true,
             .stream_sink = .{
                 .ctx = self,
@@ -1252,9 +1258,6 @@ const ActiveTurn = struct {
     fn runLoop(self: *ActiveTurn, model_calls: *usize) TurnError!ChatResponse {
         if (self.acp) |acp| return self.runAcpLoop(acp, model_calls);
 
-        var parking_lot = tools_mod.ParkingLot{};
-        defer parking_lot.deinit(self.allocator);
-
         var working: std.ArrayList(OwnedMessage) = .empty;
         defer {
             for (working.items) |msg| msg.deinit(self.allocator);
@@ -1265,6 +1268,25 @@ const ActiveTurn = struct {
             working.appendAssumeCapacity(try msg.clone(self.allocator));
         }
 
+        var history_compacted = false;
+        const response = try self.runNativeLoop(model_calls, &working, &history_compacted);
+        errdefer response.deinit(self.allocator);
+        if (history_compacted and !self.scheduled_wake) {
+            self.compacted_history = try working.toOwnedSlice(self.allocator);
+        }
+        return response;
+    }
+
+    fn runNativeLoop(
+        self: *ActiveTurn,
+        model_calls: *usize,
+        working_ptr: *std.ArrayList(OwnedMessage),
+        history_compacted: *bool,
+    ) TurnError!ChatResponse {
+        var parking_lot = tools_mod.ParkingLot{};
+        defer parking_lot.deinit(self.allocator);
+
+        const working = working_ptr;
         const last_user_idx = findLastUserMessageIndex(working.items);
         const initial_user_prompt: ?[]u8 = if (last_user_idx) |idx|
             try self.allocator.dupe(u8, working.items[idx].contentSlice())
@@ -1275,7 +1297,7 @@ const ActiveTurn = struct {
         if (self.has_initial_user and !self.scheduled_wake) {
             if (self.hooks) |hooks_runner| {
                 if (hooks_runner.hasEnabledBeforeTurn()) {
-                    if (try self.runBeforeTurnHook(hooks_runner, &working, last_user_idx, initial_user_prompt orelse "")) |blocked| {
+                    if (try self.runBeforeTurnHook(hooks_runner, working, last_user_idx, initial_user_prompt orelse "")) |blocked| {
                         return blocked;
                     }
                 }
@@ -1301,7 +1323,7 @@ const ActiveTurn = struct {
             step.phase = .call;
             if (self.cancelled.load(.acquire)) return error.Cancelled;
 
-            _ = try self.drainInboxAndReset(&working, &step.counters);
+            _ = try self.drainInboxAndReset(working, &step.counters);
             if (self.scheduled_wake and self.claimed_handoffs.items.len == 0) return error.Cancelled;
 
             if (self.max_steps) |limit| {
@@ -1327,18 +1349,21 @@ const ActiveTurn = struct {
                     }
                 }
             }
-            const wire = try turn_policy.prepareWireMessagesForProfile(self.guardrail_profile, self.allocator, self.system_prompt, &working, compact_threshold_bytes);
+            const wire = try turn_policy.prepareWireMessagesForProfileWithStatus(self.guardrail_profile, self.allocator, self.system_prompt, working, compact_threshold_bytes, history_compacted);
             defer self.allocator.free(wire);
             const call_started = self.beginModelCall(model_calls);
 
             const response = self.requestNativeReply(wire) catch |err| {
                 if (try turn_policy.tryRecoverContextOverflow(
                     self.allocator,
-                    &working,
+                    working,
                     err,
                     self.last_error_detail.slice(),
                     &step.counters.overflow_compactions,
-                )) continue;
+                )) {
+                    history_compacted.* = true;
+                    continue;
+                }
                 if (!self.native_reply_started.load(.acquire) and (err == error.Unavailable or err == error.RateLimited) and
                     self.takeNativeHandoffRetry())
                 {
@@ -1396,11 +1421,11 @@ const ActiveTurn = struct {
                             try self.flushInterimReasoning(response.reasoning);
                             if (kind == .prose) {
                                 try self.flushCompletedInterimProse(response.text, false);
-                                try self.appendAssistantReply(&working, response);
+                                try self.appendAssistantReply(working, response);
                             }
                             const prompt_to_append = pending_prompt.?;
                             pending_prompt = null;
-                            try self.appendWorkingPrompt(&working, prompt_to_append);
+                            try self.appendWorkingPrompt(working, prompt_to_append);
                             continue;
                         }
                     }
@@ -1431,10 +1456,10 @@ const ActiveTurn = struct {
             try self.flushInterimReasoning(response.reasoning);
             if (kind == .tool_calls or kind == .prose) {
                 try self.flushCompletedInterimProse(response.text, false);
-                try self.appendAssistantReply(&working, response);
+                try self.appendAssistantReply(working, response);
             }
             if (kind == .tool_calls and response.hasTruncatedToolCalls()) {
-                if (try self.rejectTruncatedToolCalls(&working, response, &step.counters.loop_guard) == .stop) {
+                if (try self.rejectTruncatedToolCalls(working, response, &step.counters.loop_guard) == .stop) {
                     const message = try turn_policy.formatTruncationStopMessage(self.allocator, response.usage);
                     defer self.allocator.free(message);
                     return self.makeNoticeResponse(response.model, message);
@@ -1442,14 +1467,14 @@ const ActiveTurn = struct {
                 continue;
             }
             if (kind == .tool_calls) {
-                const action = try self.dispatchToolReply(&working, response.tool_calls, reply, &parking_lot, &step.counters.loop_guard);
+                const action = try self.dispatchToolReply(working, response.tool_calls, reply, &parking_lot, &step.counters.loop_guard);
                 if (action.abortMessage()) |message| return self.makeNoticeResponse(response.model, message);
                 continue;
             }
 
             step.phase = .non_tool_retry;
             const should_continue = try self.applyNonToolContinuation(
-                &working,
+                working,
                 kind,
                 has_parked_items,
                 inbox_waiting,
@@ -1488,6 +1513,8 @@ const ActiveTurn = struct {
         self.reasoning_stream.deinit(self.allocator);
         self.text_stream.deinit(self.allocator);
         if (self.owned_system_prompt) |prompt| self.allocator.free(prompt);
+        if (self.prompt_cache_key) |key| self.allocator.free(key);
+        if (self.compacted_history) |compacted| freeOwnedMessages(self.allocator, compacted);
         freeOwnedMessages(self.allocator, self.messages);
         self.allocator.destroy(self);
     }
@@ -1709,8 +1736,13 @@ pub const TurnWorker = struct {
 
         const scheduled = if (handoff) |ready| ready.event.scheduled_wake else false;
         const fresh = if (handoff) |ready| ready.event.fresh_context else false;
-        const system_prompt = if (scheduled) try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ session.system_prompt orelse "", scheduled_wake_framing }) else null;
+        const system_prompt = if (scheduled and fresh)
+            try std.fmt.allocPrint(self.allocator, "{s}\n\n{s}", .{ session.system_prompt orelse "", scheduled_wake_framing })
+        else
+            null;
         errdefer if (system_prompt) |prompt| self.allocator.free(prompt);
+        const cache_key = try self.allocator.dupe(u8, try session.ensurePromptCacheKey(io));
+        errdefer self.allocator.free(cache_key);
         const snapshot = if (fresh) @as([]OwnedMessage, &.{}) else try session.snapshotHistory(self.allocator);
         errdefer freeOwnedMessages(self.allocator, snapshot);
 
@@ -1732,7 +1764,7 @@ pub const TurnWorker = struct {
             .provider = provider,
             .system_prompt = system_prompt orelse session.system_prompt,
             .owned_system_prompt = system_prompt,
-            .tools = if (scheduled) &.{} else session.tools,
+            .tools = if (scheduled and fresh) &.{} else session.tools,
             .provider_name = session.provider_name,
             .model_name = session.model_name,
             .guardrail_profile = resolved_profile,
@@ -1740,6 +1772,7 @@ pub const TurnWorker = struct {
             .proactive_compact_bytes = turn_policy.proactiveCompactBytes(explicit_context_tokens),
             .has_explicit_compact_budget = explicit_context_tokens != null,
             .reasoning_effort = session.reasoning_effort,
+            .prompt_cache_key = cache_key,
             .max_steps = session.max_steps,
             .environ_map = session.environ_map,
             .messages = snapshot,
@@ -1906,7 +1939,13 @@ pub const TurnWorker = struct {
 
         const result = turn.result orelse error.InvalidResponse;
         const succeeded = if (result) |_| blk: {
-            if (!turn.scheduled_wake) try session.appendOwnedMessages(turn.produced_messages.items);
+            if (!turn.scheduled_wake) {
+                if (turn.compacted_history) |compacted| {
+                    try session.replaceHistory(compacted);
+                } else {
+                    try session.appendOwnedMessages(turn.produced_messages.items);
+                }
+            }
             break :blk true;
         } else |_| false;
 
@@ -6692,4 +6731,185 @@ test "TurnWorker uses endpoint-reported context window before static model heuri
         }
     }
     try std.testing.expect(!large_compacted);
+}
+
+test "TurnWorker persists compacted history to session.history so subsequent turns preserve exact wire prefix" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Turn 1 answer." },
+        .{ .reply = "Turn 2 answer." },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "qwen4-35b-a3b", &steps);
+    defer scripted.deinit();
+    scripted.context_window_tokens = 24_000;
+    scripted.endpoint_url = "http://127.0.0.1:8000/v1";
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.system_prompt = "BASE SYSTEM PROMPT";
+    session.provider_name = "openai";
+    session.model_name = "openai/qwen4-35b-a3b";
+
+    const big_tool = try allocator.alloc(u8, 25 * 1024);
+    defer allocator.free(big_tool);
+    @memset(big_tool, 'x');
+
+    try session.history.ensureUnusedCapacity(allocator, 9);
+    session.history.appendAssumeCapacity(try OwnedMessage.create(allocator, .user, try allocator.dupe(u8, "root goal"), &.{}, null, null));
+    for (0..4) |i| {
+        const cid = try std.fmt.allocPrint(allocator, "call_{d}", .{i});
+        session.history.appendAssumeCapacity(try OwnedMessage.create(allocator, .assistant, try std.fmt.allocPrint(allocator, "step {d}", .{i}), &.{}, null, null));
+        session.history.appendAssumeCapacity(try OwnedMessage.create(allocator, .tool, try allocator.dupe(u8, big_tool), &.{}, cid, try allocator.dupe(u8, "codemode")));
+    }
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "first follow-up");
+    try std.testing.expect(try worker.start(io, &session, &app, scripted.chatProvider()));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 1), scripted.recordedCount());
+    const turn1_wire = scripted.recordedMessages(0);
+    try std.testing.expect(turn_policy.totalWorkingBytes(session.history.items) <= turn_policy.compactTargetBytes(72_000) + 128);
+
+    typeText(&app, "second follow-up");
+    try std.testing.expect(try worker.start(io, &session, &app, scripted.chatProvider()));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 2), scripted.recordedCount());
+    const turn2_wire = scripted.recordedMessages(1);
+    try std.testing.expectEqual(turn1_wire.len + 2, turn2_wire.len);
+    for (turn1_wire, 0..) |expected, idx| {
+        try std.testing.expectEqual(expected.role, turn2_wire[idx].role);
+        try std.testing.expectEqualStrings(expected.content, turn2_wire[idx].content);
+    }
+    try std.testing.expectEqual(provider_mod.Role.assistant, turn2_wire[turn1_wire.len].role);
+    try std.testing.expectEqualStrings("Turn 1 answer.", turn2_wire[turn1_wire.len].content);
+    try std.testing.expectEqual(provider_mod.Role.user, turn2_wire[turn1_wire.len + 1].role);
+    try std.testing.expectEqualStrings("second follow-up", turn2_wire[turn1_wire.len + 1].content);
+}
+
+test "TurnWorker emits deterministic prompt_cache_key across turns and binds to journal session id when present" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Reply 1" },
+        .{ .reply = "Reply 2" },
+        .{ .reply = "Reply 3" },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "gpt-5.3-codex", &steps);
+    defer scripted.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "turn 1");
+    try std.testing.expect(try worker.start(io, &session, &app, scripted.chatProvider()));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    typeText(&app, "turn 2");
+    try std.testing.expect(try worker.start(io, &session, &app, scripted.chatProvider()));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    const key1 = scripted.recordedMeta(0).prompt_cache_key.?;
+    const key2 = scripted.recordedMeta(1).prompt_cache_key.?;
+    try std.testing.expect(key1.len > 0);
+    try std.testing.expectEqualStrings(key1, key2);
+
+    session.clearHistory();
+    typeText(&app, "turn 3");
+    try std.testing.expect(try worker.start(io, &session, &app, scripted.chatProvider()));
+    try runWorkerToCompletion(&worker, &session, &app);
+    const key3 = scripted.recordedMeta(2).prompt_cache_key.?;
+    try std.testing.expect(key3.len > 0);
+    try std.testing.expect(!std.mem.eql(u8, key1, key3));
+}
+
+test "non-fresh scheduled wake preserves exact system prompt, tools, and history prefix while still blocking tool calls" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const steps = [_]provider_mod.ScriptedChatProvider.Step{
+        .{ .reply = "Normal turn reply." },
+        .{ .tool_calls = .{
+            .text = "",
+            .tool_calls = &.{.{
+                .id = "call_blocked",
+                .name = "codemode",
+                .arguments = "{\"code\":\"return 1;\"}",
+            }},
+        } },
+    };
+    var scripted = provider_mod.ScriptedChatProvider.init(allocator, "us.anthropic.claude-sonnet-4-6", &steps);
+    defer scripted.deinit();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    session.system_prompt = "IMMUTABLE SYSTEM PREFIX";
+    session.tools = tools_mod.assistant_tools[0..];
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+
+    typeText(&app, "hello main");
+    try std.testing.expect(try worker.start(io, &session, &app, scripted.chatProvider()));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    var store = delegation_store.Store.initInMemory(allocator, io);
+    defer store.deinit();
+    const wake = try store.createJob(.{
+        .goal = "Check periodic status",
+        .workflow = .{ .wake = .{
+            .target = .main,
+            .trigger = .{ .fresh_context = false },
+        } },
+    });
+    defer wake.deinit(allocator);
+    try store.controlWake(wake.id, null, .run_now);
+    const handoffs = try store.pendingReadyHandoffs();
+    defer {
+        for (handoffs) |h| h.deinit(allocator);
+        allocator.free(handoffs);
+    }
+    try std.testing.expectEqual(@as(usize, 1), handoffs.len);
+    try std.testing.expect(handoffs[0].scheduled_wake);
+    try std.testing.expect(!handoffs[0].fresh_context);
+
+    try std.testing.expect(try worker.startHandoff(io, &session, &app, scripted.chatProvider(), &store, handoffs[0]));
+    try runWorkerToCompletion(&worker, &session, &app);
+
+    try std.testing.expectEqual(@as(usize, 2), scripted.recordedCount());
+    const turn1_wire = scripted.recordedMessages(0);
+    const wake_wire = scripted.recordedMessages(1);
+    const turn1_meta = scripted.recordedMeta(0);
+    const wake_meta = scripted.recordedMeta(1);
+
+    try std.testing.expectEqual(provider_mod.Role.system, wake_wire[0].role);
+    try std.testing.expectEqualStrings("IMMUTABLE SYSTEM PREFIX", wake_wire[0].content);
+    try std.testing.expectEqual(turn1_meta.tools.ptr, wake_meta.tools.ptr);
+    try std.testing.expectEqual(turn1_meta.tools.len, wake_meta.tools.len);
+    try std.testing.expectEqualStrings(turn1_meta.prompt_cache_key.?, wake_meta.prompt_cache_key.?);
+
+    try std.testing.expectEqual(@as(usize, 4), wake_wire.len);
+    try std.testing.expectEqualStrings(turn1_wire[1].content, wake_wire[1].content);
+    try std.testing.expectEqualStrings("Normal turn reply.", wake_wire[2].content);
+
+    try std.testing.expectEqual(provider_mod.Role.user, wake_wire[3].role);
+    try std.testing.expect(std.mem.indexOf(u8, wake_wire[3].content, "AUTHORITY: ADVISORY · NOT FRESH USER APPROVAL") != null);
+    try std.testing.expect(std.mem.indexOf(u8, wake_wire[3].content, "<scheduler-data>") != null);
+
+    try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Scheduled wake requested tool use") != null);
 }

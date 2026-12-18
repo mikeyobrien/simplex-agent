@@ -121,12 +121,13 @@ pub const ChatGptProvider = struct {
         const bearer = try std.fmt.allocPrint(allocator, "Bearer {s}", .{creds.access_token});
         defer allocator.free(bearer);
 
-        var extra_headers_buf: [5]std.http.Header = undefined;
+        var extra_headers_buf: [6]std.http.Header = undefined;
         const extra_headers = buildChatGptHeaders(
             &extra_headers_buf,
             "text/event-stream",
             self.config.oauth_config.originator,
             creds.account_id,
+            request.prompt_cache_key,
         );
 
         var client: std.http.Client = .{
@@ -173,12 +174,13 @@ pub const ChatGptProvider = struct {
         const bearer = try std.fmt.allocPrint(allocator, "Bearer {s}", .{creds.access_token});
         defer allocator.free(bearer);
 
-        var extra_headers_buf: [5]std.http.Header = undefined;
+        var extra_headers_buf: [6]std.http.Header = undefined;
         const extra_headers = buildChatGptHeaders(
             &extra_headers_buf,
             "application/json",
             self.config.oauth_config.originator,
             creds.account_id,
+            null,
         );
 
         var client: std.http.Client = .{
@@ -268,6 +270,13 @@ pub fn encodeResponsesRequest(
             jw.write("auto") catch return error.OutOfMemory;
         }
         jw.endObject() catch return error.OutOfMemory;
+    }
+
+    if (request.prompt_cache_key) |cache_key| {
+        if (cache_key.len > 0) {
+            jw.objectField("prompt_cache_key") catch return error.OutOfMemory;
+            jw.write(cache_key) catch return error.OutOfMemory;
+        }
     }
 
     jw.objectField("store") catch return error.OutOfMemory;
@@ -734,10 +743,11 @@ fn getU64(obj: std.json.ObjectMap, key: []const u8) ?u64 {
 }
 
 fn buildChatGptHeaders(
-    buf: *[5]std.http.Header,
+    buf: *[6]std.http.Header,
     accept: []const u8,
     originator: []const u8,
     account_id: ?[]const u8,
+    session_id: ?[]const u8,
 ) []const std.http.Header {
     var len: usize = 0;
     buf[len] = .{ .name = "accept", .value = accept };
@@ -751,6 +761,12 @@ fn buildChatGptHeaders(
     if (account_id) |id| {
         if (id.len > 0) {
             buf[len] = .{ .name = "chatgpt-account-id", .value = id };
+            len += 1;
+        }
+    }
+    if (session_id) |sid| {
+        if (sid.len > 0) {
+            buf[len] = .{ .name = "session_id", .value = sid };
             len += 1;
         }
     }
@@ -1145,4 +1161,38 @@ test "model listing prefers string slugs and preserves fallback IDs and order" {
     try std.testing.expectEqualStrings("second", slugs[1]);
     try std.testing.expectEqualStrings("first", slugs[2]);
     try std.testing.expectError(error.InvalidResponse, parseModelSlugs(allocator, "{\"models\":null}"));
+}
+
+test "ChatGPT Responses emits prompt_cache_key in body and session_id header when provided" {
+    const allocator = std.testing.allocator;
+    const messages = [_]Message{
+        .{ .role = .system, .content = "Be concise." },
+        .{ .role = .user, .content = "hello" },
+    };
+
+    const encoded = try encodeResponsesRequest(allocator, "gpt-5.3-codex", .{
+        .messages = &messages,
+        .prompt_cache_key = "sess_codex_99",
+    });
+    defer allocator.free(encoded);
+    const parsed = try std.json.parseFromSlice(std.json.Value, allocator, encoded, .{});
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("sess_codex_99", parsed.value.object.get("prompt_cache_key").?.string);
+
+    const encoded_none = try encodeResponsesRequest(allocator, "gpt-5.3-codex", .{
+        .messages = &messages,
+    });
+    defer allocator.free(encoded_none);
+    const parsed_none = try std.json.parseFromSlice(std.json.Value, allocator, encoded_none, .{});
+    defer parsed_none.deinit();
+    try std.testing.expect(parsed_none.value.object.get("prompt_cache_key") == null);
+
+    var buf: [6]std.http.Header = undefined;
+    const headers = buildChatGptHeaders(&buf, "text/event-stream", "simplex", "acct_1", "sess_codex_99");
+    try std.testing.expectEqual(@as(usize, 6), headers.len);
+    try std.testing.expectEqualStrings("session_id", headers[5].name);
+    try std.testing.expectEqualStrings("sess_codex_99", headers[5].value);
+
+    const headers_no_sid = buildChatGptHeaders(&buf, "text/event-stream", "simplex", "acct_1", null);
+    try std.testing.expectEqual(@as(usize, 5), headers_no_sid.len);
 }

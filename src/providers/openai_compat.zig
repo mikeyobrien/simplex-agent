@@ -584,6 +584,13 @@ pub fn encodeChatRequestWithMode(
         }
     }
 
+    if (request.prompt_cache_key) |cache_key| {
+        if (cache_key.len > 0) {
+            jw.objectField("prompt_cache_key") catch return error.OutOfMemory;
+            jw.write(cache_key) catch return error.OutOfMemory;
+        }
+    }
+
     const streaming = request.stream_sink != null;
     jw.objectField("stream") catch return error.OutOfMemory;
     jw.write(streaming) catch return error.OutOfMemory;
@@ -682,7 +689,7 @@ pub fn parseChatResponse(
     const owned_reasoning = if (raw_reasoning) |text| blk: {
         const trimmed = std.mem.trim(u8, text, " \t\r\n");
         if (trimmed.len == 0) break :blk null;
-        break :blk try allocator.dupe(u8, trimmed);
+        break :blk try allocator.dupe(u8, text);
     } else null;
     errdefer if (owned_reasoning) |r| allocator.free(r);
 
@@ -892,7 +899,7 @@ pub const SseAccumulator = struct {
 
         const trimmed_reasoning = std.mem.trim(u8, self.reasoning.items, " \t\r\n");
         const owned_reasoning = if (trimmed_reasoning.len > 0)
-            try allocator.dupe(u8, trimmed_reasoning)
+            try allocator.dupe(u8, self.reasoning.items)
         else
             null;
         errdefer if (owned_reasoning) |r| allocator.free(r);
@@ -1297,7 +1304,7 @@ test "SSE accumulator streams content deltas, preserves reasoning, and honors si
     try std.testing.expectEqualStrings("inkling-2-mini", response.model);
     try std.testing.expectEqualStrings("First block.\n\nSecond block.", response.text);
     try std.testing.expectEqualStrings("First block.\n\nSecond block.", collector.out.items);
-    try std.testing.expectEqualStrings("think", response.reasoning.?);
+    try std.testing.expectEqualStrings("think ", response.reasoning.?);
 
     var cancel_collector = SinkCollector{ .allocator = allocator, .cancel_after = 3 };
     defer cancel_collector.out.deinit(allocator);
@@ -1710,4 +1717,71 @@ test "OpenAiCompatProvider discovers and caches context_window_tokens from /v1/m
     concrete.config.model = "small-model";
     try std.testing.expectEqual(@as(?usize, 32_768), chat.contextWindowTokens(allocator, io));
     try std.testing.expectEqual(@as(usize, 2), srv.hits.load(.acquire));
+}
+
+test "encodeChatRequest emits prompt_cache_key only when non-empty" {
+    const allocator = std.testing.allocator;
+    const messages = [_]Message{.{ .role = .user, .content = "hello" }};
+
+    const with_key = try encodeChatRequest(allocator, "qwen4-35b-a3b", .{
+        .messages = &messages,
+        .prompt_cache_key = "sess_affinity_42",
+    });
+    defer allocator.free(with_key);
+    const parsed_with = try std.json.parseFromSlice(std.json.Value, allocator, with_key, .{});
+    defer parsed_with.deinit();
+    try std.testing.expectEqualStrings("sess_affinity_42", parsed_with.value.object.get("prompt_cache_key").?.string);
+
+    const without_key = try encodeChatRequest(allocator, "qwen4-35b-a3b", .{
+        .messages = &messages,
+        .prompt_cache_key = null,
+    });
+    defer allocator.free(without_key);
+    const parsed_without = try std.json.parseFromSlice(std.json.Value, allocator, without_key, .{});
+    defer parsed_without.deinit();
+    try std.testing.expect(parsed_without.value.object.get("prompt_cache_key") == null);
+
+    const empty_key = try encodeChatRequest(allocator, "qwen4-35b-a3b", .{
+        .messages = &messages,
+        .prompt_cache_key = "",
+    });
+    defer allocator.free(empty_key);
+    const parsed_empty = try std.json.parseFromSlice(std.json.Value, allocator, empty_key, .{});
+    defer parsed_empty.deinit();
+    try std.testing.expect(parsed_empty.value.object.get("prompt_cache_key") == null);
+}
+
+test "parseChatResponse preserves exact reasoning whitespace for prefix-stable echo while skipping whitespace-only" {
+    const allocator = std.testing.allocator;
+    const body =
+        \\{
+        \\  "model": "qwen4-35b-a3b",
+        \\  "choices": [{
+        \\    "message": {
+        \\      "role": "assistant",
+        \\      "content": "done",
+        \\      "reasoning_content": "\nStep 1: inspect.\n"
+        \\    }
+        \\  }]
+        \\}
+    ;
+    const resp = try parseChatResponse(allocator, "fallback", body);
+    defer resp.deinit(allocator);
+    try std.testing.expectEqualStrings("\nStep 1: inspect.\n", resp.reasoning.?);
+
+    const ws_only =
+        \\{
+        \\  "model": "qwen4-35b-a3b",
+        \\  "choices": [{
+        \\    "message": {
+        \\      "role": "assistant",
+        \\      "content": "done",
+        \\      "reasoning_content": "  \n\t  "
+        \\    }
+        \\  }]
+        \\}
+    ;
+    const resp_ws = try parseChatResponse(allocator, "fallback", ws_only);
+    defer resp_ws.deinit(allocator);
+    try std.testing.expect(resp_ws.reasoning == null);
 }
