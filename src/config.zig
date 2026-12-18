@@ -1566,6 +1566,9 @@ pub const RawConfig = struct {
             token: ?[]const u8 = null,
             allow_tailscale: ?bool = null,
             tailscale_allowed_users: ?[]const []const u8 = null,
+            cf_access_team_domain: ?[]const u8 = null,
+            cf_access_aud: ?[]const u8 = null,
+            cf_access_allowed_emails: ?[]const []const u8 = null,
         } = null,
     } = null,
     rex: ?struct {
@@ -1589,6 +1592,9 @@ pub const AssistantWebConfig = struct {
     token: ?[]const u8 = null,
     allow_tailscale: bool = false,
     tailscale_allowed_users: []const []const u8 = &.{},
+    cf_access_team_domain: ?[]const u8 = null,
+    cf_access_aud: ?[]const u8 = null,
+    cf_access_allowed_emails: []const []const u8 = &.{},
 };
 
 pub const ReviewConfig = struct {
@@ -1619,6 +1625,10 @@ pub const LoadedConfig = struct {
     assistant_web_allow_tailscale: ?bool = null,
     assistant_web_tailscale_allowed_users: []const []const u8 = &.{},
     assistant_web_storage: ?std.heap.ArenaAllocator = null,
+    assistant_web_cf_access_team_domain: ?[]u8 = null,
+    assistant_web_cf_access_aud: ?[]u8 = null,
+    assistant_web_cf_access_allowed_emails: []const []const u8 = &.{},
+    assistant_web_cf_storage: ?std.heap.ArenaAllocator = null,
     max_workers: ?usize = null,
     provider_profiles: []const ProviderProfile = &.{},
     provider_storage: ?std.heap.ArenaAllocator = null,
@@ -1685,6 +1695,9 @@ pub const LoadedConfig = struct {
             .token = self.assistant_web_token,
             .allow_tailscale = self.assistant_web_allow_tailscale orelse false,
             .tailscale_allowed_users = self.assistant_web_tailscale_allowed_users,
+            .cf_access_team_domain = self.assistant_web_cf_access_team_domain,
+            .cf_access_aud = self.assistant_web_cf_access_aud,
+            .cf_access_allowed_emails = self.assistant_web_cf_access_allowed_emails,
         };
     }
 
@@ -1718,6 +1731,8 @@ pub const LoadedConfig = struct {
         if (self.assistant_workspace) |v| allocator.free(v);
         if (self.assistant_web_bind) |v| allocator.free(v);
         if (self.assistant_web_token) |v| allocator.free(v);
+        if (self.assistant_web_cf_access_team_domain) |v| allocator.free(v);
+        if (self.assistant_web_cf_access_aud) |v| allocator.free(v);
         if (self.rex_editor_line_style) |v| allocator.free(v);
         if (self.review_chrome_path) |v| allocator.free(v);
         if (self.review_cdp_endpoint) |v| allocator.free(v);
@@ -1747,6 +1762,10 @@ pub const LoadedConfig = struct {
             owned.deinit();
         }
         if (self.assistant_web_storage) |storage| {
+            var owned = storage;
+            owned.deinit();
+        }
+        if (self.assistant_web_cf_storage) |storage| {
             var owned = storage;
             owned.deinit();
         }
@@ -2099,18 +2118,21 @@ fn writeConfigFile(
         .remotes = if (cfg.remotes.len != 0) .{ .entries = cfg.remotes } else null,
         .hooks = if (!cfg.hooks.isEmpty()) cfg.hooks else null,
         .max_workers = if (cfg.max_workers) |count| .{ .count = count } else null,
-        .assistant = if (cfg.assistant_workspace != null or cfg.assistant_worktree_gc != null or cfg.container_profiles.len != 0 or cfg.remote_profiles.len != 0 or cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null or cfg.assistant_web_allow_tailscale != null or cfg.assistant_web_tailscale_allowed_users.len != 0) .{
+        .assistant = if (cfg.assistant_workspace != null or cfg.assistant_worktree_gc != null or cfg.container_profiles.len != 0 or cfg.remote_profiles.len != 0 or cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null or cfg.assistant_web_allow_tailscale != null or cfg.assistant_web_tailscale_allowed_users.len != 0 or cfg.assistant_web_cf_access_team_domain != null or cfg.assistant_web_cf_access_aud != null or cfg.assistant_web_cf_access_allowed_emails.len != 0) .{
             .workspace = cfg.assistant_workspace,
             .worktree_gc = cfg.assistant_worktree_gc,
             .container_profiles = if (cfg.container_profiles.len != 0) cfg.container_profiles else null,
             .remote_profiles = if (cfg.remote_profiles.len != 0) cfg.remote_profiles else null,
-            .web = if (cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null or cfg.assistant_web_allow_tailscale != null or cfg.assistant_web_tailscale_allowed_users.len != 0) .{
+            .web = if (cfg.assistant_web_enabled != null or cfg.assistant_web_bind != null or cfg.assistant_web_port != null or cfg.assistant_web_token != null or cfg.assistant_web_allow_tailscale != null or cfg.assistant_web_tailscale_allowed_users.len != 0 or cfg.assistant_web_cf_access_team_domain != null or cfg.assistant_web_cf_access_aud != null or cfg.assistant_web_cf_access_allowed_emails.len != 0) .{
                 .enabled = cfg.assistant_web_enabled,
                 .bind = cfg.assistant_web_bind,
                 .port = cfg.assistant_web_port,
                 .token = cfg.assistant_web_token,
                 .allow_tailscale = cfg.assistant_web_allow_tailscale,
                 .tailscale_allowed_users = if (cfg.assistant_web_tailscale_allowed_users.len != 0) cfg.assistant_web_tailscale_allowed_users else null,
+                .cf_access_team_domain = cfg.assistant_web_cf_access_team_domain,
+                .cf_access_aud = cfg.assistant_web_cf_access_aud,
+                .cf_access_allowed_emails = if (cfg.assistant_web_cf_access_allowed_emails.len != 0) cfg.assistant_web_cf_access_allowed_emails else null,
             } else null,
         } else null,
         .rex = if (cfg.rex_enabled != null or cfg.rex_editor_argv.len != 0 or cfg.rex_editor_line_style != null) .{
@@ -2211,6 +2233,30 @@ fn mergeLayer(
                 if (dst.assistant_web_storage) |*previous| previous.deinit();
                 dst.assistant_web_storage = storage;
                 dst.assistant_web_tailscale_allowed_users = owned;
+            }
+            if (web.cf_access_team_domain) |domain| {
+                const trimmed = std.mem.trim(u8, domain, " \t\r\n");
+                if (trimmed.len > 0) try replaceOwned(allocator, &dst.assistant_web_cf_access_team_domain, trimmed);
+            }
+            if (web.cf_access_aud) |aud| {
+                const trimmed = std.mem.trim(u8, aud, " \t\r\n");
+                if (trimmed.len > 0) try replaceOwned(allocator, &dst.assistant_web_cf_access_aud, trimmed);
+            }
+            if (web.cf_access_allowed_emails) |emails| {
+                var storage = std.heap.ArenaAllocator.init(allocator);
+                errdefer storage.deinit();
+                const arena = storage.allocator();
+                var copied: std.ArrayList([]const u8) = .empty;
+                for (emails) |item| {
+                    const trimmed = std.mem.trim(u8, item, " \t\r\n");
+                    if (trimmed.len == 0) continue;
+                    try copied.ensureUnusedCapacity(arena, 1);
+                    copied.appendAssumeCapacity(try arena.dupe(u8, trimmed));
+                }
+                const owned = try copied.toOwnedSlice(arena);
+                if (dst.assistant_web_cf_storage) |*previous| previous.deinit();
+                dst.assistant_web_cf_storage = storage;
+                dst.assistant_web_cf_access_allowed_emails = owned;
             }
         }
     }
@@ -3548,7 +3594,7 @@ test "assistant.web is global-only and repo-local config cannot enable or alter 
     try tmp.dir.createDirPath(io, "repo/.simplex");
     try tmp.dir.writeFile(io, .{
         .sub_path = "repo/.simplex/config.json",
-        .data = "{\"assistant\":{\"web\":{\"enabled\":true,\"bind\":\"0.0.0.0\",\"port\":9999,\"token\":\"repo-token\",\"allow_tailscale\":true,\"tailscale_allowed_users\":[\"evil@example.com\"]}}}",
+        .data = "{\"assistant\":{\"web\":{\"enabled\":true,\"bind\":\"0.0.0.0\",\"port\":9999,\"token\":\"repo-token\",\"allow_tailscale\":true,\"tailscale_allowed_users\":[\"evil@example.com\"],\"cf_access_team_domain\":\"evil.cloudflareaccess.com\",\"cf_access_aud\":\"evil-aud\",\"cf_access_allowed_emails\":[\"evil@example.com\"]}}}",
     });
 
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -3567,10 +3613,13 @@ test "assistant.web is global-only and repo-local config cannot enable or alter 
     try std.testing.expect(default_web.token == null);
     try std.testing.expect(!default_web.allow_tailscale);
     try std.testing.expectEqual(@as(usize, 0), default_web.tailscale_allowed_users.len);
+    try std.testing.expect(default_web.cf_access_team_domain == null);
+    try std.testing.expect(default_web.cf_access_aud == null);
+    try std.testing.expectEqual(@as(usize, 0), default_web.cf_access_allowed_emails.len);
 
     try tmp.dir.writeFile(io, .{
         .sub_path = "global/config.json",
-        .data = "{\"assistant\":{\"web\":{\"enabled\":true,\"bind\":\"100.64.0.10\",\"port\":8555,\"token\":\"global-secret\",\"allow_tailscale\":true,\"tailscale_allowed_users\":[\" alice@example.com \", \"\", \"bob@example.com\"]}}}",
+        .data = "{\"assistant\":{\"web\":{\"enabled\":true,\"bind\":\"100.64.0.10\",\"port\":8555,\"token\":\"global-secret\",\"allow_tailscale\":true,\"tailscale_allowed_users\":[\" alice@example.com \", \"\", \"bob@example.com\"],\"cf_access_team_domain\":\"macaroni-yo.cloudflareaccess.com\",\"cf_access_aud\":\"aud-123\",\"cf_access_allowed_emails\":[\" carol@example.com \", \"\", \"dave@example.com\"]}}}",
     });
     const global_cfg = try std.fs.path.join(allocator, &.{ global, "config.json" });
     defer allocator.free(global_cfg);
@@ -3587,6 +3636,11 @@ test "assistant.web is global-only and repo-local config cannot enable or alter 
     try std.testing.expectEqual(@as(usize, 2), merged_web.tailscale_allowed_users.len);
     try std.testing.expectEqualStrings("alice@example.com", merged_web.tailscale_allowed_users[0]);
     try std.testing.expectEqualStrings("bob@example.com", merged_web.tailscale_allowed_users[1]);
+    try std.testing.expectEqualStrings("macaroni-yo.cloudflareaccess.com", merged_web.cf_access_team_domain.?);
+    try std.testing.expectEqualStrings("aud-123", merged_web.cf_access_aud.?);
+    try std.testing.expectEqual(@as(usize, 2), merged_web.cf_access_allowed_emails.len);
+    try std.testing.expectEqualStrings("carol@example.com", merged_web.cf_access_allowed_emails[0]);
+    try std.testing.expectEqualStrings("dave@example.com", merged_web.cf_access_allowed_emails[1]);
 }
 
 test "container profiles are loaded only from global settings and survive a config update" {

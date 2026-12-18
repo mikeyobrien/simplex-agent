@@ -33,7 +33,7 @@ const cli_help_text =
     \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--source <name>] [--idempotency-key <key>] [--payload <text>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--unless-needs-you] [--rev <n>] [--assistant-dir <dir>] [--json]
-    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [--web] [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
+    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [--web] [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth] [--web-cf-access-team-domain <domain>] [--web-cf-access-aud <aud>] [--web-cf-access-allowed-email <email>]
     \\  simplex-agent assistant web-url [--assistant-dir <dir>] [--tailscale] [--json]
     \\  simplex-agent assistant upgrade [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant reload [--bin <path>] [--wait-idle-ms <ms>] [--force] [--assistant-dir <dir>] [--json]
@@ -296,7 +296,35 @@ pub const ChatFlags = struct {
     web_bind: ?[]const u8 = null,
     web_port: ?u16 = null,
     web_tailscale_auth: bool = false,
+    web_cf_access_team_domain: ?[]const u8 = null,
+    web_cf_access_aud: ?[]const u8 = null,
+    web_cf_access_allowed_emails: [max_cli_cf_access_allowed_emails][]const u8 = undefined,
+    web_cf_access_allowed_email_count: usize = 0,
+
+    pub fn cfAccessAllowedEmails(self: *const ChatFlags) []const []const u8 {
+        return self.web_cf_access_allowed_emails[0..self.web_cf_access_allowed_email_count];
+    }
 };
+
+pub const max_cli_cf_access_allowed_emails: usize = 32;
+
+fn appendCfAccessAllowedEmails(
+    buf: *[max_cli_cf_access_allowed_emails][]const u8,
+    count: *usize,
+    raw: []const u8,
+) bool {
+    var added: usize = 0;
+    var it = std.mem.splitScalar(u8, raw, ',');
+    while (it.next()) |part| {
+        const trimmed = std.mem.trim(u8, part, " \t\r\n");
+        if (trimmed.len == 0) continue;
+        if (count.* >= buf.len) return false;
+        buf[count.*] = trimmed;
+        count.* += 1;
+        added += 1;
+    }
+    return added > 0;
+}
 
 pub const EffectiveOptions = struct {
     layout: codeshape_mod.LayoutMode,
@@ -356,7 +384,7 @@ pub fn parseCliCommand(args: []const [:0]const u8) CliCommand {
         if (parseAuthSubcommand(args[2], args[3..])) |auth_cmd| return auth_cmd;
     }
     if (parseChatFlags(args[1..])) |flags| {
-        if (flags.assistant_dir == null and !flags.web and flags.web_bind == null and flags.web_port == null and !flags.web_tailscale_auth) return .chat;
+        if (flags.assistant_dir == null and !flags.web and flags.web_bind == null and flags.web_port == null and !flags.web_tailscale_auth and flags.web_cf_access_team_domain == null and flags.web_cf_access_aud == null and flags.web_cf_access_allowed_email_count == 0) return .chat;
     }
     return if (hasInvalidMaxWorkersFlag(args[1..])) .invalid_max_workers else .invalid_args;
 }
@@ -416,7 +444,7 @@ fn isAssistantControlSubcommand(sub: []const u8) bool {
 
 pub const assistant_daemon_usage =
     \\Usage:
-    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [-m|--model <provider/model>] [--effort <level>] [--region <region>] [--web] [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth]
+    \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [-m|--model <provider/model>] [--effort <level>] [--region <region>] [--web] [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth] [--web-cf-access-team-domain <domain>] [--web-cf-access-aud <aud>] [--web-cf-access-allowed-email <email>]
     \\
 ;
 
@@ -431,6 +459,14 @@ pub const AssistantDaemonFlags = struct {
     web_bind: ?[]const u8 = null,
     web_port: ?u16 = null,
     web_tailscale_auth: bool = false,
+    web_cf_access_team_domain: ?[]const u8 = null,
+    web_cf_access_aud: ?[]const u8 = null,
+    web_cf_access_allowed_emails: [max_cli_cf_access_allowed_emails][]const u8 = undefined,
+    web_cf_access_allowed_email_count: usize = 0,
+
+    pub fn cfAccessAllowedEmails(self: *const AssistantDaemonFlags) []const []const u8 {
+        return self.web_cf_access_allowed_emails[0..self.web_cf_access_allowed_email_count];
+    }
 };
 
 pub fn parseAssistantDaemonFlags(args: []const [:0]const u8) ?AssistantDaemonFlags {
@@ -472,6 +508,16 @@ pub fn parseAssistantDaemonFlags(args: []const [:0]const u8) ?AssistantDaemonFla
             flags.web_port = std.fmt.parseInt(u16, std.mem.trim(u8, raw, " \t\r\n"), 10) catch return null;
         } else if (std.mem.eql(u8, arg, "--web-tailscale-auth")) {
             flags.web_tailscale_auth = true;
+        } else if (consumeFlagValue(args, &i, "--web-cf-access-team-domain")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (flags.web_cf_access_team_domain != null or trimmed.len == 0) return null;
+            flags.web_cf_access_team_domain = trimmed;
+        } else if (consumeFlagValue(args, &i, "--web-cf-access-aud")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (flags.web_cf_access_aud != null or trimmed.len == 0) return null;
+            flags.web_cf_access_aud = trimmed;
+        } else if (consumeFlagValue(args, &i, "--web-cf-access-allowed-email")) |raw| {
+            if (!appendCfAccessAllowedEmails(&flags.web_cf_access_allowed_emails, &flags.web_cf_access_allowed_email_count, raw)) return null;
         } else {
             return null;
         }
@@ -855,6 +901,22 @@ pub fn parseChatFlags(args: []const [:0]const u8) ?ChatFlags {
         }
         if (std.mem.eql(u8, args[i], "--web-tailscale-auth")) {
             flags.web_tailscale_auth = true;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--web-cf-access-team-domain")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) return null;
+            flags.web_cf_access_team_domain = trimmed;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--web-cf-access-aud")) |raw| {
+            const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+            if (trimmed.len == 0) return null;
+            flags.web_cf_access_aud = trimmed;
+            continue;
+        }
+        if (consumeFlagValue(args, &i, "--web-cf-access-allowed-email")) |raw| {
+            if (!appendCfAccessAllowedEmails(&flags.web_cf_access_allowed_emails, &flags.web_cf_access_allowed_email_count, raw)) return null;
             continue;
         }
         switch (parseThinkingFlag(args[i])) {
@@ -3628,6 +3690,50 @@ test "assistant web flags parse on assistant and daemon commands and assistant w
 
     const plain_ts = [_][:0]const u8{ "simplex-agent", "--web-tailscale-auth" };
     try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&plain_ts));
+
+    const cf_asst = [_][:0]const u8{
+        "simplex-agent",
+        "assistant",
+        "--web",
+        "--web-cf-access-team-domain",
+        "macaroni-yo.cloudflareaccess.com",
+        "--web-cf-access-aud",
+        "aud-tag-123",
+        "--web-cf-access-allowed-email",
+        "alice@example.com, bob@example.com",
+        "--web-cf-access-allowed-email",
+        "carol@example.com",
+    };
+    try std.testing.expectEqual(CliCommand.assistant, parseCliCommand(&cf_asst));
+    const parsed_cf_chat = parseChatFlags(cf_asst[2..]).?;
+    try std.testing.expectEqualStrings("macaroni-yo.cloudflareaccess.com", parsed_cf_chat.web_cf_access_team_domain.?);
+    try std.testing.expectEqualStrings("aud-tag-123", parsed_cf_chat.web_cf_access_aud.?);
+    try std.testing.expectEqual(@as(usize, 3), parsed_cf_chat.cfAccessAllowedEmails().len);
+    try std.testing.expectEqualStrings("alice@example.com", parsed_cf_chat.cfAccessAllowedEmails()[0]);
+    try std.testing.expectEqualStrings("bob@example.com", parsed_cf_chat.cfAccessAllowedEmails()[1]);
+    try std.testing.expectEqualStrings("carol@example.com", parsed_cf_chat.cfAccessAllowedEmails()[2]);
+
+    const cf_daemon = [_][:0]const u8{
+        "simplex-agent",
+        "assistant",
+        "daemon",
+        "--web",
+        "--web-cf-access-team-domain",
+        "https://macaroni-yo.cloudflareaccess.com",
+        "--web-cf-access-aud",
+        "aud-tag-123",
+        "--web-cf-access-allowed-email",
+        "alice@example.com",
+    };
+    try std.testing.expectEqual(CliCommand.assistant_daemon, parseCliCommand(&cf_daemon));
+    const parsed_cf_daemon = parseAssistantDaemonFlags(cf_daemon[3..]).?;
+    try std.testing.expectEqualStrings("https://macaroni-yo.cloudflareaccess.com", parsed_cf_daemon.web_cf_access_team_domain.?);
+    try std.testing.expectEqualStrings("aud-tag-123", parsed_cf_daemon.web_cf_access_aud.?);
+    try std.testing.expectEqual(@as(usize, 1), parsed_cf_daemon.cfAccessAllowedEmails().len);
+    try std.testing.expectEqualStrings("alice@example.com", parsed_cf_daemon.cfAccessAllowedEmails()[0]);
+
+    const plain_cf = [_][:0]const u8{ "simplex-agent", "--web-cf-access-team-domain", "macaroni-yo.cloudflareaccess.com" };
+    try std.testing.expectEqual(CliCommand.invalid_args, parseCliCommand(&plain_cf));
 }
 
 test "assistant upgrade, reload, and restart flags parse and reject invalid bounds" {
