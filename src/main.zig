@@ -3906,6 +3906,12 @@ fn runAssistantDaemonCommand(
     const web_bind = flags.web_bind orelse configured_web.bind;
     const web_port = flags.web_port orelse configured_web.port;
     const web_allow_tailscale = flags.web_tailscale_auth or configured_web.allow_tailscale;
+    const web_cf_access_team_domain = flags.web_cf_access_team_domain orelse configured_web.cf_access_team_domain;
+    const web_cf_access_aud = flags.web_cf_access_aud orelse configured_web.cf_access_aud;
+    const web_cf_access_allowed_emails = if (flags.cfAccessAllowedEmails().len > 0)
+        flags.cfAccessAllowedEmails()
+    else
+        configured_web.cf_access_allowed_emails;
 
     var web_server: ?*web_server_mod.WebServer = null;
     var remove_daemon_json_on_defer = true;
@@ -3938,6 +3944,9 @@ fn runAssistantDaemonCommand(
             .token = resolved_token,
             .allow_tailscale = web_allow_tailscale,
             .tailscale_allowed_users = configured_web.tailscale_allowed_users,
+            .cf_access_team_domain = web_cf_access_team_domain,
+            .cf_access_aud = web_cf_access_aud,
+            .cf_access_allowed_emails = web_cf_access_allowed_emails,
         });
     }
 
@@ -5147,6 +5156,9 @@ fn runAttachedAssistantTui(
             .web_bind = chat_flags.web_bind,
             .web_port = chat_flags.web_port,
             .web_tailscale_auth = chat_flags.web_tailscale_auth,
+            .web_cf_access_team_domain = chat_flags.web_cf_access_team_domain,
+            .web_cf_access_aud = chat_flags.web_cf_access_aud,
+            .web_cf_access_allowed_emails = chat_flags.cfAccessAllowedEmails(),
         }) catch |err| {
             try printStderr(io, "Could not connect to or start Assistant daemon at {s}: {s}\n", .{ sock_path, @errorName(err) });
             return 1;

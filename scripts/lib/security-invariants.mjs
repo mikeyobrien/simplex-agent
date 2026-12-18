@@ -265,6 +265,40 @@ check(
   }
 );
 
+check(
+  "web_server_cf_access_jwt_sso",
+  "web_server.zig enforces loopback, forwarded HTTPS, RS256 cryptographic signature, and never trusts Cf-Access-Authenticated-User-Email alone",
+  () => {
+    assert.ok(fs.existsSync(WEB_SERVER_ZIG_PATH), "Missing src/assistant/web_server.zig");
+    const zigSrc = fs.readFileSync(WEB_SERVER_ZIG_PATH, "utf8");
+    const fnStart = zigSrc.indexOf("fn authenticateCloudflareAccessRequest(");
+    assert.ok(fnStart !== -1, "Missing authenticateCloudflareAccessRequest in web_server.zig");
+    const fnEnd = zigSrc.indexOf("fn resolveCfAccessKey(", fnStart);
+    assert.ok(fnEnd > fnStart, "Missing resolveCfAccessKey following authenticateCloudflareAccessRequest");
+    const fnBody = zigSrc.slice(fnStart, fnEnd);
+    assert.ok(
+      fnBody.includes("isLoopbackPeerIp(conn.peer_ip)"),
+      "authenticateCloudflareAccessRequest must require loopback peer IP"
+    );
+    assert.ok(
+      fnBody.includes("isForwardedHttps(req)"),
+      "authenticateCloudflareAccessRequest must require X-Forwarded-Proto: https"
+    );
+    assert.ok(
+      fnBody.includes('"RS256"'),
+      "authenticateCloudflareAccessRequest must strictly require RS256 alg"
+    );
+    assert.ok(
+      fnBody.includes("verifyRs256Signature("),
+      "authenticateCloudflareAccessRequest must cryptographically verify RS256 signature"
+    );
+    assert.ok(
+      !fnBody.includes("Cf-Access-Authenticated-User-Email"),
+      "authenticateCloudflareAccessRequest must never read or trust Cf-Access-Authenticated-User-Email"
+    );
+  }
+);
+
 const report = {
   passed: failures.length === 0,
   total: results.length,

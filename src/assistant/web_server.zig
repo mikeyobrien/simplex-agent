@@ -79,6 +79,12 @@ const asset_terminal_panel_js = @embedFile("web_assets/terminal/terminal-panel.j
 
 pub const tailscale_whois_cache_max_entries: usize = 32;
 pub const default_tailscale_whois_cache_ttl_ms: i64 = 30_000;
+pub const default_cf_access_jwks_cache_ttl_ms: i64 = 5 * 60 * 1000;
+pub const default_cf_access_jwks_refresh_cooldown_ms: i64 = 30 * 1000;
+pub const cf_access_clock_skew_sec: i64 = 30;
+pub const cf_access_max_jwks_bytes: usize = 256 * 1024;
+pub const cf_access_max_jwt_bytes: usize = 16 * 1024;
+pub const cf_access_max_cached_keys: usize = 32;
 
 pub const TailscaleWhoisFn = *const fn (
     ctx: ?*anyopaque,
@@ -86,6 +92,30 @@ pub const TailscaleWhoisFn = *const fn (
     io: Io,
     client_ip: []const u8,
 ) ?[]u8;
+
+pub const CfAccessJwksFetchFn = *const fn (
+    ctx: ?*anyopaque,
+    allocator: Allocator,
+    io: Io,
+    jwks_url: []const u8,
+) ?[]u8;
+
+pub const CfAccessNowSecFn = *const fn (
+    ctx: ?*anyopaque,
+    io: Io,
+) i64;
+
+pub const CfAccessJwk = struct {
+    kid: []u8,
+    modulus: []u8,
+    exponent: []u8,
+
+    pub fn deinit(self: *const CfAccessJwk, allocator: Allocator) void {
+        allocator.free(self.kid);
+        allocator.free(self.modulus);
+        allocator.free(self.exponent);
+    }
+};
 
 pub const Options = struct {
     bind: []const u8 = "127.0.0.1",
@@ -96,6 +126,15 @@ pub const Options = struct {
     tailscale_whois_fn: ?TailscaleWhoisFn = null,
     tailscale_whois_ctx: ?*anyopaque = null,
     tailscale_whois_cache_ttl_ms: i64 = default_tailscale_whois_cache_ttl_ms,
+    cf_access_team_domain: ?[]const u8 = null,
+    cf_access_aud: ?[]const u8 = null,
+    cf_access_allowed_emails: []const []const u8 = &.{},
+    cf_access_jwks_fetch_fn: ?CfAccessJwksFetchFn = null,
+    cf_access_jwks_fetch_ctx: ?*anyopaque = null,
+    cf_access_jwks_cache_ttl_ms: i64 = default_cf_access_jwks_cache_ttl_ms,
+    cf_access_jwks_refresh_cooldown_ms: i64 = default_cf_access_jwks_refresh_cooldown_ms,
+    cf_access_now_sec_fn: ?CfAccessNowSecFn = null,
+    cf_access_now_sec_ctx: ?*anyopaque = null,
     dock_workspace_roots: []const []const u8 = &.{},
     prototypes_dir: ?[]const u8 = null,
     skills_home_dir: ?[]const u8 = null,
@@ -254,6 +293,7 @@ const AuthKind = enum {
     bearer,
     cookie,
     tailscale,
+    cloudflare_access,
 };
 
 const AuthResult = struct {
@@ -266,10 +306,22 @@ const AuthResult = struct {
         return self.login_buf[0..self.login_len];
     }
 
+    fn requiresSameOrigin(self: *const AuthResult) bool {
+        return self.kind == .cookie or self.kind == .tailscale or self.kind == .cloudflare_access;
+    }
+
     fn tailscale(verified_login: []const u8) AuthResult {
         var res: AuthResult = .{ .kind = .tailscale };
         const n = @min(verified_login.len, res.login_buf.len);
         @memcpy(res.login_buf[0..n], verified_login[0..n]);
+        res.login_len = n;
+        return res;
+    }
+
+    fn cloudflareAccess(verified_email: []const u8) AuthResult {
+        var res: AuthResult = .{ .kind = .cloudflare_access };
+        const n = @min(verified_email.len, res.login_buf.len);
+        @memcpy(res.login_buf[0..n], verified_email[0..n]);
         res.login_len = n;
         return res;
     }
@@ -768,6 +820,21 @@ pub const WebServer = struct {
     tailscale_whois_ctx: ?*anyopaque = null,
     tailscale_whois_cache_ttl_ms: i64 = default_tailscale_whois_cache_ttl_ms,
     whois_cache: std.ArrayList(TailscaleWhoisCacheEntry) = .empty,
+    cf_access_enabled: bool = false,
+    cf_access_issuer: ?[]u8 = null,
+    cf_access_aud: ?[]u8 = null,
+    cf_access_jwks_url: ?[]u8 = null,
+    cf_access_allowed_emails: [][]u8 = &.{},
+    cf_access_jwks_fetch_fn: ?CfAccessJwksFetchFn = null,
+    cf_access_jwks_fetch_ctx: ?*anyopaque = null,
+    cf_access_jwks_cache_ttl_ms: i64 = default_cf_access_jwks_cache_ttl_ms,
+    cf_access_jwks_refresh_cooldown_ms: i64 = default_cf_access_jwks_refresh_cooldown_ms,
+    cf_access_now_sec_fn: ?CfAccessNowSecFn = null,
+    cf_access_now_sec_ctx: ?*anyopaque = null,
+    cf_access_jwks_keys: []CfAccessJwk = &.{},
+    cf_access_jwks_expires_at_ms: i64 = 0,
+    cf_access_jwks_last_refresh_ms: i64 = 0,
+    cf_access_jwks_has_refreshed: bool = false,
     static_assets: StaticAssetCache = undefined,
     conns: std.ArrayList(*ClientConn) = .empty,
     rate_limits: std.ArrayList(IpRateLimit) = .empty,
@@ -836,6 +903,45 @@ pub const WebServer = struct {
         errdefer {
             for (owned_allowed_users) |u| allocator.free(u);
             allocator.free(owned_allowed_users);
+        }
+
+        var owned_cf_issuer: ?[]u8 = null;
+        errdefer if (owned_cf_issuer) |v| allocator.free(v);
+        var owned_cf_aud: ?[]u8 = null;
+        errdefer if (owned_cf_aud) |v| allocator.free(v);
+        var owned_cf_jwks_url: ?[]u8 = null;
+        errdefer if (owned_cf_jwks_url) |v| allocator.free(v);
+        var cf_access_enabled = false;
+
+        if (opts.cf_access_team_domain) |raw_domain| {
+            if (opts.cf_access_aud) |raw_aud| {
+                const trimmed_aud = std.mem.trim(u8, raw_aud, " \t\r\n");
+                if (trimmed_aud.len > 0) {
+                    if (try normalizeCfAccessTeamDomain(allocator, raw_domain)) |norm_issuer| {
+                        owned_cf_issuer = norm_issuer;
+                        owned_cf_aud = try allocator.dupe(u8, trimmed_aud);
+                        owned_cf_jwks_url = try std.fmt.allocPrint(allocator, "{s}/cdn-cgi/access/certs", .{norm_issuer});
+                        cf_access_enabled = true;
+                    }
+                }
+            }
+        }
+
+        var cf_allowed_emails_list: std.ArrayList([]u8) = .empty;
+        errdefer {
+            for (cf_allowed_emails_list.items) |e| allocator.free(e);
+            cf_allowed_emails_list.deinit(allocator);
+        }
+        for (opts.cf_access_allowed_emails) |raw_email| {
+            const trimmed = std.mem.trim(u8, raw_email, " \t\r\n");
+            if (trimmed.len == 0) continue;
+            try cf_allowed_emails_list.ensureUnusedCapacity(allocator, 1);
+            cf_allowed_emails_list.appendAssumeCapacity(try allocator.dupe(u8, trimmed));
+        }
+        const owned_cf_allowed_emails = try cf_allowed_emails_list.toOwnedSlice(allocator);
+        errdefer {
+            for (owned_cf_allowed_emails) |e| allocator.free(e);
+            allocator.free(owned_cf_allowed_emails);
         }
 
         var dock_roots_list: std.ArrayList([]u8) = .empty;
@@ -924,6 +1030,17 @@ pub const WebServer = struct {
             .tailscale_whois_fn = opts.tailscale_whois_fn,
             .tailscale_whois_ctx = opts.tailscale_whois_ctx,
             .tailscale_whois_cache_ttl_ms = opts.tailscale_whois_cache_ttl_ms,
+            .cf_access_enabled = cf_access_enabled,
+            .cf_access_issuer = owned_cf_issuer,
+            .cf_access_aud = owned_cf_aud,
+            .cf_access_jwks_url = owned_cf_jwks_url,
+            .cf_access_allowed_emails = owned_cf_allowed_emails,
+            .cf_access_jwks_fetch_fn = opts.cf_access_jwks_fetch_fn,
+            .cf_access_jwks_fetch_ctx = opts.cf_access_jwks_fetch_ctx,
+            .cf_access_jwks_cache_ttl_ms = opts.cf_access_jwks_cache_ttl_ms,
+            .cf_access_jwks_refresh_cooldown_ms = opts.cf_access_jwks_refresh_cooldown_ms,
+            .cf_access_now_sec_fn = opts.cf_access_now_sec_fn,
+            .cf_access_now_sec_ctx = opts.cf_access_now_sec_ctx,
             .static_assets = static_assets,
             .agent_browser_bin = owned_browser_bin,
             .browser_profiles_dir = owned_profiles_dir,
@@ -989,6 +1106,12 @@ pub const WebServer = struct {
         self.whois_cache.deinit(allocator);
         for (self.tailscale_allowed_users) |u| allocator.free(u);
         if (self.tailscale_allowed_users.len > 0) allocator.free(self.tailscale_allowed_users);
+        freeCfAccessJwks(allocator, self.cf_access_jwks_keys);
+        if (self.cf_access_issuer) |v| allocator.free(v);
+        if (self.cf_access_aud) |v| allocator.free(v);
+        if (self.cf_access_jwks_url) |v| allocator.free(v);
+        for (self.cf_access_allowed_emails) |e| allocator.free(e);
+        if (self.cf_access_allowed_emails.len > 0) allocator.free(self.cf_access_allowed_emails);
         for (self.dock_workspace_roots) |r| allocator.free(r);
         if (self.dock_workspace_roots.len > 0) allocator.free(self.dock_workspace_roots);
         if (self.prototypes_dir) |p| allocator.free(p);
@@ -1761,7 +1884,7 @@ pub const WebServer = struct {
                             self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
                             return false;
                         }
-                        if ((auth.kind == .cookie or auth.kind == .tailscale) and !checkSameOrigin(&hdr_req, isLoopbackPeerIp(conn.peer_ip))) {
+                        if (auth.requiresSameOrigin() and !checkSameOrigin(&hdr_req, isLoopbackPeerIp(conn.peer_ip))) {
                             conn.current_keep_alive = false;
                             self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
                             return false;
@@ -1837,7 +1960,7 @@ pub const WebServer = struct {
                 return;
             }
             const auth = self.authenticateRequest(conn, req, now);
-            if ((auth.kind == .cookie or auth.kind == .tailscale) and !checkSameOrigin(req, trust_forwarded)) {
+            if (auth.requiresSameOrigin() and !checkSameOrigin(req, trust_forwarded)) {
                 self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
                 return;
             }
@@ -1878,6 +2001,19 @@ pub const WebServer = struct {
                     };
                     self.sendSimpleJson(conn, 200, "OK", json_out.written(), null);
                 },
+                .cloudflare_access => {
+                    var json_out: std.Io.Writer.Allocating = .init(self.allocator);
+                    defer json_out.deinit();
+                    std.json.Stringify.value(.{
+                        .authenticated = true,
+                        .method = "cloudflare_access",
+                        .user = auth.login() orelse "",
+                    }, .{}, &json_out.writer) catch {
+                        self.sendSimpleJson(conn, 500, "Internal Server Error", "{\"error\":\"internal_error\"}", null);
+                        return;
+                    };
+                    self.sendSimpleJson(conn, 200, "OK", json_out.written(), null);
+                },
             }
             return;
         }
@@ -1892,7 +2028,7 @@ pub const WebServer = struct {
                 self.sendSimpleJson(conn, 401, "Unauthorized", "{\"error\":\"unauthorized\"}", null);
                 return;
             }
-            if ((auth.kind == .cookie or auth.kind == .tailscale) and !checkSameOrigin(req, trust_forwarded)) {
+            if (auth.requiresSameOrigin() and !checkSameOrigin(req, trust_forwarded)) {
                 self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
                 return;
             }
@@ -1932,7 +2068,7 @@ pub const WebServer = struct {
                 return;
             }
             const is_mutating = !std.mem.eql(u8, req.method, "GET") and !std.mem.eql(u8, req.method, "HEAD");
-            if (is_mutating and (auth.kind == .cookie or auth.kind == .tailscale) and !checkSameOrigin(req, trust_forwarded)) {
+            if (is_mutating and auth.requiresSameOrigin() and !checkSameOrigin(req, trust_forwarded)) {
                 self.sendSimpleJson(conn, 403, "Forbidden", "{\"error\":\"forbidden_origin\"}", null);
                 return;
             }
@@ -5228,7 +5364,172 @@ pub const WebServer = struct {
         if (self.authenticateTailscaleRequest(conn, req, now)) |ts_auth| {
             return ts_auth;
         }
+        if (self.authenticateCloudflareAccessRequest(conn, req, now)) |cf_auth| {
+            return cf_auth;
+        }
         return .{ .kind = .none };
+    }
+
+    fn currentUnixSec(self: *const WebServer) i64 {
+        if (self.cf_access_now_sec_fn) |hook| {
+            return hook(self.cf_access_now_sec_ctx, self.io);
+        }
+        return std.Io.Clock.real.now(self.io).toSeconds();
+    }
+
+    fn authenticateCloudflareAccessRequest(
+        self: *WebServer,
+        conn: *const ClientConn,
+        req: *const HttpRequest,
+        now: i64,
+    ) ?AuthResult {
+        if (!self.cf_access_enabled) return null;
+        const expected_issuer = self.cf_access_issuer orelse return null;
+        const expected_aud = self.cf_access_aud orelse return null;
+        if (expected_issuer.len == 0 or expected_aud.len == 0) return null;
+
+        if (!isLoopbackPeerIp(conn.peer_ip)) return null;
+        if (!isForwardedHttps(req)) return null;
+
+        const token = extractCloudflareAccessJwt(req) orelse return null;
+        if (token.len == 0 or token.len > cf_access_max_jwt_bytes) return null;
+
+        const first_dot = std.mem.indexOfScalar(u8, token, '.') orelse return null;
+        const rest = token[first_dot + 1 ..];
+        const second_rel = std.mem.indexOfScalar(u8, rest, '.') orelse return null;
+        const header_b64 = token[0..first_dot];
+        const payload_b64 = rest[0..second_rel];
+        const sig_b64 = rest[second_rel + 1 ..];
+        if (header_b64.len == 0 or payload_b64.len == 0 or sig_b64.len == 0) return null;
+        if (std.mem.indexOfScalar(u8, sig_b64, '.') != null) return null;
+
+        const signing_input = token[0 .. first_dot + 1 + second_rel];
+
+        const header_json = (decodeBase64UrlAlloc(self.allocator, header_b64, 4096) catch return null) orelse return null;
+        defer self.allocator.free(header_json);
+
+        const parsed_header = std.json.parseFromSlice(std.json.Value, self.allocator, header_json, .{}) catch return null;
+        defer parsed_header.deinit();
+        const header_obj = switch (parsed_header.value) {
+            .object => |obj| obj,
+            else => return null,
+        };
+        const alg_val = header_obj.get("alg") orelse return null;
+        const alg = switch (alg_val) {
+            .string => |s| s,
+            else => return null,
+        };
+        if (!std.mem.eql(u8, alg, "RS256")) return null;
+
+        const kid_val = header_obj.get("kid") orelse return null;
+        const kid = switch (kid_val) {
+            .string => |s| s,
+            else => return null,
+        };
+        if (kid.len == 0 or kid.len > 256) return null;
+
+        const sig_bytes = (decodeBase64UrlAlloc(self.allocator, sig_b64, 512) catch return null) orelse return null;
+        defer self.allocator.free(sig_bytes);
+
+        const key = self.resolveCfAccessKey(kid, now) orelse return null;
+        if (!verifyRs256Signature(key.modulus, key.exponent, signing_input, sig_bytes)) return null;
+
+        const payload_json = (decodeBase64UrlAlloc(self.allocator, payload_b64, cf_access_max_jwt_bytes) catch return null) orelse return null;
+        defer self.allocator.free(payload_json);
+
+        const parsed_payload = std.json.parseFromSlice(std.json.Value, self.allocator, payload_json, .{}) catch return null;
+        defer parsed_payload.deinit();
+        const payload_obj = switch (parsed_payload.value) {
+            .object => |obj| obj,
+            else => return null,
+        };
+
+        const iss_val = payload_obj.get("iss") orelse return null;
+        const iss = switch (iss_val) {
+            .string => |s| s,
+            else => return null,
+        };
+        if (!std.mem.eql(u8, iss, expected_issuer)) return null;
+
+        const aud_val = payload_obj.get("aud") orelse return null;
+        if (!cfAccessAudMatches(aud_val, expected_aud)) return null;
+
+        const now_sec: i128 = self.currentUnixSec();
+        const skew: i128 = cf_access_clock_skew_sec;
+
+        const exp_val = payload_obj.get("exp") orelse return null;
+        const exp_sec: i128 = parseJwtNumericDate(exp_val) orelse return null;
+        if (!(now_sec < exp_sec + skew)) return null;
+
+        if (payload_obj.get("nbf")) |nbf_val| {
+            const nbf_sec: i128 = parseJwtNumericDate(nbf_val) orelse return null;
+            if (!(now_sec + skew >= nbf_sec)) return null;
+        }
+
+        const email_val = payload_obj.get("email") orelse return null;
+        const raw_email = switch (email_val) {
+            .string => |s| s,
+            else => return null,
+        };
+        const email = std.mem.trim(u8, raw_email, " \t");
+        if (email.len == 0 or email.len > 256) return null;
+        for (email) |c| {
+            if (c < 0x21 or c > 0x7e) return null;
+        }
+
+        if (self.cf_access_allowed_emails.len > 0) {
+            var allowed = false;
+            for (self.cf_access_allowed_emails) |entry| {
+                if (std.ascii.eqlIgnoreCase(email, entry)) {
+                    allowed = true;
+                    break;
+                }
+            }
+            if (!allowed) return null;
+        }
+
+        return AuthResult.cloudflareAccess(email);
+    }
+
+    fn resolveCfAccessKey(self: *WebServer, kid: []const u8, now: i64) ?*const CfAccessJwk {
+        const cache_fresh = self.cf_access_jwks_keys.len > 0 and now < self.cf_access_jwks_expires_at_ms;
+        if (cache_fresh) {
+            if (findCfAccessKey(self.cf_access_jwks_keys, kid)) |found| return found;
+        }
+
+        const can_refresh = !self.cf_access_jwks_has_refreshed or
+            (now - self.cf_access_jwks_last_refresh_ms >= self.cf_access_jwks_refresh_cooldown_ms);
+        if (can_refresh) {
+            if (self.refreshCfAccessJwks(now)) {
+                if (findCfAccessKey(self.cf_access_jwks_keys, kid)) |found| return found;
+            }
+        }
+        return null;
+    }
+
+    fn refreshCfAccessJwks(self: *WebServer, now: i64) bool {
+        const jwks_url = self.cf_access_jwks_url orelse return false;
+        self.cf_access_jwks_has_refreshed = true;
+        self.cf_access_jwks_last_refresh_ms = now;
+
+        const raw_body = if (self.cf_access_jwks_fetch_fn) |hook|
+            hook(self.cf_access_jwks_fetch_ctx, self.allocator, self.io, jwks_url)
+        else
+            defaultFetchCfAccessJwks(self.allocator, self.io, jwks_url);
+
+        const body = raw_body orelse return false;
+        defer self.allocator.free(body);
+
+        const parsed_keys = parseCfAccessJwks(self.allocator, body) catch return false;
+        if (parsed_keys.len == 0) {
+            freeCfAccessJwks(self.allocator, parsed_keys);
+            return false;
+        }
+
+        freeCfAccessJwks(self.allocator, self.cf_access_jwks_keys);
+        self.cf_access_jwks_keys = parsed_keys;
+        self.cf_access_jwks_expires_at_ms = now + self.cf_access_jwks_cache_ttl_ms;
+        return true;
     }
 
     fn authenticateTailscaleRequest(
@@ -6050,6 +6351,262 @@ pub fn parseForwardedClientIp(xff: []const u8) ?[]const u8 {
     if (unwrapped.len == 0) return null;
     _ = std.Io.net.IpAddress.parse(unwrapped, 0) catch return null;
     return unwrapped;
+}
+
+pub fn normalizeCfAccessTeamDomain(allocator: Allocator, raw: []const u8) Allocator.Error!?[]u8 {
+    const trimmed = std.mem.trim(u8, raw, " \t\r\n");
+    if (trimmed.len == 0) return null;
+
+    var host = trimmed;
+    if (std.ascii.startsWithIgnoreCase(host, "https://")) {
+        host = host["https://".len..];
+    } else if (std.mem.indexOf(u8, host, "://") != null) {
+        return null;
+    }
+
+    host = std.mem.trimEnd(u8, host, "/");
+    if (host.len == 0 or host.len > 253) return null;
+    if (host[0] == '.' or host[host.len - 1] == '.' or host[0] == '-' or host[host.len - 1] == '-') return null;
+
+    var has_dot = false;
+    var prev_dot = false;
+    for (host) |c| {
+        const is_valid = std.ascii.isAlphanumeric(c) or c == '-' or c == '.';
+        if (!is_valid) return null;
+        if (c == '.') {
+            if (prev_dot) return null;
+            has_dot = true;
+            prev_dot = true;
+        } else {
+            prev_dot = false;
+        }
+    }
+    if (!has_dot) return null;
+
+    const out = try allocator.alloc(u8, "https://".len + host.len);
+    @memcpy(out[0.."https://".len], "https://");
+    for (host, 0..) |c, idx| {
+        out["https://".len + idx] = std.ascii.toLower(c);
+    }
+    return out;
+}
+
+fn extractCloudflareAccessJwt(req: *const HttpRequest) ?[]const u8 {
+    if (req.getHeader("Cf-Access-Jwt-Assertion")) |raw_hdr| {
+        const trimmed = std.mem.trim(u8, raw_hdr, " \t");
+        if (trimmed.len > 0) return trimmed;
+    }
+    if (req.getHeader("Cookie")) |cookie_hdr| {
+        if (extractCookieValue(cookie_hdr, "CF_Authorization")) |raw_cookie| {
+            const trimmed = std.mem.trim(u8, raw_cookie, " \t");
+            if (trimmed.len > 0) return trimmed;
+        }
+    }
+    return null;
+}
+
+fn decodeBase64UrlAlloc(allocator: Allocator, encoded: []const u8, max_decoded: usize) Allocator.Error!?[]u8 {
+    const decoder = std.base64.url_safe_no_pad.Decoder;
+    const decoded_len = decoder.calcSizeForSlice(encoded) catch return null;
+    if (decoded_len > max_decoded) return null;
+    const out = try allocator.alloc(u8, decoded_len);
+    errdefer allocator.free(out);
+    decoder.decode(out, encoded) catch {
+        allocator.free(out);
+        return null;
+    };
+    return out;
+}
+
+fn stripLeadingZeros(bytes: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i < bytes.len and bytes[i] == 0) : (i += 1) {}
+    return bytes[i..];
+}
+
+fn cfAccessAudMatches(aud_val: std.json.Value, expected_aud: []const u8) bool {
+    switch (aud_val) {
+        .string => |s| return std.mem.eql(u8, s, expected_aud),
+        .array => |arr| {
+            if (arr.items.len == 0) return false;
+            var matched = false;
+            for (arr.items) |item| {
+                switch (item) {
+                    .string => |s| {
+                        if (std.mem.eql(u8, s, expected_aud)) matched = true;
+                    },
+                    else => return false,
+                }
+            }
+            return matched;
+        },
+        else => return false,
+    }
+}
+
+fn parseJwtNumericDate(val: std.json.Value) ?i64 {
+    return switch (val) {
+        .integer => |v| v,
+        .float => |f| blk: {
+            if (!std.math.isFinite(f)) break :blk null;
+            if (f < -9007199254740992.0 or f > 9007199254740992.0) break :blk null;
+            break :blk @intFromFloat(@floor(f));
+        },
+        else => null,
+    };
+}
+
+fn findCfAccessKey(keys: []const CfAccessJwk, kid: []const u8) ?*const CfAccessJwk {
+    for (keys) |*k| {
+        if (std.mem.eql(u8, k.kid, kid)) return k;
+    }
+    return null;
+}
+
+pub fn freeCfAccessJwks(allocator: Allocator, keys: []CfAccessJwk) void {
+    for (keys) |*k| k.deinit(allocator);
+    if (keys.len > 0) allocator.free(keys);
+}
+
+pub fn parseCfAccessJwks(allocator: Allocator, body: []const u8) Allocator.Error![]CfAccessJwk {
+    if (body.len == 0 or body.len > cf_access_max_jwks_bytes) return &.{};
+
+    const parsed = std.json.parseFromSlice(std.json.Value, allocator, body, .{}) catch return &.{};
+    defer parsed.deinit();
+
+    const root_obj = switch (parsed.value) {
+        .object => |obj| obj,
+        else => return &.{},
+    };
+    const keys_val = root_obj.get("keys") orelse return &.{};
+    const keys_arr = switch (keys_val) {
+        .array => |arr| arr,
+        else => return &.{},
+    };
+
+    var out: std.ArrayList(CfAccessJwk) = .empty;
+    errdefer {
+        for (out.items) |*k| k.deinit(allocator);
+        out.deinit(allocator);
+    }
+
+    for (keys_arr.items) |item| {
+        if (out.items.len >= cf_access_max_cached_keys) break;
+        const obj = switch (item) {
+            .object => |o| o,
+            else => continue,
+        };
+        const kty = switch (obj.get("kty") orelse continue) {
+            .string => |s| s,
+            else => continue,
+        };
+        if (!std.mem.eql(u8, kty, "RSA")) continue;
+
+        if (obj.get("alg")) |alg_val| {
+            const alg = switch (alg_val) {
+                .string => |s| s,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, alg, "RS256")) continue;
+        }
+        if (obj.get("use")) |use_val| {
+            const use = switch (use_val) {
+                .string => |s| s,
+                else => continue,
+            };
+            if (!std.mem.eql(u8, use, "sig")) continue;
+        }
+
+        const kid = switch (obj.get("kid") orelse continue) {
+            .string => |s| s,
+            else => continue,
+        };
+        if (kid.len == 0 or kid.len > 256) continue;
+
+        const n_b64 = switch (obj.get("n") orelse continue) {
+            .string => |s| s,
+            else => continue,
+        };
+        const e_b64 = switch (obj.get("e") orelse continue) {
+            .string => |s| s,
+            else => continue,
+        };
+        if (n_b64.len == 0 or e_b64.len == 0) continue;
+
+        const n_raw = (try decodeBase64UrlAlloc(allocator, n_b64, 520)) orelse continue;
+        defer allocator.free(n_raw);
+        const e_raw = (try decodeBase64UrlAlloc(allocator, e_b64, 16)) orelse continue;
+        defer allocator.free(e_raw);
+
+        const n_trimmed = stripLeadingZeros(n_raw);
+        const e_trimmed = stripLeadingZeros(e_raw);
+        if (n_trimmed.len != 256 and n_trimmed.len != 384 and n_trimmed.len != 512) continue;
+        if (e_trimmed.len == 0 or e_trimmed.len > 4) continue;
+
+        _ = std.crypto.Certificate.rsa.PublicKey.fromBytes(e_trimmed, n_trimmed) catch continue;
+
+        const kid_copy = try allocator.dupe(u8, kid);
+        errdefer allocator.free(kid_copy);
+        const mod_copy = try allocator.dupe(u8, n_trimmed);
+        errdefer allocator.free(mod_copy);
+        const exp_copy = try allocator.dupe(u8, e_trimmed);
+        errdefer allocator.free(exp_copy);
+
+        try out.ensureUnusedCapacity(allocator, 1);
+        out.appendAssumeCapacity(.{
+            .kid = kid_copy,
+            .modulus = mod_copy,
+            .exponent = exp_copy,
+        });
+    }
+
+    return out.toOwnedSlice(allocator);
+}
+
+fn verifyRs256Signature(
+    modulus: []const u8,
+    exponent: []const u8,
+    signing_input: []const u8,
+    sig_bytes: []const u8,
+) bool {
+    if (sig_bytes.len != modulus.len) return false;
+    switch (modulus.len) {
+        inline 256, 384, 512 => |modulus_len| {
+            const public_key = std.crypto.Certificate.rsa.PublicKey.fromBytes(exponent, modulus) catch return false;
+            std.crypto.Certificate.rsa.PKCS1v1_5Signature.verify(
+                modulus_len,
+                sig_bytes[0..modulus_len],
+                signing_input,
+                public_key,
+                std.crypto.hash.sha2.Sha256,
+            ) catch return false;
+            return true;
+        },
+        else => return false,
+    }
+}
+
+fn defaultFetchCfAccessJwks(allocator: Allocator, io: Io, jwks_url: []const u8) ?[]u8 {
+    var client: std.http.Client = .{
+        .allocator = allocator,
+        .io = io,
+    };
+    defer client.deinit();
+
+    const buf = allocator.alloc(u8, cf_access_max_jwks_bytes) catch return null;
+    defer allocator.free(buf);
+    var response_writer = std.Io.Writer.fixed(buf);
+
+    const fetch_result = client.fetch(.{
+        .location = .{ .url = jwks_url },
+        .method = .GET,
+        .response_writer = &response_writer,
+    }) catch return null;
+
+    if (fetch_result.status != .ok) return null;
+    const body = response_writer.buffered();
+    if (body.len == 0) return null;
+    return allocator.dupe(u8, body) catch null;
 }
 
 fn tailscaleCliCandidates() []const []const u8 {
@@ -10985,4 +11542,601 @@ test "browser ListCoalescer resets cleanly, BrowserDoneBatch closes orphaned ups
 
     srv.closeConn(srv.conns.items[0]);
     try std.testing.expectEqual(max_browser_ws_proxies - 1, srv.countReservedBrowserProxies());
+}
+
+const TestRsaKey = struct {
+    kid: []const u8,
+    n_b64: []const u8,
+    e_b64: []const u8,
+    d_b64: []const u8,
+};
+
+const test_cf_rsa_key_1 = TestRsaKey{
+    .kid = "cf-test-key-1",
+    .n_b64 = "wKtWdvKx7A4tvhdDfHfFi5Llm845xDqi_j_Kc4NbpfqHkDMYBxp4UhBMqSqF2wC5I32pIn25O_Ckp5_-EkzN6kG63qXp8eACfS4dhUKpHKMB1eytWdqkmgJAMLJ8N-kjzvdYGdB5eUda0YydZlL_vcdiDC5qZK88jKIEewGItaEcG7xDcIFvT_7NW7cX96BBh3mE7bJ-kIF7Crm6Lystb7VlDfmuaqcaCMGEdVQzACQSV2rqdm1TjP8fDq_5q21bJdSLcVMeYvKY3vjnvp86zssk60Ad73-B4d_XyeATKAYEMuOtzkDiekjPNrmqxB-4SYEYr8GA-J5qbqS1hTjKWQ",
+    .e_b64 = "AQAB",
+    .d_b64 = "C2EOn-ew2ybfguIa_59rAMNh6qi-xIY6VJuymqk0gP2LAyIHGuhLz6D3h0OkBqRx713j8SlWvbPkG1qeLxSmUicSF9fZuWVsxxCfZiXQqz-GOnG--LKGDA9gZikH6UG6P3ipTC640VphS44G2zzl0x6lRuAvxXKw7rmuEscrM59ymzRphcn3zUKF9Ohm2iRw65YOoArTYSxtyLK6Gj5JFdtsFJNbnW0Wr_MWl2cQsdFHZATwxfZjV_ZRXP0-jJTsZd6NyVg-aFoGWZkr7kLZ42X400xeF1yZp1-Rf6-bvqfpGu7czG0iH2Beb0Mib9PEhUD5V-RyCvH46Meuz8m7Jw",
+};
+
+const test_cf_rsa_key_2 = TestRsaKey{
+    .kid = "cf-test-key-2",
+    .n_b64 = "pLuhmDM2JXLrjVPqRsJ31FMatKf2AeOtI-Ez1ASgKtbRsnjeQqmB9vVmiiZ-c5XwqyieFNLvSVOo8WkWwSDK2XYCAtcItfc2y-m8mApBBNtLzLD5nod_cK33d72XZeg8CcAdjhaw7GFMrSIwIRqgUgpSroue1LoVXG4b4sDNa5pSbHQ8NuhAFplqD9erTpdQvvRzKckvHJW8nCadNwsTeKNdcwvduakY94_9dDHSx_CjrNVDNytza46bxh9MwkO_RTMnDCe0z9Omwfuci5Nxvxw70o1xFtCuikrpasafXu-OexzxrLrKGaKTQwjirku0P6dN4r7L5OQoFcvrr8HDDw",
+    .e_b64 = "AQAB",
+    .d_b64 = "NAuJut3XKg68R-rutgtjs4PMCK6WJTOq9I6GguIxPkefed0BD5uhUYZnrpcJ1XfWUSUkiJy59_dEBX13sG2tWPYVHZOVj3P67oK60GhQ8XldYd66BrF1fIKiEEUoi4xLR6NYUxdtL0lwYbTO8u6IH1NemwHGnRvresfY7JOQcwGMkbp3dhJnkzVmUY8dpbgaQB-x22QKai0Ea0ey3EXaeambl3lWeKiSRD0UBa2Oc01lqlOWKVHWZlhJ0HSY6KSyLhEeFfK0XNs4Eod7z4JTQA16KdchwCqlZ4eNbLLaDEIfp6dD8jU-N25Iqlt_iFe1b4A71KSzDkGiJA7r1TIf1Q",
+};
+
+fn testEncodeBase64Url(allocator: Allocator, input: []const u8) ![]u8 {
+    const encoder = std.base64.url_safe_no_pad.Encoder;
+    const out = try allocator.alloc(u8, encoder.calcSize(input.len));
+    _ = encoder.encode(out, input);
+    return out;
+}
+
+fn testSignRs256Jwt(
+    allocator: Allocator,
+    key: TestRsaKey,
+    header_json: []const u8,
+    payload_json: []const u8,
+) ![]u8 {
+    const header_b64 = try testEncodeBase64Url(allocator, header_json);
+    defer allocator.free(header_b64);
+    const payload_b64 = try testEncodeBase64Url(allocator, payload_json);
+    defer allocator.free(payload_b64);
+
+    const signing_input = try std.fmt.allocPrint(allocator, "{s}.{s}", .{ header_b64, payload_b64 });
+    defer allocator.free(signing_input);
+
+    var digest: [32]u8 = undefined;
+    std.crypto.hash.sha2.Sha256.hash(signing_input, &digest, .{});
+
+    const sha256_der = [_]u8{
+        0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86,
+        0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x01, 0x05,
+        0x00, 0x04, 0x20,
+    };
+
+    var em: [256]u8 = undefined;
+    const t_len = sha256_der.len + digest.len;
+    const ps_len = em.len - t_len - 3;
+    em[0] = 0x00;
+    em[1] = 0x01;
+    @memset(em[2 .. 2 + ps_len], 0xff);
+    em[2 + ps_len] = 0x00;
+    @memcpy(em[3 + ps_len .. 3 + ps_len + sha256_der.len], &sha256_der);
+    @memcpy(em[3 + ps_len + sha256_der.len ..], &digest);
+
+    const n_bytes = (try decodeBase64UrlAlloc(allocator, key.n_b64, 512)).?;
+    defer allocator.free(n_bytes);
+    const d_bytes = (try decodeBase64UrlAlloc(allocator, key.d_b64, 512)).?;
+    defer allocator.free(d_bytes);
+
+    const Modulus = std.crypto.ff.Modulus(2048);
+    const mod = try Modulus.fromBytes(n_bytes, .big);
+    const m_fe = try Modulus.Fe.fromBytes(mod, &em, .big);
+    const sig_fe = try mod.powWithEncodedExponent(m_fe, d_bytes, .big);
+    var sig_bytes: [256]u8 = undefined;
+    try sig_fe.toBytes(&sig_bytes, .big);
+
+    const sig_b64 = try testEncodeBase64Url(allocator, &sig_bytes);
+    defer allocator.free(sig_b64);
+
+    return std.fmt.allocPrint(allocator, "{s}.{s}", .{ signing_input, sig_b64 });
+}
+
+test "cloudflare access team domain normalization and live-format JWKS parsing" {
+    const allocator = std.testing.allocator;
+
+    {
+        const norm1 = (try normalizeCfAccessTeamDomain(allocator, "macaroni-yo.cloudflareaccess.com")).?;
+        defer allocator.free(norm1);
+        try std.testing.expectEqualStrings("https://macaroni-yo.cloudflareaccess.com", norm1);
+
+        const norm2 = (try normalizeCfAccessTeamDomain(allocator, "  HTTPS://Macaroni-Yo.CloudflareAccess.com///  ")).?;
+        defer allocator.free(norm2);
+        try std.testing.expectEqualStrings("https://macaroni-yo.cloudflareaccess.com", norm2);
+
+        try std.testing.expect((try normalizeCfAccessTeamDomain(allocator, "")) == null);
+        try std.testing.expect((try normalizeCfAccessTeamDomain(allocator, "http://macaroni-yo.cloudflareaccess.com")) == null);
+        try std.testing.expect((try normalizeCfAccessTeamDomain(allocator, "macaroni-yo.cloudflareaccess.com/path")) == null);
+        try std.testing.expect((try normalizeCfAccessTeamDomain(allocator, "macaroni-yo.cloudflareaccess.com:443")) == null);
+        try std.testing.expect((try normalizeCfAccessTeamDomain(allocator, "localhost")) == null);
+        try std.testing.expect((try normalizeCfAccessTeamDomain(allocator, "user@macaroni-yo.cloudflareaccess.com")) == null);
+    }
+
+    const live_like_jwks =
+        "{\"keys\":[" ++
+        "{\"kid\":\"44f773a325b0b3f3a48ff4bc9160a5b993ef580d99dbd2a42da35fba18b9fce4\",\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"e\":\"AQAB\",\"n\":\"pVPW5rHJZyE7ZbhywEEpzDsNtbnth8DeyYBZyp4cw8Woq0F2T-KUV3iagkxlaZG6f_BDYitEDiaoUPhQx8mYZXq9MqVepCH3uWHV1NkkwgCKGR9qef65KVAtGNqIE_jTAOnX5LApSqOhyODUJJrxbsa_kNcfBkphzz63mxEOu0HJ04haZsfRGMl0E8ye2ptyXM-xA50rvLKnSngioyQIH3FArSNKJuAEkucShSMAyRJaeMAw08WHy7ZzRwl4HhbUrvoP8cQ9IKxC2DfQK7T9ipub_O1DCPQBvTRwGT2gHXScKo453Lhp5OJjvpiTeCVeOYwygoyk_Af7JIxFX4Bl_Q\"}," ++
+        "{\"kid\":\"3a8ae3324ef46a1611ad11485c90741b832c65c859464cbc112a927ccabbd3bf\",\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"e\":\"AQAB\",\"n\":\"0KCEesCZX_AArlMa5PWsy2-dJi5FkOFFKYYKWFAmntpOe5oWZqZzmgdPEFNPkfN60NmcB6hVLNYX8A5uAwjyPzdlji9qboPWsaFbcFKcTn8sNboAVfUovgW_IUsJJzu3yB1BnViO48DuvF-HfCvqFiVVGHyeIZALQcU3EcQK-SWHsQoYGSjhNH9M91SdeKVQNG_Yat-svEPyaf30WWYxWakNOIMnXtQdq2blpn7eU6zMdF6UhL-7Mha6xP0TjFumjo5CGVHNS9ASDV8KwhMbv5vmQSUhEOif1ERuxuZjxMHF38O0NMwuVBDV_MkQ6pTLYXJpUdRyzqKDo9xeW-sHmQ\"}" ++
+        "],\"public_cert\":{\"kid\":\"44f773a325b0b3f3a48ff4bc9160a5b993ef580d99dbd2a42da35fba18b9fce4\",\"cert\":\"placeholder\"},\"public_certs\":[{\"kid\":\"44f773a325b0b3f3a48ff4bc9160a5b993ef580d99dbd2a42da35fba18b9fce4\",\"cert\":\"placeholder\"}]}";
+
+    const parsed = try parseCfAccessJwks(allocator, live_like_jwks);
+    defer freeCfAccessJwks(allocator, parsed);
+    try std.testing.expectEqual(@as(usize, 2), parsed.len);
+    try std.testing.expectEqualStrings("44f773a325b0b3f3a48ff4bc9160a5b993ef580d99dbd2a42da35fba18b9fce4", parsed[0].kid);
+    try std.testing.expectEqual(@as(usize, 256), parsed[0].modulus.len);
+    try std.testing.expectEqual(@as(usize, 3), parsed[0].exponent.len);
+    try std.testing.expectEqualStrings("3a8ae3324ef46a1611ad11485c90741b832c65c859464cbc112a927ccabbd3bf", parsed[1].kid);
+    try std.testing.expectEqual(@as(usize, 256), parsed[1].modulus.len);
+}
+
+test "web server cloudflare access JWT SSO verifies RS256, claims, cookies, websocket, allowlist, and key rotation" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+
+    const test_team_domain = "macaroni-yo.cloudflareaccess.com";
+    const test_issuer = "https://macaroni-yo.cloudflareaccess.com";
+    const test_aud = "6415a399e3dfcbcfc8721ec258817e4f4d7c9b10e37e88522b1a5d584b3ef370";
+    const fixed_now_sec: i64 = 1_780_000_000;
+
+    const FakeClock = struct {
+        now_sec: std.atomic.Value(i64) = .init(fixed_now_sec),
+
+        fn read(ctx_opt: ?*anyopaque, _: Io) i64 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_opt.?));
+            return self.now_sec.load(.monotonic);
+        }
+    };
+
+    const FakeJwks = struct {
+        calls: std.atomic.Value(usize) = .init(0),
+        include_key2: std.atomic.Value(bool) = .init(false),
+        saw_expected_url: std.atomic.Value(bool) = .init(false),
+
+        fn fetch(ctx_opt: ?*anyopaque, alloc: Allocator, _: Io, jwks_url: []const u8) ?[]u8 {
+            const self: *@This() = @ptrCast(@alignCast(ctx_opt.?));
+            _ = self.calls.fetchAdd(1, .monotonic);
+            if (std.mem.eql(u8, jwks_url, "https://macaroni-yo.cloudflareaccess.com/cdn-cgi/access/certs")) {
+                self.saw_expected_url.store(true, .monotonic);
+            }
+            if (self.include_key2.load(.monotonic)) {
+                return std.fmt.allocPrint(
+                    alloc,
+                    "{{\"keys\":[{{\"kid\":\"{s}\",\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"e\":\"{s}\",\"n\":\"{s}\"}},{{\"kid\":\"{s}\",\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"e\":\"{s}\",\"n\":\"{s}\"}}]}}",
+                    .{
+                        test_cf_rsa_key_1.kid,
+                        test_cf_rsa_key_1.e_b64,
+                        test_cf_rsa_key_1.n_b64,
+                        test_cf_rsa_key_2.kid,
+                        test_cf_rsa_key_2.e_b64,
+                        test_cf_rsa_key_2.n_b64,
+                    },
+                ) catch null;
+            }
+            return std.fmt.allocPrint(
+                alloc,
+                "{{\"keys\":[{{\"kid\":\"{s}\",\"kty\":\"RSA\",\"alg\":\"RS256\",\"use\":\"sig\",\"e\":\"{s}\",\"n\":\"{s}\"}}]}}",
+                .{
+                    test_cf_rsa_key_1.kid,
+                    test_cf_rsa_key_1.e_b64,
+                    test_cf_rsa_key_1.n_b64,
+                },
+            ) catch null;
+        }
+    };
+
+    const valid_hdr_1 = "{\"alg\":\"RS256\",\"kid\":\"cf-test-key-1\",\"typ\":\"JWT\"}";
+    const valid_payload = try std.fmt.allocPrint(
+        allocator,
+        "{{\"aud\":[\"{s}\"],\"email\":\"alice@example.com\",\"exp\":{d},\"iat\":{d},\"nbf\":{d},\"iss\":\"{s}\",\"sub\":\"user-1\"}}",
+        .{ test_aud, fixed_now_sec + 3600, fixed_now_sec - 60, fixed_now_sec - 10, test_issuer },
+    );
+    defer allocator.free(valid_payload);
+    const valid_jwt = try testSignRs256Jwt(allocator, test_cf_rsa_key_1, valid_hdr_1, valid_payload);
+    defer allocator.free(valid_jwt);
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var runner = (try runner_mod.AssistantRunner.initScheduler(allocator, io, tmp.dir, .{})).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+    const ctrl = runner.controlServer().?;
+    const token = "cf-access-test-token-0123456789abcdef";
+
+    {
+        var jwks = FakeJwks{};
+        var clock = FakeClock{};
+        const web = try WebServer.start(allocator, io, ctrl, .{
+            .bind = "127.0.0.1",
+            .port = 0,
+            .token = token,
+            .cf_access_team_domain = test_team_domain,
+            .cf_access_aud = null,
+            .cf_access_jwks_fetch_fn = FakeJwks.fetch,
+            .cf_access_jwks_fetch_ctx = &jwks,
+            .cf_access_now_sec_fn = FakeClock.read,
+            .cf_access_now_sec_ctx = &clock,
+        });
+        defer web.stop();
+        const port = web.boundPort();
+
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+            .{ port, valid_jwt },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+        try std.testing.expectEqual(@as(usize, 0), jwks.calls.load(.monotonic));
+    }
+
+    {
+        var jwks = FakeJwks{};
+        var clock = FakeClock{};
+        const web = try WebServer.start(allocator, io, ctrl, .{
+            .bind = "127.0.0.1",
+            .port = 0,
+            .token = token,
+            .cf_access_team_domain = null,
+            .cf_access_aud = test_aud,
+            .cf_access_jwks_fetch_fn = FakeJwks.fetch,
+            .cf_access_jwks_fetch_ctx = &jwks,
+            .cf_access_now_sec_fn = FakeClock.read,
+            .cf_access_now_sec_ctx = &clock,
+        });
+        defer web.stop();
+        const port = web.boundPort();
+
+        const req = try std.fmt.allocPrint(
+            allocator,
+            "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+            .{ port, valid_jwt },
+        );
+        defer allocator.free(req);
+        const resp = try testHttpRequest(allocator, io, port, req);
+        defer resp.deinit(allocator);
+        try std.testing.expectEqual(@as(u16, 401), resp.status);
+        try std.testing.expectEqual(@as(usize, 0), jwks.calls.load(.monotonic));
+    }
+
+    {
+        var jwks = FakeJwks{};
+        var clock = FakeClock{};
+        const web = try WebServer.start(allocator, io, ctrl, .{
+            .bind = "127.0.0.1",
+            .port = 0,
+            .token = token,
+            .cf_access_team_domain = "https://MACARONI-YO.cloudflareaccess.com/",
+            .cf_access_aud = test_aud,
+            .cf_access_jwks_fetch_fn = FakeJwks.fetch,
+            .cf_access_jwks_fetch_ctx = &jwks,
+            .cf_access_jwks_refresh_cooldown_ms = 0,
+            .cf_access_now_sec_fn = FakeClock.read,
+            .cf_access_now_sec_ctx = &clock,
+        });
+        defer web.stop();
+        const port = web.boundPort();
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: agent.mobrienv.dev\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+                .{ port, valid_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            const parsed = try std.json.parseFromSlice(std.json.Value, allocator, resp.body, .{});
+            defer parsed.deinit();
+            try std.testing.expect(parsed.value.object.get("authenticated").?.bool);
+            try std.testing.expectEqualStrings("cloudflare_access", parsed.value.object.get("method").?.string);
+            try std.testing.expectEqualStrings("alice@example.com", parsed.value.object.get("user").?.string);
+            try std.testing.expectEqual(@as(usize, 1), jwks.calls.load(.monotonic));
+            try std.testing.expect(jwks.saw_expected_url.load(.monotonic));
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: agent.mobrienv.dev\r\nCookie: other=1; CF_Authorization={s}; theme=dark\r\n\r\n",
+                .{ port, valid_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            try std.testing.expectEqual(@as(usize, 1), jwks.calls.load(.monotonic));
+        }
+
+        {
+            const cf_ws_hdrs = try std.fmt.allocPrint(
+                allocator,
+                "X-Forwarded-Proto: https\r\nX-Forwarded-Host: agent.mobrienv.dev\r\nCookie: CF_Authorization={s}\r\nOrigin: https://agent.mobrienv.dev\r\n",
+                .{valid_jwt},
+            );
+            defer allocator.free(cf_ws_hdrs);
+            var ws_client = try TestWsClient.connect(allocator, io, port, cf_ws_hdrs);
+            defer ws_client.close();
+            const snap = try ws_client.readUntilEventType("snapshot", 4);
+            defer allocator.free(snap);
+            try std.testing.expect(std.mem.indexOf(u8, snap, "\"type\":\"snapshot\"") != null);
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /ws HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: agent.mobrienv.dev\r\nCf-Access-Jwt-Assertion: {s}\r\nOrigin: https://evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+                .{ port, valid_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 403), resp.status);
+        }
+
+        {
+            const str_aud_payload = try std.fmt.allocPrint(
+                allocator,
+                "{{\"aud\":\"{s}\",\"email\":\"alice@example.com\",\"exp\":{d},\"iss\":\"{s}\"}}",
+                .{ test_aud, fixed_now_sec + 600, test_issuer },
+            );
+            defer allocator.free(str_aud_payload);
+            const str_aud_jwt = try testSignRs256Jwt(allocator, test_cf_rsa_key_1, valid_hdr_1, str_aud_payload);
+            defer allocator.free(str_aud_jwt);
+
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/snapshot HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+                .{ port, str_aud_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+        }
+
+        {
+            var tampered = try allocator.dupe(u8, valid_jwt);
+            defer allocator.free(tampered);
+            const last = tampered.len - 1;
+            tampered[last] = if (tampered[last] == 'A') 'B' else 'A';
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+                .{ port, tampered },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+
+        {
+            const first_dot = std.mem.indexOfScalar(u8, valid_jwt, '.').?;
+            const second_dot = std.mem.indexOfScalarPos(u8, valid_jwt, first_dot + 1, '.').?;
+            const tampered_payload_json = try std.fmt.allocPrint(
+                allocator,
+                "{{\"aud\":[\"{s}\"],\"email\":\"admin@example.com\",\"exp\":{d},\"iss\":\"{s}\"}}",
+                .{ test_aud, fixed_now_sec + 3600, test_issuer },
+            );
+            defer allocator.free(tampered_payload_json);
+            const tampered_payload_b64 = try testEncodeBase64Url(allocator, tampered_payload_json);
+            defer allocator.free(tampered_payload_b64);
+            const spliced_jwt = try std.fmt.allocPrint(
+                allocator,
+                "{s}.{s}.{s}",
+                .{ valid_jwt[0..first_dot], tampered_payload_b64, valid_jwt[second_dot + 1 ..] },
+            );
+            defer allocator.free(spliced_jwt);
+
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+                .{ port, spliced_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+
+        for ([_][]const u8{
+            "{\"alg\":\"none\",\"kid\":\"cf-test-key-1\"}",
+            "{\"alg\":\"HS256\",\"kid\":\"cf-test-key-1\"}",
+            "{\"alg\":\"RS256\"}",
+        }) |bad_hdr| {
+            const bad_jwt = try testSignRs256Jwt(allocator, test_cf_rsa_key_1, bad_hdr, valid_payload);
+            defer allocator.free(bad_jwt);
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+                .{ port, bad_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+
+        const bad_payloads = [_][]const u8{
+            try std.fmt.allocPrint(allocator, "{{\"aud\":[\"{s}\"],\"email\":\"alice@example.com\",\"exp\":{d},\"iss\":\"https://other-team.cloudflareaccess.com\"}}", .{ test_aud, fixed_now_sec + 600 }),
+            try std.fmt.allocPrint(allocator, "{{\"aud\":[\"wrong-aud\"],\"email\":\"alice@example.com\",\"exp\":{d},\"iss\":\"{s}\"}}", .{ fixed_now_sec + 600, test_issuer }),
+            try std.fmt.allocPrint(allocator, "{{\"aud\":[\"{s}\"],\"email\":\"alice@example.com\",\"exp\":{d},\"iss\":\"{s}\"}}", .{ test_aud, fixed_now_sec - 31, test_issuer }),
+            try std.fmt.allocPrint(allocator, "{{\"aud\":[\"{s}\"],\"email\":\"alice@example.com\",\"exp\":{d},\"nbf\":{d},\"iss\":\"{s}\"}}", .{ test_aud, fixed_now_sec + 600, fixed_now_sec + 31, test_issuer }),
+            try std.fmt.allocPrint(allocator, "{{\"aud\":[\"{s}\"],\"email\":\"\",\"exp\":{d},\"iss\":\"{s}\"}}", .{ test_aud, fixed_now_sec + 600, test_issuer }),
+        };
+        defer for (bad_payloads) |p| allocator.free(p);
+
+        for (bad_payloads) |bad_p| {
+            const bad_jwt = try testSignRs256Jwt(allocator, test_cf_rsa_key_1, valid_hdr_1, bad_p);
+            defer allocator.free(bad_jwt);
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+                .{ port, bad_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nCf-Access-Authenticated-User-Email: alice@example.com\r\n\r\n",
+                .{port},
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+                .{ port, valid_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: http\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+                .{ port, valid_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+
+        {
+            var fake_conn: ClientConn = .{
+                .id = 777,
+                .fd = -1,
+                .peer_ip = .{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff, 192, 168, 1, 50 },
+                .state = .http_read,
+                .last_activity_ms = 0,
+            };
+            var hdrs: [max_headers]Header = undefined;
+            for (&hdrs) |*h| h.* = .{ .name = "", .value = "" };
+            hdrs[0] = .{ .name = "X-Forwarded-Proto", .value = "https" };
+            hdrs[1] = .{ .name = "Cf-Access-Jwt-Assertion", .value = valid_jwt };
+            const fake_req = HttpRequest{
+                .method = "GET",
+                .target = "/api/auth/check",
+                .path = "/api/auth/check",
+                .headers = hdrs,
+                .header_count = 2,
+                .body = "",
+                .total_consumed = 0,
+            };
+            try std.testing.expect(web.authenticateCloudflareAccessRequest(&fake_conn, &fake_req, 1000) == null);
+        }
+
+        {
+            jwks.include_key2.store(true, .monotonic);
+            const hdr_2 = "{\"alg\":\"RS256\",\"kid\":\"cf-test-key-2\",\"typ\":\"JWT\"}";
+            const rotated_jwt = try testSignRs256Jwt(allocator, test_cf_rsa_key_2, hdr_2, valid_payload);
+            defer allocator.free(rotated_jwt);
+
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+                .{ port, rotated_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            try std.testing.expectEqual(@as(usize, 2), jwks.calls.load(.monotonic));
+        }
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nAuthorization: Bearer {s}\r\n\r\n",
+                .{ port, token },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            try std.testing.expect(std.mem.indexOf(u8, resp.body, "\"method\":\"bearer\"") != null);
+        }
+    }
+
+    {
+        var jwks = FakeJwks{};
+        var clock = FakeClock{};
+        const allowed = [_][]const u8{"Alice@Example.com"};
+        const web = try WebServer.start(allocator, io, ctrl, .{
+            .bind = "127.0.0.1",
+            .port = 0,
+            .token = token,
+            .cf_access_team_domain = test_team_domain,
+            .cf_access_aud = test_aud,
+            .cf_access_allowed_emails = &allowed,
+            .cf_access_jwks_fetch_fn = FakeJwks.fetch,
+            .cf_access_jwks_fetch_ctx = &jwks,
+            .cf_access_jwks_refresh_cooldown_ms = 60_000,
+            .cf_access_now_sec_fn = FakeClock.read,
+            .cf_access_now_sec_ctx = &clock,
+        });
+        defer web.stop();
+        const port = web.boundPort();
+
+        {
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+                .{ port, valid_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 200), resp.status);
+            try std.testing.expectEqual(@as(usize, 1), jwks.calls.load(.monotonic));
+        }
+
+        {
+            const bob_payload = try std.fmt.allocPrint(
+                allocator,
+                "{{\"aud\":[\"{s}\"],\"email\":\"bob@example.com\",\"exp\":{d},\"iss\":\"{s}\"}}",
+                .{ test_aud, fixed_now_sec + 600, test_issuer },
+            );
+            defer allocator.free(bob_payload);
+            const bob_jwt = try testSignRs256Jwt(allocator, test_cf_rsa_key_1, valid_hdr_1, bob_payload);
+            defer allocator.free(bob_jwt);
+
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+                .{ port, bob_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+        }
+
+        {
+            jwks.include_key2.store(true, .monotonic);
+            const hdr_2 = "{\"alg\":\"RS256\",\"kid\":\"cf-test-key-2\",\"typ\":\"JWT\"}";
+            const rotated_jwt = try testSignRs256Jwt(allocator, test_cf_rsa_key_2, hdr_2, valid_payload);
+            defer allocator.free(rotated_jwt);
+
+            const req = try std.fmt.allocPrint(
+                allocator,
+                "GET /api/auth/check HTTP/1.1\r\nHost: 127.0.0.1:{d}\r\nX-Forwarded-Proto: https\r\nCf-Access-Jwt-Assertion: {s}\r\n\r\n",
+                .{ port, rotated_jwt },
+            );
+            defer allocator.free(req);
+            const resp = try testHttpRequest(allocator, io, port, req);
+            defer resp.deinit(allocator);
+            try std.testing.expectEqual(@as(u16, 401), resp.status);
+            try std.testing.expectEqual(@as(usize, 1), jwks.calls.load(.monotonic));
+        }
+    }
 }

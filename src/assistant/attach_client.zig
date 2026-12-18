@@ -78,6 +78,9 @@ pub const SpawnDaemonOptions = struct {
     web_bind: ?[]const u8 = null,
     web_port: ?u16 = null,
     web_tailscale_auth: bool = false,
+    web_cf_access_team_domain: ?[]const u8 = null,
+    web_cf_access_aud: ?[]const u8 = null,
+    web_cf_access_allowed_emails: []const []const u8 = &.{},
     wait_timeout_ms: i64 = default_spawn_wait_ms,
 };
 
@@ -1845,6 +1848,15 @@ pub fn spawnDetachedDaemon(allocator: Allocator, io: Io, opts: SpawnDaemonOption
     }
     if (opts.web_tailscale_auth) {
         try argv.append(allocator, "--web-tailscale-auth");
+    }
+    if (opts.web_cf_access_team_domain) |domain| {
+        try argv.appendSlice(allocator, &.{ "--web-cf-access-team-domain", domain });
+    }
+    if (opts.web_cf_access_aud) |aud| {
+        try argv.appendSlice(allocator, &.{ "--web-cf-access-aud", aud });
+    }
+    for (opts.web_cf_access_allowed_emails) |email| {
+        try argv.appendSlice(allocator, &.{ "--web-cf-access-allowed-email", email });
     }
 
     _ = try std.process.spawn(io, .{

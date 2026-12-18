@@ -8699,13 +8699,17 @@
     function showAuthGate(errorMsg, opts) {
       const options = opts || {};
       const isTailscaleRecovery = Boolean(options.tailscaleRecovery);
+      const isCfAccessRecovery = Boolean(options.cfAccessRecovery);
+      const isSsoRecovery = isTailscaleRecovery || isCfAccessRecovery;
       if (els.authGate) els.authGate.classList.remove("hidden");
-      if (els.authForm) els.authForm.classList.toggle("hidden", isTailscaleRecovery);
-      if (els.authRecovery) els.authRecovery.classList.toggle("hidden", !isTailscaleRecovery);
+      if (els.authForm) els.authForm.classList.toggle("hidden", isSsoRecovery);
+      if (els.authRecovery) els.authRecovery.classList.toggle("hidden", !isSsoRecovery);
       if (els.authRetryBtn) {
-        els.authRetryBtn.textContent = isTailscaleRecovery
-          ? "Retry Tailscale sign-in"
-          : "Retry connection";
+        els.authRetryBtn.textContent = isCfAccessRecovery
+          ? "Retry Cloudflare Access sign-in"
+          : isTailscaleRecovery
+            ? "Retry Tailscale sign-in"
+            : "Retry connection";
       }
       if (els.authError) {
         if (errorMsg) {
@@ -8716,7 +8720,7 @@
           els.authError.classList.add("hidden");
         }
       }
-      if (!isTailscaleRecovery && els.authTokenInput) {
+      if (!isSsoRecovery && els.authTokenInput) {
         win.setTimeout(function () {
           els.authTokenInput.focus();
         }, 30);
@@ -8737,22 +8741,28 @@
       authMethod = typeof method === "string" ? method : "";
       authUser = typeof user === "string" ? user : "";
       const isTailscale = authMethod === "tailscale";
-      const label = isTailscale ? (authUser ? "Tailscale · " + authUser : "Tailscale") : "";
+      const isCfAccess = authMethod === "cloudflare_access";
+      const isExternalSso = isTailscale || isCfAccess;
+      const label = isTailscale
+        ? (authUser ? "Tailscale · " + authUser : "Tailscale")
+        : isCfAccess
+          ? (authUser ? "Cloudflare Access · " + authUser : "Cloudflare Access")
+          : "";
       if (els.railSignOutBtn) {
-        els.railSignOutBtn.classList.toggle("hidden", isTailscale);
+        els.railSignOutBtn.classList.toggle("hidden", isExternalSso);
       }
       if (els.signOutItem) {
-        els.signOutItem.classList.toggle("hidden", isTailscale);
+        els.signOutItem.classList.toggle("hidden", isExternalSso);
       }
       if (els.railAuthBadge) {
         els.railAuthBadge.textContent = label;
         els.railAuthBadge.title = label;
-        els.railAuthBadge.classList.toggle("hidden", !isTailscale);
+        els.railAuthBadge.classList.toggle("hidden", !isExternalSso);
       }
       if (els.menuAuthIdentity) {
         els.menuAuthIdentity.textContent = label;
         els.menuAuthIdentity.title = label;
-        els.menuAuthIdentity.classList.toggle("hidden", !isTailscale);
+        els.menuAuthIdentity.classList.toggle("hidden", !isExternalSso);
       }
       if (els.menuAuthSep) {
         els.menuAuthSep.classList.remove("hidden");
@@ -9118,6 +9128,11 @@
               "Tailscale Serve identity check was denied (401). Verify Tailscale Serve access or refresh this page.",
               { tailscaleRecovery: true }
             );
+          } else if (authMethod === "cloudflare_access") {
+            showAuthGate(
+              "Cloudflare Access session was denied (401). Verify Cloudflare Access sign-in or refresh this page.",
+              { cfAccessRecovery: true }
+            );
           } else {
             showAuthGate("Session expired. Paste your token to sign in again.");
           }
@@ -9132,6 +9147,7 @@
           setConnectionStatus("reconnecting");
           showAuthGate("Unable to reach assistant daemon. Retrying automatically…", {
             tailscaleRecovery: authMethod === "tailscale",
+            cfAccessRecovery: authMethod === "cloudflare_access",
           });
         }
         scheduleAuthProbe(false);
@@ -9151,6 +9167,11 @@
           showAuthGate(
             "Tailscale Serve identity check was denied (401). Verify Tailscale Serve access or retry.",
             { tailscaleRecovery: true }
+          );
+        } else if (authMethod === "cloudflare_access") {
+          showAuthGate(
+            "Cloudflare Access session was denied (401). Verify Cloudflare Access sign-in or retry.",
+            { cfAccessRecovery: true }
           );
         } else {
           showAuthGate("Session expired. Paste your token to sign in again.");
@@ -9248,6 +9269,11 @@
               "Tailscale Serve identity check was denied (401). Verify Tailscale Serve access or retry.",
               { tailscaleRecovery: true }
             );
+          } else if (authMethod === "cloudflare_access") {
+            showAuthGate(
+              "Cloudflare Access session was denied (401). Verify Cloudflare Access sign-in or retry.",
+              { cfAccessRecovery: true }
+            );
           } else {
             showAuthGate("");
           }
@@ -9266,6 +9292,10 @@
     async function signOut() {
       if (authMethod === "tailscale") {
         showToast("Authentication is managed by Tailscale Serve.");
+        return;
+      }
+      if (authMethod === "cloudflare_access") {
+        showToast("Authentication is managed by Cloudflare Access.");
         return;
       }
       let resp;
