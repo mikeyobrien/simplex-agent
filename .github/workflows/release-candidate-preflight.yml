@@ -1,0 +1,40 @@
+name: Release candidate preflight
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['.github/workflows/release-candidate-preflight.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  exact-candidate:
+    if: github.head_ref == 'release-candidate/v0.4.0-dlg356'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    env:
+      CANDIDATE_SHA: 93ee650cf5cc125ca1623bdb6fc7525c6111d1be
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE_SHA }}
+          persist-credentials: false
+      - name: Assert exact checkout and version metadata
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
+          test -z "$(git status --porcelain)"
+          grep -Eq '^[[:space:]]*.version[[:space:]]*=[[:space:]]*"0[.]4[.]0",' build.zig.zon
+          git rev-parse HEAD HEAD^{tree}
+      - uses: mlugg/setup-zig@v2
+        with:
+          version: 0.17.1
+      - run: zig build lint-check
+      - run: sh -n install.sh
+      - run: zig build test --summary all
+      - run: zig build
+      - run: test "$(./zig-out/bin/simplex-agent --version)" = 'simplex-agent 0.4.0'
+      - run: node --test src/assistant/web_assets/app.test.mjs
