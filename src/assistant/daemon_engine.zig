@@ -3204,3 +3204,298 @@ test "side chat completes full turn without blocking or being blocked by foregro
     }
     try std.testing.expect(!engine.foreground_busy.load(.acquire));
 }
+
+test "daemon restart preserves latest turns and does not replay aged-out historical handback reports or ancient unknown bash calls" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const s1_id = "01900000-0000-7000-8000-000000000401";
+    const s2_id = "01900000-0000-7000-8000-000000000402";
+    const arena_1 = "Browser Arena Contender #1 — KasmVNC is LIVE right now.";
+    const arena_2 = "Browser Arena Contender #2 — Neko v3 is LIVE right now.";
+    const latest_user = "activate";
+    const latest_reply = "Activated — cutover fires in ~14 seconds.";
+
+    {
+        var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+        defer runner.deinit();
+
+        const j1 = try runner.store.createJob(.{ .goal = "Arena 1", .workflow = .{ .attention = .interrupting, .handoff_packet = .{ .goal = "Arena 1" } } });
+        defer j1.deinit(allocator);
+        const w1 = (try runner.store.claimNextQueued()).?;
+        defer w1.deinit(allocator);
+        try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(w1.id, w1.rev, .{ .finish = "Arena 1 done." }));
+        const p1 = try runner.store.pendingReadyHandoffs();
+        defer {
+            for (p1) |item| item.deinit(allocator);
+            allocator.free(p1);
+        }
+        try std.testing.expectEqual(@as(usize, 1), p1.len);
+        const c1 = (try runner.store.claimReadyHandoff(allocator, p1[0])).?;
+        defer {
+            allocator.free(c1.title);
+            allocator.free(c1.evidence);
+            if (c1.packet) |pkt| pkt.deinit(allocator);
+        }
+        try std.testing.expect(try runner.store.finishReadyReport(p1[0], true));
+
+        const j2 = try runner.store.createJob(.{ .goal = "Arena 2", .workflow = .{ .attention = .interrupting, .handoff_packet = .{ .goal = "Arena 2" } } });
+        defer j2.deinit(allocator);
+        const w2 = (try runner.store.claimNextQueued()).?;
+        defer w2.deinit(allocator);
+        try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(w2.id, w2.rev, .{ .finish = "Arena 2 done." }));
+        const p2 = try runner.store.pendingReadyHandoffs();
+        defer {
+            for (p2) |item| item.deinit(allocator);
+            allocator.free(p2);
+        }
+        try std.testing.expectEqual(@as(usize, 1), p2.len);
+        const c2 = (try runner.store.claimReadyHandoff(allocator, p2[0])).?;
+        defer {
+            allocator.free(c2.title);
+            allocator.free(c2.evidence);
+            if (c2.packet) |pkt| pkt.deinit(allocator);
+        }
+        try std.testing.expect(try runner.store.finishReadyReport(p2[0], true));
+
+        {
+            var s1 = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{ .session_id = s1_id, .model = "stub" });
+            defer s1.close();
+            const req = try s1.append(.{ .user_request = .{ .text = "start arena" } });
+            _ = try s1.append(.{ .model_reply = .{
+                .model = "stub",
+                .kind = .answer,
+                .text = arena_1,
+                .request = req,
+                .handback_keys = &.{.{ .id = j1.id, .rev = 0 }},
+                .final = true,
+            } });
+            const rep_call = try s1.append(.{ .model_reply = .{ .model = "stub", .kind = .codemode, .text = "bash()", .request = req } });
+            const exec = try s1.append(.{ .execution = .{ .reply = rep_call } });
+            _ = try s1.append(.{ .bash_call = .{ .execution = exec, .command = "systemctl restart daemon-old-1" } });
+        }
+
+        {
+            var s2 = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+                .session_id = s2_id,
+                .forked_from = s1_id,
+                .model = "stub",
+            });
+            defer s2.close();
+            const req = try s2.append(.{ .user_request = .{ .text = "continue arena" } });
+            _ = try s2.append(.{ .model_reply = .{
+                .model = "stub",
+                .kind = .answer,
+                .text = arena_2,
+                .request = req,
+                .handback_keys = &.{.{ .id = j2.id, .rev = 0 }},
+                .final = true,
+            } });
+            const rep_call = try s2.append(.{ .model_reply = .{ .model = "stub", .kind = .codemode, .text = "bash()", .request = req } });
+            const exec = try s2.append(.{ .execution = .{ .reply = rep_call } });
+            _ = try s2.append(.{ .bash_call = .{ .execution = exec, .command = "systemctl restart daemon-old-2" } });
+        }
+
+        var prev: []u8 = try allocator.dupe(u8, s2_id);
+        defer allocator.free(prev);
+
+        var s_idx: usize = 3;
+        while (s_idx <= 20) : (s_idx += 1) {
+            var sid_buf: [36]u8 = undefined;
+            const sid = try std.fmt.bufPrint(&sid_buf, "01900000-0000-7000-8000-{d:0>12}", .{400 + s_idx});
+            var writer = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+                .session_id = sid,
+                .forked_from = prev,
+                .model = "stub",
+            });
+            defer writer.close();
+
+            var t: usize = 0;
+            while (t < 2) : (t += 1) {
+                var u_buf: [64]u8 = undefined;
+                var a_buf: [64]u8 = undefined;
+                const u_text = if (s_idx == 20 and t == 1)
+                    latest_user
+                else
+                    try std.fmt.bufPrint(&u_buf, "recent prompt s{d}-t{d}", .{ s_idx, t });
+                const a_text = if (s_idx == 20 and t == 1)
+                    latest_reply
+                else
+                    try std.fmt.bufPrint(&a_buf, "recent reply s{d}-t{d}", .{ s_idx, t });
+                const req = try writer.append(.{ .user_request = .{ .text = u_text } });
+                _ = try writer.append(.{ .model_reply = .{
+                    .model = "stub",
+                    .kind = .answer,
+                    .text = a_text,
+                    .request = req,
+                    .final = true,
+                } });
+            }
+
+            allocator.free(prev);
+            prev = try allocator.dupe(u8, sid);
+        }
+    }
+
+    var provider = provider_mod.ScriptedChatProvider.init(allocator, "fake/foreground", &.{});
+    defer provider.deinit();
+
+    var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    try runner.startControlSocket();
+    const hub = runner.surfaceHub().?;
+
+    const fork = (try event_log.loadLatestSessionFork(allocator, io, tmp.dir)) orelse return error.MissingJournalReplay;
+    defer fork.deinit(allocator);
+    try std.testing.expectEqual(@as(usize, 20), fork.chain_session_ids.len);
+
+    var journal = try event_log.SessionWriter.openLazyWithMeta(allocator, io, tmp.dir, .{
+        .forked_from = fork.parent_session_id,
+        .model = "stub",
+    });
+    defer journal.close();
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+
+    try session.attachFork(&app, fork);
+    try session.recoverAssistantReports(&app, io, tmp.dir, &runner.store, fork);
+    try session.attachJournal(&app, &journal);
+
+    try std.testing.expectEqual(@as(usize, 40), app.entryCount());
+    try std.testing.expectEqualStrings(latest_user, app.entryText(app.entryCount() - 2));
+    try std.testing.expectEqualStrings(latest_reply, app.entryText(app.entryCount() - 1));
+
+    var worker = TurnWorker.init(allocator);
+    defer worker.deinit();
+    var engine = DaemonEngine.init(allocator, io, .{
+        .runner = &runner,
+        .session = &session,
+        .worker = &worker,
+        .app = &app,
+        .provider = provider.chatProvider(),
+    });
+    defer engine.deinit();
+    try engine.attachToRunner();
+    try engine.step();
+
+    const snapshot = try hub.encodeSnapshotJson(allocator, "[]", true);
+    defer allocator.free(snapshot);
+    try std.testing.expect(std.mem.indexOf(u8, snapshot, latest_reply) != null);
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, snapshot, arena_1));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, snapshot, arena_2));
+    try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, snapshot, "outcome unknown"));
+
+    var found_arena_1: usize = 0;
+    var found_arena_2: usize = 0;
+    var found_latest_reply: usize = 0;
+    var cursor: ?[]u8 = null;
+    defer if (cursor) |c| allocator.free(c);
+
+    var pages: usize = 0;
+    while (pages < 10) : (pages += 1) {
+        const page_json = try hub.encodeTranscriptPageJson(allocator, cursor, 20);
+        defer allocator.free(page_json);
+        const parsed = try std.json.parseFromSlice(std.json.Value, allocator, page_json, .{});
+        defer parsed.deinit();
+        const obj = parsed.value.object;
+        for (obj.get("entries").?.array.items) |entry| {
+            const txt = entry.object.get("text").?.string;
+            if (std.mem.eql(u8, txt, arena_1)) found_arena_1 += 1;
+            if (std.mem.eql(u8, txt, arena_2)) found_arena_2 += 1;
+            if (std.mem.eql(u8, txt, latest_reply)) found_latest_reply += 1;
+        }
+        if (!obj.get("has_more").?.bool) break;
+        const next_cur = obj.get("oldest_cursor").?.string;
+        if (cursor) |old| allocator.free(old);
+        cursor = try allocator.dupe(u8, next_cur);
+    }
+
+    try std.testing.expectEqual(@as(usize, 1), found_latest_reply);
+    try std.testing.expectEqual(@as(usize, 1), found_arena_1);
+    try std.testing.expectEqual(@as(usize, 1), found_arena_2);
+}
+
+test "daemon restart after /clear does not dump pre-clear historical handback reports into fresh root session" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const old_report = "Old pre-clear worker report.";
+
+    {
+        var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+        defer runner.deinit();
+
+        const j1 = try runner.store.createJob(.{ .goal = "Old task", .workflow = .{ .attention = .interrupting, .handoff_packet = .{ .goal = "Old task" } } });
+        defer j1.deinit(allocator);
+        const w1 = (try runner.store.claimNextQueued()).?;
+        defer w1.deinit(allocator);
+        try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(w1.id, w1.rev, .{ .finish = "Old done." }));
+        const p1 = try runner.store.pendingReadyHandoffs();
+        defer {
+            for (p1) |item| item.deinit(allocator);
+            allocator.free(p1);
+        }
+        try std.testing.expectEqual(@as(usize, 1), p1.len);
+        const c1 = (try runner.store.claimReadyHandoff(allocator, p1[0])).?;
+        defer {
+            allocator.free(c1.title);
+            allocator.free(c1.evidence);
+            if (c1.packet) |pkt| pkt.deinit(allocator);
+        }
+        try std.testing.expect(try runner.store.finishReadyReport(p1[0], true));
+
+        var s1 = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .session_id = "01900000-0000-7000-8000-000000000501",
+            .model = "stub",
+        });
+        defer s1.close();
+        const r1 = try s1.append(.{ .user_request = .{ .text = "start old work" } });
+        _ = try s1.append(.{ .model_reply = .{
+            .model = "stub",
+            .kind = .answer,
+            .text = old_report,
+            .request = r1,
+            .handback_keys = &.{.{ .id = j1.id, .rev = 0 }},
+            .final = true,
+        } });
+        _ = try s1.append(.{ .user_request = .{ .text = "thanks, clearing next" } });
+
+        var s2 = try event_log.SessionWriter.openWithMeta(allocator, io, tmp.dir, .{
+            .session_id = "01900000-0000-7000-8000-000000000502",
+            .forked_from = null,
+            .model = "stub",
+        });
+        defer s2.close();
+        const r2 = try s2.append(.{ .user_request = .{ .text = "fresh after clear" } });
+        _ = try s2.append(.{ .model_reply = .{
+            .model = "stub",
+            .kind = .answer,
+            .text = "fresh reply",
+            .request = r2,
+            .final = true,
+        } });
+    }
+
+    var runner = (try AssistantRunner.initScheduler(allocator, io, tmp.dir, .{ .workspace = tmp.dir })).?;
+    defer runner.deinit();
+    const fork = (try event_log.loadLatestSessionFork(allocator, io, tmp.dir)) orelse return error.MissingJournalReplay;
+    defer fork.deinit(allocator);
+
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    try session.attachFork(&app, fork);
+    try session.recoverAssistantReports(&app, io, tmp.dir, &runner.store, fork);
+
+    try std.testing.expectEqual(@as(usize, 2), app.entryCount());
+    try std.testing.expectEqualStrings("fresh after clear", app.entryText(0));
+    try std.testing.expectEqualStrings("fresh reply", app.entryText(1));
+}
