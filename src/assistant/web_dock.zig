@@ -1066,8 +1066,9 @@ pub fn handleGetDiff(
         }
     }
 
+    const diff_argv = [_][]const u8{ "git", "diff", "--no-color", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/" };
     var got_head_diff = false;
-    if (try runGitBounded(allocator, io, root, &.{ "git", "diff", "HEAD", "--no-color", "--unified=3" }, max_diff_stdout_bytes)) |diff_res| {
+    if (try runGitBounded(allocator, io, root, &(diff_argv ++ .{"HEAD"}), max_diff_stdout_bytes)) |diff_res| {
         defer allocator.free(diff_res.stdout);
         defer allocator.free(diff_res.stderr);
         if (diff_res.term == .exited and diff_res.term.exited == 0) {
@@ -1076,14 +1077,14 @@ pub fn handleGetDiff(
         }
     }
     if (!got_head_diff) {
-        if (try runGitBounded(allocator, io, root, &.{ "git", "diff", "--cached", "--no-color", "--unified=3" }, max_diff_stdout_bytes)) |cached_res| {
+        if (try runGitBounded(allocator, io, root, &(diff_argv ++ .{"--cached"}), max_diff_stdout_bytes)) |cached_res| {
             defer allocator.free(cached_res.stdout);
             defer allocator.free(cached_res.stderr);
             if (cached_res.term == .exited and cached_res.term.exited == 0) {
                 try attachUnifiedDiff(allocator, root, cached_res.stdout, ctx, &entries);
             }
         }
-        if (try runGitBounded(allocator, io, root, &.{ "git", "diff", "--no-color", "--unified=3" }, max_diff_stdout_bytes)) |wd_res| {
+        if (try runGitBounded(allocator, io, root, &diff_argv, max_diff_stdout_bytes)) |wd_res| {
             defer allocator.free(wd_res.stdout);
             defer allocator.free(wd_res.stderr);
             if (wd_res.term == .exited and wd_res.term.exited == 0) {

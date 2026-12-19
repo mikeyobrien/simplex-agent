@@ -861,7 +861,7 @@ pub fn encodeDiffJson(
     }
 
     var diff_argv: std.ArrayList([]const u8) = .empty;
-    try diff_argv.appendSlice(aa, &.{ "git", "diff", "--unified=3", "--no-color" });
+    try diff_argv.appendSlice(aa, &.{ "git", "diff", "--unified=3", "--no-color", "--src-prefix=a/", "--dst-prefix=b/" });
     if (effective_base) |b| try diff_argv.append(aa, b);
     if (path_opt) |p| {
         if (p.len > 0) {

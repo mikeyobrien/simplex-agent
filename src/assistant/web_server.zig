@@ -9771,6 +9771,7 @@ test "web ADE git diff, hunk revert, and checkpoint dirty-guard restore" {
 
     for ([_][]const []const u8{
         &.{ "git", "init" },
+        &.{ "git", "config", "diff.mnemonicPrefix", "true" },
         &.{ "git", "config", "user.email", "test@simplex.local" },
         &.{ "git", "config", "user.name", "Simplex Test" },
     }) |argv| {
@@ -10118,6 +10119,7 @@ test "web /api/dock/diff reports clean repo and live unified diffs with +/- coun
 
     const git_setup = [_][]const []const u8{
         &.{ "git", "init", "-b", "main" },
+        &.{ "git", "config", "diff.noPrefix", "true" },
         &.{ "git", "config", "user.name", "Simplex Test" },
         &.{ "git", "config", "user.email", "test@simplex.local" },
     };
