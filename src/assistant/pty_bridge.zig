@@ -42,6 +42,19 @@ extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
 const X_OK: c_int = 1;
 const WNOHANG: c_int = 1;
 
+const tty = if (builtin.os.tag.isDarwin()) struct {
+    extern "c" fn ioctl(fd: c_int, request: c_ulong, ...) c_int;
+
+    const IOC_VOID = 0x20000000;
+    const IOC_IN = 0x80000000;
+    const TIOCSCTTY = IOC_VOID | ('t' << 8) | 97;
+    const TIOCSWINSZ = IOC_IN | (@sizeOf(std.posix.winsize) << 16) | ('t' << 8) | 103;
+} else struct {
+    const ioctl = std.c.ioctl;
+    const TIOCSCTTY = std.posix.T.IOCSCTTY;
+    const TIOCSWINSZ = std.posix.T.IOCSWINSZ;
+};
+
 pub const Controller = enum {
     human,
     agent,
@@ -641,7 +654,7 @@ pub const PtyManager = struct {
             _ = std.c.close(master_fd);
             resetChildSignals();
             _ = setsid();
-            _ = std.c.ioctl(slave_fd, std.posix.T.IOCSCTTY, @as(c_int, 0));
+            _ = tty.ioctl(slave_fd, tty.TIOCSCTTY, @as(c_int, 0));
             _ = dup2(slave_fd, 0);
             _ = dup2(slave_fd, 1);
             _ = dup2(slave_fd, 2);
@@ -711,7 +724,7 @@ pub const PtyManager = struct {
                     .xpixel = 0,
                     .ypixel = 0,
                 };
-                _ = std.c.ioctl(active.master_fd, std.posix.T.IOCSWINSZ, &ws);
+                _ = tty.ioctl(active.master_fd, tty.TIOCSWINSZ, &ws);
                 if (active.pid > 0) {
                     signalProcessGroup(active.pid, std.posix.SIG.WINCH);
                 }
@@ -1285,7 +1298,7 @@ test "PtyManager spawns real PTY, echoes output, resizes TIOCSWINSZ, replays scr
     try std.testing.expectEqual(@as(u16, 120), actual_ws.col);
     try std.testing.expectEqual(@as(u16, 36), actual_ws.row);
 
-    const cmd = "echo PTY_BRIDGE_LIVE_OK && echo Listening http://127.0.0.1:5173 && echo TERM_PROGRAM=$TERM_PROGRAM\n";
+    const cmd = "printf 'PTY_BRIDGE_%s\\n' LIVE_OK >/dev/tty && echo Listening http://127.0.0.1:5173 && echo TERM_PROGRAM=$TERM_PROGRAM\n";
     try std.testing.expect(mgr.enqueueInput(sess, cmd, 1200));
 
     var read_buf: [4096]u8 = undefined;

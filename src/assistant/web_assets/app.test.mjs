@@ -7892,7 +7892,11 @@ test("Single click on #jumpLatestBtn converges across multi-wave content-visibil
   stream.dispatchEvent({ type: "scroll" });
   env.flushAllFrames();
 
-  assert.equal(jumpBtn.classList.contains("visible"), true, "jump pill must show when scrolled to top");
+  assert.equal(
+    jumpBtn.classList.contains("visible"),
+    true,
+    "jump pill must show when scrolled to top"
+  );
   assert.equal(app.getScrollState().pinnedToBottom, false);
 
   const scrollCalls = [];
@@ -7913,11 +7917,18 @@ test("Single click on #jumpLatestBtn converges across multi-wave content-visibil
     "auto",
     "far jump across unmeasured rows must jump directly instead of stalling in smooth scroll"
   );
-  assert.equal(jumpBtn.classList.contains("visible"), false, "jump pill hides immediately on click");
+  assert.equal(
+    jumpBtn.classList.contains("visible"),
+    false,
+    "jump pill hides immediately on click"
+  );
   assert.equal(app.getScrollState().pinnedToBottom, true);
   assert.equal(app.getScrollState().bottomScrollActive, true);
   const activeObserver = env.resizeObservers[env.resizeObservers.length - 1];
-  assert.ok(activeObserver && !activeObserver.disconnected, "ResizeObserver attached during convergence");
+  assert.ok(
+    activeObserver && !activeObserver.disconnected,
+    "ResizeObserver attached during convergence"
+  );
 
   // Wave 1: bottom rows lay out from 72px to true height -> scrollHeight grows by +5300px
   stream.scrollHeight = 9500;
@@ -7930,7 +7941,11 @@ test("Single click on #jumpLatestBtn converges across multi-wave content-visibil
   stream.scrollHeight = 14200;
   expansionWave += 1;
   activeObserver.trigger();
-  assert.equal(stream.scrollTop, 14200 - 700, "ResizeObserver immediately snaps to expanded bottom");
+  assert.equal(
+    stream.scrollTop,
+    14200 - 700,
+    "ResizeObserver immediately snaps to expanded bottom"
+  );
   assert.equal(jumpBtn.classList.contains("visible"), false);
 
   // Wave 3: final async layout tweak -> +600px
@@ -7994,7 +8009,11 @@ test("Programmatic smooth scroll near bottom never unpins mid-flight and settles
   stream.dispatchEvent({ type: "scroll" });
   env.flushOneFrame();
   assert.equal(app.getScrollState().pinnedToBottom, true, "intermediate frame must not unpin");
-  assert.equal(jumpBtn.classList.contains("visible"), false, "pill must not flash mid-smooth-scroll");
+  assert.equal(
+    jumpBtn.classList.contains("visible"),
+    false,
+    "pill must not flash mid-smooth-scroll"
+  );
 
   stream.scrollTop = 1140;
   stream.dispatchEvent({ type: "scroll" });
@@ -8099,7 +8118,11 @@ test("User upward scrolling (wheel, touch, pointerdown, keydown, upward scroll d
   stream.dispatchEvent({ type: "wheel", deltaY: -120 });
   assert.equal(app.getScrollState().bottomScrollActive, false, "wheel up cancels immediately");
   assert.equal(app.getScrollState().pinnedToBottom, false);
-  assert.equal(jumpBtn.classList.contains("visible"), true, "jump pill returns after user wheel up");
+  assert.equal(
+    jumpBtn.classList.contains("visible"),
+    true,
+    "jump pill returns after user wheel up"
+  );
   assert.ok(
     scrollCalls.some((c) => c.behavior === "auto" && c.top === 4900),
     "cancelling smooth scroll must halt browser smooth animation at current scrollTop"
@@ -8156,7 +8179,11 @@ test("User upward scrolling (wheel, touch, pointerdown, keydown, upward scroll d
   assert.equal(app.getScrollState().bottomScrollActive, true);
   stream.scrollTop = 4000; // moved up dramatically from 14300 -> 4000 while distance increased
   stream.dispatchEvent({ type: "scroll" });
-  assert.equal(app.getScrollState().bottomScrollActive, false, "upward scroll delta cancels immediately");
+  assert.equal(
+    app.getScrollState().bottomScrollActive,
+    false,
+    "upward scroll delta cancels immediately"
+  );
   assert.equal(jumpBtn.classList.contains("visible"), true);
   stream.scrollHeight = 18000;
   env.flushAllFrames();
@@ -8240,7 +8267,11 @@ test("Jump-to-bottom from scrollTop=0 does not accidentally trigger loadEarlierT
   assert.equal(app.getScrollState().bottomScrollActive, false);
   assert.equal(stream.scrollTop, 0);
   env.flushAllFrames();
-  assert.equal(stream.scrollTop, 0, "cancelled convergence must not yank delegation thread to bottom");
+  assert.equal(
+    stream.scrollTop,
+    0,
+    "cancelled convergence must not yank delegation thread to bottom"
+  );
 });
 
 test("Command palette 'Jump to Live / Latest' converges to true bottom and editable ArrowUp does not cancel convergence", () => {
@@ -8317,7 +8348,11 @@ test("turn_state busy/phase transitions trigger live stream indicator before fir
   assert.ok(rSame.changed.includes("turn"));
   assert.ok(!rSame.changed.includes("stream"));
 
-  const rPhase = pwa.applyServerEvent(store, { type: "turn_state", busy: true, phase: "running_tools" });
+  const rPhase = pwa.applyServerEvent(store, {
+    type: "turn_state",
+    busy: true,
+    phase: "running_tools",
+  });
   assert.ok(rPhase.changed.includes("stream"));
 
   const { app, doc, win } = createAppTestHarness({ fullShell: true });
@@ -8350,7 +8385,10 @@ test("turn_state busy/phase transitions trigger live stream indicator before fir
     },
   });
   env.flushAllFrames();
-  assert.ok(doc.getElementById("calmLiveToolStatus"), "running tool card must surface live status in calm mode");
+  assert.ok(
+    doc.getElementById("calmLiveToolStatus"),
+    "running tool card must surface live status in calm mode"
+  );
 
   app.handleIncomingEvent({
     type: "stream_delta",

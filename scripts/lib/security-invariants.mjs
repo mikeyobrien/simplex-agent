@@ -274,7 +274,10 @@ check(
     const fnStart = zigSrc.indexOf("fn authenticateCloudflareAccessRequest(");
     assert.ok(fnStart !== -1, "Missing authenticateCloudflareAccessRequest in web_server.zig");
     const fnEnd = zigSrc.indexOf("fn resolveCfAccessKey(", fnStart);
-    assert.ok(fnEnd > fnStart, "Missing resolveCfAccessKey following authenticateCloudflareAccessRequest");
+    assert.ok(
+      fnEnd > fnStart,
+      "Missing resolveCfAccessKey following authenticateCloudflareAccessRequest"
+    );
     const fnBody = zigSrc.slice(fnStart, fnEnd);
     assert.ok(
       fnBody.includes("isLoopbackPeerIp(conn.peer_ip)"),

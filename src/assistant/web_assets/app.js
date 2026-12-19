@@ -8748,9 +8748,13 @@
       const isCfAccess = authMethod === "cloudflare_access";
       const isExternalSso = isTailscale || isCfAccess;
       const label = isTailscale
-        ? (authUser ? "Tailscale · " + authUser : "Tailscale")
+        ? authUser
+          ? "Tailscale · " + authUser
+          : "Tailscale"
         : isCfAccess
-          ? (authUser ? "Cloudflare Access · " + authUser : "Cloudflare Access")
+          ? authUser
+            ? "Cloudflare Access · " + authUser
+            : "Cloudflare Access"
           : "";
       if (els.railSignOutBtn) {
         els.railSignOutBtn.classList.toggle("hidden", isExternalSso);
@@ -21428,8 +21432,7 @@
               const curSh = Number(els.stream.scrollHeight) || 0;
               const curDist = getStreamDistanceFromBottom();
               const movedUp =
-                curSt < bottomScroll.lastScrollTop - 2 &&
-                curDist > bottomScroll.lastDistance + 2;
+                curSt < bottomScroll.lastScrollTop - 2 && curDist > bottomScroll.lastDistance + 2;
               if (movedUp) {
                 cancelBottomScrollFromUser();
               } else {
