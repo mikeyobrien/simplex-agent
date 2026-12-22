@@ -1325,7 +1325,7 @@ pub const NativeWorkers = struct {
     fn supportedEfforts(active: *ActiveProvider, model: []const u8) []const provider_mod.ReasoningEffort {
         return switch (active.inner) {
             .openai, .chatgpt => std.enums.values(provider_mod.ReasoningEffort),
-            .bedrock => |*bedrock| if (bedrock.routesToMantle(active.io, model)) std.enums.values(provider_mod.ReasoningEffort) else &.{},
+            .bedrock => |*bedrock| bedrock.supportedEfforts(active.io, model),
             .unconfigured => &.{},
         };
     }
