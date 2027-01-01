@@ -51,10 +51,6 @@
           <span class="side-ephemeral-chip" id="sideChatEphemeralChip" title="Lives only in RAM — never written to disk or recall">RAM only</span>
         </div>
         <div class="side-dock-header-actions">
-          <div class="side-mode-toggle" role="group" aria-label="Side chat context mode">
-            <button type="button" class="side-mode-btn active" id="sideChatModeForkBtn" data-side-mode="fork" aria-pressed="true" title="Fork main conversation prefix (read-only)">Fork</button>
-            <button type="button" class="side-mode-btn" id="sideChatModeBlankBtn" data-side-mode="blank" aria-pressed="false" title="Start a blank scratchpad">Blank</button>
-          </div>
           <button type="button" class="icon-btn side-hide-btn" id="sideChatHideBtn" aria-label="Hide side chat (preserves draft)" title="Hide (preserves draft)">
             <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
@@ -66,19 +62,30 @@
       <select class="side-chat-picker hidden" id="sideChatPicker" aria-label="Switch side chat"></select>
       <div class="side-dock-subbar">
         <div class="side-model-group">
+          <span id="sideChatContextLabel">Fork</span> ·
           <span class="side-model-label" id="sideChatModelLabel">Local fast</span>
-          <button type="button" class="quiet-inline-btn side-escalate-btn" id="sideChatEscalateBtn" title="Escalate next turn to stronger model">Escalate</button>
         </div>
         <div class="side-lifecycle-actions">
-          <button type="button" class="quiet-inline-btn" id="sideChatNewBtn" title="Start a fresh side chat">New</button>
-          <button type="button" class="quiet-inline-btn hidden" id="sideChatCloseBtn" title="Close with 10s Undo">Close</button>
-          <button type="button" class="quiet-inline-btn side-erase-btn hidden" id="sideChatEraseBtn" title="Immediately wipe RAM state">End &amp; erase</button>
+          <div class="menu-wrap">
+            <button type="button" class="quiet-inline-btn" id="sideChatNewBtn" aria-controls="sideChatNewMenu" aria-expanded="false">New <span aria-hidden="true">▾</span></button>
+            <div class="menu-popover" id="sideChatNewMenu">
+              <button type="button" class="menu-item" id="sideChatModeForkBtn">Fork <span class="menu-meta">From main</span></button>
+              <button type="button" class="menu-item" id="sideChatModeBlankBtn">Blank <span class="menu-meta">No context</span></button>
+            </div>
+          </div>
+          <div class="menu-wrap">
+            <button type="button" class="quiet-inline-btn" id="sideChatActionsBtn" aria-controls="sideChatActionsMenu" aria-expanded="false" disabled>Actions <span aria-hidden="true">▾</span></button>
+            <div class="menu-popover" id="sideChatActionsMenu">
+              <button type="button" class="menu-item side-escalate-btn" id="sideChatEscalateBtn" title="Escalate next turn to stronger model">Escalate</button>
+              <button type="button" class="menu-item" id="sideChatCloseBtn">Close <span class="menu-meta">10s undo</span></button>
+              <button type="button" class="menu-item menu-item-danger" id="sideChatEraseBtn">End &amp; erase <span class="menu-meta">Immediate</span></button>
+            </div>
+          </div>
         </div>
       </div>
 
       <div class="side-frozen-banner hidden" id="sideChatFrozenBanner" role="status">
         <span>Promoted to main · Read-only</span>
-        <button type="button" class="quiet-inline-btn" id="sideChatNewAfterFreezeBtn">New side chat</button>
       </div>
 
       <div class="side-dock-stream" id="sideChatStream" aria-live="polite"></div>
@@ -338,7 +345,7 @@
           </button>
           <button type="button" class="cmd-k-trigger" id="cmdPaletteBtn" aria-label="Command palette (⌘K)" title="Command palette (⌘K)"><kbd>⌘K</kbd></button>
 
-          <button type="button" class="icon-btn dock-toggle-btn" id="dockToggleBtn" aria-label="Toggle workspace dock (⌘⇧O)" title="Toggle workspace dock (⌘⇧O)" aria-controls="rightDock" aria-expanded="false">
+          <button type="button" class="icon-btn dock-toggle-btn" id="dockToggleBtn" aria-label="Workspace: files, browser, prototypes and more (⌘⇧O)" title="Workspace: files, browser, prototypes and more (⌘⇧O)" aria-controls="rightDock" aria-expanded="false">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/>
               <path d="M1.5 6H14.5M6 6V13.5" stroke="currentColor" stroke-width="1.3"/>
@@ -362,35 +369,39 @@
             </button>
             <div class="menu-popover" id="moreMenu" role="menu">
               <button type="button" class="menu-item hidden" id="headerReviewBtn" role="menuitem">Review</button>
-              <button type="button" class="menu-item" id="themeToggleItem" role="menuitem">
-                <span>Theme</span>
-                <span class="menu-meta" id="themeLabel">Dark</span>
-              </button>
-              <div class="menu-sep"></div>
-              <div class="menu-group" role="group" aria-labelledby="layoutMenuHeading">
-                <div class="menu-section-label" id="layoutMenuHeading">Reading layout</div>
-                <button type="button" class="menu-item menu-radio" id="layoutFollowItem" data-layout-choice="follow" role="menuitemradio" aria-checked="true">
-                  <span id="layoutFollowLabel">Follow daemon (currently CodeShape)</span>
+              <button type="button" class="menu-item" id="appearanceBtn" role="menuitem" aria-controls="appearanceOptions" aria-expanded="false">Appearance <span aria-hidden="true">▾</span></button>
+              <div class="hidden" id="appearanceOptions" role="group" aria-labelledby="appearanceBtn">
+                <button type="button" class="menu-item" id="themeToggleItem" role="menuitem">
+                  <span>Theme</span>
+                  <span class="menu-meta" id="themeLabel">Dark</span>
+                </button>
+                <div class="menu-sep"></div>
+                <div class="menu-group" role="group" aria-labelledby="layoutMenuHeading">
+                  <div class="menu-section-label" id="layoutMenuHeading">Reading layout</div>
+                  <button type="button" class="menu-item menu-radio" id="layoutFollowItem" data-layout-choice="follow" role="menuitemradio" aria-checked="true">
+                    <span id="layoutFollowLabel">Follow daemon (currently CodeShape)</span>
+                    <span class="menu-check" aria-hidden="true"></span>
+                  </button>
+                  <button type="button" class="menu-item menu-radio" id="layoutPlainItem" data-layout-choice="plain" role="menuitemradio" aria-checked="false">
+                    <span>Plain</span>
+                    <span class="menu-check" aria-hidden="true"></span>
+                  </button>
+                  <button type="button" class="menu-item menu-radio" id="layoutCalmItem" data-layout-choice="calm" role="menuitemradio" aria-checked="false">
+                    <span>Calm</span>
+                    <span class="menu-check" aria-hidden="true"></span>
+                  </button>
+                  <button type="button" class="menu-item menu-radio" id="layoutCodeshapeItem" data-layout-choice="codeshape" role="menuitemradio" aria-checked="false">
+                    <span>CodeShape</span>
+                    <span class="menu-check" aria-hidden="true"></span>
+                  </button>
+                </div>
+                <div class="menu-sep"></div>
+                <button type="button" class="menu-item menu-check-item" id="inlineWorkStepsItem" role="menuitemcheckbox" aria-checked="false">
+                  <span>Show inline work steps</span>
                   <span class="menu-check" aria-hidden="true"></span>
                 </button>
-                <button type="button" class="menu-item menu-radio" id="layoutPlainItem" data-layout-choice="plain" role="menuitemradio" aria-checked="false">
-                  <span>Plain</span>
-                  <span class="menu-check" aria-hidden="true"></span>
-                </button>
-                <button type="button" class="menu-item menu-radio" id="layoutCalmItem" data-layout-choice="calm" role="menuitemradio" aria-checked="false">
-                  <span>Calm</span>
-                  <span class="menu-check" aria-hidden="true"></span>
-                </button>
-                <button type="button" class="menu-item menu-radio" id="layoutCodeshapeItem" data-layout-choice="codeshape" role="menuitemradio" aria-checked="false">
-                  <span>CodeShape</span>
-                  <span class="menu-check" aria-hidden="true"></span>
-                </button>
+                <div class="menu-sep"></div>
               </div>
-              <div class="menu-sep"></div>
-              <button type="button" class="menu-item menu-check-item" id="inlineWorkStepsItem" role="menuitemcheckbox" aria-checked="false">
-                <span>Show inline work steps</span>
-                <span class="menu-check" aria-hidden="true"></span>
-              </button>
               <button type="button" class="menu-item" id="activityDrawerMenuItem" role="menuitem">
                 <span>Activity</span>
                 <span class="menu-meta">⇧⌘A</span>

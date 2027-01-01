@@ -5567,6 +5567,65 @@ test("side chat switches live conversations without sharing drafts or replacing 
   assert.doesNotMatch(picker.innerHTML, /alpha/);
 });
 
+test("More folds appearance and offers shortcuts only when the header lacks a destination", () => {
+  const { doc } = createAppTestHarness({ fullShell: true });
+  const el = (id) => doc.getElementById(id);
+  const click = (id) => el(id).dispatchEvent({ type: "click", stopPropagation() {} });
+  const hidden = (id) => el(id).classList.contains("hidden");
+  for (const id of ["cmdPaletteBtn", "sideChatToggleBtn", "dockToggleBtn", "ambientPill"]) {
+    el(id).getClientRects = () => [{}];
+  }
+  click("moreMenuBtn");
+  for (const id of [
+    "appearanceOptions",
+    "quickJumpItem",
+    "sideChatMenuItem",
+    "browserMenuItem",
+    "prototypesMenuItem",
+    "activityDrawerMenuItem",
+  ]) {
+    assert.ok(hidden(id), id);
+  }
+  click("appearanceBtn");
+  assert.equal(hidden("appearanceOptions"), false);
+  click("layoutCalmItem");
+  assert.ok(hidden("appearanceOptions"));
+  el("cmdPaletteBtn").getClientRects = el("ambientPill").getClientRects = () => [];
+  click("moreMenuBtn");
+  assert.equal(hidden("quickJumpItem"), false);
+  assert.equal(hidden("activityDrawerMenuItem"), false);
+});
+
+test("New starts the selected context even with history and Actions closes on chat change", () => {
+  const { app, doc, sentOps } = createAppTestHarness({ fullShell: true });
+  const el = (id) => doc.getElementById(id);
+  const click = (id) => el(id).dispatchEvent({ type: "click" });
+  app.openSideChatDrawer();
+  assert.ok(el("sideChatActionsBtn").disabled);
+  app.handleIncomingEvent({
+    type: "side_chat_state",
+    side_chat_id: "first",
+    mode: "blank",
+    state: "active",
+    entries: [{ seq: 1, role: "user", text: "Existing message" }],
+  });
+  click("sideChatNewBtn");
+  assert.deepEqual(sentOps, []);
+  assert.equal(el("sideChatNewBtn").getAttribute("aria-expanded"), "true");
+  click("sideChatModeForkBtn");
+  assert.deepEqual(sentOps, [{ op: "side_chat_start", mode: "fork" }]);
+  assert.equal(el("sideChatContextLabel").textContent, "Blank");
+  click("sideChatActionsBtn");
+  assert.equal(el("sideChatActionsBtn").getAttribute("aria-expanded"), "true");
+  app.handleIncomingEvent({
+    ok: true,
+    op: "side_chat_start",
+    side_chat: { side_chat_id: "second", mode: "fork", state: "active" },
+  });
+  assert.equal(el("sideChatActionsBtn").getAttribute("aria-expanded"), "false");
+  assert.equal(el("sideChatContextLabel").textContent, "Fork");
+});
+
 test("a delayed side chat start keeps a hidden scratch draft with its conversation until erased", () => {
   const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 390 });
   const el = (id) => doc.getElementById(id);
@@ -5612,6 +5671,7 @@ test("an interrupted start recovers the unsent draft from side state or a reconn
     el("sideChatPicker").value = "first";
     el("sideChatPicker").dispatchEvent({ type: "change" });
     el("sideChatNewBtn").dispatchEvent({ type: "click" });
+    el("sideChatModeBlankBtn").dispatchEvent({ type: "click" });
     app.handleIncomingEvent({
       ok: true,
       op: "side_chat_start",
