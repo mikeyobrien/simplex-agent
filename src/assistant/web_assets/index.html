@@ -42,10 +42,77 @@
     </div>
   </div>
 
-  <!-- Calm Two-Pane Shell (Drawer-only on Mobile, NO bottom bar per D1) -->
+  <!-- Conversation Shell (Drawer-only on Mobile, NO bottom bar per D1) -->
   <div class="app" id="app">
-    <!-- Left Collapsible Brief-Rail (~280px desktop / 86vw drawer mobile) -->
-    <aside class="rail" id="rail" aria-label="Navigation">
+    <aside class="side-dock hidden" id="sideDock" data-panel="side-chat" aria-label="Ephemeral Side Chat" aria-hidden="true">
+      <div class="side-dock-header">
+        <div class="side-dock-title-group">
+          <span class="side-dock-title">Side chat</span>
+          <span class="side-ephemeral-chip" id="sideChatEphemeralChip" title="Lives only in RAM — never written to disk or recall">RAM only</span>
+        </div>
+        <div class="side-dock-header-actions">
+          <div class="side-mode-toggle" role="group" aria-label="Side chat context mode">
+            <button type="button" class="side-mode-btn active" id="sideChatModeForkBtn" data-side-mode="fork" aria-pressed="true" title="Fork main conversation prefix (read-only)">Fork</button>
+            <button type="button" class="side-mode-btn" id="sideChatModeBlankBtn" data-side-mode="blank" aria-pressed="false" title="Start a blank scratchpad">Blank</button>
+          </div>
+          <button type="button" class="icon-btn side-hide-btn" id="sideChatHideBtn" aria-label="Hide side chat (preserves draft)" title="Hide (preserves draft)">
+            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+
+      <select class="side-chat-picker hidden" id="sideChatPicker" aria-label="Switch side chat"></select>
+      <div class="side-dock-subbar">
+        <div class="side-model-group">
+          <span class="side-model-label" id="sideChatModelLabel">Local fast</span>
+          <button type="button" class="quiet-inline-btn side-escalate-btn" id="sideChatEscalateBtn" title="Escalate next turn to stronger model">Escalate</button>
+        </div>
+        <div class="side-lifecycle-actions">
+          <button type="button" class="quiet-inline-btn" id="sideChatNewBtn" title="Start a fresh side chat">New</button>
+          <button type="button" class="quiet-inline-btn hidden" id="sideChatCloseBtn" title="Close with 10s Undo">Close</button>
+          <button type="button" class="quiet-inline-btn side-erase-btn hidden" id="sideChatEraseBtn" title="Immediately wipe RAM state">End &amp; erase</button>
+        </div>
+      </div>
+
+      <div class="side-frozen-banner hidden" id="sideChatFrozenBanner" role="status">
+        <span>Promoted to main · Read-only</span>
+        <button type="button" class="quiet-inline-btn" id="sideChatNewAfterFreezeBtn">New side chat</button>
+      </div>
+
+      <div class="side-dock-stream" id="sideChatStream" aria-live="polite"></div>
+
+      <div class="side-promote-bar hidden" id="sideChatPromoteBar">
+        <button type="button" class="quiet-inline-btn" id="sideChatCopyBtn" title="Copy latest side answer">Copy</button>
+        <button type="button" class="quiet-inline-btn side-promote-btn" id="sideChatPromoteBtn" title="Insert framed summary into main composer and freeze this side chat">Summarize to main</button>
+      </div>
+
+      <div class="side-composer" id="sideChatComposer">
+        <textarea
+          id="sideChatInput"
+          class="side-composer-input"
+          rows="1"
+          placeholder="Ask a quick side question… (/btw)"
+          aria-label="Message ephemeral side chat"
+        ></textarea>
+        <div class="side-composer-actions">
+          <button type="button" class="stop-btn hidden" id="sideChatStopBtn" aria-label="Stop side chat turn" title="Stop">
+            <svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
+              <rect x="2" y="2" width="8" height="8" rx="1.5"/>
+            </svg>
+            <span>Stop</span>
+          </button>
+          <button type="button" class="send-btn side-send-btn" id="sideChatSendBtn" aria-label="Send side question" title="Send (Enter)">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M8 13V3M8 3L3.8 7.2M8 3L12.2 7.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <aside class="rail" id="rail" aria-label="Delegated threads and navigation">
       <div class="rail-drawer-head">
         <span class="rail-drawer-brand">
           <span class="brand-glyph" aria-hidden="true">⋔</span>
@@ -76,6 +143,7 @@
           </button>
         </div>
 
+        <div class="rail-section-label">Delegated threads</div>
         <!-- Instant Search & Filter Bar (/ to focus, Cmd+K quick jump) -->
         <div class="rail-search-wrap" id="railSearchWrap">
           <span class="rail-search-icon" aria-hidden="true">
@@ -246,12 +314,11 @@
       <!-- Whisper-quiet 48px Top Header -->
       <header class="header">
         <div class="header-left">
-          <button type="button" class="icon-btn rail-toggle-btn" id="railToggleBtn" aria-label="Toggle sidebar (Ctrl+B)" title="Toggle sidebar (Ctrl+B)" aria-controls="rail" aria-expanded="false">
+          <button type="button" class="icon-btn side-toggle-btn" id="sideChatToggleBtn" aria-label="Toggle side chat" title="Side chat (Ctrl/Cmd+;)" aria-controls="sideDock" aria-expanded="false">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/>
-              <path d="M5.5 2.5V13.5" stroke="currentColor" stroke-width="1.3"/>
+              <path d="M2.5 3.5h11a1 1 0 0 1 1 1v6a1 1 0 0 1-1 1H7L3.5 14v-2.5h-1a1 1 0 0 1-1-1v-6a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/>
             </svg>
-            <span class="rail-unread-dot hidden" id="mobileNeedsDot" aria-hidden="true"></span>
+            <span class="side-toggle-dot hidden" id="sideChatToggleDot" aria-hidden="true"></span>
           </button>
 
           <button type="button" class="back-btn hidden" id="backToAssistantBtn" aria-label="Back to Assistant" title="Return to Assistant">
@@ -274,10 +341,17 @@
           <button type="button" class="icon-btn dock-toggle-btn" id="dockToggleBtn" aria-label="Toggle workspace dock (⌘⇧O)" title="Toggle workspace dock (⌘⇧O)" aria-controls="rightDock" aria-expanded="false">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
               <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/>
-              <path d="M10.5 2.5V13.5" stroke="currentColor" stroke-width="1.3"/>
+              <path d="M1.5 6H14.5M6 6V13.5" stroke="currentColor" stroke-width="1.3"/>
             </svg>
           </button>
 
+          <button type="button" class="icon-btn rail-toggle-btn" id="railToggleBtn" aria-label="Toggle delegated threads and navigation (Ctrl+B)" title="Toggle delegated threads and navigation (Ctrl+B)" aria-controls="rail" aria-expanded="false">
+            <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <rect x="1.5" y="2.5" width="13" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/>
+              <path d="M10.5 2.5V13.5" stroke="currentColor" stroke-width="1.3"/>
+            </svg>
+            <span class="rail-unread-dot hidden" id="mobileNeedsDot" aria-hidden="true"></span>
+          </button>
           <div class="menu-wrap">
             <button type="button" class="icon-btn" id="moreMenuBtn" aria-label="More options" aria-haspopup="menu" aria-expanded="false">
               <svg width="16" height="16" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
@@ -552,73 +626,6 @@
       </div>
       <div class="dock-body" id="dockBody"></div>
       <div class="dock-lens-stash hidden" id="dockLensStash" aria-hidden="true">
-    <!-- Collapsible Right-Side Dock (coexists with future Browser right-rail panel) -->
-    <aside class="side-dock hidden" id="sideDock" data-panel="side-chat" aria-label="Ephemeral Side Chat" aria-hidden="true">
-      <div class="side-dock-header">
-        <div class="side-dock-title-group">
-          <span class="side-dock-title">Side</span>
-          <span class="side-ephemeral-chip" id="sideChatEphemeralChip" title="Lives only in RAM — never written to disk or recall">Ephemeral · RAM only</span>
-        </div>
-        <div class="side-dock-header-actions">
-          <div class="side-mode-toggle" role="group" aria-label="Side chat context mode">
-            <button type="button" class="side-mode-btn active" id="sideChatModeForkBtn" data-side-mode="fork" aria-pressed="true" title="Fork main conversation prefix (read-only)">Fork</button>
-            <button type="button" class="side-mode-btn" id="sideChatModeBlankBtn" data-side-mode="blank" aria-pressed="false" title="Start a blank scratchpad">Blank</button>
-          </div>
-          <button type="button" class="icon-btn side-hide-btn" id="sideChatHideBtn" aria-label="Hide side chat (preserves draft)" title="Hide (preserves draft)">
-            <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M4 4L12 12M12 4L4 12" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
-            </svg>
-          </button>
-        </div>
-      </div>
-
-      <div class="side-dock-subbar">
-        <div class="side-model-group">
-          <span class="side-model-label" id="sideChatModelLabel">Local fast</span>
-          <button type="button" class="quiet-inline-btn side-escalate-btn" id="sideChatEscalateBtn" title="Escalate next turn to stronger model">Escalate</button>
-        </div>
-        <div class="side-lifecycle-actions">
-          <button type="button" class="quiet-inline-btn" id="sideChatNewBtn" title="Start a fresh side chat">New</button>
-          <button type="button" class="quiet-inline-btn hidden" id="sideChatCloseBtn" title="Close with 10s Undo">Close</button>
-          <button type="button" class="quiet-inline-btn side-erase-btn hidden" id="sideChatEraseBtn" title="Immediately wipe RAM state">End &amp; erase</button>
-        </div>
-      </div>
-
-      <div class="side-frozen-banner hidden" id="sideChatFrozenBanner" role="status">
-        <span>Promoted to main · Read-only</span>
-        <button type="button" class="quiet-inline-btn" id="sideChatNewAfterFreezeBtn">New side chat</button>
-      </div>
-
-      <div class="side-dock-stream" id="sideChatStream" aria-live="polite"></div>
-
-      <div class="side-promote-bar hidden" id="sideChatPromoteBar">
-        <button type="button" class="quiet-inline-btn" id="sideChatCopyBtn" title="Copy latest side answer">Copy</button>
-        <button type="button" class="quiet-inline-btn side-promote-btn" id="sideChatPromoteBtn" title="Insert framed summary into main composer and freeze this side chat">Summarize to main</button>
-      </div>
-
-      <div class="side-composer" id="sideChatComposer">
-        <textarea
-          id="sideChatInput"
-          class="side-composer-input"
-          rows="1"
-          placeholder="Ask a quick side question… (/btw)"
-          aria-label="Message ephemeral side chat"
-        ></textarea>
-        <div class="side-composer-actions">
-          <button type="button" class="stop-btn hidden" id="sideChatStopBtn" aria-label="Stop side chat turn" title="Stop">
-            <svg width="10" height="10" viewBox="0 0 12 12" fill="currentColor" aria-hidden="true">
-              <rect x="2" y="2" width="8" height="8" rx="1.5"/>
-            </svg>
-            <span>Stop</span>
-          </button>
-          <button type="button" class="send-btn side-send-btn" id="sideChatSendBtn" aria-label="Send side question" title="Send (Enter)">
-            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-              <path d="M8 13V3M8 3L3.8 7.2M8 3L12.2 7.2" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
-            </svg>
-          </button>
-        </div>
-      </div>
-    </aside>
   </div>
 
   <!-- Text-selection floating action for Ephemeral Side Chat -->
