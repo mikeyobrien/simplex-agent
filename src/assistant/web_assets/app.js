@@ -8088,6 +8088,8 @@
       dockBackdrop: $("dockBackdrop"),
       moreMenuBtn: $("moreMenuBtn"),
       moreMenu: $("moreMenu"),
+      appearanceBtn: $("appearanceBtn"),
+      appearanceOptions: $("appearanceOptions"),
       themeToggleItem: $("themeToggleItem"),
       themeLabel: $("themeLabel"),
       layoutFollowItem: $("layoutFollowItem"),
@@ -8155,7 +8157,10 @@
       sideChatCloseBtn: $("sideChatCloseBtn"),
       sideChatEraseBtn: $("sideChatEraseBtn"),
       sideChatFrozenBanner: $("sideChatFrozenBanner"),
-      sideChatNewAfterFreezeBtn: $("sideChatNewAfterFreezeBtn"),
+      sideChatContextLabel: $("sideChatContextLabel"),
+      sideChatNewMenu: $("sideChatNewMenu"),
+      sideChatActionsBtn: $("sideChatActionsBtn"),
+      sideChatActionsMenu: $("sideChatActionsMenu"),
       sideChatStream: $("sideChatStream"),
       sideChatPromoteBar: $("sideChatPromoteBar"),
       sideChatCopyBtn: $("sideChatCopyBtn"),
@@ -8975,6 +8980,14 @@
         },
       },
       {
+        id: "sideMenu",
+        isOpen: () => Boolean(sideMenu),
+        outsideClick: true,
+        contains: sideMenuContains,
+        close: closeSideMenu,
+        closeOnRouteChange: true,
+      },
+      {
         id: "moreMenu",
         isOpen: function () {
           return Boolean(els.moreMenu && els.moreMenu.classList.contains("open"));
@@ -8989,8 +9002,9 @@
               target === els.moreMenuBtn
           );
         },
-        close: function () {
+        close: function (reason) {
           closeMenus();
+          if (reason === "escape") els.moreMenuBtn?.focus();
         },
         closeOnRouteChange: true,
       },
@@ -9720,11 +9734,13 @@
       const model = computeAmbientPillModel();
       if (!model.visible) {
         els.ambientPill.className = "ambient-pill hidden";
+        refreshMenuShortcuts();
         els.ambientPill.setAttribute("aria-expanded", "false");
         if (els.ambientPillText) els.ambientPillText.textContent = "";
         return;
       }
       els.ambientPill.className = "ambient-pill tone-" + model.tone;
+      refreshMenuShortcuts();
       els.ambientPill.setAttribute("aria-expanded", activityDrawerOpen ? "true" : "false");
       if (els.ambientPillText && els.ambientPillText.textContent !== model.text) {
         els.ambientPillText.textContent = model.text;
@@ -16544,17 +16560,11 @@
       }
 
       const displayMode = active ? active.mode : store.sideChatMode;
-      if (els.sideChatModeForkBtn) {
-        const isFork = displayMode === "fork";
-        els.sideChatModeForkBtn.classList.toggle("active", isFork);
-        els.sideChatModeForkBtn.setAttribute("aria-pressed", isFork ? "true" : "false");
+      if (els.sideChatContextLabel) {
+        els.sideChatContextLabel.textContent = displayMode === "blank" ? "Blank" : "Fork";
       }
-      if (els.sideChatModeBlankBtn) {
-        const isBlank = displayMode === "blank";
-        els.sideChatModeBlankBtn.classList.toggle("active", isBlank);
-        els.sideChatModeBlankBtn.setAttribute("aria-pressed", isBlank ? "true" : "false");
-      }
-
+      if (els.sideChatActionsBtn) els.sideChatActionsBtn.disabled = !hasLive;
+      if (sideMenu && (!store.sideChatOpen || sideMenu.chatId !== active?.id)) closeSideMenu();
       if (els.sideChatModelLabel) {
         els.sideChatModelLabel.textContent = active && active.model ? active.model : "Local fast";
       }
@@ -17391,7 +17401,54 @@
       else openDelegationThread(id);
     }
 
+    let sideMenu = null;
+
+    function sideMenuContains(target) {
+      return sideMenu.menu.contains(target) || sideMenu.button.contains(target);
+    }
+
+    function closeSideMenu(reason) {
+      if (!sideMenu) return;
+      const { button, menu } = sideMenu;
+      sideMenu = null;
+      button.setAttribute("aria-expanded", "false");
+      menu.classList.remove("open");
+      if (reason === "escape" || reason === "selection") button.focus();
+    }
+
+    function bindSideMenu(button, menu) {
+      if (!button || !menu) return;
+      button.addEventListener("click", function () {
+        const wasOpen = sideMenu?.menu === menu;
+        closeSideMenu();
+        if (wasOpen) return;
+        sideMenu = { button, menu, chatId: getActiveSideChat(store)?.id };
+        button.setAttribute("aria-expanded", "true");
+        menu.classList.add("open");
+      });
+      menu.addEventListener("click", () => closeSideMenu("selection"));
+    }
+
+    function setAppearanceExpanded(expanded) {
+      els.appearanceBtn?.setAttribute("aria-expanded", String(expanded));
+      els.appearanceOptions?.classList.toggle("hidden", !expanded);
+    }
+
+    function refreshMenuShortcuts() {
+      if (!els.moreMenu?.classList.contains("open")) return;
+      for (const [item, trigger] of [
+        [els.quickJumpItem, els.cmdPaletteBtn],
+        [els.activityDrawerMenuItem, els.ambientPill],
+        [els.sideChatMenuItem, els.sideChatToggleBtn],
+        [els.browserMenuItem, els.dockToggleBtn],
+        [els.prototypesMenuItem, els.dockToggleBtn],
+      ]) {
+        item?.classList.toggle("hidden", Boolean(trigger?.getClientRects?.().length));
+      }
+    }
+
     function closeMenus() {
+      setAppearanceExpanded(false);
       if (els.moreMenu) els.moreMenu.classList.remove("open");
       if (els.moreMenuBtn) els.moreMenuBtn.setAttribute("aria-expanded", "false");
       closeModelPicker();
@@ -21026,10 +21083,19 @@
       if (els.moreMenuBtn && els.moreMenu) {
         els.moreMenuBtn.addEventListener("click", function (e) {
           e.stopPropagation();
+          closeSideMenu();
+          setAppearanceExpanded(false);
           const open = els.moreMenu.classList.toggle("open");
+          refreshMenuShortcuts();
           els.moreMenuBtn.setAttribute("aria-expanded", open ? "true" : "false");
         });
       }
+      els.appearanceBtn?.addEventListener("click", function () {
+        setAppearanceExpanded(els.appearanceBtn.getAttribute("aria-expanded") !== "true");
+      });
+      doc.addEventListener("focusin", function (e) {
+        if (sideMenu && !sideMenuContains(e.target)) closeSideMenu();
+      });
       doc.addEventListener("click", function (e) {
         overlayStack.handleOutsideClick(e.target);
       });
@@ -22249,40 +22315,10 @@
           setSideChatDrawerOpen(false);
         });
       }
-      if (els.sideChatModeForkBtn) {
-        els.sideChatModeForkBtn.addEventListener("click", function () {
-          store.sideChatMode = "fork";
-          const active = getActiveSideChat(store);
-          if (!active || active.entries.length === 0) {
-            startFreshSideChat("fork");
-          } else {
-            renderSideChatDrawer();
-            showToast("Next new side chat will use Fork mode");
-          }
-        });
-      }
-      if (els.sideChatModeBlankBtn) {
-        els.sideChatModeBlankBtn.addEventListener("click", function () {
-          store.sideChatMode = "blank";
-          const active = getActiveSideChat(store);
-          if (!active || active.entries.length === 0) {
-            startFreshSideChat("blank");
-          } else {
-            renderSideChatDrawer();
-            showToast("Next new side chat will use Blank mode");
-          }
-        });
-      }
-      if (els.sideChatNewBtn) {
-        els.sideChatNewBtn.addEventListener("click", function () {
-          startFreshSideChat(store.sideChatMode);
-        });
-      }
-      if (els.sideChatNewAfterFreezeBtn) {
-        els.sideChatNewAfterFreezeBtn.addEventListener("click", function () {
-          startFreshSideChat(store.sideChatMode);
-        });
-      }
+      bindSideMenu(els.sideChatNewBtn, els.sideChatNewMenu);
+      bindSideMenu(els.sideChatActionsBtn, els.sideChatActionsMenu);
+      els.sideChatModeForkBtn?.addEventListener("click", () => startFreshSideChat("fork"));
+      els.sideChatModeBlankBtn?.addEventListener("click", () => startFreshSideChat("blank"));
       if (els.sideChatEscalateBtn) {
         els.sideChatEscalateBtn.addEventListener("click", function () {
           const active = getActiveSideChat(store);
@@ -22534,6 +22570,7 @@
       }
       if (typeof win.addEventListener === "function") {
         win.addEventListener("resize", function () {
+          refreshMenuShortcuts();
           const mobile = win.innerWidth < MOBILE_BREAKPOINT;
           if (mobile !== mobileLayout) {
             if (mobile && dockOpen && store.sideChatOpen)

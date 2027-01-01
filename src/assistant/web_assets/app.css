@@ -7457,41 +7457,21 @@ body.is-resizing-pane iframe,
   flex-shrink: 0;
 }
 
-.side-mode-toggle {
-  display: inline-flex;
-  align-items: center;
-  padding: 2px;
-  border-radius: var(--radius-sm);
-  background: var(--bg-surface);
-  border: 1px solid var(--border);
+.side-lifecycle-actions .menu-popover {
+  min-width: min(210px, calc(100vw - 32px));
+  max-height: calc(100dvh - 160px);
 }
 
-.side-mode-btn {
-  appearance: none;
-  border: none;
-  background: transparent;
-  color: var(--text-muted);
-  font-size: 11px;
-  font-weight: 500;
-  padding: 3px 8px;
-  border-radius: 4px;
-  cursor: pointer;
-  transition:
-    color 0.12s ease,
-    background 0.12s ease;
+.side-lifecycle-actions .menu-item,
+#moreMenu .menu-item {
+  min-height: 36px;
 }
 
-.side-mode-btn:hover {
-  color: var(--text);
-}
-
-.side-mode-btn.active {
-  color: var(--text);
-  background: var(--bg-active);
+#appearanceBtn[aria-expanded="true"] span {
+  transform: rotate(180deg);
 }
 
 .side-dock-subbar {
-  flex-wrap: wrap;
   padding: 7px 12px 7px 14px;
   display: flex;
   align-items: center;
@@ -7510,6 +7490,15 @@ body.is-resizing-pane iframe,
   min-width: 0;
 }
 
+.side-lifecycle-actions {
+  flex-shrink: 0;
+}
+
+.side-lifecycle-actions button:disabled {
+  opacity: 0.5;
+  cursor: default;
+}
+
 .side-model-label {
   color: var(--text-muted);
   font-family: var(--font-mono);
@@ -7522,11 +7511,6 @@ body.is-resizing-pane iframe,
 
 .side-escalate-btn.is-escalated {
   color: var(--accent);
-}
-
-.side-erase-btn:hover {
-  color: var(--danger);
-  border-color: var(--danger-border);
 }
 
 .side-frozen-banner {
