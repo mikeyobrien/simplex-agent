@@ -215,39 +215,38 @@ pub fn parseToolsListResult(allocator: Allocator, result_json: []const u8) !Tool
         tools.deinit(allocator);
     }
 
-    if (obj.get("tools")) |tools_val| {
-        if (tools_val == .array) {
-            for (tools_val.array.items) |item| {
-                if (item != .object) continue;
-                const t_obj = item.object;
-                const name_val = t_obj.get("name") orelse continue;
-                if (name_val != .string or name_val.string.len == 0) continue;
+    const tools_val = obj.get("tools") orelse return error.InvalidResponse;
+    if (tools_val != .array) return error.InvalidResponse;
+    for (tools_val.array.items) |item| {
+        if (item != .object) return error.InvalidResponse;
+        const t_obj = item.object;
+        const name_val = t_obj.get("name") orelse return error.InvalidResponse;
+        if (name_val != .string or name_val.string.len == 0) return error.InvalidResponse;
 
-                const desc = if (t_obj.get("description")) |d| (if (d == .string) d.string else "") else "";
-                const schema_json = if (t_obj.get("inputSchema")) |s|
-                    try std.json.Stringify.valueAlloc(allocator, s, .{})
-                else
-                    try allocator.dupe(u8, "{\"type\":\"object\",\"properties\":{}}");
-                errdefer allocator.free(schema_json);
+        const desc = if (t_obj.get("description")) |d| (if (d == .string) d.string else "") else "";
+        const schema_json = if (t_obj.get("inputSchema")) |s|
+            try std.json.Stringify.valueAlloc(allocator, s, .{})
+        else
+            try allocator.dupe(u8, "{\"type\":\"object\",\"properties\":{}}");
+        errdefer allocator.free(schema_json);
 
-                const name_copy = try allocator.dupe(u8, name_val.string);
-                errdefer allocator.free(name_copy);
-                const desc_copy = try allocator.dupe(u8, desc);
-                errdefer allocator.free(desc_copy);
+        const name_copy = try allocator.dupe(u8, name_val.string);
+        errdefer allocator.free(name_copy);
+        const desc_copy = try allocator.dupe(u8, desc);
+        errdefer allocator.free(desc_copy);
 
-                try tools.append(allocator, .{
-                    .name = name_copy,
-                    .description = desc_copy,
-                    .input_schema_json = schema_json,
-                });
-            }
-        }
+        try tools.append(allocator, .{
+            .name = name_copy,
+            .description = desc_copy,
+            .input_schema_json = schema_json,
+        });
     }
-
-    const next_cursor: ?[]u8 = if (obj.get("nextCursor")) |c|
-        (if (c == .string and c.string.len > 0) try allocator.dupe(u8, c.string) else null)
-    else
-        null;
+    const next_cursor = switch (obj.get("nextCursor") orelse .null) {
+        .null => null,
+        .string => |cursor| try allocator.dupe(u8, cursor),
+        else => return error.InvalidToolListCursor,
+    };
+    errdefer if (next_cursor) |cursor| allocator.free(cursor);
 
     return .{
         .tools = try tools.toOwnedSlice(allocator),

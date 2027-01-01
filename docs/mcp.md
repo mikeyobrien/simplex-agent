@@ -68,6 +68,8 @@ Simplex loads and merges MCP server definitions in precedence order (later overr
 
 `~/.simplex/mcp-cache.json` (or `$SIMPLEX_HOME/mcp-cache.json`) stores per-server tool catalogs keyed by server name and a SHA-256 fingerprint of the server's structural configuration (`command`, `args`, `url`, `env` keys, `allowTools`, `denyTools`). Changing server configuration invalidates that server's cached metadata automatically.
 
+Discovery shares one `callTimeoutSec` budget across up to 32 `tools/list` pages. Simplex replaces the catalog only when the server finishes within those limits. If the server repeats a cursor, requests a 33rd page, or times out, the previous catalog stays available. Run `/mcp status` to see the reason.
+
 ## Architecture (`src/mcp/`)
 
 ```text
