@@ -3201,6 +3201,73 @@ test "malformed, unknown, batched, and reused codemode calls never start a scrip
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched", .{}));
 }
 
+test "SSE EOF after text or complete tool arguments fails the turn without publishing a reply or dispatching" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    const Fixture = struct {
+        responses: bool = false,
+        body: []const u8,
+        calls: usize = 0,
+
+        fn complete(ptr: *anyopaque, alloc: std.mem.Allocator, _: std.Io, request: provider_mod.ChatRequest) ChatProvider.Error!ChatResponse {
+            const self: *@This() = @ptrCast(@alignCast(ptr));
+            self.calls += 1;
+            if (self.calls > 1) return error.InvalidResponse;
+            if (self.responses) return self.read(@import("../providers/chatgpt_provider.zig").ResponsesSseAccumulator, alloc, request);
+            return self.read(@import("../providers/openai_compat.zig").SseAccumulator, alloc, request);
+        }
+
+        fn read(self: *@This(), comptime Accumulator: type, alloc: std.mem.Allocator, request: provider_mod.ChatRequest) ChatProvider.Error!ChatResponse {
+            var reader = std.Io.Reader.fixed(self.body);
+            var sse = Accumulator.init(alloc);
+            defer sse.deinit();
+            try @import("../providers/http_stream.zig").drainSseLines(alloc, &reader, &sse, request.stream_sink, request.reasoning_sink);
+            return sse.toResponse(alloc, "fixture");
+        }
+    };
+    var cases = [_]Fixture{
+        .{ .body = "data: {\"choices\":[{\"delta\":{\"content\":\"Partial.\\n\\nMore\"},\"finish_reason\":null}]}\n\n" },
+        .{ .body =
+        \\data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"codemode","arguments":"{\"code\":\"bash('printf x > touched')\"}"}}]}}]}
+        },
+        .{ .responses = true, .body = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Partial.\\n\\nMore\"}\n\n" },
+        .{ .responses = true, .body =
+        \\data: {"type":"response.output_item.added","output_index":0,"item":{"type":"function_call","call_id":"call_1","name":"codemode"}}
+        \\data: {"type":"response.function_call_arguments.delta","output_index":0,"delta":"{\"code\":\"bash('printf x > touched')\"}"}
+        },
+    };
+    for (&cases) |*fixture| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var journal = try event_log.SessionWriter.open(allocator, io, tmp.dir);
+        defer journal.close();
+        var app = App.init(allocator);
+        defer app.deinit();
+        var session = Session.init(allocator);
+        defer session.deinit();
+        try session.attachJournal(&app, &journal);
+        var worker = TurnWorker.init(allocator);
+        defer worker.deinit();
+        typeText(&app, "check stream");
+        try std.testing.expect(try worker.start(io, &session, &app, .{ .ptr = fixture, .vtable = &.{ .complete = Fixture.complete } }));
+        try waitForTestTurn(&worker, &session, &app);
+
+        try std.testing.expectEqual(1, fixture.calls);
+        try std.testing.expectEqualStrings("[error: provider response interrupted]", app.copyLatest().?);
+        try std.testing.expectEqual(0, session.history.items.len);
+        for (app.entries.items) |entry| {
+            try std.testing.expect(entry.kind != .assistant_prose and entry.kind != .turn_summary);
+        }
+        try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "touched", .{}));
+        const events = try journal.log.?.offsets(allocator, journal.session);
+        defer allocator.free(events);
+        try std.testing.expectEqual(3, events.len);
+        const end = try journal.readRecord(allocator, events[2]);
+        defer end.deinit();
+        try std.testing.expectEqual(event_log.TurnOutcome.failed, end.value.event.turn_end.outcome);
+    }
+}
+
 test "interleaved multi-index SSE tool calls are rejected as a batch at the worker boundary with zero side effects" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
