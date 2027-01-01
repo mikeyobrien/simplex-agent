@@ -813,45 +813,21 @@ pub const AssistantRunner = struct {
         expected_rev: ?u64,
         actor: store_mod.SteerActor,
     ) !store_mod.SteerReceipt {
-        if (expected_rev) |rev| {
-            const tr = (try self.store.snapshotTranscript(id)) orelse return error.DelegationUnavailable;
-            defer tr.deinit(self.allocator);
-            if (tr.rev != rev) return error.StaleRevision;
-        }
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
-        const receipt = try self.store.steerAs(id, instruction, actor);
+        const receipt = try self.store.steerWithExpectedRev(id, expected_rev, instruction, actor);
         self.cancelClosedAttemptsLocked(receipt.id);
         self.signalWake();
         return receipt;
     }
 
-    pub const DoneReceipt = struct {
-        id: []u8,
-        numeric_id: u64,
-        rev: u64,
-
-        pub fn deinit(self: DoneReceipt, allocator: Allocator) void {
-            allocator.free(self.id);
-        }
-    };
+    pub const DoneReceipt = store_mod.DoneReceipt;
 
     pub fn doneJob(self: *AssistantRunner, id_or_handle: []const u8, expected_rev: ?u64) !DoneReceipt {
-        const tr = (try self.store.snapshotTranscript(id_or_handle)) orelse return error.DelegationUnavailable;
-        defer tr.deinit(self.allocator);
-        if (expected_rev) |rev| {
-            if (tr.rev != rev) return error.StaleRevision;
-        }
-        const id_copy = try self.allocator.dupe(u8, tr.id);
-        errdefer self.allocator.free(id_copy);
-        _ = try self.store.markHandled(tr.id);
-        self.cleanupJobWorktreeBestEffort(tr.id, false);
+        const receipt = try self.store.markHandledAtRevision(id_or_handle, expected_rev);
+        self.cleanupJobWorktreeBestEffort(receipt.id, false);
         self.signalWake();
-        return .{
-            .id = id_copy,
-            .numeric_id = tr.numeric_id,
-            .rev = tr.rev,
-        };
+        return receipt;
     }
 
     pub fn cancelJob(self: *AssistantRunner, id_or_handle: []const u8) ![]u8 {
@@ -8375,6 +8351,11 @@ test "automatic cleanup protects local work and a reopened saved worktree resume
     try std.testing.expectEqualStrings(new_head, reworked.result.?.evidence[0].git_commit);
     try std.testing.expect(std.mem.indexOf(u8, scripted.recordedMessages(0)[1].content, "Check the saved file in the original subdirectory") != null);
     try std.testing.expect(std.mem.indexOf(u8, scripted.recordedMessages(1)[1].content, "Keep the new commit") != null);
+
+    const version = resumed.store.currentVersion();
+    try std.testing.expectError(error.StaleRevision, resumed.doneJob(j_rework.id, 0));
+    try std.testing.expectEqual(version, resumed.store.currentVersion());
+    _ = try Dir.cwd().statFile(io, wt_bg, .{ .follow_symlinks = false });
 }
 
 test "steer arriving during finishWithEvidence requeues instead of stranding job in running" {
