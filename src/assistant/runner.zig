@@ -8262,17 +8262,17 @@ test "automatic cleanup protects local work and a reopened saved worktree resume
     allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_999", user_wt }));
     try runner.startWorkers();
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
-    while (true) {
-        if (Dir.cwd().statFile(io, wt_bg, .{ .follow_symlinks = false })) |_| {} else |err| {
-            if (err == error.FileNotFound) break;
-            return err;
-        }
+    while (!runner.hasGcThread() or runner.gc_running.load(.acquire)) {
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
         try io.sleep(.fromMilliseconds(20), .awake);
     }
     runner.stopWorkers();
     _ = try Dir.cwd().statFile(io, wt_dirty, .{ .follow_symlinks = false });
+    const dirty_contents = try Dir.cwd().readFileAlloc(io, dirty_file, allocator, .limited(128));
+    defer allocator.free(dirty_contents);
+    try std.testing.expectEqualStrings("unsaved\n", dirty_contents);
     _ = try Dir.cwd().statFile(io, user_wt, .{ .follow_symlinks = false });
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wt_bg, .{ .follow_symlinks = false }));
     try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wt_done, .{ .follow_symlinks = false }));
 
     const Scripted = provider_mod.ScriptedChatProvider;
