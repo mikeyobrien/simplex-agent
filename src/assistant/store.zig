@@ -2619,12 +2619,19 @@ pub const Store = struct {
     }
 
     pub fn controlWakeUpdate(self: *Store, id: []const u8, guard: ?WorkGuard, action: WakeAction, owner: ?WakeOwner) !WakeUpdate {
+        return self.controlWakeUpdateAtRevision(id, guard, action, owner, null);
+    }
+
+    pub fn controlWakeUpdateAtRevision(self: *Store, id: []const u8, guard: ?WorkGuard, action: WakeAction, owner: ?WakeOwner, expected_rev: ?u64) !WakeUpdate {
         if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const job_idx = self.findJobIndexLocked(id) orelse return error.DelegationUnavailable;
         const job = &self.jobs.items[job_idx];
         if (!job.authorized) return error.DelegationUnavailable;
+        if (expected_rev) |rev| {
+            if (job.rev != rev) return error.StaleRevision;
+        }
         if (guard) |expected| {
             if (!std.meta.eql(expected, workGuard(job))) return error.StaleWorkTarget;
         }
