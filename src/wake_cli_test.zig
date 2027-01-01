@@ -58,6 +58,99 @@ test "assistant CLI: the Assistant and its daemon refuse optional ACP models at 
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "delegations.jsonl", .{}));
 }
 
+const PromptStep = enum {
+    seed,
+    reject,
+    partial,
+    recover,
+
+    fn serve(step: PromptStep, server: *std.Io.net.Server, resumed: bool) !void {
+        const stream = try server.accept(io);
+        defer stream.close(io);
+        var read_buf: [8192]u8 = undefined;
+        var write_buf: [2048]u8 = undefined;
+        var reader = stream.reader(io, &read_buf);
+        var writer = stream.writer(io, &write_buf);
+        var http = std.http.Server.init(&reader.interface, &writer.interface);
+        var request = try http.receiveHead();
+        try std.testing.expectEqualStrings("/v1/chat/completions", request.head.target);
+        var body_buf: [4096]u8 = undefined;
+        const body = try request.readerExpectNone(&body_buf).allocRemaining(allocator, .limited(256 * 1024));
+        defer allocator.free(body);
+        try std.testing.expectEqual(resumed, std.mem.indexOf(u8, body, "previous-answer-391") != null);
+        try request.respond(switch (step) {
+            .seed =>
+            \\{"choices":[{"message":{"role":"assistant","content":"previous-answer-391"},"finish_reason":"stop"}]}
+            ,
+            .recover =>
+            \\{"choices":[{"message":{"role":"assistant","content":"new-answer-728"},"finish_reason":"stop"}]}
+            ,
+            .reject =>
+            \\{"error":{"message":"rejected this prompt"}}
+            ,
+            .partial => "data: {\"choices\":[{\"delta\":{\"content\":\"unfinished reply\"}}]}\n\ndata: {broken\n\n",
+        }, .{
+            .keep_alive = false,
+            .status = if (step == .reject) .bad_request else .ok,
+            .extra_headers = &.{.{ .name = "content-type", .value = if (step == .partial) "text/event-stream" else "application/json" }},
+        });
+    }
+
+    fn runPrompt(step: PromptStep, dir: std.Io.Dir, server: *std.Io.net.Server, env: *const std.process.Environ.Map, resumed: bool) !void {
+        const binary = try std.Io.Dir.cwd().realPathFileAlloc(io, executable, allocator);
+        defer allocator.free(binary);
+        var fake = try io.concurrent(serve, .{ step, server, resumed });
+        defer _ = fake.cancel(io) catch {};
+        const flag = if (step == .partial or step == .recover) "--prompt" else "-p";
+        const result = try std.process.run(allocator, io, .{
+            .argv = &.{ binary, "-m", "openai/fake", flag, @tagName(step) },
+            .cwd = .{ .dir = dir },
+            .environ_map = env,
+            .timeout = .{ .duration = .{ .raw = .fromSeconds(8), .clock = .awake } },
+        });
+        defer allocator.free(result.stdout);
+        defer allocator.free(result.stderr);
+        try std.testing.expect(result.term == .exited);
+        if (step == .reject or step == .partial) {
+            try std.testing.expectEqual(1, result.term.exited);
+            try std.testing.expectEqualStrings("", result.stdout);
+            try std.testing.expectEqualStrings(if (step == .reject)
+                "[error: invalid response — HTTP 400: rejected this prompt]\n"
+            else
+                "[error: invalid response]\n", result.stderr);
+        } else {
+            try std.testing.expectEqual(0, result.term.exited);
+            try std.testing.expectEqualStrings(if (step == .seed) "previous-answer-391\n" else "new-answer-728\n", result.stdout);
+            try std.testing.expectEqualStrings("", result.stderr);
+        }
+        try fake.await(io);
+    }
+};
+
+test "prompt CLI: report only the started turn on resumed and empty journals" {
+    const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+    var endpoint = try addr.listen(io, .{ .reuse_address = true });
+    defer endpoint.deinit(io);
+    for ([_]bool{ true, false }) |resumed| {
+        for ([_]PromptStep{ .reject, .partial }) |failure| {
+            var tmp = std.testing.tmpDir(.{});
+            defer tmp.cleanup();
+            var path_buf: [std.fs.max_path_bytes]u8 = undefined;
+            const path = path_buf[0..try tmp.dir.realPath(io, &path_buf)];
+            var env = std.process.Environ.Map.init(allocator);
+            defer env.deinit();
+            try env.put("HOME", path);
+            try env.put("SIMPLEX_HOME", path);
+            try env.put("PATH", "/usr/bin:/bin");
+            var url_buf: [80]u8 = undefined;
+            try env.put("SIMPLEX_BASE_URL", try std.fmt.bufPrint(&url_buf, "http://127.0.0.1:{d}/v1", .{endpoint.socket.address.getPort()}));
+            if (resumed) try PromptStep.seed.runPrompt(tmp.dir, &endpoint, &env, false);
+            try failure.runPrompt(tmp.dir, &endpoint, &env, resumed);
+            try PromptStep.recover.runPrompt(tmp.dir, &endpoint, &env, resumed);
+        }
+    }
+}
+
 fn read(dir: std.Io.Dir, name: []const u8) ![]u8 {
     return dir.readFileAlloc(io, name, allocator, .limited(256 * 1024));
 }

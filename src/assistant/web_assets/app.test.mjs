@@ -5209,15 +5209,7 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
 
   // Built-in lenses registered cleanly
   const initialIds = app.getRightDockLenses().map((l) => l.id);
-  assert.deepEqual(initialIds, [
-    "files",
-    "diffs",
-    "terminal",
-    "sidechat",
-    "browser",
-    "split",
-    "prototypes",
-  ]);
+  assert.deepEqual(initialIds, ["files", "diffs", "terminal", "browser", "split", "prototypes"]);
 
   // External lens registration (e.g. Browser or Side Chat)
   assert.equal(typeof win.registerRightDockLens, "function");
@@ -5241,7 +5233,7 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
 
   assert.deepEqual(
     app.getRightDockLenses().map((l) => l.id),
-    ["files", "diffs", "terminal", "sidechat", "browser", "split", "prototypes", "side-chat"]
+    ["files", "diffs", "terminal", "browser", "split", "prototypes", "side-chat"]
   );
   const switcher = doc.getElementById("dockLensSwitcher");
   assert.ok(switcher.querySelector('[data-dock-lens="side-chat"]'));
@@ -5276,7 +5268,7 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
   assert.equal(app.unregisterRightDockLens("side-chat"), true);
   assert.deepEqual(
     app.getRightDockLenses().map((l) => l.id),
-    ["files", "diffs", "terminal", "sidechat", "browser", "split", "prototypes"]
+    ["files", "diffs", "terminal", "browser", "split", "prototypes"]
   );
 });
 
@@ -5578,6 +5570,215 @@ test("/btw slash command parses cleanly, appears in autocomplete, and routes to 
     sentOps.some((op) => op.op === "submit"),
     false
   );
+});
+
+test("side chat switches live conversations without sharing drafts or replacing workspace tools", () => {
+  const { app, doc, sentOps } = createAppTestHarness({ fullShell: true, innerWidth: 1440 });
+  const el = (id) => doc.getElementById(id);
+  const sideChats = ["alpha", "beta"].map((id) => ({
+    side_chat_id: id,
+    state: "active",
+    entries: [{ role: "user", text: "Question " + id }],
+  }));
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [{ id: "dlg_1", title: "Check navigation", state: "running" }] },
+    side_chats: sideChats,
+  });
+  app.openRightDock("files");
+  el("sideChatToggleBtn").dispatchEvent({ type: "click" });
+  assert.equal(el("sideDock").parentNode, el("app"));
+  assert.equal(el("sideChatToggleBtn").getAttribute("aria-expanded"), "true");
+  assert.equal(app.getRightDockState().activeLensId, "files");
+  assert.equal(app.getRightDockState().open, true);
+  assert.ok(app.getRightDockState().width <= 1440 - 240 - 360 - 320);
+  assert.match(el("rail").textContent, /Check navigation/);
+  const picker = el("sideChatPicker");
+  const input = el("sideChatInput");
+  assert.equal(picker.value, "beta");
+  input.value = "Beta draft";
+  input.dispatchEvent({ type: "input" });
+  picker.value = "alpha";
+  picker.dispatchEvent({ type: "change" });
+  assert.equal(input.value, "");
+  assert.match(el("sideChatStream").textContent, /Question alpha/);
+  input.value = "Follow up";
+  input.dispatchEvent({ type: "input" });
+  el("sideChatSendBtn").dispatchEvent({ type: "click" });
+  assert.ok(
+    sentOps.some(
+      (op) =>
+        op.op === "side_chat_message" && op.side_chat_id === "alpha" && op.text === "Follow up"
+    )
+  );
+  app.handleIncomingEvent({ ok: true, op: "side_chat_erase", side_chat_id: "alpha" });
+  assert.equal(input.value, "Beta draft");
+  assert.ok(picker.classList.contains("hidden"));
+  assert.doesNotMatch(picker.innerHTML, /alpha/);
+});
+
+test("a delayed side chat start keeps a hidden scratch draft with its conversation until erased", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 390 });
+  const el = (id) => doc.getElementById(id);
+  app.openSideChatDrawer();
+  el("sideChatInput").value = "First blank draft";
+  el("sideChatInput").dispatchEvent({ type: "input" });
+  el("sideChatModeBlankBtn").dispatchEvent({ type: "click" });
+  el("sideChatHideBtn").dispatchEvent({ type: "click" });
+  app.handleIncomingEvent({
+    ok: true,
+    op: "side_chat_start",
+    side_chat: { side_chat_id: "blank", mode: "blank", state: "active" },
+  });
+  assert.equal(el("sideDock").getAttribute("aria-hidden"), "true");
+  app.openSideChatDrawer();
+  assert.equal(el("sideChatInput").value, "First blank draft");
+  app.handleIncomingEvent({ ok: true, op: "side_chat_erase", side_chat_id: "blank" });
+  assert.equal(el("sideChatInput").value, "");
+});
+
+test("an interrupted start recovers the unsent draft from side state or a reconnect snapshot", () => {
+  for (const source of ["snapshot", "side_chat_state"]) {
+    const { app, doc } = createAppTestHarness({ fullShell: true });
+    const el = (id) => doc.getElementById(id);
+    app.openSideChatDrawer();
+    el("sideChatInput").value = "Unsent scratch";
+    el("sideChatInput").dispatchEvent({ type: "input" });
+    el("sideChatModeBlankBtn").dispatchEvent({ type: "click" });
+    const chat = { side_chat_id: "first", mode: "blank", state: "active" };
+    app.handleIncomingEvent(
+      source === "snapshot"
+        ? { type: source, seq: 2, entries: [], work: { jobs: [] }, side_chats: [chat] }
+        : { type: source, ...chat }
+    );
+    assert.equal(el("sideChatPicker").value, "first");
+    assert.equal(el("sideChatInput").value, "");
+    assert.match(el("sideChatPicker").innerHTML, /Unsent draft/);
+    el("sideChatPicker").value = "";
+    el("sideChatPicker").dispatchEvent({ type: "change" });
+    app.handleIncomingEvent({ type: "side_chat_state", ...chat });
+    assert.equal(el("sideChatPicker").value, "");
+    assert.equal(el("sideChatInput").value, "Unsent scratch");
+    el("sideChatPicker").value = "first";
+    el("sideChatPicker").dispatchEvent({ type: "change" });
+    el("sideChatNewBtn").dispatchEvent({ type: "click" });
+    app.handleIncomingEvent({
+      ok: true,
+      op: "side_chat_start",
+      side_chat: { ...chat, side_chat_id: "second" },
+    });
+    assert.equal(el("sideChatInput").value, "");
+    el("sideChatPicker").value = "first";
+    el("sideChatPicker").dispatchEvent({ type: "change" });
+    assert.equal(el("sideChatInput").value, "");
+    el("sideChatPicker").value = "";
+    el("sideChatPicker").dispatchEvent({ type: "change" });
+    assert.equal(el("sideChatInput").value, "Unsent scratch");
+  }
+});
+
+test("another client's same-mode broadcast cannot claim a draft before our direct start reply", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  const el = (id) => doc.getElementById(id);
+  app.openSideChatDrawer();
+  el("sideChatInput").value = "Local scratch";
+  el("sideChatInput").dispatchEvent({ type: "input" });
+  el("sideChatModeBlankBtn").dispatchEvent({ type: "click" });
+  app.handleIncomingEvent({
+    type: "side_chat_state",
+    mode: "blank",
+    state: "active",
+    side_chat_id: "other",
+  });
+  assert.equal(el("sideChatInput").value, "");
+  app.handleIncomingEvent({
+    ok: true,
+    op: "side_chat_start",
+    side_chat_id: "mine",
+    side_chat: { side_chat_id: "mine", mode: "blank", state: "active" },
+  });
+  assert.equal(el("sideChatPicker").value, "mine");
+  assert.equal(el("sideChatInput").value, "Local scratch");
+  el("sideChatPicker").value = "other";
+  el("sideChatPicker").dispatchEvent({ type: "change" });
+  assert.equal(el("sideChatInput").value, "");
+});
+
+test("text typed while Blank starts follows the direct acknowledgement", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  app.openSideChatDrawer();
+  doc.getElementById("sideChatModeBlankBtn").dispatchEvent({ type: "click" });
+  const input = doc.getElementById("sideChatInput");
+  input.value = "Typed after starting";
+  input.dispatchEvent({ type: "input" });
+  app.handleIncomingEvent({
+    ok: true,
+    op: "side_chat_start",
+    side_chat: { side_chat_id: "mine", mode: "blank", state: "active" },
+  });
+  assert.equal(doc.getElementById("sideChatPicker").value, "mine");
+  assert.equal(input.value, "Typed after starting");
+});
+
+test("ambiguous reconnect keeps an unsent scratch draft selectable instead of guessing its owner", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  const el = (id) => doc.getElementById(id);
+  app.openSideChatDrawer();
+  el("sideChatInput").value = "Keep separate";
+  el("sideChatInput").dispatchEvent({ type: "input" });
+  el("sideChatModeBlankBtn").dispatchEvent({ type: "click" });
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 2,
+    entries: [],
+    work: { jobs: [] },
+    side_chats: ["one", "two"].map((id) => ({ side_chat_id: id, mode: "blank", state: "active" })),
+  });
+  assert.equal(el("sideChatInput").value, "");
+  assert.match(el("sideChatPicker").innerHTML, /Unsent draft/);
+  el("sideChatPicker").value = "";
+  el("sideChatPicker").dispatchEvent({ type: "change" });
+  assert.equal(el("sideChatInput").value, "Keep separate");
+});
+
+test("mobile side chat, thread navigation and workspace tools take turns without losing the draft", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 390 });
+  const el = (id) => doc.getElementById(id);
+  app.openSideChatDrawer();
+  assert.equal(el("mainPane").inert, true);
+  assert.equal(el("rail").inert, true);
+  el("sideChatInput").value = "Scratch";
+  el("sideChatInput").dispatchEvent({ type: "input" });
+  el("railToggleBtn").dispatchEvent({ type: "click" });
+  assert.equal(el("rail").inert, false);
+  assert.equal(el("sideDock").getAttribute("aria-hidden"), "true");
+  app.openRightDock("files");
+  assert.equal(el("rail").inert, true);
+  app.openSideChatDrawer();
+  assert.equal(app.getRightDockState().open, false);
+  assert.equal(el("sideChatInput").value, "Scratch");
+  el("railBackdrop").dispatchEvent({ type: "click" });
+  assert.equal(el("mainPane").inert, false);
+  assert.equal(el("sideChatToggleBtn").getAttribute("aria-expanded"), "false");
+});
+
+test("right thread rail grows toward the conversation and yields to tools on tight desktops", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 1024 });
+  const resizer = doc.getElementById("railResizer");
+  const initialWidth = app.getRailWidth();
+  resizer.dispatchEvent({ type: "keydown", key: "ArrowLeft", preventDefault() {} });
+  assert.equal(app.getRailWidth(), initialWidth + 24);
+  resizer.dispatchEvent({ type: "keydown", key: "ArrowRight", preventDefault() {} });
+  assert.equal(app.getRailWidth(), initialWidth);
+  app.openSideChatDrawer();
+  app.openRightDock("files");
+  assert.equal(doc.getElementById("rail").inert, true);
+  assert.ok(app.getRightDockState().width <= 1024 - 360 - 320);
+  doc.getElementById("railToggleBtn").dispatchEvent({ type: "click" });
+  assert.equal(app.getRightDockState().open, false);
+  assert.equal(doc.getElementById("rail").inert, false);
 });
 
 test("side-chat drawer toggles via Ctrl/Cmd+;, preserves draft on hide, streams deltas, and hydrates on reconnect", async () => {

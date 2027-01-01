@@ -2441,7 +2441,7 @@ pub const AssistantRunner = struct {
             if (self.shutdown.load(.acquire) or job_cancel.load(.acquire)) return false;
             if (!self.store.isRevCurrent(job_id, rev)) return false;
             const step: u64 = @min(remaining, 25);
-            self.io.sleep(.fromMilliseconds(@intCast(step)), .awake) catch {};
+            self.io.sleep(.fromMilliseconds(@intCast(step)), .awake) catch return false;
             remaining -= step;
         }
         return !self.shutdown.load(.acquire) and !job_cancel.load(.acquire) and self.store.isRevCurrent(job_id, rev);
@@ -2603,7 +2603,8 @@ pub const AssistantRunner = struct {
                     snap,
                     job_cancel,
                     err,
-                    err_detail.slice(),
+                    &err_detail,
+                    turn_deadline_ms,
                     &messages,
                     &retried_idle_timeout,
                     &idle_retries,
@@ -2692,12 +2693,25 @@ pub const AssistantRunner = struct {
         }
     }
 
+    fn retryFitsBudget(self: *AssistantRunner, id: []const u8, delay_ms: u64, turn_deadline_ms: ?i64) bool {
+        if (delay_ms > self.opts.provider_idle_timeout_ms) return false;
+        if (self.opts.stale_contact_ms > 0 and delay_ms >= self.opts.stale_contact_ms) return false;
+        if (turn_deadline_ms) |deadline| {
+            if (delay_ms >= deadline - Io.Clock.awake.now(self.io).toMilliseconds()) return false;
+        }
+        if (self.store.lineageBudget(id)) |budget| {
+            if (budget.remainingRuntimeMs(self.store.nowMs())) |left| return delay_ms < left;
+        }
+        return true;
+    }
+
     fn handleProviderAttemptError(
         self: *AssistantRunner,
         snap: WorkSnapshot,
         job_cancel: *std.atomic.Value(bool),
         err: anyerror,
-        err_detail: []const u8,
+        detail: *const provider_mod.ErrorDetail,
+        turn_deadline_ms: ?i64,
         messages: *std.ArrayList(OwnedMessage),
         retried_idle_timeout: *bool,
         idle_retries: *usize,
@@ -2739,23 +2753,31 @@ pub const AssistantRunner = struct {
             return false;
         }
         if ((err == error.Unavailable or err == error.RateLimited) and transient_retries.* < self.opts.max_transient_retries) {
+            const shift: u6 = @intCast(@min(transient_retries.*, 5));
+            const local_ms = self.opts.transient_retry_base_ms << shift;
+            const hint_ms = if (err == error.RateLimited) detail.retry_after_ms orelse 0 else 0;
+            const backoff_ms = @max(local_ms, hint_ms);
+            if (hint_ms > 0 and !self.retryFitsBudget(snap.id, backoff_ms, turn_deadline_ms)) {
+                _ = try self.applyOutcome(snap.id, snap.rev, .{ .failed = "Provider throttled (RateLimited): Retry-After exceeds the remaining wait budget." });
+                return false;
+            }
             transient_retries.* += 1;
             const note = try std.fmt.allocPrint(
                 self.allocator,
-                "Transient provider error ({s}); retrying ({d}/{d})...",
-                .{ @errorName(err), transient_retries.*, self.opts.max_transient_retries },
+                "Transient provider error ({s}); retrying in {d} ms ({d}/{d})...",
+                .{ @errorName(err), backoff_ms, transient_retries.*, self.opts.max_transient_retries },
             );
             defer self.allocator.free(note);
             _ = self.store.appendEvent(snap.id, .status, note) catch {};
+            _ = self.store.heartbeat(snap.id, note) catch {};
             self.signalWake();
-            const shift: u6 = @intCast(@min(transient_retries.* - 1, 5));
-            const backoff_ms = self.opts.transient_retry_base_ms << shift;
             if (!self.sleepInterruptible(backoff_ms, job_cancel, snap.id, snap.rev)) {
                 try self.reconcileCancelledAttempt(snap);
                 return false;
             }
             return true;
         }
+        const err_detail = detail.slice();
         if (try turn_policy.tryRecoverContextOverflow(self.allocator, messages, err, err_detail, overflow_compactions)) {
             _ = self.store.appendEvent(snap.id, .status, "Compacted earlier tool output after hitting context limit; continuing.") catch {};
             self.signalWake();
@@ -4825,11 +4847,17 @@ test "worker retries transient Unavailable and RateLimited provider errors befor
 }
 
 const TestSseProvider = struct {
-    mode: enum { silent_then_ready, slow },
+    mode: enum { silent_then_ready, slow, throttled },
+    elapsed_ms: std.atomic.Value(i64) = .init(0),
+    attempts_ms: [4]i64 = undefined,
     disconnected: std.atomic.Value(usize) = .init(0),
 
     fn serve(self: *TestSseProvider, server: *Io.net.Server, io: Io) !void {
-        const attempts: usize = if (self.mode == .silent_then_ready) 3 else 1;
+        const attempts: usize = switch (self.mode) {
+            .silent_then_ready => 3,
+            .slow => 1,
+            .throttled => 4,
+        };
         for (0..attempts) |attempt| {
             const stream = try server.accept(io);
             defer stream.close(io);
@@ -4841,6 +4869,20 @@ const TestSseProvider = struct {
             var request = try http.receiveHead();
             var body_buf: [1024]u8 = undefined;
             _ = try request.readerExpectNone(&body_buf).discardRemaining();
+
+            if (self.mode == .throttled) {
+                self.attempts_ms[attempt] = self.elapsed_ms.load(.acquire);
+                const errors = [_][]const u8{
+                    "429 Too Many Requests\r\nReTrY-AfTeR: 5",
+                    "429 Too Many Requests",
+                    "503 Service Unavailable\r\nRetry-After: 30",
+                };
+                if (attempt < errors.len) {
+                    try writer.interface.print("HTTP/1.1 {s}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", .{errors[attempt]});
+                    try writer.interface.flush();
+                    continue;
+                }
+            }
 
             try writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n");
             try writer.interface.flush();
@@ -4882,6 +4924,80 @@ const TestSseProvider = struct {
         });
     }
 };
+
+test "streaming worker observes Retry-After only on the throttled attempt and publishes one outcome" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var server = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{});
+    defer server.deinit(io);
+    var backend = TestSseProvider{ .mode = .throttled };
+    var endpoint_buf: [64]u8 = undefined;
+    var provider = try TestSseProvider.client(allocator, &server, &endpoint_buf);
+    defer provider.deinit();
+    var serving = try io.concurrent(TestSseProvider.serve, .{ &backend, &server, io });
+    defer serving.cancel(io) catch {};
+
+    const Clock = struct {
+        threadlocal var backend_ptr: *TestSseProvider = undefined;
+        fn sleep(_: ?*anyopaque, timeout: Io.Timeout) Io.Cancelable!void {
+            _ = backend_ptr.elapsed_ms.fetchAdd(timeout.duration.raw.toMilliseconds(), .release);
+        }
+    };
+    Clock.backend_ptr = &backend;
+    var vtable = io.vtable.*;
+    vtable.sleep = Clock.sleep;
+    var runner = AssistantRunner.initInMemory(allocator, .{ .userdata = io.userdata, .vtable = &vtable }, .{
+        .provider = provider.chatProvider(),
+    });
+    defer runner.deinit();
+    const ref = try runner.store.createJob(.{ .title = "Throttled", .goal = "Wait for quota" });
+    defer ref.deinit(allocator);
+    try std.testing.expect(try runner.stepOnce());
+    const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.ready, tr.state);
+    try std.testing.expectEqualStrings("Provider completed.", tr.outcome);
+    try serving.await(io);
+    try std.testing.expectEqualSlices(i64, &.{ 0, 5000, 7000, 11000 }, &backend.attempts_ms);
+    var outcomes: usize = 0;
+    var announced = false;
+    for (tr.events) |event| {
+        if (event.kind == .outcome) outcomes += 1;
+        if (event.kind == .status and std.mem.indexOf(u8, event.text, "retrying in 5000 ms") != null) announced = true;
+    }
+    try std.testing.expectEqual(1, outcomes);
+    try std.testing.expect(announced);
+}
+
+test "worker stops throttled when Retry-After cannot fit the turn or there are no retries left" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]usize{ 0, 3 }) |retries| {
+        var server = try (try Io.net.IpAddress.parseIp4("127.0.0.1", 0)).listen(io, .{});
+        defer server.deinit(io);
+        var backend = TestSseProvider{ .mode = .throttled };
+        var endpoint_buf: [64]u8 = undefined;
+        var provider = try TestSseProvider.client(allocator, &server, &endpoint_buf);
+        defer provider.deinit();
+        var serving = try io.concurrent(TestSseProvider.serve, .{ &backend, &server, io });
+        defer serving.cancel(io) catch {};
+        var runner = AssistantRunner.initInMemory(allocator, io, .{
+            .provider = provider.chatProvider(),
+            .provider_request_timeout_ms = 3000,
+            .max_transient_retries = retries,
+        });
+        defer runner.deinit();
+        const ref = try runner.store.createJob(.{ .title = "Throttled", .goal = "Stay within budget" });
+        defer ref.deinit(allocator);
+        try std.testing.expect(try runner.stepOnce());
+        const tr = (try runner.store.snapshotTranscript(ref.id)).?;
+        defer tr.deinit(allocator);
+        try std.testing.expectEqual(store_mod.JobState.failed, tr.state);
+        try std.testing.expect(std.mem.indexOf(u8, tr.outcome, "RateLimited") != null);
+        if (retries != 0) try std.testing.expect(std.mem.indexOf(u8, tr.outcome, "wait budget") != null);
+        for (tr.events) |event| try std.testing.expect(std.mem.indexOf(u8, event.text, "retrying") == null);
+    }
+}
 
 test "silent SSE requests time out, retry once per turn, and release the same worker slot" {
     const allocator = std.testing.allocator;
@@ -8266,17 +8382,17 @@ test "automatic cleanup protects local work and a reopened saved worktree resume
     allocator.free(try runGit(allocator, io, &.{ "git", "-C", repo_dir, "worktree", "add", "-q", "-b", "simplex/dlg_999", user_wt }));
     try runner.startWorkers();
     const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 5000;
-    while (true) {
-        if (Dir.cwd().statFile(io, wt_bg, .{ .follow_symlinks = false })) |_| {} else |err| {
-            if (err == error.FileNotFound) break;
-            return err;
-        }
+    while (!runner.hasGcThread() or runner.gc_running.load(.acquire)) {
         if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
         try io.sleep(.fromMilliseconds(20), .awake);
     }
     runner.stopWorkers();
     _ = try Dir.cwd().statFile(io, wt_dirty, .{ .follow_symlinks = false });
+    const dirty_contents = try Dir.cwd().readFileAlloc(io, dirty_file, allocator, .limited(128));
+    defer allocator.free(dirty_contents);
+    try std.testing.expectEqualStrings("unsaved\n", dirty_contents);
     _ = try Dir.cwd().statFile(io, user_wt, .{ .follow_symlinks = false });
+    try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wt_bg, .{ .follow_symlinks = false }));
     try std.testing.expectError(error.FileNotFound, Dir.cwd().statFile(io, wt_done, .{ .follow_symlinks = false }));
 
     const Scripted = provider_mod.ScriptedChatProvider;
