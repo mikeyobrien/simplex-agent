@@ -380,6 +380,16 @@ pub const SteerReceipt = struct {
     }
 };
 
+pub const DoneReceipt = struct {
+    id: []u8,
+    numeric_id: u64,
+    rev: u64,
+
+    pub fn deinit(self: DoneReceipt, allocator: Allocator) void {
+        allocator.free(self.id);
+    }
+};
+
 pub const AuthorizedRef = struct {
     id: []u8,
     numeric_id: u64,
@@ -2619,12 +2629,19 @@ pub const Store = struct {
     }
 
     pub fn controlWakeUpdate(self: *Store, id: []const u8, guard: ?WorkGuard, action: WakeAction, owner: ?WakeOwner) !WakeUpdate {
+        return self.controlWakeUpdateAtRevision(id, guard, action, owner, null);
+    }
+
+    pub fn controlWakeUpdateAtRevision(self: *Store, id: []const u8, guard: ?WorkGuard, action: WakeAction, owner: ?WakeOwner, expected_rev: ?u64) !WakeUpdate {
         if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
         const job_idx = self.findJobIndexLocked(id) orelse return error.DelegationUnavailable;
         const job = &self.jobs.items[job_idx];
         if (!job.authorized) return error.DelegationUnavailable;
+        if (expected_rev) |rev| {
+            if (job.rev != rev) return error.StaleRevision;
+        }
         if (guard) |expected| {
             if (!std.meta.eql(expected, workGuard(job))) return error.StaleWorkTarget;
         }
@@ -3664,6 +3681,14 @@ pub const Store = struct {
     }
 
     pub fn steerAtRevisionAs(self: *Store, id_or_handle: []const u8, guard: ?WorkGuard, raw_instruction: []const u8, actor: SteerActor) !SteerReceipt {
+        return self.steerLockedPath(id_or_handle, null, guard, raw_instruction, actor);
+    }
+
+    pub fn steerWithExpectedRev(self: *Store, id_or_handle: []const u8, expected_rev: ?u64, raw_instruction: []const u8, actor: SteerActor) !SteerReceipt {
+        return self.steerLockedPath(id_or_handle, expected_rev, null, raw_instruction, actor);
+    }
+
+    fn steerLockedPath(self: *Store, id_or_handle: []const u8, expected_rev: ?u64, guard: ?WorkGuard, raw_instruction: []const u8, actor: SteerActor) !SteerReceipt {
         if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -3671,6 +3696,7 @@ pub const Store = struct {
         const idx = self.findJobIndexLocked(id_or_handle) orelse return error.DelegationUnavailable;
         const j = &self.jobs.items[idx];
         if (!j.authorized) return error.DelegationUnavailable;
+        if (expected_rev) |rev| if (j.rev != rev) return error.StaleRevision;
         if (guard) |expected| {
             if (!std.meta.eql(expected, workGuard(j)) or !self.workActions(j).steer) return error.StaleWorkTarget;
         }
@@ -3851,6 +3877,12 @@ pub const Store = struct {
     }
 
     pub fn markHandled(self: *Store, id_or_handle: []const u8) !bool {
+        const receipt = try self.markHandledAtRevision(id_or_handle, null);
+        receipt.deinit(self.allocator);
+        return true;
+    }
+
+    pub fn markHandledAtRevision(self: *Store, id_or_handle: []const u8, expected_rev: ?u64) !DoneReceipt {
         if (!self.is_scheduler_owner) return error.AssistantReadOnly;
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
@@ -3858,11 +3890,15 @@ pub const Store = struct {
         const idx = self.findJobIndexLocked(id_or_handle) orelse return error.DelegationUnavailable;
         const j = &self.jobs.items[idx];
         if (!j.authorized) return error.DelegationUnavailable;
+        if (expected_rev) |rev| if (j.rev != rev) return error.StaleRevision;
         if (j.parent_id != null and j.recipient_kind == .delegation) return error.NotUserFacing;
         if (j.state != .ready and !j.state.isFailure() and j.state != .paused and j.state != .contact_lost) {
             return error.JobNotReady;
         }
-        return self.markHandledLocked(j);
+        const id = try self.allocator.dupe(u8, j.id);
+        errdefer self.allocator.free(id);
+        _ = try self.markHandledLocked(j);
+        return .{ .id = id, .numeric_id = j.numeric_id, .rev = j.rev };
     }
 
     pub fn markHandledByAgent(self: *Store, id_or_handle: []const u8) ![]u8 {
@@ -6234,6 +6270,36 @@ test "Work answers the blocked child and rejects a replacement question at the s
     defer after.deinit();
     try std.testing.expectEqual(@as(usize, 0), after.need_you);
     try std.testing.expectEqual(JobState.running, after.find(parent.id).?.guard.state);
+}
+
+test "revision-checked Done preserves questions and parent delivery, unguarded Done returns the latest result" {
+    const allocator = std.testing.allocator;
+    var store = Store.initInMemory(allocator, std.testing.io);
+    defer store.deinit();
+    const parent = try store.createJob(.{ .goal = "Parent" });
+    defer parent.deinit(allocator);
+    const work = (try store.claimNextQueued()).?;
+    defer work.deinit(allocator);
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(parent.id, work.rev, .{ .question = "Continue?" }));
+    try std.testing.expectError(error.JobNotReady, store.markHandledAtRevision(parent.id, work.rev));
+    const answer = try store.answerAtRevision(parent.id, work.rev, "Yes");
+    defer answer.deinit(allocator);
+    const resumed = (try store.claimNextQueued()).?;
+    defer resumed.deinit(allocator);
+    const child = try store.createJob(.{ .goal = "Child", .parent_id = parent.id, .recipient_kind = .delegation, .recipient_job_id = parent.id });
+    defer child.deinit(allocator);
+    const child_work = (try store.claimNextQueued()).?;
+    defer child_work.deinit(allocator);
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(child.id, child_work.rev, .{ .finish = "Child result" }));
+    try std.testing.expectError(error.NotUserFacing, store.markHandledAtRevision(child.id, child_work.rev));
+    try std.testing.expectEqual(.applied, try store.applyStepOutcome(parent.id, resumed.rev, .{ .finish = "Result" }));
+    try std.testing.expectError(error.StaleRevision, store.markHandledAtRevision(parent.id, work.rev));
+    try std.testing.expectError(error.ReportRequired, store.markHandledByAgent(parent.id));
+    const receipt = try store.markHandledAtRevision("#1", null);
+    defer receipt.deinit(allocator);
+    try std.testing.expectEqualStrings(parent.id, receipt.id);
+    try std.testing.expectEqual(parent.numeric_id, receipt.numeric_id);
+    try std.testing.expectEqual(answer.rev, receipt.rev);
 }
 
 test "Work acknowledges a review, restores it once, and replays expired handles" {

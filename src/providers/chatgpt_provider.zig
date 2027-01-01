@@ -802,6 +802,40 @@ test "encodes ChatGPT Responses API request with instructions, message input rol
     try std.testing.expectEqualStrings("output_text", input[1].object.get("content").?.array.items[0].object.get("type").?.string);
 }
 
+test "Responses SSE accepts terminal events without a trailing newline and preserves sink cancellation" {
+    const allocator = std.testing.allocator;
+    const delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"OK\"}\n\n";
+    const Case = struct { terminal: []const u8, reason: ?provider_mod.StopReason };
+    for ([_]Case{
+        .{ .terminal = "data: {\"type\":\"response.completed\"}", .reason = null },
+        .{ .terminal = "data: {\"type\":\"response.done\"}", .reason = null },
+        .{ .terminal = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"max_output_tokens\"}}}", .reason = .max_tokens },
+        .{ .terminal = "data: {\"type\":\"response.incomplete\",\"response\":{\"incomplete_details\":{\"reason\":\"content_filter\"}}}", .reason = .content_filtered },
+    }) |case| {
+        const body = try std.mem.concat(allocator, u8, &.{ delta, case.terminal });
+        defer allocator.free(body);
+        var reader = std.Io.Reader.fixed(body);
+        var sse = ResponsesSseAccumulator.init(allocator);
+        defer sse.deinit();
+        try http_stream.drainSseLines(allocator, &reader, &sse, null, null);
+        const response = try sse.toResponse(allocator, "fixture");
+        defer response.deinit(allocator);
+        try std.testing.expectEqualStrings("OK", response.text);
+        try std.testing.expectEqual(case.reason, response.stop_reason);
+    }
+
+    const Cancel = struct {
+        fn onDelta(_: *anyopaque, _: []const u8) bool {
+            return false;
+        }
+    };
+    var reader = std.Io.Reader.fixed(delta);
+    var sse = ResponsesSseAccumulator.init(allocator);
+    defer sse.deinit();
+    const sink = StreamSink{ .ctx = &sse, .onDelta = Cancel.onDelta };
+    try std.testing.expectError(error.Cancelled, http_stream.drainSseLines(allocator, &reader, &sse, sink, null));
+}
+
 test "ChatGPT response.incomplete content_filter is a provider block" {
     const allocator = std.testing.allocator;
     var sse = ResponsesSseAccumulator.init(allocator);

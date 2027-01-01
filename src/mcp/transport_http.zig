@@ -275,7 +275,7 @@ fn watch(io: Io, timeout_ms: i64, cancelled: *const std.atomic.Value(bool)) erro
     const started = Io.Clock.awake.now(io).toMilliseconds();
     while (!cancelled.load(.acquire)) {
         const elapsed = Io.Clock.awake.now(io).toMilliseconds() - started;
-        const remaining = @max(timeout_ms, 100) - elapsed;
+        const remaining = timeout_ms - elapsed;
         if (remaining <= 0) return error.Timeout;
         io.sleep(.fromMilliseconds(@min(remaining, 25)), .awake) catch return error.Cancelled;
     }

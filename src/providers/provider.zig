@@ -308,6 +308,7 @@ pub const ChatProvider = struct {
         Unauthorized,
         RateLimited,
         InvalidResponse,
+        StreamInterrupted,
         Cancelled,
         OutOfMemory,
     };

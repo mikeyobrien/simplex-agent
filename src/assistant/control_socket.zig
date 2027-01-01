@@ -2437,7 +2437,17 @@ pub const Server = struct {
         else
             return encodeError(self.allocator, "invalid_request", "wake_control 'action' must be run_now, snooze, or drop.");
 
-        const update = self.runner.controlWake(id, action) catch |err| switch (err) {
+        var expected_rev: ?u64 = null;
+        if (obj.get("rev")) |rev| {
+            if (rev != .null) {
+                if (rev != .integer or rev.integer < 0) {
+                    return encodeError(self.allocator, "invalid_request", "wake_control 'rev' must be a non-negative integer.");
+                }
+                expected_rev = @intCast(rev.integer);
+            }
+        }
+        const update = self.runner.controlWakeAtRevision(id, action, expected_rev) catch |err| switch (err) {
+            error.StaleRevision => return encodeError(self.allocator, "stale_revision", "Wake has moved to a different revision."),
             error.OutOfMemory => return error.OutOfMemory,
             error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
             error.DelegationUnavailable => return encodeError(self.allocator, "not_found", "Wake not found."),
@@ -3105,6 +3115,58 @@ fn jsonStringOr(obj: std.json.ObjectMap, key: []const u8, fallback: []const u8) 
 fn jsonIntOr(obj: std.json.ObjectMap, key: []const u8, fallback: i64) i64 {
     const val = obj.get(key) orelse return fallback;
     return if (val == .integer) val.integer else fallback;
+}
+
+test "wake_control guards one-shot and recurring wakes before any store changes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |recurring| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{ .workspace = tmp.dir });
+        defer runner.deinit();
+        const wake = try runner.store.createJob(.{
+            .goal = "Check backups",
+            .workflow = .{ .wake = .{ .trigger = if (recurring) .{ .every_ms = 60_000 } else .{ .run_after_ms = runner.store.nowMs() + 60_000 } } },
+        });
+        defer wake.deinit(allocator);
+        try runner.startControlSocket();
+        const path = runner.controlSocketPath().?;
+        const first = try sendRequest(allocator, io, path, .{ .op = "wake_control", .id = wake.id, .action = "snooze", .rev = 0 });
+        defer allocator.free(first);
+        try std.testing.expect(std.mem.indexOf(u8, first, "\"ok\":true") != null);
+        const before = (try runner.store.snapshotTranscript(wake.id)).?;
+        defer before.deinit(allocator);
+        try std.testing.expectEqual(@as(u64, 1), before.rev);
+        const version = runner.store.currentVersion();
+        for ([_][]const u8{ "run_now", "snooze", "drop" }) |action| {
+            const stale = try sendRequest(allocator, io, path, .{ .op = "wake_control", .id = wake.id, .action = action, .rev = 0 });
+            defer allocator.free(stale);
+            try std.testing.expect(std.mem.indexOf(u8, stale, "\"error\":\"stale_revision\"") != null);
+        }
+        const invalid = try sendRequest(allocator, io, path, .{ .op = "wake_control", .id = wake.id, .action = "drop", .rev = -1 });
+        defer allocator.free(invalid);
+        try std.testing.expect(std.mem.indexOf(u8, invalid, "\"error\":\"invalid_request\"") != null);
+        const after = (try runner.store.snapshotTranscript(wake.id)).?;
+        defer after.deinit(allocator);
+        try std.testing.expectEqual(version, runner.store.currentVersion());
+        try std.testing.expectEqual(before.rev, after.rev);
+        try std.testing.expectEqual(store_mod.JobState.scheduled, after.state);
+        try std.testing.expectEqual(before.workflow.wake.?.trigger.run_after_ms, after.workflow.wake.?.trigger.run_after_ms);
+        try std.testing.expectEqual(before.events.len, after.events.len);
+        try std.testing.expect((try runner.store.snapshotTranscript("dlg_2")) == null);
+        const retry = try sendRequest(allocator, io, path, .{ .op = "wake_control", .id = wake.id, .action = "snooze", .rev = after.rev });
+        defer allocator.free(retry);
+        try std.testing.expect(std.mem.indexOf(u8, retry, "\"ok\":true") != null);
+        try std.testing.expectError(error.StaleRevision, runner.store.controlWakeUpdateAtRevision(wake.id, null, .run_now, null, after.rev));
+        const updated = (try runner.store.snapshotTranscript(wake.id)).?;
+        defer updated.deinit(allocator);
+        try std.testing.expectEqual(after.rev + 1, updated.rev);
+        try std.testing.expectEqual(after.events.len + 1, updated.events.len);
+        const legacy = try sendRequest(allocator, io, path, .{ .op = "wake_control", .id = wake.id, .action = "drop" });
+        defer allocator.free(legacy);
+        try std.testing.expect(std.mem.indexOf(u8, legacy, "\"ok\":true") != null);
+    }
 }
 
 test "control socket binds 0600, unlinks stale socket only for scheduler owner, and unlinks cleanly on shutdown" {
@@ -4259,6 +4321,114 @@ test "control socket steer op records user actor in delegation transcript" {
     try std.testing.expectEqual(@as(?store_mod.SteerActor, .user), tr.events[1].actor);
     try std.testing.expectEqual(@as(usize, 1), tr.events[1].event_index);
     try std.testing.expectEqualStrings("Focus on auth middleware", tr.events[1].text);
+}
+
+test "a competing Work steer wins while the socket steer waits and its new attempt stays live" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{});
+    defer runner.deinit();
+    const job = try runner.store.createJob(.{ .goal = "Race two surfaces" });
+    defer job.deinit(allocator);
+    var view = try runner.store.workProjection();
+    defer view.deinit();
+    const guard = view.find(job.id).?.guard;
+    var cancelled = std.atomic.Value(bool).init(false);
+    defer runner.active_jobs.clearRetainingCapacity();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+    var sub = try Subscription.connect(allocator, io, runner.controlSocketPath().?, "phone");
+    defer sub.close();
+    allocator.free(try sub.nextEvent(2000));
+
+    {
+        runner.active_jobs_mutex.lockUncancelable(io);
+        defer runner.active_jobs_mutex.unlock(io);
+        try sub.sendCommand(.{ .op = "steer", .id = job.id, .rev = guard.rev, .instruction = "Old request" });
+        const deadline = std.Io.Clock.awake.now(io).toMilliseconds() + 2000;
+        while (runner.active_jobs_mutex.state.load(.acquire) != .contended) {
+            if (std.Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.TimedOut;
+            try io.sleep(.fromMilliseconds(1), .awake);
+        }
+        const winner = try runner.store.steerAtRevisionAs(job.id, guard, "New request", .user);
+        defer winner.deinit(allocator);
+        const attempt = (try runner.store.claimNextQueued()).?;
+        defer attempt.deinit(allocator);
+        try std.testing.expectEqual(guard.rev + 1, winner.rev);
+        try std.testing.expectEqual(winner.rev, attempt.rev);
+        try runner.active_jobs.append(allocator, .{ .job_id = job.id, .cancel_flag = &cancelled, .lane = .host });
+    }
+    const response = try sub.nextEvent(2000);
+    defer allocator.free(response);
+    try std.testing.expect(std.mem.indexOf(u8, response, "\"error\":\"stale_revision\"") != null);
+    try std.testing.expect(!cancelled.load(.acquire));
+    const tr = (try runner.store.snapshotTranscript(job.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(guard.rev + 1, tr.rev);
+    try std.testing.expectEqual(tr.rev, tr.ack_rev);
+    var instructions: usize = 0;
+    for (tr.events) |event| {
+        if (event.kind != .steer_sent) continue;
+        instructions += 1;
+        try std.testing.expectEqualStrings("New request", event.text);
+        try std.testing.expectEqual(.user, event.actor.?);
+    }
+    try std.testing.expectEqual(1, instructions);
+}
+
+test "socket Done rejects a replaced ready result without accepting or broadcasting it" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{});
+    defer runner.deinit();
+    const job = try runner.store.createJob(.{ .goal = "Review both revisions", .recipient_kind = .user });
+    defer job.deinit(allocator);
+    const first = (try runner.store.claimNextQueued()).?;
+    defer first.deinit(allocator);
+    try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(job.id, first.rev, .{ .finish = "Original" }));
+    const reviewed = (try runner.store.snapshotTranscript(job.id)).?;
+    defer reviewed.deinit(allocator);
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+    const path = runner.controlSocketPath().?;
+    const steer = try sendRequest(allocator, io, path, .{ .op = "steer", .id = "#1", .rev = reviewed.rev, .instruction = "Revise" });
+    defer allocator.free(steer);
+    try std.testing.expect(std.mem.indexOf(u8, steer, "\"rev\":1") != null);
+    const second = (try runner.store.claimNextQueued()).?;
+    defer second.deinit(allocator);
+    try std.testing.expectEqual(.applied, try runner.store.applyStepOutcome(job.id, second.rev, .{ .finish = "Replacement" }));
+    var sub = try Subscription.connect(allocator, io, path, "observer");
+    defer sub.close();
+    allocator.free(try sub.nextEvent(2000));
+    const before = try runner.surfaceHub().?.statusSnapshot(allocator);
+    defer before.deinit(allocator);
+    const version = runner.store.currentVersion();
+    const stale = try sendRequest(allocator, io, path, .{ .op = "done", .id = job.id, .rev = reviewed.rev });
+    defer allocator.free(stale);
+    try std.testing.expect(std.mem.indexOf(u8, stale, "\"error\":\"stale_revision\"") != null);
+    const after = try runner.surfaceHub().?.statusSnapshot(allocator);
+    defer after.deinit(allocator);
+    try std.testing.expectEqual(before.seq, after.seq);
+    try std.testing.expectEqual(version, runner.store.currentVersion());
+    const tr = (try runner.store.snapshotTranscript(job.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(.ready, tr.state);
+    try std.testing.expectEqualStrings("Replacement", tr.outcome);
+    for (tr.events) |event| try std.testing.expect(event.kind != .accepted);
+
+    const done = try sendRequest(allocator, io, path, .{ .op = "done", .id = "#1", .rev = second.rev, .client_id = "reviewer" });
+    defer allocator.free(done);
+    const receipt = try std.json.parseFromSlice(std.json.Value, allocator, done, .{});
+    defer receipt.deinit();
+    const obj = receipt.value.object;
+    try std.testing.expectEqualStrings("handled", obj.get("state").?.string);
+    try std.testing.expectEqualStrings(job.id, obj.get("id").?.string);
+    try std.testing.expectEqual(@as(i64, @intCast(second.rev)), obj.get("rev").?.integer);
+    try std.testing.expectEqualStrings("reviewer", obj.get("resolved_by").?.object.get("client_id").?.string);
 }
 
 test "socket trigger pins catalog models per job without changing the foreground selection" {
