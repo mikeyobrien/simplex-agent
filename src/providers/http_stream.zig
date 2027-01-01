@@ -85,6 +85,48 @@ pub fn checkHttpStatus(
     };
 }
 
+fn decimal(text: []const u8) ?u64 {
+    if (text.len == 0) return null;
+    var n: u64 = 0;
+    for (text) |c| {
+        if (!std.ascii.isDigit(c)) return null;
+        n = n *| 10 +| (c - '0');
+    }
+    return n;
+}
+
+fn retryAfterMs(value: []const u8, now_ms: i64) ?u64 {
+    const s = std.mem.trim(u8, value, " \t");
+    if (decimal(s)) |seconds| return seconds *| 1000;
+
+    const epoch = std.time.epoch;
+    if (s.len != 29 or !std.mem.eql(u8, s[3..5], ", ") or s[7] != ' ' or s[11] != ' ' or
+        s[16] != ' ' or s[19] != ':' or s[22] != ':' or !std.mem.eql(u8, s[25..], " GMT")) return null;
+    const day = decimal(s[5..7]) orelse return null;
+    const year: u16 = @intCast(decimal(s[12..16]) orelse return null);
+    const hour = decimal(s[17..19]) orelse return null;
+    const minute = decimal(s[20..22]) orelse return null;
+    const second = decimal(s[23..25]) orelse return null;
+    if (year < 1970 or day == 0 or hour >= 24 or minute >= 60 or second >= 60) return null;
+
+    var days: u64 = 0;
+    for (1970..year) |y| days += epoch.getDaysInYear(@intCast(y));
+    const months = [_][]const u8{ "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
+    for (months, 1..) |name, m| {
+        const count = epoch.getDaysInMonth(year, @fromBackingInt(@intCast(m)));
+        if (std.mem.eql(u8, name, s[8..11])) {
+            if (day > count) return null;
+            days += day - 1;
+            break;
+        }
+        days += count;
+    } else return null;
+    const weekdays = [_][]const u8{ "Thu", "Fri", "Sat", "Sun", "Mon", "Tue", "Wed" };
+    if (!std.mem.eql(u8, weekdays[days % 7], s[0..3])) return null;
+    const at_ms: i64 = @intCast((days * 86400 + hour * 3600 + minute * 60 + second) * 1000);
+    return if (at_ms > now_ms) @intCast(at_ms -| now_ms) else null;
+}
+
 pub fn checkHttpResponseStatus(
     allocator: std.mem.Allocator,
     response: *std.http.Client.Response,
@@ -92,8 +134,18 @@ pub fn checkHttpResponseStatus(
     auth_hint: ?[]const u8,
 ) ChatProvider.Error!void {
     const status = response.head.status;
+    if (detail) |out| out.retry_after_ms = null;
     mapHttpStatus(status) catch |err| {
         if (detail) |out| {
+            if (err == error.RateLimited) {
+                var headers = response.head.iterateHeaders();
+                while (headers.next()) |header| {
+                    if (!std.ascii.eqlIgnoreCase(header.name, "retry-after")) continue;
+                    const now = std.Io.Clock.real.now(response.request.client.io);
+                    out.retry_after_ms = retryAfterMs(header.value, now.toMilliseconds());
+                    break;
+                }
+            }
             const hint = if (err == error.Unauthorized) auth_hint else null;
             var body: BodyReader = undefined;
             if (body.init(allocator, response)) |reader| {
@@ -245,6 +297,18 @@ pub fn drainSseLines(
         if (try sse.feedLine(line_buf.written(), stream_sink, reasoning_sink) == .done) break;
         if (!hit_delimiter) break;
     }
+}
+
+test "Retry-After accepts decimal seconds and future HTTP dates without wrapping excessive waits" {
+    const now = 784111777250;
+    try std.testing.expectEqual(3000, retryAfterMs("\t003 ", now).?);
+    try std.testing.expectEqual(0, retryAfterMs("0", now).?);
+    try std.testing.expectEqual(std.math.maxInt(u64), retryAfterMs("9999999999999999999999999", now).?);
+    try std.testing.expectEqual(9750, retryAfterMs("Sun, 06 Nov 1994 08:49:47 GMT", now).?);
+    for ([_][]const u8{
+        "",                              "+3",                            "-1",                            "1.5", "3_0", "12 seconds", "Sun, 06 Nov 1994 08:49:37 GMT",
+        "Sun, 06 Nov 1994 08:49:47 UTC", "Sun, 31 Feb 1995 08:49:47 GMT", "Sun, 06 Nov 1994 08:60:47 GMT",
+    }) |value| try std.testing.expectEqual(null, retryAfterMs(value, now));
 }
 
 test "maps authentication, rate limit, client, and server HTTP statuses to provider errors" {
