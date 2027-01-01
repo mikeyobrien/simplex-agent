@@ -21,6 +21,7 @@ pub const StdioTransport = struct {
     stdio: stdio_rpc.Transport = .{},
     next_id: u64 = 1,
     supports_resources: bool = false,
+    write_failed: bool = false,
     last_error_msg: ?[]u8 = null,
 
     pub fn connect(
@@ -123,7 +124,10 @@ pub const StdioTransport = struct {
         if (cancelled.load(.acquire)) return error.Cancelled;
 
         const deadline_ms = Io.Clock.awake.now(io).toMilliseconds() +| timeout_ms;
-        try self.stdio.writeBefore(io, payload, deadline_ms, cancelled);
+        self.stdio.writeBefore(io, payload, deadline_ms, cancelled) catch |err| {
+            self.write_failed = true;
+            return err;
+        };
 
         while (true) {
             if (try self.stdio.popLine(allocator)) |line| {

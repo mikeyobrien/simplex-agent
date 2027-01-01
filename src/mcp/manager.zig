@@ -349,7 +349,7 @@ pub const Manager = struct {
         const parsed = response catch |err| {
             const elapsed_ms = elapsedSince(self.io, started);
             if (err == error.Cancelled) {
-                if (srv.lifecycle == .lazy) {
+                if (srv.lifecycle == .lazy or transport.needsReconnect(err)) {
                     slot.transport.?.close(self.allocator, self.io);
                     slot.transport = null;
                 }
@@ -364,7 +364,7 @@ pub const Manager = struct {
             self.setSlotErrorLocked(slot, err_text);
             const stdio_failed = srv.transportKind() == .stdio and
                 (err == error.ServerExited or err == error.WriteFailed or err == error.Timeout);
-            if (stdio_failed or err == error.SessionExpired) {
+            if (stdio_failed or transport.needsReconnect(err)) {
                 slot.transport.?.close(self.allocator, self.io);
                 slot.transport = null;
             }
@@ -540,7 +540,7 @@ pub const Manager = struct {
     ) !void {
         if (self.cache.getTools(srv.name, &srv.fingerprint) != null) return;
         self.refreshSlotCatalogLocked(srv, slot, cancelled) catch |err| {
-            if (err == error.SessionExpired or err == error.Cancelled) return err;
+            if (slot.transport == null or err == error.Cancelled) return err;
         };
     }
 
@@ -560,7 +560,7 @@ pub const Manager = struct {
                 error.SessionExpired => "HTTP 404: MCP session expired",
                 else => @errorName(err),
             });
-            if (err == error.SessionExpired) {
+            if (slot.transport.?.needsReconnect(err)) {
                 slot.transport.?.close(self.allocator, self.io);
                 slot.transport = null;
             }

@@ -8,6 +8,7 @@ const server =
     \\import json, pathlib, sys, time
     \\for line in sys.stdin:
     \\    req = json.loads(line)
+    \\    pause_read = False
     \\    if req["method"] == "initialize":
     \\        result = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}}}
     \\    elif req["method"] == "tools/list":
@@ -21,6 +22,9 @@ const server =
     \\            result["nextCursor"] = 2
     \\        elif mode == "malformed":
     \\            result["tools"].append({})
+    \\        elif mode == "cancel_write":
+    \\            result["nextCursor"] = "x" * 1048576
+    \\            pause_read = True
     \\        elif mode in ("slow", "cancel"):
     \\            if page == 1:
     \\                result["nextCursor"] = "2"
@@ -34,6 +38,10 @@ const server =
     \\    else:
     \\        continue
     \\    print(json.dumps({"jsonrpc":"2.0", "id":req["id"], "result":result}), flush=True)
+    \\    if pause_read:
+    \\        assert sys.stdin.read(1) == "{"
+    \\        pathlib.Path("waiting").touch()
+    \\        time.sleep(5)
 ;
 
 fn expectComplete(manager: *Manager) !void {
@@ -65,7 +73,7 @@ test "stdio tools/list commits only terminal catalogs and preserves the last com
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "server.py", .data = server });
     try tmp.dir.writeFile(io, .{ .sub_path = ".mcp.json", .data =
-        \\{"mcpServers":{"demo":{"command":"python3","args":["server.py"],"callTimeoutSec":1,
+        \\{"mcpServers":{"demo":{"command":"python3","args":["server.py"],"callTimeoutSec":1,"lifecycle":"keep-alive",
         \\ "allowTools":["good1","good2","good32","partial1"],"denyTools":["good2"]}}}
     });
     var buf: [std.fs.max_path_bytes]u8 = undefined;
@@ -107,7 +115,6 @@ test "stdio tools/list commits only terminal catalogs and preserves the last com
         try expectComplete(&manager);
     }
 
-    try tmp.dir.writeFile(io, .{ .sub_path = "mode", .data = "cancel" });
     const Cancel = struct {
         fn onSecondPage(workspace: std.Io.Dir, flag: *std.atomic.Value(bool)) !void {
             while (true) {
@@ -123,10 +130,16 @@ test "stdio tools/list commits only terminal catalogs and preserves the last com
             }
         }
     };
-    var cancel = try io.concurrent(Cancel.onSecondPage, .{ tmp.dir, &cancelled });
-    defer cancel.cancel(io) catch {};
-    const summary = try manager.refresh("demo", &cancelled);
-    try testing.expectEqual(1, summary.failed);
-    try testing.expectEqualStrings("Cancelled", manager.slots.items[0].last_error.?);
-    try expectComplete(&manager);
+    for ([_][]const u8{ "cancel_write", "cancel" }) |mode| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "mode", .data = mode });
+        cancelled.store(false, .release);
+        var cancel = try io.concurrent(Cancel.onSecondPage, .{ tmp.dir, &cancelled });
+        defer cancel.cancel(io) catch {};
+        const summary = try manager.refresh("demo", &cancelled);
+        try testing.expectEqual(1, summary.failed);
+        try testing.expectEqualStrings("Cancelled", manager.slots.items[0].last_error.?);
+        try testing.expectEqual(std.mem.eql(u8, mode, "cancel_write"), manager.slots.items[0].transport == null);
+        try expectComplete(&manager);
+        try tmp.dir.deleteFile(io, "waiting");
+    }
 }

@@ -49,6 +49,13 @@ pub const Transport = union(config.TransportKind) {
         };
     }
 
+    pub fn needsReconnect(self: *const Transport, err: anyerror) bool {
+        return switch (self.*) {
+            .stdio => |*transport| transport.write_failed,
+            .http => err == error.SessionExpired,
+        };
+    }
+
     pub const max_tool_pages = 32;
 
     pub fn listTools(
