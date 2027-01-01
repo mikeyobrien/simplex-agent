@@ -88,6 +88,6 @@ src/mcp/
 - **Slash commands (`src/agent/commands.zig`):**
   - `/mcp` or `/mcp status` — show configured servers, lifecycle, state, and cached tool counts.
   - `/mcp tools [server]` — list cached tools without waking dormant servers.
-  - `/mcp refresh [server]` — connect, refresh `tools/list` into cache, disconnect if `lazy`.
+  - `/mcp refresh [server]` — update cached tools, then close any lazy session opened just for the refresh, even on failure. A failed server keeps its previous catalog. The summary names up to eight failures and distinguishes connection errors from `tools/list` errors. An unknown name starts no servers.
   - `/mcp stop [server]` — stop running server process(es).
   - `/stats [session|project|global]` — show overall MCP reliability and per-server successes, failures, and unresolved calls for the lifetime, 30-day, and 7-day windows.
