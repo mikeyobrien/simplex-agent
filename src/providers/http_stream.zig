@@ -258,7 +258,7 @@ pub fn contentTypeStartsWith(content_type: ?[]const u8, media_type: []const u8) 
     return std.ascii.startsWithIgnoreCase(std.mem.trimStart(u8, raw, " \t"), media_type);
 }
 
-pub const SseStatus = enum { more, done };
+pub const SseStatus = enum { more, drain_usage, done };
 
 pub const SseLine = union(enum) {
     ignore,
@@ -285,6 +285,7 @@ pub fn drainSseLines(
     var line_buf: std.Io.Writer.Allocating = .init(allocator);
     defer line_buf.deinit();
 
+    var finished = false;
     while (true) {
         line_buf.clearRetainingCapacity();
         _ = reader.streamDelimiterEnding(&line_buf.writer, '\n') catch |err| switch (err) {
@@ -294,8 +295,15 @@ pub fn drainSseLines(
         const hit_delimiter = reader.seek < reader.end;
         if (hit_delimiter) reader.toss(1);
 
-        if (try sse.feedLine(line_buf.written(), stream_sink, reasoning_sink) == .done) break;
-        if (!hit_delimiter) break;
+        switch (try sse.feedLine(line_buf.written(), stream_sink, reasoning_sink)) {
+            .more => {},
+            .drain_usage => finished = true,
+            .done => return,
+        }
+        if (!hit_delimiter) {
+            if (finished) return;
+            return error.StreamInterrupted;
+        }
     }
 }
 
