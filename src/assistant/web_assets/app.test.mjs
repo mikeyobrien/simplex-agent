@@ -5587,6 +5587,55 @@ test("a delayed side chat start keeps a hidden scratch draft with its conversati
   assert.equal(el("sideChatInput").value, "");
 });
 
+test("an interrupted start recovers the unsent draft from side state or a reconnect snapshot", () => {
+  for (const source of ["snapshot", "side_chat_state"]) {
+    const { app, doc } = createAppTestHarness({ fullShell: true });
+    const el = (id) => doc.getElementById(id);
+    app.openSideChatDrawer();
+    el("sideChatInput").value = "Unsent scratch";
+    el("sideChatInput").dispatchEvent({ type: "input" });
+    el("sideChatModeBlankBtn").dispatchEvent({ type: "click" });
+    const chat = { side_chat_id: "first", mode: "blank", state: "active" };
+    app.handleIncomingEvent(
+      source === "snapshot"
+        ? { type: source, seq: 2, entries: [], work: { jobs: [] }, side_chats: [chat] }
+        : { type: source, ...chat }
+    );
+    assert.equal(el("sideChatInput").value, "Unsent scratch");
+    el("sideChatNewBtn").dispatchEvent({ type: "click" });
+    app.handleIncomingEvent({
+      ok: true,
+      op: "side_chat_start",
+      side_chat: { ...chat, side_chat_id: "second" },
+    });
+    assert.equal(el("sideChatInput").value, "");
+    el("sideChatPicker").value = "first";
+    el("sideChatPicker").dispatchEvent({ type: "change" });
+    assert.equal(el("sideChatInput").value, "Unsent scratch");
+  }
+});
+
+test("ambiguous reconnect keeps an unsent scratch draft selectable instead of guessing its owner", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  const el = (id) => doc.getElementById(id);
+  app.openSideChatDrawer();
+  el("sideChatInput").value = "Keep separate";
+  el("sideChatInput").dispatchEvent({ type: "input" });
+  el("sideChatModeBlankBtn").dispatchEvent({ type: "click" });
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 2,
+    entries: [],
+    work: { jobs: [] },
+    side_chats: ["one", "two"].map((id) => ({ side_chat_id: id, mode: "blank", state: "active" })),
+  });
+  assert.equal(el("sideChatInput").value, "");
+  assert.match(el("sideChatPicker").innerHTML, /Unsent draft/);
+  el("sideChatPicker").value = "";
+  el("sideChatPicker").dispatchEvent({ type: "change" });
+  assert.equal(el("sideChatInput").value, "Keep separate");
+});
+
 test("mobile side chat, thread navigation and workspace tools take turns without losing the draft", () => {
   const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 390 });
   const el = (id) => doc.getElementById(id);

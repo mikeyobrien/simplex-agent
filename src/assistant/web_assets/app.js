@@ -6244,6 +6244,7 @@
 
   function getActiveSideChat(store) {
     if (!store || !store.sideChats) return null;
+    if (store.activeSideChatId === "" && store.sideChatDrafts.has("")) return null;
     if (store.activeSideChatId && store.sideChats.has(store.activeSideChatId)) {
       const current = store.sideChats.get(store.activeSideChatId);
       if (current.state !== "grace") return current;
@@ -6396,6 +6397,7 @@
       sideChatOpen: false,
       sideChatMode: "fork",
       sideChatDrafts: new Map(),
+      pendingScratchStart: null,
       sideChatUndoPending: null,
       work: normalizeWork(null),
       draft: {
@@ -6678,6 +6680,7 @@
 
     if (!type && typeof msg.op === "string" && msg.op.startsWith("side_chat_")) {
       if (msg.ok === false) {
+        if (msg.op === "side_chat_start") store.pendingScratchStart = null;
         changed.push("error", "side_chat");
         return {
           changed: changed,
@@ -6705,10 +6708,6 @@
         const up = upsertSideChatInStore(store, msg.side_chat);
         if (msg.op === "side_chat_start" && up && !up.purged) {
           store.activeSideChatId = up.id;
-          if (store.sideChatDrafts.has("")) {
-            store.sideChatDrafts.set(up.id, store.sideChatDrafts.get(""));
-            store.sideChatDrafts.delete("");
-          }
         } else if (msg.op === "side_chat_undo_close" && up && !up.purged) {
           store.activeSideChatId = up.id;
           store.sideChatOpen = true;
@@ -10318,6 +10317,32 @@
         scheduleLiveStreamPatch();
       }
       if (changed.includes("side_chat")) {
+        if (
+          store.pendingScratchStart &&
+          (changed.includes("snapshot") ||
+            res.sideChatOp === "side_chat_start" ||
+            res.sideChatState)
+        ) {
+          const pending = store.pendingScratchStart;
+          const matches = Array.from(store.sideChats.values()).filter(
+            (chat) =>
+              !pending.existing.has(chat.id) &&
+              chat.mode === pending.mode &&
+              chat.state === "active"
+          );
+          if (matches.length === 1 && store.sideChatDrafts.has("")) {
+            store.sideChatDrafts.set(matches[0].id, store.sideChatDrafts.get(""));
+            store.sideChatDrafts.delete("");
+            store.activeSideChatId = matches[0].id;
+          }
+          if (
+            matches.length ||
+            changed.includes("snapshot") ||
+            res.sideChatOp === "side_chat_start"
+          ) {
+            store.pendingScratchStart = null;
+          }
+        }
         if (changed.includes("side_chat_delta") && res.sideChatId !== store.activeSideChatId) {
           renderSideChatPicker(getActiveSideChat(store));
         } else {
@@ -16412,7 +16437,9 @@
       if (initialPrompt && initialPrompt.trim()) {
         payload.initial_prompt = initialPrompt.trim();
       }
-      sendOp(payload);
+      if (sendOp(payload) && !getActiveSideChat(store)) {
+        store.pendingScratchStart = { mode: nextMode, existing: new Set(store.sideChats.keys()) };
+      }
       renderSideChatDrawer();
     }
 
@@ -16453,21 +16480,26 @@
       if (els.sideChatPicker) {
         const chats = Array.from(store.sideChats.values()).filter((chat) => chat.state !== "grace");
         const picker = els.sideChatPicker;
-        picker.classList.toggle("hidden", chats.length < 2);
-        const options = chats
-          .map((chat, index) => {
-            const first = chat.entries.find((entry) => entry.role === "user");
-            const label = first?.text.trim().slice(0, 64) || "Side chat " + (index + 1);
-            const status = chat.busy ? " · Working" : chat.state === "frozen" ? " · Frozen" : "";
-            return (
-              '<option value="' +
-              escapeHtml(chat.id) +
-              '">' +
-              escapeHtml(label + status) +
-              "</option>"
-            );
-          })
-          .join("");
+        const scratch = store.sideChatDrafts.get("")
+          ? '<option value="">Unsent draft</option>'
+          : "";
+        picker.classList.toggle("hidden", chats.length < (scratch ? 1 : 2));
+        const options =
+          scratch +
+          chats
+            .map((chat, index) => {
+              const first = chat.entries.find((entry) => entry.role === "user");
+              const label = first?.text.trim().slice(0, 64) || "Side chat " + (index + 1);
+              const status = chat.busy ? " · Working" : chat.state === "frozen" ? " · Frozen" : "";
+              return (
+                '<option value="' +
+                escapeHtml(chat.id) +
+                '">' +
+                escapeHtml(label + status) +
+                "</option>"
+              );
+            })
+            .join("");
         if (picker.innerHTML !== options) picker.innerHTML = options;
         picker.value = active?.id || "";
       }
@@ -22145,6 +22177,11 @@
       }
       if (els.sideChatPicker) {
         els.sideChatPicker.addEventListener("change", function () {
+          if (!els.sideChatPicker.value && store.sideChatDrafts.has("")) {
+            store.activeSideChatId = "";
+            renderSideChatDrawer();
+            return;
+          }
           const chat = store.sideChats.get(els.sideChatPicker.value);
           if (!chat || chat.state === "grace") return;
           store.activeSideChatId = chat.id;
