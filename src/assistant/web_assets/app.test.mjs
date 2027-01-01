@@ -5654,6 +5654,22 @@ test("another client's same-mode broadcast cannot claim a draft before our direc
   assert.equal(el("sideChatInput").value, "");
 });
 
+test("text typed while Blank starts follows the direct acknowledgement", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  app.openSideChatDrawer();
+  doc.getElementById("sideChatModeBlankBtn").dispatchEvent({ type: "click" });
+  const input = doc.getElementById("sideChatInput");
+  input.value = "Typed after starting";
+  input.dispatchEvent({ type: "input" });
+  app.handleIncomingEvent({
+    ok: true,
+    op: "side_chat_start",
+    side_chat: { side_chat_id: "mine", mode: "blank", state: "active" },
+  });
+  assert.equal(doc.getElementById("sideChatPicker").value, "mine");
+  assert.equal(input.value, "Typed after starting");
+});
+
 test("ambiguous reconnect keeps an unsent scratch draft selectable instead of guessing its owner", () => {
   const { app, doc } = createAppTestHarness({ fullShell: true });
   const el = (id) => doc.getElementById(id);

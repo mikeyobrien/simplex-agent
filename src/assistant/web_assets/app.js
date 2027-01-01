@@ -16423,7 +16423,7 @@
         payload.initial_prompt = initialPrompt.trim();
       }
       if (sendOp(payload)) {
-        store.pendingScratchStart = !getActiveSideChat(store) && store.sideChatDrafts.has("");
+        store.pendingScratchStart = !getActiveSideChat(store);
       }
       renderSideChatDrawer();
     }
