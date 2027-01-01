@@ -5318,6 +5318,134 @@ test("Clicking a file:// link in chat intercepts cleanly and opens Right-Dock Fi
   assert.equal(app.getRightDockState().file.rawMode, true);
 });
 
+function createFilesPickerHarness() {
+  const searches = [];
+  const opened = [];
+  const { app, doc, win } = createAppTestHarness({
+    fullShell: true,
+    fetch(url) {
+      const { pathname, searchParams } = new URL(url, "http://localhost");
+      if (pathname === "/api/dock/files") {
+        return new Promise((resolve, reject) => {
+          searches.push({ query: searchParams.get("q"), resolve, reject });
+        });
+      }
+      assert.equal(pathname, "/api/dock/file");
+      const path = searchParams.get("path");
+      opened.push(path);
+      return { ok: true, json: async () => ({ ok: true, path, content: "Open file" }) };
+    },
+  });
+  const body = doc.getElementById("dockBody");
+  const input = () => body.querySelector("#dockFileSearchInput");
+  let timer;
+  win.setTimeout = (fn) => (timer = fn);
+  win.clearTimeout = () => {
+    timer = null;
+  };
+  function type(query) {
+    input().focus();
+    input().value = query;
+    input().dispatchEvent({ type: "input" });
+  }
+  function search(query) {
+    if (timer) {
+      const run = timer;
+      timer = null;
+      run();
+    }
+    const request = searches.shift();
+    assert.equal(request.query, query);
+    return request;
+  }
+  const enter = () => input().dispatchEvent({ type: "keydown", key: "Enter" });
+  return { app, doc, body, input, type, search, enter, opened };
+}
+
+function filesResponse(...paths) {
+  const files = paths.map((path) => ({ path, rel_path: path }));
+  return { ok: true, json: async () => ({ ok: true, files }) };
+}
+
+test("Files invalidates rows and in-flight searches before the next debounce", async () => {
+  const { app, body, type, search, enter, opened } = createFilesPickerHarness();
+  app.openRightDock("files");
+  search("").resolve(filesResponse("alpha.js"));
+  await new Promise(setImmediate);
+  assert.ok(body.querySelector('[data-dock-open-file="alpha.js"]'));
+
+  type("beta");
+  enter();
+  assert.deepEqual(opened, []);
+  assert.equal(body.querySelector("[data-dock-open-file]"), null);
+  assert.match(body.textContent, /Searching workspace files/);
+  const beta = search("beta");
+  enter();
+  assert.deepEqual(opened, []);
+
+  type("gamma");
+  beta.resolve(filesResponse("beta.js"));
+  await new Promise(setImmediate);
+  enter();
+  assert.deepEqual(opened, []);
+  assert.equal(body.querySelector("[data-dock-open-file]"), null);
+  const gamma = search("gamma");
+  type("delta");
+  search("delta").resolve(filesResponse("delta.js"));
+  await new Promise(setImmediate);
+  gamma.resolve(filesResponse("gamma.js"));
+  await new Promise(setImmediate);
+  enter();
+  assert.deepEqual(opened, ["delta.js"]);
+});
+
+test("Files retries the current query without losing the open file or keyboard focus", async () => {
+  const { app, doc, body, input, type, search, enter, opened } = createFilesPickerHarness();
+  app.openDockFile("current.js");
+  await new Promise(setImmediate);
+  const viewer = body.querySelector("#dockCodeScroll");
+  type("alpha");
+  search("alpha").resolve(filesResponse("alpha.js"));
+  await new Promise(setImmediate);
+  type("beta");
+  for (const fail of [
+    (req) => req.reject(new Error("Offline")),
+    (req) => req.resolve({ ...filesResponse(), ok: false }),
+    (req) => req.resolve({ ok: true, json: async () => JSON.parse("{") }),
+    (req) => req.resolve({ ok: true, json: async () => ({ files: {} }) }),
+    (req) => req.resolve({ ok: true, json: async () => ({ files: [null] }) }),
+    (req) => req.resolve(filesResponse("beta.js", " ")),
+    (req) => req.resolve({ ok: true, json: async () => ({ ok: false, files: [] }) }),
+  ]) {
+    fail(search("beta"));
+    await new Promise(setImmediate);
+    enter();
+    assert.deepEqual(opened, ["current.js"]);
+    assert.strictEqual(body.querySelector("#dockCodeScroll"), viewer);
+    assert.equal(body.querySelector("[data-dock-open-file]"), null);
+    assert.doesNotMatch(body.textContent, /No matching files/);
+    const retry = body.querySelector('[data-dock-file-action="retry"]');
+    assert.equal(retry.textContent, "Retry");
+    retry.focus();
+    retry.dispatchEvent({ type: "click" });
+    assert.equal(input().value, "beta");
+    assert.strictEqual(doc.activeElement, input());
+    assert.match(body.textContent, /Searching workspace files/);
+  }
+  search("beta").resolve(filesResponse("beta.js", "beta.test.js"));
+  await new Promise(setImmediate);
+  assert.strictEqual(doc.activeElement, input());
+  assert.equal(input().value, "beta");
+  enter();
+  await new Promise(setImmediate);
+  assert.deepEqual(opened, ["current.js", "beta.js"]);
+  type("missing");
+  search("missing").resolve(filesResponse());
+  await new Promise(setImmediate);
+  assert.match(body.textContent, /No matching files/);
+  assert.doesNotMatch(body.textContent, /Retry/);
+});
+
 test("Right-Dock keyboard shortcuts open Files (Cmd+Shift+O), Diffs (Cmd+Shift+D), and Terminal (Cmd+Shift+J)", async () => {
   const execPayloads = [];
   const { app, doc } = createAppTestHarness({
