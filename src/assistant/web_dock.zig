@@ -780,6 +780,20 @@ const DiffFileJson = struct {
     patch: []const u8,
 };
 
+fn gitOptions(
+    cwd_path: []const u8,
+    argv: []const []const u8,
+    stdout_limit: usize,
+) std.process.RunOptions {
+    return .{
+        .argv = argv,
+        .cwd = .{ .path = cwd_path },
+        .stdout_limit = .limited(stdout_limit),
+        .stderr_limit = .limited(16 * 1024),
+        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
+    };
+}
+
 fn runGitBounded(
     allocator: Allocator,
     io: Io,
@@ -787,13 +801,7 @@ fn runGitBounded(
     argv: []const []const u8,
     stdout_limit: usize,
 ) error{OutOfMemory}!?std.process.RunResult {
-    return std.process.run(allocator, io, .{
-        .argv = argv,
-        .cwd = .{ .path = cwd_path },
-        .stdout_limit = .limited(stdout_limit),
-        .stderr_limit = .limited(16 * 1024),
-        .timeout = .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } },
-    }) catch |err| switch (err) {
+    return std.process.run(allocator, io, gitOptions(cwd_path, argv, stdout_limit)) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -839,11 +847,16 @@ fn parseStatusPorcelain(
     porcelain: []const u8,
     ctx: *const WorkspaceContext,
     entries: *std.ArrayList(DiffFileEntry),
-) error{OutOfMemory}!void {
+) error{OutOfMemory}!bool {
+    var complete = true;
     var lines = std.mem.splitScalar(u8, porcelain, '\n');
     while (lines.next()) |raw_line| {
+        if (raw_line.len == 0 and lines.peek() == null) break;
         const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (line.len < 4) continue;
+        if (line.len < 4 or line[2] != ' ' or lines.peek() == null) {
+            complete = false;
+            continue;
+        }
         const x = line[0];
         const y = line[1];
         var rel = std.mem.trim(u8, line[3..], " ");
@@ -853,12 +866,16 @@ fn parseStatusPorcelain(
         if (rel.len >= 2 and rel[0] == '"' and rel[rel.len - 1] == '"') {
             rel = rel[1 .. rel.len - 1];
         }
-        if (rel.len == 0 or hasTraversalSegment(rel)) continue;
+        if (rel.len == 0 or hasTraversalSegment(rel)) {
+            complete = false;
+            continue;
+        }
 
         const abs_path = try std.fs.path.join(allocator, &.{ root, rel });
         errdefer allocator.free(abs_path);
         if (isSensitivePath(abs_path, ctx.assistant_dir, ctx.home_dir)) {
             allocator.free(abs_path);
+            complete = false;
             continue;
         }
 
@@ -896,6 +913,7 @@ fn parseStatusPorcelain(
             .patch = empty_patch,
         });
     }
+    return complete;
 }
 
 fn attachUnifiedDiff(
@@ -1016,7 +1034,7 @@ pub fn handleGetDiff(
 
     const check_res = try runGitBounded(allocator, io, root, &.{ "git", "rev-parse", "--is-inside-work-tree" }, 1024);
     const is_git = blk: {
-        const res = check_res orelse break :blk false;
+        const res = check_res orelse return jsonErrorResponse(allocator, 503, "Service Unavailable", "git_unavailable", "Unable to check the Git repository.");
         defer allocator.free(res.stdout);
         defer allocator.free(res.stderr);
         if (res.term != .exited or res.term.exited != 0) break :blk false;
@@ -1031,7 +1049,8 @@ pub fn handleGetDiff(
             .roots = ctx.roots,
             .is_git_repo = false,
             .branch = "",
-            .clean = true,
+            .status_complete = false,
+            .clean = false,
             .total_additions = @as(usize, 0),
             .total_deletions = @as(usize, 0),
             .files = empty_files,
@@ -1052,19 +1071,37 @@ pub fn handleGetDiff(
         }
     }
 
+    const options = gitOptions(root, &.{ "git", "status", "--porcelain=v1", "-uall" }, 128 * 1024);
+    return repoDiff(allocator, io, ctx, root, branch_owned, std.process.run(allocator, io, options));
+}
+
+fn repoDiff(
+    allocator: Allocator,
+    io: Io,
+    ctx: *const WorkspaceContext,
+    root: []const u8,
+    branch: []const u8,
+    status: std.process.RunError!std.process.RunResult,
+) error{OutOfMemory}!DockResponse {
     var entries: std.ArrayList(DiffFileEntry) = .empty;
     defer {
         for (entries.items) |item| item.deinit(allocator);
         entries.deinit(allocator);
     }
 
-    if (try runGitBounded(allocator, io, root, &.{ "git", "status", "--porcelain=v1", "-uall" }, 128 * 1024)) |st_res| {
+    const status_error: ?[]const u8 = if (status) |st_res| blk: {
         defer allocator.free(st_res.stdout);
         defer allocator.free(st_res.stderr);
-        if (st_res.term == .exited and st_res.term.exited == 0) {
-            try parseStatusPorcelain(allocator, root, st_res.stdout, ctx, &entries);
-        }
-    }
+        const complete = try parseStatusPorcelain(allocator, root, st_res.stdout, ctx, &entries);
+        if (st_res.term != .exited or st_res.term.exited != 0) break :blk "failed";
+        if (!complete or st_res.stderr.len != 0) break :blk "incomplete";
+        break :blk null;
+    } else |err| switch (err) {
+        error.OutOfMemory => return error.OutOfMemory,
+        error.StreamTooLong => "output_limit",
+        error.Timeout => "timeout",
+        else => "failed",
+    };
 
     const diff_argv = [_][]const u8{ "git", "diff", "--no-color", "--unified=3", "--src-prefix=a/", "--dst-prefix=b/" };
     var got_head_diff = false;
@@ -1120,13 +1157,78 @@ pub fn handleGetDiff(
         .root = root,
         .roots = ctx.roots,
         .is_git_repo = true,
-        .branch = branch_owned,
-        .clean = entries.items.len == 0,
-        .total_additions = total_additions,
-        .total_deletions = total_deletions,
+        .branch = branch,
+        .status_complete = status_error == null,
+        .status_error = status_error,
+        .clean = status_error == null and entries.items.len == 0,
+        .total_additions = if (status_error == null) total_additions else null,
+        .total_deletions = if (status_error == null) total_deletions else null,
         .files = out_files,
     });
     return .{ .status = 200, .reason = "OK", .body = body };
+}
+
+test "dock diff distinguishes unavailable status, recovered changes, clean and non-worktree" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const root = buf[0..try tmp.dir.realPath(io, &buf)];
+    var roots = [_][]u8{root};
+    const ctx = WorkspaceContext{ .roots = &roots, .assistant_dir = null, .home_dir = null };
+    const init = try std.process.run(allocator, io, .{ .argv = &.{ "git", "init", "-b", "main" }, .cwd = .{ .path = root } });
+    defer allocator.free(init.stdout);
+    defer allocator.free(init.stderr);
+    try std.testing.expect(init.term == .exited and init.term.exited == 0);
+
+    const check = struct {
+        fn response(resp: DockResponse, is_repo: bool, status_error: ?[]const u8, files: usize) !void {
+            const a = std.testing.allocator;
+            defer resp.deinit(a);
+            try std.testing.expectEqual(200, resp.status);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, resp.body, .{});
+            defer parsed.deinit();
+            const data = parsed.value.object;
+            try std.testing.expectEqual(is_repo, data.get("is_git_repo").?.bool);
+            try std.testing.expectEqual(is_repo and status_error == null and files == 0, data.get("clean").?.bool);
+            try std.testing.expectEqual(is_repo and status_error == null, data.get("status_complete").?.bool);
+            try std.testing.expectEqual(files, data.get("files").?.array.items.len);
+            if (status_error) |reason| {
+                try std.testing.expectEqualStrings(reason, data.get("status_error").?.string);
+                try std.testing.expect(!data.contains("total_additions"));
+                try std.testing.expect(!data.contains("total_deletions"));
+            }
+        }
+    }.response;
+
+    try check(try handleGetDiff(allocator, io, &ctx, ".git"), false, null, 0);
+    try tmp.dir.createDirPath(io, "incoming");
+    const suffix: [220]u8 = @splat('x');
+    for (0..600) |i| {
+        var path_buf: [256]u8 = undefined;
+        const name = try std.fmt.bufPrint(&path_buf, "incoming/{d}-{s}", .{ i, &suffix });
+        try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "" });
+    }
+    try check(try handleGetDiff(allocator, io, &ctx, null), true, "output_limit", 0);
+    try tmp.dir.deleteTree(io, "incoming");
+    try check(try handleGetDiff(allocator, io, &ctx, null), true, null, 0);
+    try tmp.dir.writeFile(io, .{ .sub_path = "web.token", .data = "" });
+    try check(try handleGetDiff(allocator, io, &ctx, null), true, "incomplete", 0);
+    try tmp.dir.deleteFile(io, "web.token");
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "notes.md", .data = "Hello\n" });
+    const add = try std.process.run(allocator, io, .{ .argv = &.{ "git", "add", "notes.md" }, .cwd = .{ .path = root } });
+    defer allocator.free(add.stdout);
+    defer allocator.free(add.stderr);
+    try std.testing.expect(add.term == .exited and add.term.exited == 0);
+    try check(try repoDiff(allocator, io, &ctx, root, "", error.Timeout), true, "timeout", 1);
+    try check(try repoDiff(allocator, io, &ctx, root, "", .{
+        .term = .{ .exited = 128 },
+        .stdout = try allocator.dupe(u8, "?? other.md\n?? cut-off"),
+        .stderr = &.{},
+    }), true, "failed", 2);
+    try check(try handleGetDiff(allocator, io, &ctx, null), true, null, 1);
 }
 
 const ProcessItemJson = struct {
