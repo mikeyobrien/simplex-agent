@@ -5362,6 +5362,76 @@ test("Clicking a file:// link in chat intercepts cleanly and opens Right-Dock Fi
   assert.equal(app.getRightDockState().file.rawMode, true);
 });
 
+test("Right-Dock Diffs warns on incomplete status and retries without counting partial results", async () => {
+  const file = { rel_path: "notes.md", status: "M", additions: 1, patch: "@@ -0,0 +1 @@\n+Note\n" };
+  let result;
+  const { app, doc } = createAppTestHarness({
+    fullShell: true,
+    innerWidth: 1440,
+    fetch: async (url) => ({
+      ok: true,
+      json: async () => (url === "/api/dock/diff" ? result : { ok: true }),
+    }),
+  });
+  const body = doc.getElementById("dockBody");
+  const badge = () => app.getRightDockLenses().find((l) => l.id === "diffs").badge;
+  const retry = () => body.querySelector('[data-dock-diff-action="retry"]');
+  const repo = { ok: true, is_git_repo: true, status_complete: false, clean: false, files: [] };
+  result = { ...repo, status_error: "output_limit" };
+  app.openRightDock("diffs");
+  await new Promise(setImmediate);
+  assert.match(body.textContent, /output limit/i);
+  assert.doesNotMatch(body.textContent, /clean|not a git repository/i);
+
+  for (const [status, message] of [
+    ["timeout", /timed out/i],
+    ["failed", /Git status failed/i],
+  ]) {
+    result = { ...repo, status_error: status, files: [file] };
+    retry().dispatchEvent({ type: "click" });
+    await new Promise(setImmediate);
+    assert.match(body.textContent, message);
+    assert.match(body.textContent, /incomplete/i);
+    assert.match(body.textContent, /notes\.md/);
+    assert.ok(body.querySelector(".dock-diff-table"));
+    assert.doesNotMatch(body.textContent, /clean|1 file/i);
+    assert.equal(body.querySelector(".dock-diff-meta").querySelector(".dock-stat-add"), null);
+    assert.equal(badge(), "");
+  }
+
+  result = {
+    ...repo,
+    status_complete: true,
+    files: [file],
+    total_additions: 1,
+    total_deletions: 0,
+  };
+  retry().dispatchEvent({ type: "click" });
+  await new Promise(setImmediate);
+  assert.match(body.textContent, /1 file/);
+  assert.equal(badge(), "1");
+  assert.equal(retry(), null);
+
+  result = { ...repo, status_complete: true, clean: true };
+  app.openRightDock("diffs");
+  await new Promise(setImmediate);
+  assert.match(body.textContent, /Working tree clean/);
+  assert.equal(badge(), "");
+
+  result = { ...repo, is_git_repo: false };
+  app.openRightDock("diffs");
+  assert.doesNotMatch(body.textContent, /clean/i);
+  await new Promise(setImmediate);
+  assert.match(body.textContent, /Not a git repository/);
+  assert.equal(retry(), null);
+
+  result = { ok: true, is_git_repo: true, clean: true, files: [] };
+  app.openRightDock("diffs");
+  await new Promise(setImmediate);
+  assert.doesNotMatch(body.textContent, /clean/i);
+  assert.ok(retry());
+});
+
 function createFilesPickerHarness() {
   const searches = [];
   const opened = [];

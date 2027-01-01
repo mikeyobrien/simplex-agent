@@ -18482,17 +18482,30 @@
       const data = st.data;
       const files = data && Array.isArray(data.files) ? data.files : [];
       const branch = data && data.branch ? data.branch : "";
+      const complete =
+        data &&
+        data.is_git_repo === true &&
+        data.status_complete === true &&
+        Array.isArray(data.files);
+      const clean = complete && data.clean === true && files.length === 0;
+      const retry =
+        '<button type="button" class="dock-pill-btn" data-dock-diff-action="retry">Retry</button>';
 
       let bodyHtml = "";
       if (st.error) {
-        bodyHtml = '<div class="dock-error-banner" role="alert">' + escapeHtml(st.error) + "</div>";
-      } else if (st.loading && !data) {
+        bodyHtml =
+          '<div class="dock-error-banner" role="alert">' +
+          escapeHtml(st.error) +
+          " " +
+          retry +
+          "</div>";
+      } else if (st.loading || !data) {
         bodyHtml =
           '<div class="dock-empty"><div class="dock-empty-sub">Checking git status…</div></div>';
-      } else if (data && !data.is_git_repo) {
+      } else if (data.is_git_repo === false) {
         bodyHtml =
           '<div class="dock-empty"><div class="dock-empty-title">Not a git repository</div><div class="dock-empty-sub">No git working tree detected for this workspace.</div></div>';
-      } else if (!data || data.clean || files.length === 0) {
+      } else if (clean) {
         bodyHtml =
           '<div class="dock-empty">' +
           '<div class="dock-empty-title">Working tree clean</div>' +
@@ -18550,28 +18563,46 @@
             "</div>" +
             "</article>";
         }
-        bodyHtml = '<div class="dock-diff-scroll">' + cards + "</div>";
+        if (!complete || !files.length) {
+          const reason =
+            data.status_error === "output_limit"
+              ? "Git status exceeded the output limit."
+              : data.status_error === "timeout"
+                ? "Git status timed out."
+                : data.status_error === "failed"
+                  ? "Git status failed."
+                  : "Git could not show all changes.";
+          bodyHtml =
+            '<div class="dock-error-banner" role="alert">' +
+            reason +
+            (files.length ? " The file list may be incomplete. " : " ") +
+            retry +
+            "</div>";
+        }
+        if (cards) bodyHtml += '<div class="dock-diff-scroll">' + cards + "</div>";
       }
 
-      const showMeta = data && data.is_git_repo;
+      const showMeta = data && data.is_git_repo && (files.length > 0 || clean);
       container.innerHTML =
         '<div class="dock-lens-pane" data-lens-pane="diffs">' +
         (showMeta
           ? '<div class="dock-subbar">' +
             '<div class="dock-diff-meta">' +
             (branch ? '<span class="dock-branch-pill">' + escapeHtml(branch) + "</span>" : "") +
-            (files.length > 0
-              ? "<span>" +
-                files.length +
-                (files.length === 1 ? " file" : " files") +
-                "</span>" +
-                '<span class="dock-stat-add">+' +
-                String(data.total_additions || 0) +
-                "</span>" +
-                '<span class="dock-stat-del">-' +
-                String(data.total_deletions || 0) +
-                "</span>"
-              : "<span>Clean</span>") +
+            (!complete
+              ? "<span>Partial</span>"
+              : files.length > 0
+                ? "<span>" +
+                  files.length +
+                  (files.length === 1 ? " file" : " files") +
+                  "</span>" +
+                  '<span class="dock-stat-add">+' +
+                  String(data.total_additions || 0) +
+                  "</span>" +
+                  '<span class="dock-stat-del">-' +
+                  String(data.total_deletions || 0) +
+                  "</span>"
+                : "<span>Clean</span>") +
             "</div>" +
             (files.length > 0
               ? '<div class="dock-diff-mode-group" role="group" aria-label="Diff view mode">' +
@@ -18593,6 +18624,8 @@
       const seq = ++dockDiffState.reqSeq;
       dockDiffState.loading = true;
       dockDiffState.error = null;
+      dockDiffState.data = null;
+      setRightDockLensBadge("diffs", null);
       if (dockOpen && activeDockLensId === "diffs") renderDiffLensInto(container);
       try {
         const resp = await apiFetch("/api/dock/diff", { method: "GET" });
@@ -18603,7 +18636,8 @@
         dockDiffState.loading = false;
         if (resp.ok && data && data.ok) {
           dockDiffState.data = data;
-          const changedCount = Array.isArray(data.files) ? data.files.length : 0;
+          const changedCount =
+            data.status_complete === true && Array.isArray(data.files) ? data.files.length : 0;
           setRightDockLensBadge("diffs", changedCount > 0 ? changedCount : null);
         } else {
           dockDiffState.error = (data && data.message) || "Unable to load git diff.";
@@ -18624,7 +18658,9 @@
           e.target && e.target.closest ? e.target.closest("[data-dock-diff-action]") : null;
         if (!actEl) return;
         const act = actEl.getAttribute("data-dock-diff-action");
-        if (act === "toggle-file") {
+        if (act === "retry") {
+          fetchDockDiff(container);
+        } else if (act === "toggle-file") {
           const rel = actEl.getAttribute("data-rel-path");
           if (rel) {
             if (dockDiffState.collapsedPaths.has(rel)) dockDiffState.collapsedPaths.delete(rel);
@@ -18644,7 +18680,6 @@
       };
       diffLensHandlers = { onClick: onClick };
       container.addEventListener("click", onClick);
-      renderDiffLensInto(container);
       fetchDockDiff(container);
     }
 
