@@ -2298,6 +2298,58 @@ test("the desktop sidebar and mobile drawer show Scheduled once in Spaces and St
   }
 });
 
+test("stale wake controls refresh without replaying until the user clicks again", async () => {
+  for (const recurring of [false, true]) {
+    for (const action of ["run_now", "snooze", "drop"]) {
+      const posts = [];
+      const wake = {
+        id: "dlg_1",
+        title: "Check backups",
+        state: "scheduled",
+        workflow: { wake: { trigger: recurring ? { every_ms: 60000 } : { run_after_ms: 60000 } } },
+        actions: { run_now: true, snooze: true, cancel: true, drop: false },
+      };
+      const { app, doc } = createAppTestHarness({
+        withRail: true,
+        fetch: async (url, init) => {
+          if (url === "/api/wake") {
+            posts.push(JSON.parse(init.body));
+            if (posts.length === 1) {
+              return { ok: false, status: 409, json: async () => ({ error: "stale_revision" }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          }
+          const rev = posts.length;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ delegation: { ...wake, rev, guard: { rev } } }),
+          };
+        },
+      });
+      const el = (id) => doc.getElementById(id);
+      const button = () => el("streamInner").querySelector(`[data-wake-action="${action}"]`);
+      app.handleIncomingEvent({ type: "work_update", jobs: [{ ...wake, rev: 0 }] });
+      el("railScheduledList")
+        .querySelector('[data-delegation-id="dlg_1"]')
+        .dispatchEvent({ type: "click" });
+      await new Promise(setImmediate);
+      button().dispatchEvent({ type: "click" });
+      await new Promise(setImmediate);
+      assert.equal(posts.length, 1);
+      assert.equal(posts[0].action, action);
+      assert.equal(posts[0].rev, 0);
+      assert.equal(el("toast").textContent, "Delegation changed elsewhere — refreshed");
+      assert.equal(button().getAttribute("data-rev"), "1");
+      button().dispatchEvent({ type: "click" });
+      await new Promise(setImmediate);
+      assert.deepEqual(posts[1], { ...posts[0], rev: 1 });
+      assert.equal(posts.length, 2);
+      assert.equal(el("toast").textContent, "Wake " + action.replace("_", " "));
+    }
+  }
+});
+
 test("a wake remains accessible and moves out of Scheduled when a work update makes it active", () => {
   for (const mode of ["status", "spaces"]) {
     const { app, doc } = createAppTestHarness({ withRail: true });

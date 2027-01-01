@@ -14825,21 +14825,27 @@
           actionBtns.push(
             '<button type="button" class="quiet-btn" data-action="wake-control" data-delegation-id="' +
               escapeHtml(id) +
-              '" data-wake-action="run_now">Run now</button>'
+              '" data-wake-action="run_now"' +
+              revAttr +
+              ">Run now</button>"
           );
         }
         if (!actions || actions.snooze) {
           actionBtns.push(
             '<button type="button" class="quiet-btn" data-action="wake-control" data-delegation-id="' +
               escapeHtml(id) +
-              '" data-wake-action="snooze">Snooze 30m</button>'
+              '" data-wake-action="snooze"' +
+              revAttr +
+              ">Snooze 30m</button>"
           );
         }
-        if (!actions || actions.drop) {
+        if (!actions || actions.drop || (state === "scheduled" && actions.cancel)) {
           actionBtns.push(
             '<button type="button" class="btn-deny" data-action="wake-control" data-delegation-id="' +
               escapeHtml(id) +
-              '" data-wake-action="drop">Drop</button>'
+              '" data-wake-action="drop"' +
+              revAttr +
+              ">Drop</button>"
           );
         }
       } else if (canCancel) {
@@ -21720,7 +21726,17 @@
           if (action === "wake-control") {
             const did = actionEl.getAttribute("data-delegation-id");
             const wakeAction = actionEl.getAttribute("data-wake-action");
-            const payload = { id: did, action: wakeAction, client_id: store.clientId };
+            const rev = actionEl.getAttribute("data-rev");
+            if (!rev || !Number.isSafeInteger(Number(rev)) || Number(rev) < 0) {
+              loadDelegationDetail(did, true);
+              return;
+            }
+            const payload = {
+              id: did,
+              action: wakeAction,
+              client_id: store.clientId,
+              rev: Number(rev),
+            };
             if (wakeAction === "snooze") payload.snooze_ms = 30 * 60 * 1000;
             actionEl.disabled = true;
             postDelegationMutation("/api/wake", payload, did)

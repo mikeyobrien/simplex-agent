@@ -1681,14 +1681,18 @@ pub const AssistantRunner = struct {
     }
 
     pub fn controlWake(self: *AssistantRunner, id: []const u8, action: Store.WakeAction) !Store.WakeUpdate {
-        return self.controlWakeFor(id, action, null);
+        return self.controlWakeAtRevision(id, action, null);
     }
 
-    fn controlWakeFor(self: *AssistantRunner, id: []const u8, action: Store.WakeAction, source: ?WorkSnapshot) !Store.WakeUpdate {
+    pub fn controlWakeAtRevision(self: *AssistantRunner, id: []const u8, action: Store.WakeAction, expected_rev: ?u64) !Store.WakeUpdate {
+        return self.controlWakeFor(id, action, null, expected_rev);
+    }
+
+    fn controlWakeFor(self: *AssistantRunner, id: []const u8, action: Store.WakeAction, source: ?WorkSnapshot, expected_rev: ?u64) !Store.WakeUpdate {
         self.active_jobs_mutex.lockUncancelable(self.io);
         defer self.active_jobs_mutex.unlock(self.io);
         const owner: ?Store.WakeOwner = if (source) |snap| .{ .id = snap.id, .rev = snap.rev } else null;
-        const update = try self.store.controlWakeUpdate(id, null, action, owner);
+        const update = try self.store.controlWakeUpdateAtRevision(id, null, action, owner, expected_rev);
         self.cancelClosedAttemptsLocked(update.id);
         self.signalWake();
         return update;
@@ -1711,7 +1715,7 @@ pub const AssistantRunner = struct {
             if (value != .integer or value.integer == 0) return optionError(allocator, method, error.InvalidWakeTime);
             break :blk .{ .snooze = workflow_options.delay(value.integer) catch |err| return optionError(allocator, method, err) };
         } else .run_now;
-        const update = self.controlWakeFor(args[0].string, action, source) catch |err| return workflowError(allocator, method, err);
+        const update = self.controlWakeFor(args[0].string, action, source, null) catch |err| return workflowError(allocator, method, err);
         defer self.allocator.free(update.id);
         return .{ .json = try std.json.Stringify.valueAlloc(allocator, .{
             .id = update.id,
