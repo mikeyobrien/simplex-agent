@@ -2298,6 +2298,58 @@ test("the desktop sidebar and mobile drawer show Scheduled once in Spaces and St
   }
 });
 
+test("stale wake controls refresh without replaying until the user clicks again", async () => {
+  for (const recurring of [false, true]) {
+    for (const action of ["run_now", "snooze", "drop"]) {
+      const posts = [];
+      const wake = {
+        id: "dlg_1",
+        title: "Check backups",
+        state: "scheduled",
+        workflow: { wake: { trigger: recurring ? { every_ms: 60000 } : { run_after_ms: 60000 } } },
+        actions: { run_now: true, snooze: true, cancel: true, drop: false },
+      };
+      const { app, doc } = createAppTestHarness({
+        withRail: true,
+        fetch: async (url, init) => {
+          if (url === "/api/wake") {
+            posts.push(JSON.parse(init.body));
+            if (posts.length === 1) {
+              return { ok: false, status: 409, json: async () => ({ error: "stale_revision" }) };
+            }
+            return { ok: true, status: 200, json: async () => ({ ok: true }) };
+          }
+          const rev = posts.length;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ delegation: { ...wake, rev, guard: { rev } } }),
+          };
+        },
+      });
+      const el = (id) => doc.getElementById(id);
+      const button = () => el("streamInner").querySelector(`[data-wake-action="${action}"]`);
+      app.handleIncomingEvent({ type: "work_update", jobs: [{ ...wake, rev: 0 }] });
+      el("railScheduledList")
+        .querySelector('[data-delegation-id="dlg_1"]')
+        .dispatchEvent({ type: "click" });
+      await new Promise(setImmediate);
+      button().dispatchEvent({ type: "click" });
+      await new Promise(setImmediate);
+      assert.equal(posts.length, 1);
+      assert.equal(posts[0].action, action);
+      assert.equal(posts[0].rev, 0);
+      assert.equal(el("toast").textContent, "Delegation changed elsewhere — refreshed");
+      assert.equal(button().getAttribute("data-rev"), "1");
+      button().dispatchEvent({ type: "click" });
+      await new Promise(setImmediate);
+      assert.deepEqual(posts[1], { ...posts[0], rev: 1 });
+      assert.equal(posts.length, 2);
+      assert.equal(el("toast").textContent, "Wake " + action.replace("_", " "));
+    }
+  }
+});
+
 test("a wake remains accessible and moves out of Scheduled when a work update makes it active", () => {
   for (const mode of ["status", "spaces"]) {
     const { app, doc } = createAppTestHarness({ withRail: true });
@@ -5310,6 +5362,134 @@ test("Clicking a file:// link in chat intercepts cleanly and opens Right-Dock Fi
   assert.equal(app.getRightDockState().file.rawMode, true);
 });
 
+function createFilesPickerHarness() {
+  const searches = [];
+  const opened = [];
+  const { app, doc, win } = createAppTestHarness({
+    fullShell: true,
+    fetch(url) {
+      const { pathname, searchParams } = new URL(url, "http://localhost");
+      if (pathname === "/api/dock/files") {
+        return new Promise((resolve, reject) => {
+          searches.push({ query: searchParams.get("q"), resolve, reject });
+        });
+      }
+      assert.equal(pathname, "/api/dock/file");
+      const path = searchParams.get("path");
+      opened.push(path);
+      return { ok: true, json: async () => ({ ok: true, path, content: "Open file" }) };
+    },
+  });
+  const body = doc.getElementById("dockBody");
+  const input = () => body.querySelector("#dockFileSearchInput");
+  let timer;
+  win.setTimeout = (fn) => (timer = fn);
+  win.clearTimeout = () => {
+    timer = null;
+  };
+  function type(query) {
+    input().focus();
+    input().value = query;
+    input().dispatchEvent({ type: "input" });
+  }
+  function search(query) {
+    if (timer) {
+      const run = timer;
+      timer = null;
+      run();
+    }
+    const request = searches.shift();
+    assert.equal(request.query, query);
+    return request;
+  }
+  const enter = () => input().dispatchEvent({ type: "keydown", key: "Enter" });
+  return { app, doc, body, input, type, search, enter, opened };
+}
+
+function filesResponse(...paths) {
+  const files = paths.map((path) => ({ path, rel_path: path }));
+  return { ok: true, json: async () => ({ ok: true, files }) };
+}
+
+test("Files invalidates rows and in-flight searches before the next debounce", async () => {
+  const { app, body, type, search, enter, opened } = createFilesPickerHarness();
+  app.openRightDock("files");
+  search("").resolve(filesResponse("alpha.js"));
+  await new Promise(setImmediate);
+  assert.ok(body.querySelector('[data-dock-open-file="alpha.js"]'));
+
+  type("beta");
+  enter();
+  assert.deepEqual(opened, []);
+  assert.equal(body.querySelector("[data-dock-open-file]"), null);
+  assert.match(body.textContent, /Searching workspace files/);
+  const beta = search("beta");
+  enter();
+  assert.deepEqual(opened, []);
+
+  type("gamma");
+  beta.resolve(filesResponse("beta.js"));
+  await new Promise(setImmediate);
+  enter();
+  assert.deepEqual(opened, []);
+  assert.equal(body.querySelector("[data-dock-open-file]"), null);
+  const gamma = search("gamma");
+  type("delta");
+  search("delta").resolve(filesResponse("delta.js"));
+  await new Promise(setImmediate);
+  gamma.resolve(filesResponse("gamma.js"));
+  await new Promise(setImmediate);
+  enter();
+  assert.deepEqual(opened, ["delta.js"]);
+});
+
+test("Files retries the current query without losing the open file or keyboard focus", async () => {
+  const { app, doc, body, input, type, search, enter, opened } = createFilesPickerHarness();
+  app.openDockFile("current.js");
+  await new Promise(setImmediate);
+  const viewer = body.querySelector("#dockCodeScroll");
+  type("alpha");
+  search("alpha").resolve(filesResponse("alpha.js"));
+  await new Promise(setImmediate);
+  type("beta");
+  for (const fail of [
+    (req) => req.reject(new Error("Offline")),
+    (req) => req.resolve({ ...filesResponse(), ok: false }),
+    (req) => req.resolve({ ok: true, json: async () => JSON.parse("{") }),
+    (req) => req.resolve({ ok: true, json: async () => ({ files: {} }) }),
+    (req) => req.resolve({ ok: true, json: async () => ({ files: [null] }) }),
+    (req) => req.resolve(filesResponse("beta.js", " ")),
+    (req) => req.resolve({ ok: true, json: async () => ({ ok: false, files: [] }) }),
+  ]) {
+    fail(search("beta"));
+    await new Promise(setImmediate);
+    enter();
+    assert.deepEqual(opened, ["current.js"]);
+    assert.strictEqual(body.querySelector("#dockCodeScroll"), viewer);
+    assert.equal(body.querySelector("[data-dock-open-file]"), null);
+    assert.doesNotMatch(body.textContent, /No matching files/);
+    const retry = body.querySelector('[data-dock-file-action="retry"]');
+    assert.equal(retry.textContent, "Retry");
+    retry.focus();
+    retry.dispatchEvent({ type: "click" });
+    assert.equal(input().value, "beta");
+    assert.strictEqual(doc.activeElement, input());
+    assert.match(body.textContent, /Searching workspace files/);
+  }
+  search("beta").resolve(filesResponse("beta.js", "beta.test.js"));
+  await new Promise(setImmediate);
+  assert.strictEqual(doc.activeElement, input());
+  assert.equal(input().value, "beta");
+  enter();
+  await new Promise(setImmediate);
+  assert.deepEqual(opened, ["current.js", "beta.js"]);
+  type("missing");
+  search("missing").resolve(filesResponse());
+  await new Promise(setImmediate);
+  assert.match(body.textContent, /No matching files/);
+  assert.doesNotMatch(body.textContent, /Retry/);
+});
+
 test("Right-Dock keyboard shortcuts open Files (Cmd+Shift+O), Diffs (Cmd+Shift+D), and Terminal (Cmd+Shift+J)", async () => {
   const execPayloads = [];
   const { app, doc } = createAppTestHarness({
@@ -5567,6 +5747,65 @@ test("side chat switches live conversations without sharing drafts or replacing 
   assert.doesNotMatch(picker.innerHTML, /alpha/);
 });
 
+test("More folds appearance and offers shortcuts only when the header lacks a destination", () => {
+  const { doc } = createAppTestHarness({ fullShell: true });
+  const el = (id) => doc.getElementById(id);
+  const click = (id) => el(id).dispatchEvent({ type: "click", stopPropagation() {} });
+  const hidden = (id) => el(id).classList.contains("hidden");
+  for (const id of ["cmdPaletteBtn", "sideChatToggleBtn", "dockToggleBtn", "ambientPill"]) {
+    el(id).getClientRects = () => [{}];
+  }
+  click("moreMenuBtn");
+  for (const id of [
+    "appearanceOptions",
+    "quickJumpItem",
+    "sideChatMenuItem",
+    "browserMenuItem",
+    "prototypesMenuItem",
+    "activityDrawerMenuItem",
+  ]) {
+    assert.ok(hidden(id), id);
+  }
+  click("appearanceBtn");
+  assert.equal(hidden("appearanceOptions"), false);
+  click("layoutCalmItem");
+  assert.ok(hidden("appearanceOptions"));
+  el("cmdPaletteBtn").getClientRects = el("ambientPill").getClientRects = () => [];
+  click("moreMenuBtn");
+  assert.equal(hidden("quickJumpItem"), false);
+  assert.equal(hidden("activityDrawerMenuItem"), false);
+});
+
+test("New starts the selected context even with history and Actions closes on chat change", () => {
+  const { app, doc, sentOps } = createAppTestHarness({ fullShell: true });
+  const el = (id) => doc.getElementById(id);
+  const click = (id) => el(id).dispatchEvent({ type: "click" });
+  app.openSideChatDrawer();
+  assert.ok(el("sideChatActionsBtn").disabled);
+  app.handleIncomingEvent({
+    type: "side_chat_state",
+    side_chat_id: "first",
+    mode: "blank",
+    state: "active",
+    entries: [{ seq: 1, role: "user", text: "Existing message" }],
+  });
+  click("sideChatNewBtn");
+  assert.deepEqual(sentOps, []);
+  assert.equal(el("sideChatNewBtn").getAttribute("aria-expanded"), "true");
+  click("sideChatModeForkBtn");
+  assert.deepEqual(sentOps, [{ op: "side_chat_start", mode: "fork" }]);
+  assert.equal(el("sideChatContextLabel").textContent, "Blank");
+  click("sideChatActionsBtn");
+  assert.equal(el("sideChatActionsBtn").getAttribute("aria-expanded"), "true");
+  app.handleIncomingEvent({
+    ok: true,
+    op: "side_chat_start",
+    side_chat: { side_chat_id: "second", mode: "fork", state: "active" },
+  });
+  assert.equal(el("sideChatActionsBtn").getAttribute("aria-expanded"), "false");
+  assert.equal(el("sideChatContextLabel").textContent, "Fork");
+});
+
 test("a delayed side chat start keeps a hidden scratch draft with its conversation until erased", () => {
   const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 390 });
   const el = (id) => doc.getElementById(id);
@@ -5612,6 +5851,7 @@ test("an interrupted start recovers the unsent draft from side state or a reconn
     el("sideChatPicker").value = "first";
     el("sideChatPicker").dispatchEvent({ type: "change" });
     el("sideChatNewBtn").dispatchEvent({ type: "click" });
+    el("sideChatModeBlankBtn").dispatchEvent({ type: "click" });
     app.handleIncomingEvent({
       ok: true,
       op: "side_chat_start",
@@ -5710,6 +5950,46 @@ test("mobile side chat, thread navigation and workspace tools take turns without
   el("railBackdrop").dispatchEvent({ type: "click" });
   assert.equal(el("mainPane").inert, false);
   assert.equal(el("sideChatToggleBtn").getAttribute("aria-expanded"), "false");
+});
+
+test("Work hides the duplicate rail once and restores the prior desktop layout on exit", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 1440 });
+  const el = (id) => doc.getElementById(id);
+  const click = (id) => el(id).dispatchEvent({ type: "click" });
+  click("navWork");
+  assert.equal(el("rail").inert, true);
+  assert.equal(el("railToggleBtn").getAttribute("aria-expanded"), "false");
+  assert.equal(doc.activeElement, el("wdSearchInput"));
+  click("railToggleBtn");
+  app.openWorkDashboard({ tab: "recent" });
+  assert.equal(el("rail").inert, false);
+  click("railToggleBtn");
+  click("backToAssistantBtn");
+  assert.equal(el("rail").inert, false);
+  click("railToggleBtn");
+  app.openWorkDashboard();
+  click("backToAssistantBtn");
+  assert.equal(el("rail").inert, true);
+});
+
+test("cold Work links keep the rail available on demand without blocking the preview", () => {
+  for (const innerWidth of [390, 1440]) {
+    const { doc } = createAppTestHarness({
+      fullShell: true,
+      boot: true,
+      innerWidth,
+      initialUrl: "/work",
+    });
+    const el = (id) => doc.getElementById(id);
+    assert.equal(el("rail").inert, true);
+    assert.equal(el("mainPane").inert, false);
+    el("railToggleBtn").dispatchEvent({ type: "click" });
+    assert.equal(el("rail").inert, false);
+    assert.equal(el("mainPane").inert, innerWidth === 390);
+    el("navAssistant").dispatchEvent({ type: "click" });
+    assert.equal(el("rail").inert, innerWidth === 390);
+    assert.equal(el("mainPane").inert, false);
+  }
 });
 
 test("right thread rail grows toward the conversation and yields to tools on tight desktops", () => {

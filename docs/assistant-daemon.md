@@ -42,6 +42,7 @@ All traffic on `control.sock` uses newline-delimited JSON (NDJSON, max 256 KiB p
 - `{"op":"steer","id":"...","instruction":"...","rev":N}` — records an instruction on the existing job. The optional revision guards against stale edits.
 - `{"op":"approve","id":"...","answer":"...","rev":N}` — answers a `needs_you` blocker with optimistic revision check.
 - `{"op":"cancel","id":"..."}` — cancels an active delegation.
+- `{"op":"wake_control","id":"dlg_1","action":"snooze","rev":0}` — `run_now`, `snooze` (optional `snooze_ms`) and `drop` accept the displayed wake revision, including zero. A mismatch returns `stale_revision` (HTTP 409 on `/api/wake`) without changing the wake. Refresh before choosing another action. Omitting `rev` or sending `null` retains the unguarded behavior for older callers.
 
 ### Reading status as an agent
 

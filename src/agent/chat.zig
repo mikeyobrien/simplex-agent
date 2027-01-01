@@ -691,6 +691,9 @@ pub const Session = struct {
         self.resetTurnEntries();
 
         const response = result catch |err| {
+            if (err == error.StreamInterrupted) {
+                if (stream_index) |index| app.removeEntry(index);
+            }
             app.finalizeRunningToolCards(true);
             app.clearQueuedUsers();
             if (has_initial_user) self.popLastMessage();
@@ -835,6 +838,7 @@ fn formatProviderErrorLabel(err: ChatProvider.Error) []const u8 {
         error.Unauthorized => "unauthorized",
         error.RateLimited => "rate limited",
         error.InvalidResponse => "invalid response",
+        error.StreamInterrupted => "provider response interrupted",
         error.Cancelled => "cancelled",
         error.OutOfMemory => "out of memory",
     };
@@ -846,6 +850,7 @@ fn formatProviderError(err: ChatProvider.Error) []const u8 {
         error.Unauthorized => "[error: unauthorized]",
         error.RateLimited => "[error: rate limited]",
         error.InvalidResponse => "[error: invalid response]",
+        error.StreamInterrupted => "[error: provider response interrupted]",
         error.Cancelled => "[error: cancelled]",
         error.OutOfMemory => "[error: out of memory]",
     };

@@ -95,16 +95,35 @@ pub fn failureKind(err: anyerror) event_log.McpFailureKind {
         error.ResourcesUnsupported, error.UnsupportedMcpProtocolVersion => .unsupported,
         error.Timeout => .timeout,
         error.RpcError => .rpc_error,
-        error.InvalidResponse, error.StreamTooLong, error.ResourceListLimitExceeded => .invalid_response,
+        error.InvalidResponse, error.StreamTooLong, error.ResourceListLimitExceeded, error.ToolListLimitExceeded, error.RepeatedToolListCursor, error.InvalidToolListCursor => .invalid_response,
         error.SessionExpired => .session_expired,
         else => .transport_error,
     };
 }
 
 pub const RefreshSummary = struct {
+    const Stage = enum { connect, catalog };
+    const Failure = struct {
+        server: []const u8,
+        stage: Stage,
+        kind: event_log.McpFailureKind,
+    };
+
     refreshed: usize = 0,
     failed: usize = 0,
     total_tools: usize = 0,
+    failures: [8]Failure = undefined,
+
+    fn recordFailure(self: *RefreshSummary, server: []const u8, stage: Stage, err: anyerror) void {
+        if (self.failed < self.failures.len) {
+            self.failures[self.failed] = .{ .server = server, .stage = stage, .kind = failureKind(err) };
+        }
+        self.failed += 1;
+    }
+
+    pub fn failureDetails(self: *const RefreshSummary) []const Failure {
+        return self.failures[0..@min(self.failed, self.failures.len)];
+    }
 };
 
 const LiveSlot = struct {
@@ -349,7 +368,7 @@ pub const Manager = struct {
         const parsed = response catch |err| {
             const elapsed_ms = elapsedSince(self.io, started);
             if (err == error.Cancelled) {
-                if (srv.lifecycle == .lazy) {
+                if (srv.lifecycle == .lazy or transport.needsReconnect(err)) {
                     slot.transport.?.close(self.allocator, self.io);
                     slot.transport = null;
                 }
@@ -364,7 +383,7 @@ pub const Manager = struct {
             self.setSlotErrorLocked(slot, err_text);
             const stdio_failed = srv.transportKind() == .stdio and
                 (err == error.ServerExited or err == error.WriteFailed or err == error.Timeout);
-            if (stdio_failed or err == error.SessionExpired) {
+            if (stdio_failed or transport.needsReconnect(err)) {
                 slot.transport.?.close(self.allocator, self.io);
                 slot.transport = null;
             }
@@ -414,7 +433,7 @@ pub const Manager = struct {
         self: *Manager,
         server_filter: ?[]const u8,
         cancelled: *const std.atomic.Value(bool),
-    ) !RefreshSummary {
+    ) error{UnknownServer}!RefreshSummary {
         self.mutex.lockUncancelable(self.io);
         defer self.mutex.unlock(self.io);
 
@@ -424,25 +443,27 @@ pub const Manager = struct {
                 if (sf.len > 0 and !std.mem.eql(u8, srv.name, sf)) continue;
             }
             const was_connected = if (self.findSlotLocked(srv.name)) |s| s.transport != null else false;
-            const slot = self.ensureConnectedLocked(srv, cancelled) catch {
-                summary.failed += 1;
+            const slot = self.ensureConnectedLocked(srv, cancelled) catch |err| {
+                summary.recordFailure(srv.name, .connect, err);
                 continue;
             };
-            self.refreshSlotCatalogLocked(srv, slot, cancelled) catch {
-                summary.failed += 1;
+            defer if (!was_connected and srv.lifecycle == .lazy) {
+                if (slot.transport) |*t| {
+                    t.close(self.allocator, self.io);
+                    slot.transport = null;
+                }
+            };
+            self.refreshSlotCatalogLocked(srv, slot, cancelled) catch |err| {
+                summary.recordFailure(srv.name, .catalog, err);
                 continue;
             };
             if (self.cache.getTools(srv.name, &srv.fingerprint)) |tools| {
                 summary.total_tools += tools.len;
             }
             summary.refreshed += 1;
-
-            if (!was_connected and srv.lifecycle == .lazy) {
-                if (slot.transport) |*t| {
-                    t.close(self.allocator, self.io);
-                    slot.transport = null;
-                }
-            }
+        }
+        if (server_filter) |sf| {
+            if (sf.len > 0 and summary.refreshed == 0 and summary.failed == 0) return error.UnknownServer;
         }
         return summary;
     }
@@ -501,9 +522,9 @@ pub const Manager = struct {
         return &self.slots.items[self.slots.items.len - 1];
     }
 
-    fn setSlotErrorLocked(self: *Manager, slot: *LiveSlot, msg: []const u8) void {
+    fn setSlotErrorLocked(self: *Manager, slot: *LiveSlot, msg: ?[]const u8) void {
         if (slot.last_error) |old| self.allocator.free(old);
-        slot.last_error = self.allocator.dupe(u8, msg) catch null;
+        slot.last_error = if (msg) |text| self.allocator.dupe(u8, text) catch null else null;
     }
 
     fn ensureConnectedLocked(
@@ -527,10 +548,7 @@ pub const Manager = struct {
         };
         slot.transport = transport;
         slot.last_used_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        if (slot.last_error) |old| {
-            self.allocator.free(old);
-            slot.last_error = null;
-        }
+        self.setSlotErrorLocked(slot, null);
 
         return slot;
     }
@@ -543,7 +561,7 @@ pub const Manager = struct {
     ) !void {
         if (self.cache.getTools(srv.name, &srv.fingerprint) != null) return;
         self.refreshSlotCatalogLocked(srv, slot, cancelled) catch |err| {
-            if (err == error.SessionExpired or err == error.Cancelled) return err;
+            if (slot.transport == null or err == error.Cancelled) return err;
         };
     }
 
@@ -555,8 +573,15 @@ pub const Manager = struct {
     ) !void {
         const timeout_ms = timeoutMillis(srv.call_timeout_sec);
         const tools = slot.transport.?.listTools(self.allocator, self.io, timeout_ms, cancelled) catch |err| {
-            if (err == error.SessionExpired) {
-                self.setSlotErrorLocked(slot, "HTTP 404: MCP session expired");
+            self.setSlotErrorLocked(slot, switch (err) {
+                error.ToolListLimitExceeded => std.fmt.comptimePrint("tools/list exceeded {d} pages", .{Transport.max_tool_pages}),
+                error.RepeatedToolListCursor => "tools/list repeated a cursor",
+                error.InvalidToolListCursor => "tools/list returned an invalid cursor",
+                error.Timeout => "tools/list timed out; check callTimeoutSec",
+                error.SessionExpired => "HTTP 404: MCP session expired",
+                else => @errorName(err),
+            });
+            if (slot.transport.?.needsReconnect(err)) {
                 slot.transport.?.close(self.allocator, self.io);
                 slot.transport = null;
             }
@@ -570,6 +595,7 @@ pub const Manager = struct {
 
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
         try self.cache.putTools(self.allocator, srv.name, &srv.fingerprint, now_ms, tools);
+        self.setSlotErrorLocked(slot, null);
         if (self.cache_path) |path| {
             self.cache.save(self.allocator, self.io, path) catch {};
         }
@@ -673,6 +699,10 @@ pub const fake_stdio_server_py =
     \\        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}, "resources": {}}, "serverInfo": {"name": "fake", "version": "1.0"}}}
     \\        print(json.dumps(resp), flush=True)
     \\    elif method == "tools/list":
+    \\        if os.path.isfile(os.environ.get("FAKE_MCP_REJECT_FILE", "")):
+    \\            message = "raw response, Authorization: " + os.environ.get("FAKE_PREFIX", "")
+    \\            print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32000, "message": message}}), flush=True)
+    \\            continue
     \\        tools = [
     \\            {"name": "echo", "description": "Echo a message with prefix", "inputSchema": {"type": "object", "properties": {"msg": {"type": "string"}}, "required": ["msg"]}},
     \\            {"name": "big", "description": "Return a 40KB payload for blob spill testing", "inputSchema": {"type": "object"}},
@@ -813,6 +843,73 @@ test "McpManager connects lazily, caches tools offline, enforces denyTools, spil
     try std.testing.expect(elapsed_ms < 2500);
 }
 
+test "McpManager refresh bounds failure details but counts every failed server" {
+    var summary = RefreshSummary{};
+    for (0..12) |_| summary.recordFailure("offline", .connect, error.Timeout);
+    try std.testing.expectEqual(12, summary.failed);
+    try std.testing.expectEqual(8, summary.failureDetails().len);
+    try std.testing.expectEqual(.timeout, summary.failureDetails()[7].kind);
+}
+
+test "McpManager refresh rejects unknown names, closes failed lazy sessions and preserves warm sessions and tools" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_mcp.py", .data = fake_stdio_server_py });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".mcp.json", .data =
+        \\{"mcpServers":{
+        \\  "archive":{"command":"python3","args":["fake_mcp.py"],"env":{"FAKE_MCP_REJECT_FILE":"reject","FAKE_MCP_SPAWN_MARKER":"archive.log"}},
+        \\  "index":{"command":"python3","args":["fake_mcp.py"],"env":{"FAKE_MCP_SPAWN_MARKER":"index.log"}}
+        \\}}
+    });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const root = path[0..try tmp.dir.realPath(io, &path)];
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    const config = try config_mod.load(allocator, io, null, root);
+    var mgr = try Manager.init(allocator, io, config, null, &env, tmp.dir);
+    defer mgr.deinit();
+    var cancelled = std.atomic.Value(bool).init(false);
+
+    try testing.expectError(error.UnknownServer, mgr.refresh("typo", &cancelled));
+    try testing.expectEqual(0, mgr.slots.items.len);
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "archive.log", .{}));
+    try testing.expectError(error.FileNotFound, tmp.dir.access(io, "index.log", .{}));
+
+    const warm = try mgr.describe(allocator, "index", "echo", &cancelled);
+    defer warm.deinit(allocator);
+    try testing.expectEqual(1, (try mgr.refresh("archive", &cancelled)).refreshed);
+    try tmp.dir.writeFile(io, .{ .sub_path = "reject", .data = "" });
+    const summary = try mgr.refresh(null, &cancelled);
+    try testing.expectEqual(1, summary.refreshed);
+    try testing.expectEqual(4, summary.total_tools);
+    try testing.expectEqual(1, summary.failed);
+    const failure = summary.failureDetails()[0];
+    try testing.expectEqualStrings("archive", failure.server);
+    try testing.expectEqual(.catalog, failure.stage);
+    try testing.expectEqual(.rpc_error, failure.kind);
+    try testing.expect(mgr.findSlotLocked("archive").?.transport == null);
+    try testing.expect(mgr.findSlotLocked("index").?.transport != null);
+    const cached = try mgr.describe(allocator, "archive", "echo", &cancelled);
+    defer cached.deinit(allocator);
+    try testing.expectEqualStrings(warm.description, cached.description);
+    try tmp.dir.deleteFile(io, "reject");
+    const retry = try mgr.refresh("archive", &cancelled);
+    try testing.expectEqual(1, retry.refreshed);
+    try testing.expectEqual(0, retry.failed);
+    try testing.expectEqual(0, mgr.stop("archive"));
+    try testing.expectEqual(1, mgr.stop("index"));
+    const spawns = try tmp.dir.readFileAlloc(io, "archive.log", allocator, .limited(256));
+    defer allocator.free(spawns);
+    try testing.expectEqualStrings("spawned\nspawned\nspawned\n", spawns);
+    const index_spawns = try tmp.dir.readFileAlloc(io, "index.log", allocator, .limited(256));
+    defer allocator.free(index_spawns);
+    try testing.expectEqualStrings("spawned\n", index_spawns);
+}
+
 test "McpManager spawns stdio server cleanly when workspace is Dir.cwd()" {
     const allocator = std.testing.allocator;
     const io = std.testing.io;
@@ -852,5 +949,6 @@ test "McpManager spawns stdio server cleanly when workspace is Dir.cwd()" {
 }
 
 test {
+    _ = @import("tool_catalog_test.zig");
     _ = @import("transport_http_test.zig");
 }

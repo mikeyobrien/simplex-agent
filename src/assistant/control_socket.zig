@@ -2437,7 +2437,17 @@ pub const Server = struct {
         else
             return encodeError(self.allocator, "invalid_request", "wake_control 'action' must be run_now, snooze, or drop.");
 
-        const update = self.runner.controlWake(id, action) catch |err| switch (err) {
+        var expected_rev: ?u64 = null;
+        if (obj.get("rev")) |rev| {
+            if (rev != .null) {
+                if (rev != .integer or rev.integer < 0) {
+                    return encodeError(self.allocator, "invalid_request", "wake_control 'rev' must be a non-negative integer.");
+                }
+                expected_rev = @intCast(rev.integer);
+            }
+        }
+        const update = self.runner.controlWakeAtRevision(id, action, expected_rev) catch |err| switch (err) {
+            error.StaleRevision => return encodeError(self.allocator, "stale_revision", "Wake has moved to a different revision."),
             error.OutOfMemory => return error.OutOfMemory,
             error.AssistantReadOnly => return encodeError(self.allocator, "read_only", "Assistant does not own the scheduler lock."),
             error.DelegationUnavailable => return encodeError(self.allocator, "not_found", "Wake not found."),
@@ -3115,6 +3125,58 @@ fn jsonStringOr(obj: std.json.ObjectMap, key: []const u8, fallback: []const u8) 
 fn jsonIntOr(obj: std.json.ObjectMap, key: []const u8, fallback: i64) i64 {
     const val = obj.get(key) orelse return fallback;
     return if (val == .integer) val.integer else fallback;
+}
+
+test "wake_control guards one-shot and recurring wakes before any store changes" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    for ([_]bool{ false, true }) |recurring| {
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{ .workspace = tmp.dir });
+        defer runner.deinit();
+        const wake = try runner.store.createJob(.{
+            .goal = "Check backups",
+            .workflow = .{ .wake = .{ .trigger = if (recurring) .{ .every_ms = 60_000 } else .{ .run_after_ms = runner.store.nowMs() + 60_000 } } },
+        });
+        defer wake.deinit(allocator);
+        try runner.startControlSocket();
+        const path = runner.controlSocketPath().?;
+        const first = try sendRequest(allocator, io, path, .{ .op = "wake_control", .id = wake.id, .action = "snooze", .rev = 0 });
+        defer allocator.free(first);
+        try std.testing.expect(std.mem.indexOf(u8, first, "\"ok\":true") != null);
+        const before = (try runner.store.snapshotTranscript(wake.id)).?;
+        defer before.deinit(allocator);
+        try std.testing.expectEqual(@as(u64, 1), before.rev);
+        const version = runner.store.currentVersion();
+        for ([_][]const u8{ "run_now", "snooze", "drop" }) |action| {
+            const stale = try sendRequest(allocator, io, path, .{ .op = "wake_control", .id = wake.id, .action = action, .rev = 0 });
+            defer allocator.free(stale);
+            try std.testing.expect(std.mem.indexOf(u8, stale, "\"error\":\"stale_revision\"") != null);
+        }
+        const invalid = try sendRequest(allocator, io, path, .{ .op = "wake_control", .id = wake.id, .action = "drop", .rev = -1 });
+        defer allocator.free(invalid);
+        try std.testing.expect(std.mem.indexOf(u8, invalid, "\"error\":\"invalid_request\"") != null);
+        const after = (try runner.store.snapshotTranscript(wake.id)).?;
+        defer after.deinit(allocator);
+        try std.testing.expectEqual(version, runner.store.currentVersion());
+        try std.testing.expectEqual(before.rev, after.rev);
+        try std.testing.expectEqual(store_mod.JobState.scheduled, after.state);
+        try std.testing.expectEqual(before.workflow.wake.?.trigger.run_after_ms, after.workflow.wake.?.trigger.run_after_ms);
+        try std.testing.expectEqual(before.events.len, after.events.len);
+        try std.testing.expect((try runner.store.snapshotTranscript("dlg_2")) == null);
+        const retry = try sendRequest(allocator, io, path, .{ .op = "wake_control", .id = wake.id, .action = "snooze", .rev = after.rev });
+        defer allocator.free(retry);
+        try std.testing.expect(std.mem.indexOf(u8, retry, "\"ok\":true") != null);
+        try std.testing.expectError(error.StaleRevision, runner.store.controlWakeUpdateAtRevision(wake.id, null, .run_now, null, after.rev));
+        const updated = (try runner.store.snapshotTranscript(wake.id)).?;
+        defer updated.deinit(allocator);
+        try std.testing.expectEqual(after.rev + 1, updated.rev);
+        try std.testing.expectEqual(after.events.len + 1, updated.events.len);
+        const legacy = try sendRequest(allocator, io, path, .{ .op = "wake_control", .id = wake.id, .action = "drop" });
+        defer allocator.free(legacy);
+        try std.testing.expect(std.mem.indexOf(u8, legacy, "\"ok\":true") != null);
+    }
 }
 
 test "control socket binds 0600, unlinks stale socket only for scheduler owner, and unlinks cleanly on shutdown" {

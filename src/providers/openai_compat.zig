@@ -837,9 +837,10 @@ pub const SseAccumulator = struct {
             };
         }
 
+        if (self.stop_reason != null) return .drain_usage;
         if (parsed.value.choices.len > 0) {
-            if (parseFinishReason(parsed.value.choices[0].finish_reason)) |reason| {
-                self.stop_reason = reason;
+            if (parsed.value.choices[0].finish_reason) |reason| {
+                if (std.mem.trim(u8, reason, " \t\r\n").len > 0) self.stop_reason = parseFinishReason(reason);
             }
             if (parsed.value.choices[0].delta) |delta| {
                 if (delta.reasoning orelse delta.reasoning_content) |reasoning_chunk| {
@@ -881,7 +882,7 @@ pub const SseAccumulator = struct {
             }
         }
 
-        return .more;
+        return if (self.stop_reason != null) .drain_usage else .more;
     }
 
     pub fn toResponse(
@@ -1318,6 +1319,43 @@ test "SSE accumulator streams content deltas, preserves reasoning, and honors si
         error.Cancelled,
         cancel_sse.feedLine("data: {\"choices\":[{\"delta\":{\"content\":\"abort\"}}]}", cancel_sink, null),
     );
+}
+
+test "chat SSE accepts a final sentinel or finish reason and drains trailing usage" {
+    const allocator = std.testing.allocator;
+    const text = "data: {\"choices\":[{\"delta\":{\"content\":\"OK\"}}]}\r\n\r\n";
+    const stop = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}";
+    const usage = "\ndata: {\"choices\":[],\"usage\":{\"completion_tokens\":7}}";
+    const Case = struct { body: []const u8, reason: ?provider_mod.StopReason, tokens: ?u64 = null };
+    for ([_]Case{
+        .{ .body = text ++ "data: [DONE]", .reason = null },
+        .{ .body = text ++ stop, .reason = .end_turn },
+        .{ .body = text ++ stop ++ usage, .reason = .end_turn, .tokens = 7 },
+        .{ .body = text ++ stop ++ usage ++ "\n\ndata: [DONE]", .reason = .end_turn, .tokens = 7 },
+        .{ .body = text ++ "data: {\"choices\":[{\"finish_reason\":\"length\"}]}\n\n", .reason = .max_tokens },
+        .{ .body = text ++ "data: {\"choices\":[{\"finish_reason\":\"content_filter\"}]}", .reason = .content_filtered },
+    }) |case| {
+        var reader = std.Io.Reader.fixed(case.body);
+        var sse = SseAccumulator.init(allocator);
+        defer sse.deinit();
+        try http_stream.drainSseLines(allocator, &reader, &sse, null, null);
+        const response = try sse.toResponse(allocator, "fixture");
+        defer response.deinit(allocator);
+        try std.testing.expectEqualStrings("OK", response.text);
+        try std.testing.expectEqual(case.reason, response.stop_reason);
+        try std.testing.expectEqual(case.tokens, response.usage.completion_tokens);
+    }
+}
+
+test "chat SSE does not mistake usage or an empty finish reason for completion" {
+    const allocator = std.testing.allocator;
+    var reader = std.Io.Reader.fixed(
+        \\data: {"choices":[{"delta":{"content":"partial"},"finish_reason":""}]}
+        \\data: {"choices":[],"usage":{"completion_tokens":7}}
+    );
+    var sse = SseAccumulator.init(allocator);
+    defer sse.deinit();
+    try std.testing.expectError(error.StreamInterrupted, http_stream.drainSseLines(allocator, &reader, &sse, null, null));
 }
 
 test "streams gzip SSE responses over HTTP and falls back cleanly when server returns JSON" {

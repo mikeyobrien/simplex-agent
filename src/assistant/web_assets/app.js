@@ -7789,6 +7789,7 @@
     let latestTurnTelemetry = new Map();
     let mobileLayout = win.innerWidth < MOBILE_BREAKPOINT;
     let desktopRailCollapsed = false;
+    let railCollapsedBeforeWork = false;
     let receivedSnapshot = false;
     let slashSelectedIdx = 0;
     let slashMatch = null;
@@ -8087,6 +8088,8 @@
       dockBackdrop: $("dockBackdrop"),
       moreMenuBtn: $("moreMenuBtn"),
       moreMenu: $("moreMenu"),
+      appearanceBtn: $("appearanceBtn"),
+      appearanceOptions: $("appearanceOptions"),
       themeToggleItem: $("themeToggleItem"),
       themeLabel: $("themeLabel"),
       layoutFollowItem: $("layoutFollowItem"),
@@ -8154,7 +8157,10 @@
       sideChatCloseBtn: $("sideChatCloseBtn"),
       sideChatEraseBtn: $("sideChatEraseBtn"),
       sideChatFrozenBanner: $("sideChatFrozenBanner"),
-      sideChatNewAfterFreezeBtn: $("sideChatNewAfterFreezeBtn"),
+      sideChatContextLabel: $("sideChatContextLabel"),
+      sideChatNewMenu: $("sideChatNewMenu"),
+      sideChatActionsBtn: $("sideChatActionsBtn"),
+      sideChatActionsMenu: $("sideChatActionsMenu"),
       sideChatStream: $("sideChatStream"),
       sideChatPromoteBar: $("sideChatPromoteBar"),
       sideChatCopyBtn: $("sideChatCopyBtn"),
@@ -8499,7 +8505,21 @@
       };
       if (!fromSearchInput) saveCurrentThreadScrollState();
       const resolved = reconcileRoute({ fromSearchInput: fromSearchInput });
+      if ((prevRouteKind === "work") !== (resolved.kind === "work")) {
+        const enteringWork = resolved.kind === "work";
+        if (enteringWork) {
+          railCollapsedBeforeWork = mobileLayout
+            ? desktopRailCollapsed
+            : els.app.classList.contains("rail-collapsed");
+        }
+        const collapse = enteringWork || railCollapsedBeforeWork;
+        if (mobileLayout) desktopRailCollapsed = collapse;
+        else toggleRail(collapse || (dockOpen && !panesFit()));
+      }
       renderAll();
+      if (prevRouteKind !== "work" && resolved.kind === "work" && !mobileLayout) {
+        els.wdSearchInput?.focus();
+      }
       if (!fromSearchInput && prevThreadChanged()) {
         restoreThreadScrollState(store.activeThread);
       }
@@ -8960,6 +8980,14 @@
         },
       },
       {
+        id: "sideMenu",
+        isOpen: () => Boolean(sideMenu),
+        outsideClick: true,
+        contains: sideMenuContains,
+        close: closeSideMenu,
+        closeOnRouteChange: true,
+      },
+      {
         id: "moreMenu",
         isOpen: function () {
           return Boolean(els.moreMenu && els.moreMenu.classList.contains("open"));
@@ -8974,8 +9002,9 @@
               target === els.moreMenuBtn
           );
         },
-        close: function () {
+        close: function (reason) {
           closeMenus();
+          if (reason === "escape") els.moreMenuBtn?.focus();
         },
         closeOnRouteChange: true,
       },
@@ -9705,11 +9734,13 @@
       const model = computeAmbientPillModel();
       if (!model.visible) {
         els.ambientPill.className = "ambient-pill hidden";
+        refreshMenuShortcuts();
         els.ambientPill.setAttribute("aria-expanded", "false");
         if (els.ambientPillText) els.ambientPillText.textContent = "";
         return;
       }
       els.ambientPill.className = "ambient-pill tone-" + model.tone;
+      refreshMenuShortcuts();
       els.ambientPill.setAttribute("aria-expanded", activityDrawerOpen ? "true" : "false");
       if (els.ambientPillText && els.ambientPillText.textContent !== model.text) {
         els.ambientPillText.textContent = model.text;
@@ -14825,21 +14856,27 @@
           actionBtns.push(
             '<button type="button" class="quiet-btn" data-action="wake-control" data-delegation-id="' +
               escapeHtml(id) +
-              '" data-wake-action="run_now">Run now</button>'
+              '" data-wake-action="run_now"' +
+              revAttr +
+              ">Run now</button>"
           );
         }
         if (!actions || actions.snooze) {
           actionBtns.push(
             '<button type="button" class="quiet-btn" data-action="wake-control" data-delegation-id="' +
               escapeHtml(id) +
-              '" data-wake-action="snooze">Snooze 30m</button>'
+              '" data-wake-action="snooze"' +
+              revAttr +
+              ">Snooze 30m</button>"
           );
         }
-        if (!actions || actions.drop) {
+        if (!actions || actions.drop || (state === "scheduled" && actions.cancel)) {
           actionBtns.push(
             '<button type="button" class="btn-deny" data-action="wake-control" data-delegation-id="' +
               escapeHtml(id) +
-              '" data-wake-action="drop">Drop</button>'
+              '" data-wake-action="drop"' +
+              revAttr +
+              ">Drop</button>"
           );
         }
       } else if (canCancel) {
@@ -16523,17 +16560,11 @@
       }
 
       const displayMode = active ? active.mode : store.sideChatMode;
-      if (els.sideChatModeForkBtn) {
-        const isFork = displayMode === "fork";
-        els.sideChatModeForkBtn.classList.toggle("active", isFork);
-        els.sideChatModeForkBtn.setAttribute("aria-pressed", isFork ? "true" : "false");
+      if (els.sideChatContextLabel) {
+        els.sideChatContextLabel.textContent = displayMode === "blank" ? "Blank" : "Fork";
       }
-      if (els.sideChatModeBlankBtn) {
-        const isBlank = displayMode === "blank";
-        els.sideChatModeBlankBtn.classList.toggle("active", isBlank);
-        els.sideChatModeBlankBtn.setAttribute("aria-pressed", isBlank ? "true" : "false");
-      }
-
+      if (els.sideChatActionsBtn) els.sideChatActionsBtn.disabled = !hasLive;
+      if (sideMenu && (!store.sideChatOpen || sideMenu.chatId !== active?.id)) closeSideMenu();
       if (els.sideChatModelLabel) {
         els.sideChatModelLabel.textContent = active && active.model ? active.model : "Local fast";
       }
@@ -17370,7 +17401,54 @@
       else openDelegationThread(id);
     }
 
+    let sideMenu = null;
+
+    function sideMenuContains(target) {
+      return sideMenu.menu.contains(target) || sideMenu.button.contains(target);
+    }
+
+    function closeSideMenu(reason) {
+      if (!sideMenu) return;
+      const { button, menu } = sideMenu;
+      sideMenu = null;
+      button.setAttribute("aria-expanded", "false");
+      menu.classList.remove("open");
+      if (reason === "escape" || reason === "selection") button.focus();
+    }
+
+    function bindSideMenu(button, menu) {
+      if (!button || !menu) return;
+      button.addEventListener("click", function () {
+        const wasOpen = sideMenu?.menu === menu;
+        closeSideMenu();
+        if (wasOpen) return;
+        sideMenu = { button, menu, chatId: getActiveSideChat(store)?.id };
+        button.setAttribute("aria-expanded", "true");
+        menu.classList.add("open");
+      });
+      menu.addEventListener("click", () => closeSideMenu("selection"));
+    }
+
+    function setAppearanceExpanded(expanded) {
+      els.appearanceBtn?.setAttribute("aria-expanded", String(expanded));
+      els.appearanceOptions?.classList.toggle("hidden", !expanded);
+    }
+
+    function refreshMenuShortcuts() {
+      if (!els.moreMenu?.classList.contains("open")) return;
+      for (const [item, trigger] of [
+        [els.quickJumpItem, els.cmdPaletteBtn],
+        [els.activityDrawerMenuItem, els.ambientPill],
+        [els.sideChatMenuItem, els.sideChatToggleBtn],
+        [els.browserMenuItem, els.dockToggleBtn],
+        [els.prototypesMenuItem, els.dockToggleBtn],
+      ]) {
+        item?.classList.toggle("hidden", Boolean(trigger?.getClientRects?.().length));
+      }
+    }
+
     function closeMenus() {
+      setAppearanceExpanded(false);
       if (els.moreMenu) els.moreMenu.classList.remove("open");
       if (els.moreMenuBtn) els.moreMenuBtn.setAttribute("aria-expanded", "false");
       closeModelPicker();
@@ -17423,7 +17501,7 @@
     const dockFilesState = {
       query: "",
       files: [],
-      loadingFiles: false,
+      listStatus: "idle",
       pickerOpen: true,
       currentFile: null,
       loadingFile: false,
@@ -17959,48 +18037,53 @@
     /* ---------------------------------------------------------------------
      * BUILT-IN LENS 1: FILES / ARTIFACTS
      * --------------------------------------------------------------------- */
+    function renderFilesPicker(container) {
+      const st = dockFilesState;
+      const picker = container.querySelector(".dock-file-picker");
+      const toggle = container.querySelector('[data-dock-file-action="toggle-picker"]');
+      if (toggle) toggle.classList.toggle("active", st.pickerOpen);
+      const hasFile = !!st.currentFile;
+      const hidden = (hasFile && !st.pickerOpen) || st.listStatus === "idle";
+      picker.classList.toggle("hidden", hidden);
+      if (hidden) {
+        picker.innerHTML = "";
+      } else if (st.listStatus === "loading") {
+        picker.innerHTML =
+          '<div class="dock-empty" role="status"><div class="dock-empty-sub">Searching workspace files…</div></div>';
+      } else if (st.listStatus === "error") {
+        picker.innerHTML =
+          '<div class="dock-empty"><div class="dock-empty-title" role="alert">Unable to search workspace files.</div>' +
+          '<button type="button" class="dock-pill-btn" data-dock-file-action="retry">Retry</button></div>';
+      } else if (st.files.length === 0) {
+        picker.innerHTML =
+          '<div class="dock-empty" role="status"><div class="dock-empty-title">No matching files</div><div class="dock-empty-sub">Type a filename or click any file:// link in chat.</div></div>';
+      } else {
+        let rows = "";
+        for (let i = 0; i < st.files.length; i++) {
+          const f = st.files[i];
+          const isSel = hasFile && st.currentFile.path === f.path;
+          rows +=
+            '<button type="button" class="dock-file-item' +
+            (isSel ? " is-selected" : "") +
+            '" data-dock-open-file="' +
+            escapeHtml(f.path) +
+            '">' +
+            '<span class="dock-file-item-path">' +
+            escapeHtml(f.rel_path) +
+            "</span>" +
+            '<span class="dock-file-item-lang">' +
+            escapeHtml(f.language || "text") +
+            "</span>" +
+            "</button>";
+        }
+        picker.innerHTML = rows;
+      }
+    }
+
     function renderFilesLensInto(container) {
       if (!container) return;
       const st = dockFilesState;
       const hasFile = !!st.currentFile;
-      const showPicker = st.pickerOpen || !hasFile;
-
-      let pickerHtml = "";
-      if (showPicker) {
-        if (st.loadingFiles && st.files.length === 0) {
-          pickerHtml =
-            '<div class="dock-file-picker' +
-            (hasFile ? "" : " is-full") +
-            '"><div class="dock-empty"><div class="dock-empty-sub">Searching workspace files…</div></div></div>';
-        } else if (st.files.length === 0) {
-          pickerHtml =
-            '<div class="dock-file-picker' +
-            (hasFile ? "" : " is-full") +
-            '"><div class="dock-empty"><div class="dock-empty-title">No matching files</div><div class="dock-empty-sub">Type a filename or click any file:// link in chat.</div></div></div>';
-        } else {
-          let rows = "";
-          for (let i = 0; i < st.files.length; i++) {
-            const f = st.files[i];
-            const isSel = hasFile && st.currentFile.path === f.path;
-            rows +=
-              '<button type="button" class="dock-file-item' +
-              (isSel ? " is-selected" : "") +
-              '" data-dock-open-file="' +
-              escapeHtml(f.path) +
-              '">' +
-              '<span class="dock-file-item-path">' +
-              escapeHtml(f.rel_path) +
-              "</span>" +
-              '<span class="dock-file-item-lang">' +
-              escapeHtml(f.language || "text") +
-              "</span>" +
-              "</button>";
-          }
-          pickerHtml =
-            '<div class="dock-file-picker' + (hasFile ? "" : " is-full") + '">' + rows + "</div>";
-        }
-      }
-
       let viewerHtml = "";
       if (st.error) {
         viewerHtml =
@@ -18086,14 +18169,14 @@
         escapeHtml(st.query) +
         '" />' +
         (hasFile
-          ? '<button type="button" class="dock-pill-btn' +
-            (st.pickerOpen ? " active" : "") +
-            '" data-dock-file-action="toggle-picker">Files</button>'
+          ? '<button type="button" class="dock-pill-btn" data-dock-file-action="toggle-picker">Files</button>'
           : "") +
-        "</div>" +
-        pickerHtml +
+        '</div><div class="dock-file-picker' +
+        (hasFile ? "" : " is-full") +
+        '"></div>' +
         viewerHtml +
         "</div>";
+      renderFilesPicker(container);
 
       if (hasFile && !st.rawMode && st.startLine != null) {
         const targetRow = container.querySelector(
@@ -18108,26 +18191,52 @@
       }
     }
 
-    async function fetchDockFilesList(container, query) {
-      const seq = ++dockFilesState.listReqSeq;
-      dockFilesState.loadingFiles = true;
-      if (dockOpen && activeDockLensId === "files") renderFilesLensInto(container);
-      try {
-        const url = "/api/dock/files?q=" + encodeURIComponent(query || "") + "&limit=60";
-        const resp = await apiFetch(url, { method: "GET" });
-        const data = await resp.json().catch(function () {
-          return {};
-        });
-        if (seq !== dockFilesState.listReqSeq) return;
-        dockFilesState.loadingFiles = false;
-        if (resp.ok && data && Array.isArray(data.files)) {
-          dockFilesState.files = data.files;
-        }
-      } catch (_) {
-        if (seq !== dockFilesState.listReqSeq) return;
-        dockFilesState.loadingFiles = false;
+    function isDockFileItem(file) {
+      return (
+        file &&
+        typeof file.path === "string" &&
+        file.path.trim() &&
+        typeof file.rel_path === "string" &&
+        file.rel_path.trim() &&
+        (file.language == null || typeof file.language === "string")
+      );
+    }
+
+    function searchDockFiles(container, debounce) {
+      const st = dockFilesState;
+      const seq = ++st.listReqSeq;
+      const query = st.query;
+      if (st.searchTimer) win.clearTimeout(st.searchTimer);
+      st.files = [];
+      st.listStatus = "loading";
+      renderFilesPicker(container);
+
+      async function load() {
+        st.searchTimer = null;
+        let files = null;
+        try {
+          const url = "/api/dock/files?q=" + encodeURIComponent(query) + "&limit=60";
+          const resp = await apiFetch(url, { method: "GET" });
+          const data = resp.ok && (await resp.json());
+          if (
+            data &&
+            (data.ok === undefined || data.ok === true) &&
+            Array.isArray(data.files) &&
+            data.files.every(isDockFileItem)
+          ) {
+            files = data.files;
+          }
+        } catch (_) {}
+        if (seq !== st.listReqSeq) return;
+        st.listStatus = files ? "ready" : "error";
+        if (files) st.files = files;
+        renderFilesPicker(container);
       }
-      if (dockOpen && activeDockLensId === "files") renderFilesLensInto(container);
+      if (debounce) {
+        st.searchTimer = win.setTimeout(load, 120);
+      } else {
+        load();
+      }
     }
 
     async function fetchDockFileContent(container, filePath, startLine, endLine) {
@@ -18216,10 +18325,18 @@
           renderFilesLensInto(container);
         } else if (act === "toggle-picker") {
           dockFilesState.pickerOpen = !dockFilesState.pickerOpen;
-          renderFilesLensInto(container);
-          if (dockFilesState.pickerOpen && dockFilesState.files.length === 0) {
-            fetchDockFilesList(container, dockFilesState.query);
+          if (
+            dockFilesState.pickerOpen &&
+            dockFilesState.files.length === 0 &&
+            dockFilesState.listStatus !== "loading"
+          ) {
+            searchDockFiles(container);
+          } else {
+            renderFilesPicker(container);
           }
+        } else if (act === "retry") {
+          container.querySelector("#dockFileSearchInput").focus();
+          searchDockFiles(container);
         }
       };
 
@@ -18227,17 +18344,17 @@
         if (!e.target || e.target.id !== "dockFileSearchInput") return;
         dockFilesState.query = e.target.value;
         dockFilesState.pickerOpen = true;
-        if (dockFilesState.searchTimer) win.clearTimeout(dockFilesState.searchTimer);
-        dockFilesState.searchTimer = win.setTimeout(function () {
-          fetchDockFilesList(container, dockFilesState.query);
-        }, 120);
+        searchDockFiles(container, true);
       };
 
       const onKeydown = function (e) {
         if (!e.target || e.target.id !== "dockFileSearchInput") return;
-        if (e.key === "Enter" && dockFilesState.files.length > 0) {
+        if (e.key === "Enter" && !e.isComposing) {
           e.preventDefault();
-          fetchDockFileContent(container, dockFilesState.files[0].path, null, null);
+          const first = container.querySelector("[data-dock-open-file]");
+          if (first && e.target.value === dockFilesState.query) {
+            fetchDockFileContent(container, first.getAttribute("data-dock-open-file"), null, null);
+          }
         }
       };
 
@@ -18258,13 +18375,14 @@
         );
       } else {
         renderFilesLensInto(container);
-        fetchDockFilesList(container, dockFilesState.query);
+        searchDockFiles(container);
       }
     }
 
     function unmountFilesLens(container) {
       dockFilesState.fileReqSeq += 1;
       dockFilesState.listReqSeq += 1;
+      if (dockFilesState.listStatus === "loading") dockFilesState.listStatus = "idle";
       if (dockFilesState.searchTimer) {
         win.clearTimeout(dockFilesState.searchTimer);
         dockFilesState.searchTimer = null;
@@ -20965,10 +21083,19 @@
       if (els.moreMenuBtn && els.moreMenu) {
         els.moreMenuBtn.addEventListener("click", function (e) {
           e.stopPropagation();
+          closeSideMenu();
+          setAppearanceExpanded(false);
           const open = els.moreMenu.classList.toggle("open");
+          refreshMenuShortcuts();
           els.moreMenuBtn.setAttribute("aria-expanded", open ? "true" : "false");
         });
       }
+      els.appearanceBtn?.addEventListener("click", function () {
+        setAppearanceExpanded(els.appearanceBtn.getAttribute("aria-expanded") !== "true");
+      });
+      doc.addEventListener("focusin", function (e) {
+        if (sideMenu && !sideMenuContains(e.target)) closeSideMenu();
+      });
       doc.addEventListener("click", function (e) {
         overlayStack.handleOutsideClick(e.target);
       });
@@ -21680,7 +21807,17 @@
           if (action === "wake-control") {
             const did = actionEl.getAttribute("data-delegation-id");
             const wakeAction = actionEl.getAttribute("data-wake-action");
-            const payload = { id: did, action: wakeAction, client_id: store.clientId };
+            const rev = actionEl.getAttribute("data-rev");
+            if (!rev || !Number.isSafeInteger(Number(rev)) || Number(rev) < 0) {
+              loadDelegationDetail(did, true);
+              return;
+            }
+            const payload = {
+              id: did,
+              action: wakeAction,
+              client_id: store.clientId,
+              rev: Number(rev),
+            };
             if (wakeAction === "snooze") payload.snooze_ms = 30 * 60 * 1000;
             actionEl.disabled = true;
             postDelegationMutation("/api/wake", payload, did)
@@ -22178,40 +22315,10 @@
           setSideChatDrawerOpen(false);
         });
       }
-      if (els.sideChatModeForkBtn) {
-        els.sideChatModeForkBtn.addEventListener("click", function () {
-          store.sideChatMode = "fork";
-          const active = getActiveSideChat(store);
-          if (!active || active.entries.length === 0) {
-            startFreshSideChat("fork");
-          } else {
-            renderSideChatDrawer();
-            showToast("Next new side chat will use Fork mode");
-          }
-        });
-      }
-      if (els.sideChatModeBlankBtn) {
-        els.sideChatModeBlankBtn.addEventListener("click", function () {
-          store.sideChatMode = "blank";
-          const active = getActiveSideChat(store);
-          if (!active || active.entries.length === 0) {
-            startFreshSideChat("blank");
-          } else {
-            renderSideChatDrawer();
-            showToast("Next new side chat will use Blank mode");
-          }
-        });
-      }
-      if (els.sideChatNewBtn) {
-        els.sideChatNewBtn.addEventListener("click", function () {
-          startFreshSideChat(store.sideChatMode);
-        });
-      }
-      if (els.sideChatNewAfterFreezeBtn) {
-        els.sideChatNewAfterFreezeBtn.addEventListener("click", function () {
-          startFreshSideChat(store.sideChatMode);
-        });
-      }
+      bindSideMenu(els.sideChatNewBtn, els.sideChatNewMenu);
+      bindSideMenu(els.sideChatActionsBtn, els.sideChatActionsMenu);
+      els.sideChatModeForkBtn?.addEventListener("click", () => startFreshSideChat("fork"));
+      els.sideChatModeBlankBtn?.addEventListener("click", () => startFreshSideChat("blank"));
       if (els.sideChatEscalateBtn) {
         els.sideChatEscalateBtn.addEventListener("click", function () {
           const active = getActiveSideChat(store);
@@ -22447,7 +22554,8 @@
       initLayoutPreference();
       initRailGroupPreference();
       initInlineWorkStepsPreference();
-      if (win.innerWidth < MOBILE_BREAKPOINT) {
+      desktopRailCollapsed = currentRoute.kind === "work";
+      if (win.innerWidth < MOBILE_BREAKPOINT || desktopRailCollapsed) {
         toggleRail(true, { skipFocus: true });
       } else {
         syncRailInertState();
@@ -22462,6 +22570,7 @@
       }
       if (typeof win.addEventListener === "function") {
         win.addEventListener("resize", function () {
+          refreshMenuShortcuts();
           const mobile = win.innerWidth < MOBILE_BREAKPOINT;
           if (mobile !== mobileLayout) {
             if (mobile && dockOpen && store.sideChatOpen)
