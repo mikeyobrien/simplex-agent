@@ -2260,23 +2260,23 @@ fn runHeadlessPrompt(
         _ = hooks_runner.waitForIdle(config_mod.max_hook_timeout_ms);
     }
 
-    if (session.history.items.len > 0) {
-        const last = session.history.items[session.history.items.len - 1];
-        if (last.role == .assistant) {
-            const stdout = std.Io.File.stdout();
-            var buf: [4096]u8 = undefined;
-            var writer = stdout.writer(io, &buf);
-            try writer.interface.writeAll(last.contentSlice());
-            if (last.contentSlice().len == 0 or last.contentSlice()[last.contentSlice().len - 1] != '\n') {
-                try writer.interface.writeByte('\n');
-            }
-            try writer.interface.flush();
-            return 0;
-        }
-    }
-
-    try writeStderrLine(io, app.copyLatest() orelse "[error: turn failed]");
-    return 1;
+    const completion = session.turn_completion orelse {
+        try writeStderrLine(io, "[error: turn failed]");
+        return 1;
+    };
+    const reply = switch (completion) {
+        .error_entry => |index| {
+            try writeStderrLine(io, app.entryText(index));
+            return 1;
+        },
+        .reply_entry => |index| app.entryText(index),
+    };
+    var buf: [4096]u8 = undefined;
+    var writer = std.Io.File.stdout().writer(io, &buf);
+    try writer.interface.writeAll(reply);
+    if (!std.mem.endsWith(u8, reply, "\n")) try writer.interface.writeByte('\n');
+    try writer.interface.flush();
+    return 0;
 }
 
 fn composeSystemPrompt(
