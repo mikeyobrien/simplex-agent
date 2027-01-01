@@ -17423,7 +17423,7 @@
     const dockFilesState = {
       query: "",
       files: [],
-      loadingFiles: false,
+      listStatus: "idle",
       pickerOpen: true,
       currentFile: null,
       loadingFile: false,
@@ -17959,48 +17959,53 @@
     /* ---------------------------------------------------------------------
      * BUILT-IN LENS 1: FILES / ARTIFACTS
      * --------------------------------------------------------------------- */
+    function renderFilesPicker(container) {
+      const st = dockFilesState;
+      const picker = container.querySelector(".dock-file-picker");
+      const toggle = container.querySelector('[data-dock-file-action="toggle-picker"]');
+      if (toggle) toggle.classList.toggle("active", st.pickerOpen);
+      const hasFile = !!st.currentFile;
+      const hidden = (hasFile && !st.pickerOpen) || st.listStatus === "idle";
+      picker.classList.toggle("hidden", hidden);
+      if (hidden) {
+        picker.innerHTML = "";
+      } else if (st.listStatus === "loading") {
+        picker.innerHTML =
+          '<div class="dock-empty" role="status"><div class="dock-empty-sub">Searching workspace files…</div></div>';
+      } else if (st.listStatus === "error") {
+        picker.innerHTML =
+          '<div class="dock-empty"><div class="dock-empty-title" role="alert">Unable to search workspace files.</div>' +
+          '<button type="button" class="dock-pill-btn" data-dock-file-action="retry">Retry</button></div>';
+      } else if (st.files.length === 0) {
+        picker.innerHTML =
+          '<div class="dock-empty" role="status"><div class="dock-empty-title">No matching files</div><div class="dock-empty-sub">Type a filename or click any file:// link in chat.</div></div>';
+      } else {
+        let rows = "";
+        for (let i = 0; i < st.files.length; i++) {
+          const f = st.files[i];
+          const isSel = hasFile && st.currentFile.path === f.path;
+          rows +=
+            '<button type="button" class="dock-file-item' +
+            (isSel ? " is-selected" : "") +
+            '" data-dock-open-file="' +
+            escapeHtml(f.path) +
+            '">' +
+            '<span class="dock-file-item-path">' +
+            escapeHtml(f.rel_path) +
+            "</span>" +
+            '<span class="dock-file-item-lang">' +
+            escapeHtml(f.language || "text") +
+            "</span>" +
+            "</button>";
+        }
+        picker.innerHTML = rows;
+      }
+    }
+
     function renderFilesLensInto(container) {
       if (!container) return;
       const st = dockFilesState;
       const hasFile = !!st.currentFile;
-      const showPicker = st.pickerOpen || !hasFile;
-
-      let pickerHtml = "";
-      if (showPicker) {
-        if (st.loadingFiles && st.files.length === 0) {
-          pickerHtml =
-            '<div class="dock-file-picker' +
-            (hasFile ? "" : " is-full") +
-            '"><div class="dock-empty"><div class="dock-empty-sub">Searching workspace files…</div></div></div>';
-        } else if (st.files.length === 0) {
-          pickerHtml =
-            '<div class="dock-file-picker' +
-            (hasFile ? "" : " is-full") +
-            '"><div class="dock-empty"><div class="dock-empty-title">No matching files</div><div class="dock-empty-sub">Type a filename or click any file:// link in chat.</div></div></div>';
-        } else {
-          let rows = "";
-          for (let i = 0; i < st.files.length; i++) {
-            const f = st.files[i];
-            const isSel = hasFile && st.currentFile.path === f.path;
-            rows +=
-              '<button type="button" class="dock-file-item' +
-              (isSel ? " is-selected" : "") +
-              '" data-dock-open-file="' +
-              escapeHtml(f.path) +
-              '">' +
-              '<span class="dock-file-item-path">' +
-              escapeHtml(f.rel_path) +
-              "</span>" +
-              '<span class="dock-file-item-lang">' +
-              escapeHtml(f.language || "text") +
-              "</span>" +
-              "</button>";
-          }
-          pickerHtml =
-            '<div class="dock-file-picker' + (hasFile ? "" : " is-full") + '">' + rows + "</div>";
-        }
-      }
-
       let viewerHtml = "";
       if (st.error) {
         viewerHtml =
@@ -18086,14 +18091,14 @@
         escapeHtml(st.query) +
         '" />' +
         (hasFile
-          ? '<button type="button" class="dock-pill-btn' +
-            (st.pickerOpen ? " active" : "") +
-            '" data-dock-file-action="toggle-picker">Files</button>'
+          ? '<button type="button" class="dock-pill-btn" data-dock-file-action="toggle-picker">Files</button>'
           : "") +
-        "</div>" +
-        pickerHtml +
+        '</div><div class="dock-file-picker' +
+        (hasFile ? "" : " is-full") +
+        '"></div>' +
         viewerHtml +
         "</div>";
+      renderFilesPicker(container);
 
       if (hasFile && !st.rawMode && st.startLine != null) {
         const targetRow = container.querySelector(
@@ -18108,26 +18113,52 @@
       }
     }
 
-    async function fetchDockFilesList(container, query) {
-      const seq = ++dockFilesState.listReqSeq;
-      dockFilesState.loadingFiles = true;
-      if (dockOpen && activeDockLensId === "files") renderFilesLensInto(container);
-      try {
-        const url = "/api/dock/files?q=" + encodeURIComponent(query || "") + "&limit=60";
-        const resp = await apiFetch(url, { method: "GET" });
-        const data = await resp.json().catch(function () {
-          return {};
-        });
-        if (seq !== dockFilesState.listReqSeq) return;
-        dockFilesState.loadingFiles = false;
-        if (resp.ok && data && Array.isArray(data.files)) {
-          dockFilesState.files = data.files;
-        }
-      } catch (_) {
-        if (seq !== dockFilesState.listReqSeq) return;
-        dockFilesState.loadingFiles = false;
+    function isDockFileItem(file) {
+      return (
+        file &&
+        typeof file.path === "string" &&
+        file.path.trim() &&
+        typeof file.rel_path === "string" &&
+        file.rel_path.trim() &&
+        (file.language == null || typeof file.language === "string")
+      );
+    }
+
+    function searchDockFiles(container, debounce) {
+      const st = dockFilesState;
+      const seq = ++st.listReqSeq;
+      const query = st.query;
+      if (st.searchTimer) win.clearTimeout(st.searchTimer);
+      st.files = [];
+      st.listStatus = "loading";
+      renderFilesPicker(container);
+
+      async function load() {
+        st.searchTimer = null;
+        let files = null;
+        try {
+          const url = "/api/dock/files?q=" + encodeURIComponent(query) + "&limit=60";
+          const resp = await apiFetch(url, { method: "GET" });
+          const data = resp.ok && (await resp.json());
+          if (
+            data &&
+            (data.ok === undefined || data.ok === true) &&
+            Array.isArray(data.files) &&
+            data.files.every(isDockFileItem)
+          ) {
+            files = data.files;
+          }
+        } catch (_) {}
+        if (seq !== st.listReqSeq) return;
+        st.listStatus = files ? "ready" : "error";
+        if (files) st.files = files;
+        renderFilesPicker(container);
       }
-      if (dockOpen && activeDockLensId === "files") renderFilesLensInto(container);
+      if (debounce) {
+        st.searchTimer = win.setTimeout(load, 120);
+      } else {
+        load();
+      }
     }
 
     async function fetchDockFileContent(container, filePath, startLine, endLine) {
@@ -18216,10 +18247,18 @@
           renderFilesLensInto(container);
         } else if (act === "toggle-picker") {
           dockFilesState.pickerOpen = !dockFilesState.pickerOpen;
-          renderFilesLensInto(container);
-          if (dockFilesState.pickerOpen && dockFilesState.files.length === 0) {
-            fetchDockFilesList(container, dockFilesState.query);
+          if (
+            dockFilesState.pickerOpen &&
+            dockFilesState.files.length === 0 &&
+            dockFilesState.listStatus !== "loading"
+          ) {
+            searchDockFiles(container);
+          } else {
+            renderFilesPicker(container);
           }
+        } else if (act === "retry") {
+          container.querySelector("#dockFileSearchInput").focus();
+          searchDockFiles(container);
         }
       };
 
@@ -18227,17 +18266,17 @@
         if (!e.target || e.target.id !== "dockFileSearchInput") return;
         dockFilesState.query = e.target.value;
         dockFilesState.pickerOpen = true;
-        if (dockFilesState.searchTimer) win.clearTimeout(dockFilesState.searchTimer);
-        dockFilesState.searchTimer = win.setTimeout(function () {
-          fetchDockFilesList(container, dockFilesState.query);
-        }, 120);
+        searchDockFiles(container, true);
       };
 
       const onKeydown = function (e) {
         if (!e.target || e.target.id !== "dockFileSearchInput") return;
-        if (e.key === "Enter" && dockFilesState.files.length > 0) {
+        if (e.key === "Enter" && !e.isComposing) {
           e.preventDefault();
-          fetchDockFileContent(container, dockFilesState.files[0].path, null, null);
+          const first = container.querySelector("[data-dock-open-file]");
+          if (first && e.target.value === dockFilesState.query) {
+            fetchDockFileContent(container, first.getAttribute("data-dock-open-file"), null, null);
+          }
         }
       };
 
@@ -18258,13 +18297,14 @@
         );
       } else {
         renderFilesLensInto(container);
-        fetchDockFilesList(container, dockFilesState.query);
+        searchDockFiles(container);
       }
     }
 
     function unmountFilesLens(container) {
       dockFilesState.fileReqSeq += 1;
       dockFilesState.listReqSeq += 1;
+      if (dockFilesState.listStatus === "loading") dockFilesState.listStatus = "idle";
       if (dockFilesState.searchTimer) {
         win.clearTimeout(dockFilesState.searchTimer);
         dockFilesState.searchTimer = null;
