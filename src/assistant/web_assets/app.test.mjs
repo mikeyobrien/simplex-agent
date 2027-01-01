@@ -5157,15 +5157,7 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
 
   // Built-in lenses registered cleanly
   const initialIds = app.getRightDockLenses().map((l) => l.id);
-  assert.deepEqual(initialIds, [
-    "files",
-    "diffs",
-    "terminal",
-    "sidechat",
-    "browser",
-    "split",
-    "prototypes",
-  ]);
+  assert.deepEqual(initialIds, ["files", "diffs", "terminal", "browser", "split", "prototypes"]);
 
   // External lens registration (e.g. Browser or Side Chat)
   assert.equal(typeof win.registerRightDockLens, "function");
@@ -5189,7 +5181,7 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
 
   assert.deepEqual(
     app.getRightDockLenses().map((l) => l.id),
-    ["files", "diffs", "terminal", "sidechat", "browser", "split", "prototypes", "side-chat"]
+    ["files", "diffs", "terminal", "browser", "split", "prototypes", "side-chat"]
   );
   const switcher = doc.getElementById("dockLensSwitcher");
   assert.ok(switcher.querySelector('[data-dock-lens="side-chat"]'));
@@ -5224,7 +5216,7 @@ test("Right-Dock starts collapsed at 0px by default and supports extensible regi
   assert.equal(app.unregisterRightDockLens("side-chat"), true);
   assert.deepEqual(
     app.getRightDockLenses().map((l) => l.id),
-    ["files", "diffs", "terminal", "sidechat", "browser", "split", "prototypes"]
+    ["files", "diffs", "terminal", "browser", "split", "prototypes"]
   );
 });
 
@@ -5526,6 +5518,111 @@ test("/btw slash command parses cleanly, appears in autocomplete, and routes to 
     sentOps.some((op) => op.op === "submit"),
     false
   );
+});
+
+test("side chat switches live conversations without sharing drafts or replacing workspace tools", () => {
+  const { app, doc, sentOps } = createAppTestHarness({ fullShell: true, innerWidth: 1440 });
+  const el = (id) => doc.getElementById(id);
+  const sideChats = ["alpha", "beta"].map((id) => ({
+    side_chat_id: id,
+    state: "active",
+    entries: [{ role: "user", text: "Question " + id }],
+  }));
+  app.handleIncomingEvent({
+    type: "snapshot",
+    seq: 1,
+    entries: [],
+    work: { jobs: [{ id: "dlg_1", title: "Check navigation", state: "running" }] },
+    side_chats: sideChats,
+  });
+  app.openRightDock("files");
+  el("sideChatToggleBtn").dispatchEvent({ type: "click" });
+  assert.equal(el("sideDock").parentNode, el("app"));
+  assert.equal(el("sideChatToggleBtn").getAttribute("aria-expanded"), "true");
+  assert.equal(app.getRightDockState().activeLensId, "files");
+  assert.equal(app.getRightDockState().open, true);
+  assert.ok(app.getRightDockState().width <= 1440 - 240 - 360 - 320);
+  assert.match(el("rail").textContent, /Check navigation/);
+  const picker = el("sideChatPicker");
+  const input = el("sideChatInput");
+  assert.equal(picker.value, "beta");
+  input.value = "Beta draft";
+  input.dispatchEvent({ type: "input" });
+  picker.value = "alpha";
+  picker.dispatchEvent({ type: "change" });
+  assert.equal(input.value, "");
+  assert.match(el("sideChatStream").textContent, /Question alpha/);
+  input.value = "Follow up";
+  input.dispatchEvent({ type: "input" });
+  el("sideChatSendBtn").dispatchEvent({ type: "click" });
+  assert.ok(
+    sentOps.some(
+      (op) =>
+        op.op === "side_chat_message" && op.side_chat_id === "alpha" && op.text === "Follow up"
+    )
+  );
+  app.handleIncomingEvent({ ok: true, op: "side_chat_erase", side_chat_id: "alpha" });
+  assert.equal(input.value, "Beta draft");
+  assert.ok(picker.classList.contains("hidden"));
+  assert.doesNotMatch(picker.innerHTML, /alpha/);
+});
+
+test("a delayed side chat start keeps a hidden scratch draft with its conversation until erased", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 390 });
+  const el = (id) => doc.getElementById(id);
+  app.openSideChatDrawer();
+  el("sideChatInput").value = "First blank draft";
+  el("sideChatInput").dispatchEvent({ type: "input" });
+  el("sideChatModeBlankBtn").dispatchEvent({ type: "click" });
+  el("sideChatHideBtn").dispatchEvent({ type: "click" });
+  app.handleIncomingEvent({
+    ok: true,
+    op: "side_chat_start",
+    side_chat: { side_chat_id: "blank", mode: "blank", state: "active" },
+  });
+  assert.equal(el("sideDock").getAttribute("aria-hidden"), "true");
+  app.openSideChatDrawer();
+  assert.equal(el("sideChatInput").value, "First blank draft");
+  app.handleIncomingEvent({ ok: true, op: "side_chat_erase", side_chat_id: "blank" });
+  assert.equal(el("sideChatInput").value, "");
+});
+
+test("mobile side chat, thread navigation and workspace tools take turns without losing the draft", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 390 });
+  const el = (id) => doc.getElementById(id);
+  app.openSideChatDrawer();
+  assert.equal(el("mainPane").inert, true);
+  assert.equal(el("rail").inert, true);
+  el("sideChatInput").value = "Scratch";
+  el("sideChatInput").dispatchEvent({ type: "input" });
+  el("railToggleBtn").dispatchEvent({ type: "click" });
+  assert.equal(el("rail").inert, false);
+  assert.equal(el("sideDock").getAttribute("aria-hidden"), "true");
+  app.openRightDock("files");
+  assert.equal(el("rail").inert, true);
+  app.openSideChatDrawer();
+  assert.equal(app.getRightDockState().open, false);
+  assert.equal(el("sideChatInput").value, "Scratch");
+  el("railBackdrop").dispatchEvent({ type: "click" });
+  assert.equal(el("mainPane").inert, false);
+  assert.equal(el("sideChatToggleBtn").getAttribute("aria-expanded"), "false");
+});
+
+test("right thread rail grows toward the conversation and yields to tools on tight desktops", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 1024 });
+  const resizer = doc.getElementById("railResizer");
+  const initialWidth = app.getRailWidth();
+  resizer.dispatchEvent({ type: "keydown", key: "ArrowLeft", preventDefault() {} });
+  assert.equal(app.getRailWidth(), initialWidth + 24);
+  resizer.dispatchEvent({ type: "keydown", key: "ArrowRight", preventDefault() {} });
+  assert.equal(app.getRailWidth(), initialWidth);
+  app.openSideChatDrawer();
+  app.openRightDock("files");
+  assert.equal(doc.getElementById("rail").inert, true);
+  assert.ok(app.getRightDockState().width <= 1024 - 360 - 320);
+  doc.getElementById("railToggleBtn").dispatchEvent({ type: "click" });
+  assert.equal(app.getRightDockState().open, false);
+  assert.equal(doc.getElementById("rail").inert, false);
 });
 
 test("side-chat drawer toggles via Ctrl/Cmd+;, preserves draft on hide, streams deltas, and hydrates on reconnect", async () => {
