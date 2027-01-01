@@ -2264,6 +2264,7 @@ fn executeMcpCommand(ctx: Context, action: McpAction) error{OutOfMemory}!void {
         return;
     }
     if (ctx.mcp == null or ctx.mcp.?.serverCount() == 0) {
+        if (action == .refresh and action.refresh != null) return unknownMcpServer(ctx, action.refresh.?);
         try ctx.app.appendEntry(.literal, "No MCP servers configured. Add servers in .simplex/mcp.json or ~/.simplex/mcp.json.");
         return;
     }
@@ -2297,10 +2298,10 @@ fn executeMcpCommand(ctx: Context, action: McpAction) error{OutOfMemory}!void {
         },
         .refresh => |server_filter| {
             var never_cancel = std.atomic.Value(bool).init(false);
-            const summary = mgr.refresh(server_filter, &never_cancel) catch |err| {
-                try appendFormatted(ctx, "MCP refresh failed: {s}", .{@errorName(err)});
-                return;
+            const summary = mgr.refresh(server_filter, &never_cancel) catch |err| switch (err) {
+                error.UnknownServer => return unknownMcpServer(ctx, server_filter.?),
             };
+            if (summary.failed > 0) return appendMcpRefreshFailures(ctx, &summary);
             try appendFormatted(
                 ctx,
                 "MCP cache refreshed: {d} server(s) updated, {d} tool(s) cached, {d} failed.",
@@ -2313,6 +2314,36 @@ fn executeMcpCommand(ctx: Context, action: McpAction) error{OutOfMemory}!void {
         },
         .usage => unreachable,
     }
+}
+
+fn unknownMcpServer(ctx: Context, server: []const u8) error{OutOfMemory}!void {
+    const name = try hooks_mod.sanitizeSingleLine(ctx.allocator, server, 64);
+    defer ctx.allocator.free(name);
+    try appendFormatted(ctx, "MCP server '{s}' is not configured. Check /mcp status.", .{name});
+}
+
+fn appendMcpRefreshFailures(ctx: Context, summary: *const mcp_manager.RefreshSummary) error{OutOfMemory}!void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(ctx.allocator);
+    try out.print(ctx.allocator, "MCP refresh: {d} server(s) updated, {d} tool(s) cached, {d} failed.", .{ summary.refreshed, summary.total_tools, summary.failed });
+    const failures = summary.failureDetails();
+    for (failures) |failure| {
+        const name = try hooks_mod.sanitizeSingleLine(ctx.allocator, failure.server, 64);
+        defer ctx.allocator.free(name);
+        const stage = if (failure.stage == .connect) "connect" else "tools/list";
+        const reason = switch (failure.kind) {
+            .rpc_error => "RPC error",
+            .transport_error => "transport error",
+            .invalid_response => "invalid response",
+            .session_expired => "session expired",
+            else => @tagName(failure.kind),
+        };
+        try out.print(ctx.allocator, "\n  {s}: {s} failed ({s})", .{ name, stage, reason });
+    }
+    if (summary.failed > failures.len) {
+        try out.print(ctx.allocator, "\n  … and {d} more. Retry /mcp refresh <server>.", .{summary.failed - failures.len});
+    }
+    try ctx.app.appendEntry(.literal, out.items);
 }
 
 fn formatMcpStatus(allocator: std.mem.Allocator, servers: []const mcp_manager.ServerSummary) error{OutOfMemory}!std.ArrayList(u8) {
@@ -2988,6 +3019,56 @@ test "/mcp status, refresh, tools, and stop manage lazy servers without model tu
 
     try std.testing.expectEqual(@as(std.meta.Tag(Result), .handled), std.meta.activeTag(try tryExecute(ctx, "/mcp stop")));
     try std.testing.expect(std.mem.indexOf(u8, app.copyLatest().?, "Stopped 0 running MCP server(s).") != null);
+}
+
+test "/mcp refresh names unknown and failed targets without showing server details" {
+    const testing = std.testing;
+    const allocator = testing.allocator;
+    const io = testing.io;
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "fake_mcp.py", .data = mcp_manager.fake_stdio_server_py });
+    try tmp.dir.writeFile(io, .{ .sub_path = ".mcp.json", .data =
+        \\{"mcpServers":{
+        \\  "archive":{"command":"python3","args":["fake_mcp.py"],"env":{"FAKE_MCP_REJECT_FILE":"fake_mcp.py","FAKE_PREFIX":"${TEST_PREFIX}"}},
+        \\  "index":{"command":"python3","args":["fake_mcp.py"]},
+        \\  "offline":{"command":"./missing-fixture"}
+        \\}}
+    });
+    var env = std.process.Environ.Map.init(allocator);
+    defer env.deinit();
+    try env.put("PATH", "/usr/bin:/bin:/opt/homebrew/bin:/usr/local/bin");
+    try env.put("TEST_PREFIX", "private-value");
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const config = try @import("../mcp/config.zig").load(allocator, io, null, path[0..try tmp.dir.realPath(io, &path)]);
+    var mgr = try mcp_manager.Manager.init(allocator, io, config, null, &env, tmp.dir);
+    defer mgr.deinit();
+    var app = App.init(allocator);
+    defer app.deinit();
+    var session = Session.init(allocator);
+    defer session.deinit();
+    const ctx: Context = .{
+        .allocator = allocator,
+        .app = &app,
+        .session = &session,
+        .provider_name = "chatgpt",
+        .model_name = "stub",
+        .mcp = &mgr,
+    };
+
+    _ = try tryExecute(ctx, "/mcp refresh typo");
+    try testing.expect(std.mem.containsAtLeast(u8, app.copyLatest().?, 1, "'typo' is not configured"));
+    const prefix: [63]u8 = @splat('a');
+    _ = try tryExecute(ctx, "/mcp refresh " ++ prefix ++ "名");
+    try testing.expectEqualStrings("MCP server '" ++ prefix ++ "' is not configured. Check /mcp status.", app.copyLatest().?);
+    try testing.expectEqual(0, mgr.slots.items.len);
+    _ = try tryExecute(ctx, "/mcp refresh");
+    try testing.expectEqualStrings(
+        \\MCP refresh: 1 server(s) updated, 4 tool(s) cached, 2 failed.
+        \\  archive: tools/list failed (RPC error)
+        \\  offline: connect failed (transport error)
+    , app.copyLatest().?);
+    try testing.expectEqual(0, mgr.stop(null));
 }
 
 test "slash /provider parses and /acp reset still dispatches" {
