@@ -28,8 +28,9 @@
   );
 
   /* =====================================================================
-   * RESPONSIVE PANE SIZING HELPERS (LEFT RAIL + GENEROUS RIGHT DOCK)
+   * RESPONSIVE PANE SIZING HELPERS (THREAD RAIL + WORKSPACE DOCK)
    * ===================================================================== */
+  const SIDE_CHAT_WIDTH = 360;
   const RAIL_WIDTH_KEY = "simplex_rail_width";
   const RAIL_MIN_WIDTH = 200;
   const RAIL_DEFAULT_WIDTH = 240;
@@ -6195,6 +6196,7 @@
     if (!normalized) return null;
     if (normalized.state === "purged" || raw.erased === true) {
       store.sideChats.delete(normalized.id);
+      store.sideChatDrafts.delete(normalized.id);
       if (store.activeSideChatId === normalized.id) {
         const nextLive = Array.from(store.sideChats.values()).find(function (c) {
           return c.state !== "grace";
@@ -6242,8 +6244,10 @@
 
   function getActiveSideChat(store) {
     if (!store || !store.sideChats) return null;
+    if (store.activeSideChatId === "" && store.sideChatDrafts.has("")) return null;
     if (store.activeSideChatId && store.sideChats.has(store.activeSideChatId)) {
-      return store.sideChats.get(store.activeSideChatId);
+      const current = store.sideChats.get(store.activeSideChatId);
+      if (current.state !== "grace") return current;
     }
     const candidates = Array.from(store.sideChats.values()).filter(function (c) {
       return c.state !== "grace" && c.state !== "purged";
@@ -6392,7 +6396,8 @@
       activeSideChatId: null,
       sideChatOpen: false,
       sideChatMode: "fork",
-      sideChatDraft: "",
+      sideChatDrafts: new Map(),
+      pendingScratchStart: false,
       sideChatUndoPending: null,
       work: normalizeWork(null),
       draft: {
@@ -6675,6 +6680,7 @@
 
     if (!type && typeof msg.op === "string" && msg.op.startsWith("side_chat_")) {
       if (msg.ok === false) {
+        if (msg.op === "side_chat_start") store.pendingScratchStart = false;
         changed.push("error", "side_chat");
         return {
           changed: changed,
@@ -6695,15 +6701,22 @@
         if (erasedId) {
           upsertSideChatInStore(store, { side_chat_id: erasedId, state: "purged", erased: true });
         }
-        store.sideChatDraft = "";
         changed.push("side_chat");
         return { changed: changed, sideChatOp: msg.op, erasedSideChatId: erasedId };
       }
       if (msg.side_chat) {
         const up = upsertSideChatInStore(store, msg.side_chat);
         if (msg.op === "side_chat_start" && up && !up.purged) {
+          if (
+            store.pendingScratchStart &&
+            store.sideChatDrafts.has("") &&
+            !store.sideChatDrafts.has(up.id)
+          ) {
+            store.sideChatDrafts.set(up.id, store.sideChatDrafts.get(""));
+            store.sideChatDrafts.delete("");
+          }
+          store.pendingScratchStart = false;
           store.activeSideChatId = up.id;
-          store.sideChatOpen = true;
         } else if (msg.op === "side_chat_undo_close" && up && !up.purged) {
           store.activeSideChatId = up.id;
           store.sideChatOpen = true;
@@ -6722,7 +6735,7 @@
 
     if (type === "side_chat_state") {
       const up = upsertSideChatInStore(store, msg);
-      if (up && !up.purged && !store.activeSideChatId && up.state !== "grace") {
+      if (up && !up.purged && store.activeSideChatId === null && up.state !== "grace") {
         store.activeSideChatId = up.id;
       }
       changed.push("side_chat");
@@ -8128,6 +8141,7 @@
       imageLightboxImg: $("imageLightboxImg"),
       imageLightboxDownload: $("imageLightboxDownload"),
       closeImageLightboxBtn: $("closeImageLightboxBtn"),
+      sideChatPicker: $("sideChatPicker"),
       sideChatToggleBtn: $("sideChatToggleBtn"),
       sideChatToggleDot: $("sideChatToggleDot"),
       sideDock: $("sideDock"),
@@ -9011,7 +9025,7 @@
           return Boolean(store.sideChatOpen);
         },
         escapeMatch: function () {
-          return false;
+          return win.innerWidth < MOBILE_BREAKPOINT || els.sideDock?.contains(doc.activeElement);
         },
         close: function () {
           setSideChatDrawerOpen(false);
@@ -9438,6 +9452,7 @@
     }
 
     function closeSocket(allowReconnect) {
+      store.pendingScratchStart = false;
       if (reconnectTimer) {
         win.clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -9558,6 +9573,7 @@
 
       socket.onclose = function (ev) {
         if (ws !== socket) return;
+        store.pendingScratchStart = false;
         ws = null;
         if (pingTimer) {
           win.clearInterval(pingTimer);
@@ -10312,7 +10328,11 @@
         scheduleLiveStreamPatch();
       }
       if (changed.includes("side_chat")) {
-        renderSideChatDrawer();
+        if (changed.includes("side_chat_delta") && res.sideChatId !== store.activeSideChatId) {
+          renderSideChatPicker(getActiveSideChat(store));
+        } else {
+          renderSideChatDrawer();
+        }
         if (res.sideChatOp === "side_chat_promote" && res.promotedFrame) {
           applyPromotedFrameToMainComposer(res.promotedFrame, res.submittedToMain);
         } else if (res.sideChatOp === "side_chat_close" && res.sideChatId) {
@@ -10320,7 +10340,6 @@
         } else if (res.sideChatOp === "side_chat_undo_close") {
           showToast("Side chat restored");
         } else if (res.sideChatOp === "side_chat_erase") {
-          if (els.sideChatInput) els.sideChatInput.value = "";
           showToast("Side chat erased from RAM");
         }
       }
@@ -16347,53 +16366,17 @@
       return { ok: false, code: errCode, message: errMsg };
     }
 
-    function mountSideChatLens(container, ctx) {
-      store.sideChatOpen = true;
-      if (els.sideDock) {
-        if (container && els.sideDock.parentNode !== container) {
-          container.textContent = "";
-          container.appendChild(els.sideDock);
-        }
-        els.sideDock.classList.remove("hidden");
-        els.sideDock.setAttribute("aria-hidden", "false");
-      }
-      if (els.sideChatToggleBtn) {
-        els.sideChatToggleBtn.classList.add("is-open");
-        els.sideChatToggleBtn.setAttribute("aria-expanded", "true");
-      }
-      renderSideChatDrawer();
-      const opts = ctx && ctx.payload && typeof ctx.payload === "object" ? ctx.payload : {};
-      if (!opts.skipFocus && els.sideChatInput && !els.sideChatInput.disabled) {
-        if (typeof els.sideChatInput.focus === "function") els.sideChatInput.focus();
-      }
-    }
-
-    function unmountSideChatLens() {
-      store.sideChatOpen = false;
-      if (els.sideDock) {
-        els.sideDock.classList.add("hidden");
-        els.sideDock.setAttribute("aria-hidden", "true");
-        if (els.dockLensStash && els.sideDock.parentNode !== els.dockLensStash) {
-          els.dockLensStash.appendChild(els.sideDock);
-        }
-      }
-      if (els.sideChatToggleBtn) {
-        els.sideChatToggleBtn.classList.remove("is-open");
-        els.sideChatToggleBtn.setAttribute("aria-expanded", "false");
-      }
-    }
-
     function setSideChatDrawerOpen(open, opts) {
-      const wantOpen = Boolean(open);
-      if (wantOpen) {
-        openRightDock("sidechat", opts || {});
-      } else {
-        if (dockOpen && activeDockLensId === "sidechat") {
-          closeRightDock();
-        } else {
-          unmountSideChatLens();
-        }
-      }
+      store.sideChatOpen = Boolean(open);
+      renderSideChatDrawer();
+      if (opts && opts.skipFocus) return;
+      const target =
+        open && !els.sideChatInput?.disabled
+          ? els.sideChatInput
+          : open
+            ? els.sideChatHideBtn
+            : els.sideChatToggleBtn;
+      if (target && typeof target.focus === "function") target.focus();
     }
 
     function openSideChatDrawer(opts) {
@@ -16401,11 +16384,7 @@
     }
 
     function toggleSideChatDrawer() {
-      if (dockOpen && activeDockLensId === "sidechat") {
-        closeRightDock();
-      } else {
-        openRightDock("sidechat");
-      }
+      setSideChatDrawerOpen(!store.sideChatOpen);
     }
 
     function showSideChatUndoCloseToast(sideChatId) {
@@ -16419,6 +16398,7 @@
     }
 
     function applyPromotedFrameToMainComposer(framedText, alreadySubmitted) {
+      if (win.innerWidth < MOBILE_BREAKPOINT) setSideChatDrawerOpen(false);
       if (alreadySubmitted) {
         showToast("Summary sent to main · Side chat frozen");
         return;
@@ -16442,7 +16422,9 @@
       if (initialPrompt && initialPrompt.trim()) {
         payload.initial_prompt = initialPrompt.trim();
       }
-      sendOp(payload);
+      if (sendOp(payload)) {
+        store.pendingScratchStart = !getActiveSideChat(store);
+      }
       renderSideChatDrawer();
     }
 
@@ -16474,9 +16456,38 @@
         return;
       }
       els.sideChatInput.value = "";
-      store.sideChatDraft = "";
+      store.sideChatDrafts.delete(active?.id || "");
       sendSideChatPrompt(text, { reuseActive: true });
       renderSideChatDrawer();
+    }
+
+    function renderSideChatPicker(active) {
+      if (els.sideChatPicker) {
+        const chats = Array.from(store.sideChats.values()).filter((chat) => chat.state !== "grace");
+        const picker = els.sideChatPicker;
+        const scratch = store.sideChatDrafts.get("")
+          ? '<option value="">Unsent draft</option>'
+          : "";
+        picker.classList.toggle("hidden", chats.length < (scratch ? 1 : 2));
+        const options =
+          scratch +
+          chats
+            .map((chat, index) => {
+              const first = chat.entries.find((entry) => entry.role === "user");
+              const label = first?.text.trim().slice(0, 64) || "Side chat " + (index + 1);
+              const status = chat.busy ? " · Working" : chat.state === "frozen" ? " · Frozen" : "";
+              return (
+                '<option value="' +
+                escapeHtml(chat.id) +
+                '">' +
+                escapeHtml(label + status) +
+                "</option>"
+              );
+            })
+            .join("");
+        if (picker.innerHTML !== options) picker.innerHTML = options;
+        picker.value = active?.id || "";
+      }
     }
 
     function renderSideChatDrawer() {
@@ -16484,7 +16495,20 @@
       const hasLive = Boolean(active && active.state !== "grace" && active.state !== "purged");
       const isFrozen = Boolean(active && active.state === "frozen");
       const isBusy = Boolean(active && active.busy);
-      setRightDockLensBadge("sidechat", hasLive ? (active.entries ? active.entries.length : 1) : 0);
+      for (const id of store.sideChatDrafts.keys()) {
+        if (id && !store.sideChats.has(id)) store.sideChatDrafts.delete(id);
+      }
+      renderSideChatPicker(active);
+      if (els.app && els.app.classList.contains("side-chat-open") !== store.sideChatOpen) {
+        els.app.classList.toggle("side-chat-open", store.sideChatOpen);
+        setCssVarOnApp("--side-chat-w", SIDE_CHAT_WIDTH + "px");
+        if (store.sideChatOpen && win.innerWidth < MOBILE_BREAKPOINT) {
+          closeRightDock();
+          toggleRail(true, { skipFocus: true });
+        }
+        syncRailInertState();
+        applyRailWidth(railWidth, false);
+      }
 
       if (els.sideChatToggleDot) {
         els.sideChatToggleDot.classList.toggle("hidden", !hasLive);
@@ -16538,12 +16562,8 @@
       }
 
       if (els.sideChatInput) {
-        if (
-          els.sideChatInput.value !== store.sideChatDraft &&
-          doc.activeElement !== els.sideChatInput
-        ) {
-          els.sideChatInput.value = store.sideChatDraft;
-        }
+        const draft = store.sideChatDrafts.get(active?.id || "") || "";
+        if (els.sideChatInput.value !== draft) els.sideChatInput.value = draft;
         els.sideChatInput.disabled = isFrozen;
         els.sideChatInput.placeholder = isFrozen
           ? "Frozen after promotion — click New for another side chat"
@@ -16990,7 +17010,7 @@
         else els.rail.removeAttribute("aria-hidden");
       }
       if (els.mainPane) {
-        const mainInert = isMobile && isOpen;
+        const mainInert = isMobile && (isOpen || store.sideChatOpen);
         els.mainPane.inert = mainInert;
         if (mainInert) els.mainPane.setAttribute("aria-hidden", "true");
         else els.mainPane.removeAttribute("aria-hidden");
@@ -17004,6 +17024,10 @@
       const nextCollapsed = typeof forceCollapsed === "boolean" ? forceCollapsed : !wasCollapsed;
       const isMobile = win.innerWidth < MOBILE_BREAKPOINT;
 
+      if (!nextCollapsed && isMobile && store.sideChatOpen) {
+        setSideChatDrawerOpen(false, { skipFocus: true });
+      }
+      if (!nextCollapsed && dockOpen && (isMobile || !panesFit())) closeRightDock();
       if (isMobile && wasCollapsed && !nextCollapsed) {
         railTriggerEl =
           doc.activeElement && els.mainPane && els.mainPane.contains(doc.activeElement)
@@ -17451,11 +17475,21 @@
       }
     }
 
+    function sideChatWidth() {
+      return store.sideChatOpen && win.innerWidth >= MOBILE_BREAKPOINT ? SIDE_CHAT_WIDTH : 0;
+    }
+
+    function panesFit() {
+      return (
+        win.innerWidth >= sideChatWidth() + RAIL_MIN_WIDTH + DOCK_MIN_WIDTH + MIN_CENTER_PANE_WIDTH
+      );
+    }
+
     function getActiveRailWidth() {
       const vw = win && win.innerWidth ? win.innerWidth : 1440;
       if (vw < MOBILE_BREAKPOINT) return 0;
-      if (els.app && els.app.classList && els.app.classList.contains("rail-collapsed")) return 0;
-      return railWidth;
+      if (els.app?.classList.contains("rail-collapsed")) return sideChatWidth();
+      return railWidth + sideChatWidth();
     }
 
     function setCssVarOnApp(name, val) {
@@ -17472,7 +17506,10 @@
 
     function applyRailWidth(px, persist) {
       const vw = win && win.innerWidth ? win.innerWidth : 1440;
-      railWidth = clampRailWidthPx(px, vw, dockOpen);
+      if (dockOpen && !panesFit() && !els.app?.classList.contains("rail-collapsed")) {
+        toggleRail(true, { skipFocus: true });
+      }
+      railWidth = clampRailWidthPx(px, vw - sideChatWidth(), dockOpen);
       setCssVarOnApp("--rail-w", railWidth + "px");
       if (els.railResizer)
         els.railResizer.setAttribute("aria-valuenow", String(Math.round(railWidth)));
@@ -17802,7 +17839,12 @@
         (lensId && findDockLens(lensId)) || findDockLens(activeDockLensId) || dockLenses[0];
       if (!target) return false;
       const vw = win && win.innerWidth ? win.innerWidth : 1440;
+      if (vw < MOBILE_BREAKPOINT) {
+        if (store.sideChatOpen) setSideChatDrawerOpen(false, { skipFocus: true });
+        toggleRail(true, { skipFocus: true });
+      }
       dockOpen = true;
+      applyRailWidth(railWidth, false);
       activeDockLensId = target.id;
       if (!dockHasUserSavedWidth && !dockTheater) {
         dockWidth = getDefaultDockWidthForLens(target.id, vw, getActiveRailWidth());
@@ -20220,14 +20262,6 @@
         unmount: unmountTerminalLens,
       });
       registerRightDockLens({
-        id: "sidechat",
-        label: "Side",
-        icon: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M2.5 3.5h11a1 1 0 0 1 1 1v6.2a1 1 0 0 1-1 1H6.6L3.4 14v-2.3H2.5a1 1 0 0 1-1-1V4.5a1 1 0 0 1 1-1Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round"/></svg>',
-        shortcut: "Cmd+;",
-        mount: mountSideChatLens,
-        unmount: unmountSideChatLens,
-      });
-      registerRightDockLens({
         id: "browser",
         label: "Browser",
         icon: '<svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.75" y="2.5" width="12.5" height="11" rx="2" stroke="currentColor" stroke-width="1.3"/><path d="M1.75 5.5h12.5" stroke="currentColor" stroke-width="1.2"/></svg>',
@@ -20404,7 +20438,7 @@
           const startX = e.clientX;
           const startW = railWidth;
           const onMove = function (ev) {
-            const delta = ev.clientX - startX;
+            const delta = startX - ev.clientX;
             applyRailWidth(startW + delta, false);
           };
           const onUp = function () {
@@ -20446,10 +20480,10 @@
           if (win.innerWidth < MOBILE_BREAKPOINT) return;
           if (e.key === "ArrowRight") {
             e.preventDefault();
-            applyRailWidth(railWidth + 24, true);
+            applyRailWidth(railWidth - 24, true);
           } else if (e.key === "ArrowLeft") {
             e.preventDefault();
-            applyRailWidth(railWidth - 24, true);
+            applyRailWidth(railWidth + 24, true);
           }
         });
       }
@@ -20688,7 +20722,8 @@
       }
       if (els.railBackdrop) {
         els.railBackdrop.addEventListener("click", function () {
-          toggleRail(true);
+          if (store.sideChatOpen) setSideChatDrawerOpen(false);
+          else toggleRail(true);
         });
       }
       if (els.navAssistant) {
@@ -21348,7 +21383,7 @@
               return;
             const dx = e.changedTouches[0].clientX - railTouchStartX;
             const dy = Math.abs(e.changedTouches[0].clientY - railTouchStartY);
-            if (dx < -48 && dy < 40) toggleRail(true);
+            if (dx > 48 && dy < 40) toggleRail(true);
           },
           { passive: true }
         );
@@ -22125,6 +22160,19 @@
           toggleSideChatDrawer();
         });
       }
+      if (els.sideChatPicker) {
+        els.sideChatPicker.addEventListener("change", function () {
+          if (!els.sideChatPicker.value && store.sideChatDrafts.has("")) {
+            store.activeSideChatId = "";
+            renderSideChatDrawer();
+            return;
+          }
+          const chat = store.sideChats.get(els.sideChatPicker.value);
+          if (!chat || chat.state === "grace") return;
+          store.activeSideChatId = chat.id;
+          renderSideChatDrawer();
+        });
+      }
       if (els.sideChatHideBtn) {
         els.sideChatHideBtn.addEventListener("click", function () {
           setSideChatDrawerOpen(false);
@@ -22240,7 +22288,7 @@
       }
       if (els.sideChatInput) {
         els.sideChatInput.addEventListener("input", function () {
-          store.sideChatDraft = els.sideChatInput.value;
+          store.sideChatDrafts.set(getActiveSideChat(store)?.id || "", els.sideChatInput.value);
           if (els.sideChatSendBtn) {
             const active = getActiveSideChat(store);
             els.sideChatSendBtn.disabled =
@@ -22264,7 +22312,7 @@
           hideSelectionSidePop();
           if (!quote) return;
           const prefix = "Regarding:\n> " + quote.replace(/\n/g, "\n> ") + "\n\n";
-          store.sideChatDraft = prefix;
+          store.sideChatDrafts.set(getActiveSideChat(store)?.id || "", prefix);
           openSideChatDrawer();
           if (els.sideChatInput) {
             els.sideChatInput.value = prefix;
@@ -22416,6 +22464,8 @@
         win.addEventListener("resize", function () {
           const mobile = win.innerWidth < MOBILE_BREAKPOINT;
           if (mobile !== mobileLayout) {
+            if (mobile && dockOpen && store.sideChatOpen)
+              setSideChatDrawerOpen(false, { skipFocus: true });
             if (mobile) desktopRailCollapsed = els.app.classList.contains("rail-collapsed");
             mobileLayout = mobile;
             toggleRail(mobile || desktopRailCollapsed, { skipFocus: true });
