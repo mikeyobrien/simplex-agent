@@ -5712,6 +5712,46 @@ test("mobile side chat, thread navigation and workspace tools take turns without
   assert.equal(el("sideChatToggleBtn").getAttribute("aria-expanded"), "false");
 });
 
+test("Work hides the duplicate rail once and restores the prior desktop layout on exit", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 1440 });
+  const el = (id) => doc.getElementById(id);
+  const click = (id) => el(id).dispatchEvent({ type: "click" });
+  click("navWork");
+  assert.equal(el("rail").inert, true);
+  assert.equal(el("railToggleBtn").getAttribute("aria-expanded"), "false");
+  assert.equal(doc.activeElement, el("wdSearchInput"));
+  click("railToggleBtn");
+  app.openWorkDashboard({ tab: "recent" });
+  assert.equal(el("rail").inert, false);
+  click("railToggleBtn");
+  click("backToAssistantBtn");
+  assert.equal(el("rail").inert, false);
+  click("railToggleBtn");
+  app.openWorkDashboard();
+  click("backToAssistantBtn");
+  assert.equal(el("rail").inert, true);
+});
+
+test("cold Work links keep the rail available on demand without blocking the preview", () => {
+  for (const innerWidth of [390, 1440]) {
+    const { doc } = createAppTestHarness({
+      fullShell: true,
+      boot: true,
+      innerWidth,
+      initialUrl: "/work",
+    });
+    const el = (id) => doc.getElementById(id);
+    assert.equal(el("rail").inert, true);
+    assert.equal(el("mainPane").inert, false);
+    el("railToggleBtn").dispatchEvent({ type: "click" });
+    assert.equal(el("rail").inert, false);
+    assert.equal(el("mainPane").inert, innerWidth === 390);
+    el("navAssistant").dispatchEvent({ type: "click" });
+    assert.equal(el("rail").inert, innerWidth === 390);
+    assert.equal(el("mainPane").inert, false);
+  }
+});
+
 test("right thread rail grows toward the conversation and yields to tools on tight desktops", () => {
   const { app, doc } = createAppTestHarness({ fullShell: true, innerWidth: 1024 });
   const resizer = doc.getElementById("railResizer");

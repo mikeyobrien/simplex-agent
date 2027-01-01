@@ -7789,6 +7789,7 @@
     let latestTurnTelemetry = new Map();
     let mobileLayout = win.innerWidth < MOBILE_BREAKPOINT;
     let desktopRailCollapsed = false;
+    let railCollapsedBeforeWork = false;
     let receivedSnapshot = false;
     let slashSelectedIdx = 0;
     let slashMatch = null;
@@ -8499,7 +8500,21 @@
       };
       if (!fromSearchInput) saveCurrentThreadScrollState();
       const resolved = reconcileRoute({ fromSearchInput: fromSearchInput });
+      if ((prevRouteKind === "work") !== (resolved.kind === "work")) {
+        const enteringWork = resolved.kind === "work";
+        if (enteringWork) {
+          railCollapsedBeforeWork = mobileLayout
+            ? desktopRailCollapsed
+            : els.app.classList.contains("rail-collapsed");
+        }
+        const collapse = enteringWork || railCollapsedBeforeWork;
+        if (mobileLayout) desktopRailCollapsed = collapse;
+        else toggleRail(collapse || (dockOpen && !panesFit()));
+      }
       renderAll();
+      if (prevRouteKind !== "work" && resolved.kind === "work" && !mobileLayout) {
+        els.wdSearchInput?.focus();
+      }
       if (!fromSearchInput && prevThreadChanged()) {
         restoreThreadScrollState(store.activeThread);
       }
@@ -22447,7 +22462,8 @@
       initLayoutPreference();
       initRailGroupPreference();
       initInlineWorkStepsPreference();
-      if (win.innerWidth < MOBILE_BREAKPOINT) {
+      desktopRailCollapsed = currentRoute.kind === "work";
+      if (win.innerWidth < MOBILE_BREAKPOINT || desktopRailCollapsed) {
         toggleRail(true, { skipFocus: true });
       } else {
         syncRailInertState();
