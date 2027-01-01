@@ -137,9 +137,11 @@ test "ReasoningEffort uses max as canonical name while preserving xhigh wireName
 pub const ErrorDetail = struct {
     buf: [384]u8 = undefined,
     len: usize = 0,
+    retry_after_ms: ?u64 = null,
 
     pub fn clear(self: *ErrorDetail) void {
         self.len = 0;
+        self.retry_after_ms = null;
     }
 
     pub fn set(self: *ErrorDetail, msg: []const u8) void {

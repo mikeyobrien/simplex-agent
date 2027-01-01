@@ -320,6 +320,10 @@ pub const Session = struct {
     environ_map: ?*const std.process.Environ.Map = null,
     reasoning_entry_index: ?usize = null,
     streaming_entry_index: ?usize = null,
+    turn_completion: ?union(enum) {
+        reply_entry: usize,
+        error_entry: usize,
+    } = null,
     active_ui_phase: ActiveUiPhase = .idle,
 
     pub fn init(allocator: std.mem.Allocator) Session {
@@ -540,6 +544,7 @@ pub const Session = struct {
     fn resetTurnEntries(self: *Session) void {
         self.reasoning_entry_index = null;
         self.streaming_entry_index = null;
+        self.turn_completion = null;
         self.active_ui_phase.deinit(self.allocator);
     }
 
@@ -666,6 +671,12 @@ pub const Session = struct {
         return self.applyResultWithDetail(app, result, null, true, true);
     }
 
+    fn appendTurnError(self: *Session, app: *App, message: []const u8) error{OutOfMemory}!void {
+        const index = app.entryCount();
+        try app.appendNotice(message);
+        self.turn_completion = .{ .error_entry = index };
+    }
+
     pub fn applyResultWithDetail(
         self: *Session,
         app: *App,
@@ -692,8 +703,7 @@ pub const Session = struct {
                         if (detail.len > 0) {
                             const formatted = try std.fmt.allocPrint(self.allocator, "[error: {s}: {s}]", .{ acp.backend.name(), detail });
                             defer self.allocator.free(formatted);
-                            try app.appendNotice(formatted);
-                            return;
+                            return self.appendTurnError(app, formatted);
                         }
                     }
                 }
@@ -708,8 +718,7 @@ pub const Session = struct {
                     };
                     const formatted = try std.fmt.allocPrint(self.allocator, "[error: {s} — {s}]", .{ label, trimmed });
                     defer self.allocator.free(formatted);
-                    try app.appendNotice(formatted);
-                    return;
+                    return self.appendTurnError(app, formatted);
                 }
             }
             const message = switch (err) {
@@ -717,8 +726,7 @@ pub const Session = struct {
                 error.BashOutcomeUnknown => "[error: Bash outcome unknown; not retried. Restart to see the event offset.]",
                 else => |provider_err| formatProviderError(provider_err),
             };
-            try app.appendNotice(message);
-            return;
+            return self.appendTurnError(app, message);
         };
         defer response.deinit(self.allocator);
         app.finalizeRunningToolCards(false);
@@ -736,11 +744,13 @@ pub const Session = struct {
         }
 
         if (record_assistant_history) try self.appendHistory(.assistant, response.text);
+        const reply_index = stream_index orelse app.entryCount();
         if (stream_index) |index| {
             try app.setEntryText(index, response.text);
         } else {
             try app.appendEntry(.assistant_prose, response.text);
         }
+        self.turn_completion = .{ .reply_entry = reply_index };
     }
 
     pub fn cancelPendingTurn(self: *Session, app: *App, has_initial_user: bool) error{OutOfMemory}!void {
