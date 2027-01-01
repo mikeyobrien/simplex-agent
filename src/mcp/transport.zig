@@ -49,6 +49,8 @@ pub const Transport = union(config.TransportKind) {
         };
     }
 
+    pub const max_tool_pages = 32;
+
     pub fn listTools(
         self: *Transport,
         allocator: Allocator,
@@ -61,24 +63,34 @@ pub const Transport = union(config.TransportKind) {
             for (all.items) |tool| tool.deinit(allocator);
             all.deinit(allocator);
         }
-        var cursor: ?[]u8 = null;
-        defer if (cursor) |value| allocator.free(value);
+        var cursors: [max_tool_pages][]u8 = undefined;
+        var seen: std.ArrayList([]u8) = .initBuffer(&cursors);
+        defer for (seen.items) |cursor| allocator.free(cursor);
 
-        for (0..32) |_| {
+        const deadline = Io.Clock.awake.now(io).toMilliseconds() +| timeout_ms;
+        for (0..max_tool_pages) |_| {
+            if (cancelled.load(.acquire)) return error.Cancelled;
             const id = self.allocId();
-            const request = try protocol.buildToolsListRequest(allocator, id, cursor);
+            const request = try protocol.buildToolsListRequest(allocator, id, seen.getLastOrNull());
             defer allocator.free(request);
-            const result = try self.exchange(allocator, io, request, id, timeout_ms, cancelled);
+            const remaining = deadline - Io.Clock.awake.now(io).toMilliseconds();
+            if (remaining <= 0) return error.Timeout;
+            const result = try self.exchange(allocator, io, request, id, remaining, cancelled);
             defer allocator.free(result);
 
             const page = try protocol.parseToolsListResult(allocator, result);
             errdefer page.deinit(allocator);
+            if (cancelled.load(.acquire)) return error.Cancelled;
+            if (Io.Clock.awake.now(io).toMilliseconds() >= deadline) return error.Timeout;
+            if (page.next_cursor) |next| {
+                for (seen.items) |prior| {
+                    if (std.mem.eql(u8, prior, next)) return error.RepeatedToolListCursor;
+                }
+            }
             try all.appendSlice(allocator, page.tools);
-            if (page.tools.len > 0) allocator.free(page.tools);
-            if (cursor) |old| allocator.free(old);
-            cursor = page.next_cursor;
-            if (cursor == null) break;
-        }
+            allocator.free(page.tools);
+            seen.appendAssumeCapacity(page.next_cursor orelse break);
+        } else return error.ToolListLimitExceeded;
         return all.toOwnedSlice(allocator);
     }
 

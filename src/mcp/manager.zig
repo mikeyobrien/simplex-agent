@@ -95,7 +95,7 @@ pub fn failureKind(err: anyerror) event_log.McpFailureKind {
         error.ResourcesUnsupported, error.UnsupportedMcpProtocolVersion => .unsupported,
         error.Timeout => .timeout,
         error.RpcError => .rpc_error,
-        error.InvalidResponse, error.StreamTooLong, error.ResourceListLimitExceeded => .invalid_response,
+        error.InvalidResponse, error.StreamTooLong, error.ResourceListLimitExceeded, error.ToolListLimitExceeded, error.RepeatedToolListCursor, error.InvalidToolListCursor => .invalid_response,
         error.SessionExpired => .session_expired,
         else => .transport_error,
     };
@@ -501,9 +501,9 @@ pub const Manager = struct {
         return &self.slots.items[self.slots.items.len - 1];
     }
 
-    fn setSlotErrorLocked(self: *Manager, slot: *LiveSlot, msg: []const u8) void {
+    fn setSlotErrorLocked(self: *Manager, slot: *LiveSlot, msg: ?[]const u8) void {
         if (slot.last_error) |old| self.allocator.free(old);
-        slot.last_error = self.allocator.dupe(u8, msg) catch null;
+        slot.last_error = if (msg) |text| self.allocator.dupe(u8, text) catch null else null;
     }
 
     fn ensureConnectedLocked(
@@ -527,10 +527,7 @@ pub const Manager = struct {
         };
         slot.transport = transport;
         slot.last_used_ms = std.Io.Clock.awake.now(self.io).toMilliseconds();
-        if (slot.last_error) |old| {
-            self.allocator.free(old);
-            slot.last_error = null;
-        }
+        self.setSlotErrorLocked(slot, null);
 
         return slot;
     }
@@ -555,8 +552,15 @@ pub const Manager = struct {
     ) !void {
         const timeout_ms = timeoutMillis(srv.call_timeout_sec);
         const tools = slot.transport.?.listTools(self.allocator, self.io, timeout_ms, cancelled) catch |err| {
+            self.setSlotErrorLocked(slot, switch (err) {
+                error.ToolListLimitExceeded => std.fmt.comptimePrint("tools/list exceeded {d} pages", .{Transport.max_tool_pages}),
+                error.RepeatedToolListCursor => "tools/list repeated a cursor",
+                error.InvalidToolListCursor => "tools/list returned an invalid cursor",
+                error.Timeout => "tools/list timed out; check callTimeoutSec",
+                error.SessionExpired => "HTTP 404: MCP session expired",
+                else => @errorName(err),
+            });
             if (err == error.SessionExpired) {
-                self.setSlotErrorLocked(slot, "HTTP 404: MCP session expired");
                 slot.transport.?.close(self.allocator, self.io);
                 slot.transport = null;
             }
@@ -570,6 +574,7 @@ pub const Manager = struct {
 
         const now_ms = std.Io.Clock.real.now(self.io).toMilliseconds();
         try self.cache.putTools(self.allocator, srv.name, &srv.fingerprint, now_ms, tools);
+        self.setSlotErrorLocked(slot, null);
         if (self.cache_path) |path| {
             self.cache.save(self.allocator, self.io, path) catch {};
         }
@@ -852,5 +857,6 @@ test "McpManager spawns stdio server cleanly when workspace is Dir.cwd()" {
 }
 
 test {
+    _ = @import("tool_catalog_test.zig");
     _ = @import("transport_http_test.zig");
 }

@@ -2303,8 +2303,8 @@ fn executeMcpCommand(ctx: Context, action: McpAction) error{OutOfMemory}!void {
             };
             try appendFormatted(
                 ctx,
-                "MCP cache refreshed: {d} server(s) updated, {d} tool(s) cached, {d} failed.",
-                .{ summary.refreshed, summary.total_tools, summary.failed },
+                "MCP refresh: {d} server(s) updated, {d} tool(s) cached, {d} failed.{s}",
+                .{ summary.refreshed, summary.total_tools, summary.failed, if (summary.failed > 0) " See /mcp status." else "" },
             );
         },
         .stop => |server_filter| {

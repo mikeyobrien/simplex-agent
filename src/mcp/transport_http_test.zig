@@ -19,6 +19,8 @@ test "McpManager uses Streamable HTTP with auth, paginated discovery, SSE and se
     const raw_config = try std.json.Stringify.valueAlloc(allocator, .{ .mcpServers = .{ .fixture = .{
         .url = url,
         .headers = .{ .Authorization = "Bearer " ++ "$" ++ "{MCP_TEST_TOKEN}" },
+        .allowTools = .{ "echo", "blocked", "slow", "cancel" },
+        .denyTools = .{"blocked"},
         .callTimeoutSec = 1,
     } } }, .{});
     defer allocator.free(raw_config);
@@ -39,6 +41,13 @@ test "McpManager uses Streamable HTTP with auth, paginated discovery, SSE and se
     const desc = try manager.describe(allocator, "fixture", "echo", &cancelled);
     defer desc.deinit(allocator);
     try testing.expectEqualStrings("Echo a message", desc.description);
+    const hits = try manager.search(allocator, "", "fixture", 10);
+    defer {
+        for (hits) |hit| hit.deinit(allocator);
+        allocator.free(hits);
+    }
+    try testing.expectEqual(1, hits.len);
+    try testing.expectEqualStrings("echo", hits[0].tool);
 
     const echo = try manager.call(allocator, "fixture", "echo", "{\"msg\":\"hello\"}", &cancelled);
     defer echo.deinit(allocator);
@@ -169,7 +178,7 @@ fn respondStep(server: *std.http.Server, step: Step, keep_alive: bool, cancelled
         .tools => return sendResult(&request, id, "{\"tools\":[],\"nextCursor\":\"page-2\"}", &.{}),
         .next_tools => {
             try testing.expectEqualStrings("page-2", rpc.get("params").?.object.get("cursor").?.string);
-            return sendResult(&request, id, "{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo a message\",\"inputSchema\":{\"type\":\"object\"}}]}", &.{});
+            return sendResult(&request, id, "{\"tools\":[{\"name\":\"echo\",\"description\":\"Echo a message\",\"inputSchema\":{\"type\":\"object\"}},{\"name\":\"blocked\"},{\"name\":\"unlisted\"}]}", &.{});
         },
         .call => {
             const params = rpc.get("params").?.object;

@@ -65,6 +65,7 @@ pub const StdioTransport = struct {
         var transport: StdioTransport = .{ .allocator = allocator };
         try transport.stdio.spawn(io, .{
             .argv = argv.items,
+            .bounded_writes = true,
             .cwd = spawn_cwd,
             .environ_map = if (env_map_storage) |*m| m else host_environ,
         });
@@ -81,7 +82,7 @@ pub const StdioTransport = struct {
 
         const notif = try protocol.buildInitializedNotification(allocator);
         defer allocator.free(notif);
-        try transport.stdio.writeAll(io, notif);
+        try transport.stdio.writeBefore(io, notif, Io.Clock.awake.now(io).toMilliseconds() +| default_handshake_timeout_ms, cancelled);
 
         return transport;
     }
@@ -121,10 +122,8 @@ pub const StdioTransport = struct {
         if (!self.stdio.isOpen()) return error.ServerExited;
         if (cancelled.load(.acquire)) return error.Cancelled;
 
-        try self.stdio.writeAll(io, payload);
-
-        const start_ms = std.Io.Clock.awake.now(io).toMilliseconds();
-        const deadline_ms = start_ms +| @max(timeout_ms, 100);
+        const deadline_ms = Io.Clock.awake.now(io).toMilliseconds() +| timeout_ms;
+        try self.stdio.writeBefore(io, payload, deadline_ms, cancelled);
 
         while (true) {
             if (try self.stdio.popLine(allocator)) |line| {
@@ -154,7 +153,7 @@ pub const StdioTransport = struct {
             if (cancelled.load(.acquire)) {
                 if (protocol.buildCancelledNotification(allocator, expected_id, "cancelled by user")) |cancel_msg| {
                     defer allocator.free(cancel_msg);
-                    self.stdio.writeAll(io, cancel_msg) catch {};
+                    self.stdio.writeBefore(io, cancel_msg, @min(deadline_ms, Io.Clock.awake.now(io).toMilliseconds() + 50), null) catch {};
                 } else |_| {}
                 return error.Cancelled;
             }
