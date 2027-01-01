@@ -5601,7 +5601,16 @@ test("an interrupted start recovers the unsent draft from side state or a reconn
         ? { type: source, seq: 2, entries: [], work: { jobs: [] }, side_chats: [chat] }
         : { type: source, ...chat }
     );
+    assert.equal(el("sideChatPicker").value, "first");
+    assert.equal(el("sideChatInput").value, "");
+    assert.match(el("sideChatPicker").innerHTML, /Unsent draft/);
+    el("sideChatPicker").value = "";
+    el("sideChatPicker").dispatchEvent({ type: "change" });
+    app.handleIncomingEvent({ type: "side_chat_state", ...chat });
+    assert.equal(el("sideChatPicker").value, "");
     assert.equal(el("sideChatInput").value, "Unsent scratch");
+    el("sideChatPicker").value = "first";
+    el("sideChatPicker").dispatchEvent({ type: "change" });
     el("sideChatNewBtn").dispatchEvent({ type: "click" });
     app.handleIncomingEvent({
       ok: true,
@@ -5611,8 +5620,38 @@ test("an interrupted start recovers the unsent draft from side state or a reconn
     assert.equal(el("sideChatInput").value, "");
     el("sideChatPicker").value = "first";
     el("sideChatPicker").dispatchEvent({ type: "change" });
+    assert.equal(el("sideChatInput").value, "");
+    el("sideChatPicker").value = "";
+    el("sideChatPicker").dispatchEvent({ type: "change" });
     assert.equal(el("sideChatInput").value, "Unsent scratch");
   }
+});
+
+test("another client's same-mode broadcast cannot claim a draft before our direct start reply", () => {
+  const { app, doc } = createAppTestHarness({ fullShell: true });
+  const el = (id) => doc.getElementById(id);
+  app.openSideChatDrawer();
+  el("sideChatInput").value = "Local scratch";
+  el("sideChatInput").dispatchEvent({ type: "input" });
+  el("sideChatModeBlankBtn").dispatchEvent({ type: "click" });
+  app.handleIncomingEvent({
+    type: "side_chat_state",
+    mode: "blank",
+    state: "active",
+    side_chat_id: "other",
+  });
+  assert.equal(el("sideChatInput").value, "");
+  app.handleIncomingEvent({
+    ok: true,
+    op: "side_chat_start",
+    side_chat_id: "mine",
+    side_chat: { side_chat_id: "mine", mode: "blank", state: "active" },
+  });
+  assert.equal(el("sideChatPicker").value, "mine");
+  assert.equal(el("sideChatInput").value, "Local scratch");
+  el("sideChatPicker").value = "other";
+  el("sideChatPicker").dispatchEvent({ type: "change" });
+  assert.equal(el("sideChatInput").value, "");
 });
 
 test("ambiguous reconnect keeps an unsent scratch draft selectable instead of guessing its owner", () => {

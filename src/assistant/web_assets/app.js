@@ -6397,7 +6397,7 @@
       sideChatOpen: false,
       sideChatMode: "fork",
       sideChatDrafts: new Map(),
-      pendingScratchStart: null,
+      pendingScratchStart: false,
       sideChatUndoPending: null,
       work: normalizeWork(null),
       draft: {
@@ -6680,7 +6680,7 @@
 
     if (!type && typeof msg.op === "string" && msg.op.startsWith("side_chat_")) {
       if (msg.ok === false) {
-        if (msg.op === "side_chat_start") store.pendingScratchStart = null;
+        if (msg.op === "side_chat_start") store.pendingScratchStart = false;
         changed.push("error", "side_chat");
         return {
           changed: changed,
@@ -6707,6 +6707,15 @@
       if (msg.side_chat) {
         const up = upsertSideChatInStore(store, msg.side_chat);
         if (msg.op === "side_chat_start" && up && !up.purged) {
+          if (
+            store.pendingScratchStart &&
+            store.sideChatDrafts.has("") &&
+            !store.sideChatDrafts.has(up.id)
+          ) {
+            store.sideChatDrafts.set(up.id, store.sideChatDrafts.get(""));
+            store.sideChatDrafts.delete("");
+          }
+          store.pendingScratchStart = false;
           store.activeSideChatId = up.id;
         } else if (msg.op === "side_chat_undo_close" && up && !up.purged) {
           store.activeSideChatId = up.id;
@@ -6726,7 +6735,7 @@
 
     if (type === "side_chat_state") {
       const up = upsertSideChatInStore(store, msg);
-      if (up && !up.purged && !store.activeSideChatId && up.state !== "grace") {
+      if (up && !up.purged && store.activeSideChatId === null && up.state !== "grace") {
         store.activeSideChatId = up.id;
       }
       changed.push("side_chat");
@@ -9443,6 +9452,7 @@
     }
 
     function closeSocket(allowReconnect) {
+      store.pendingScratchStart = false;
       if (reconnectTimer) {
         win.clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -9563,6 +9573,7 @@
 
       socket.onclose = function (ev) {
         if (ws !== socket) return;
+        store.pendingScratchStart = false;
         ws = null;
         if (pingTimer) {
           win.clearInterval(pingTimer);
@@ -10317,32 +10328,6 @@
         scheduleLiveStreamPatch();
       }
       if (changed.includes("side_chat")) {
-        if (
-          store.pendingScratchStart &&
-          (changed.includes("snapshot") ||
-            res.sideChatOp === "side_chat_start" ||
-            res.sideChatState)
-        ) {
-          const pending = store.pendingScratchStart;
-          const matches = Array.from(store.sideChats.values()).filter(
-            (chat) =>
-              !pending.existing.has(chat.id) &&
-              chat.mode === pending.mode &&
-              chat.state === "active"
-          );
-          if (matches.length === 1 && store.sideChatDrafts.has("")) {
-            store.sideChatDrafts.set(matches[0].id, store.sideChatDrafts.get(""));
-            store.sideChatDrafts.delete("");
-            store.activeSideChatId = matches[0].id;
-          }
-          if (
-            matches.length ||
-            changed.includes("snapshot") ||
-            res.sideChatOp === "side_chat_start"
-          ) {
-            store.pendingScratchStart = null;
-          }
-        }
         if (changed.includes("side_chat_delta") && res.sideChatId !== store.activeSideChatId) {
           renderSideChatPicker(getActiveSideChat(store));
         } else {
@@ -16437,8 +16422,8 @@
       if (initialPrompt && initialPrompt.trim()) {
         payload.initial_prompt = initialPrompt.trim();
       }
-      if (sendOp(payload) && !getActiveSideChat(store)) {
-        store.pendingScratchStart = { mode: nextMode, existing: new Set(store.sideChats.keys()) };
+      if (sendOp(payload)) {
+        store.pendingScratchStart = !getActiveSideChat(store) && store.sideChatDrafts.has("");
       }
       renderSideChatDrawer();
     }
