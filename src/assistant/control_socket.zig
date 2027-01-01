@@ -2999,6 +2999,16 @@ pub fn formatHumanResponse(allocator: Allocator, response_json: []const u8) Allo
             .text = try std.fmt.allocPrint(allocator, "Triggered {s} ({s}): {s} [{s} · {s}]\n", .{ id, handle, title, isolation, authority }),
         };
     }
+    if (std.mem.eql(u8, op, "steer")) {
+        const id = jsonStringOr(obj, "id", "");
+        const handle = jsonStringOr(obj, "handle", "");
+        const rev = jsonIntOr(obj, "rev", 0);
+        const ack_rev = jsonIntOr(obj, "ack_rev", 0);
+        return .{
+            .ok = true,
+            .text = try std.fmt.allocPrint(allocator, "Steering recorded for {s} ({s}) at rev {d}; worker acknowledged through rev {d}.\n", .{ id, handle, rev, ack_rev }),
+        };
+    }
     if (std.mem.eql(u8, op, "approve")) {
         const id = jsonStringOr(obj, "id", "");
         const handle = jsonStringOr(obj, "handle", "");
@@ -4259,6 +4269,42 @@ test "control socket steer op records user actor in delegation transcript" {
     try std.testing.expectEqual(@as(?store_mod.SteerActor, .user), tr.events[1].actor);
     try std.testing.expectEqual(@as(usize, 1), tr.events[1].event_index);
     try std.testing.expectEqualStrings("Focus on auth middleware", tr.events[1].text);
+}
+
+test "one-shot steer reports recorded and acknowledged revisions without resolving a decision" {
+    const allocator = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var runner = try AssistantRunner.init(allocator, io, tmp.dir, .{ .workspace = tmp.dir });
+    defer runner.deinit();
+    try runner.startControlSocket();
+    defer runner.stopControlSocket();
+    const job = try runner.store.createJob(.{ .title = "Review", .goal = "Ask before shipping" });
+    defer job.deinit(allocator);
+    const claimed = (try runner.store.claimNextQueued()).?;
+    defer claimed.deinit(allocator);
+    try std.testing.expectEqual(store_mod.StepApplyResult.applied, try runner.store.applyStepOutcome(claimed.id, claimed.rev, .{
+        .question = "Ship release?",
+    }));
+
+    const request = .{ .op = "steer", .id = job.id, .rev = claimed.rev, .instruction = "Check the changelog" };
+    const path = runner.controlSocketPath().?;
+    const receipt = try sendRequest(allocator, io, path, request);
+    defer allocator.free(receipt);
+    const human = try formatHumanResponse(allocator, receipt);
+    defer human.deinit(allocator);
+    try std.testing.expect(human.ok);
+    try std.testing.expect(std.mem.indexOf(u8, human.text, "at rev 1; worker acknowledged through rev 0") != null);
+
+    const stale = try sendRequest(allocator, io, path, request);
+    defer allocator.free(stale);
+    try std.testing.expect(std.mem.indexOf(u8, stale, "\"stale_revision\"") != null);
+    const tr = (try runner.store.snapshotTranscript(job.id)).?;
+    defer tr.deinit(allocator);
+    try std.testing.expectEqual(store_mod.JobState.needs_you, tr.state);
+    try std.testing.expectEqual(@as(u64, 1), tr.rev);
+    try std.testing.expectEqual(store_mod.EventKind.steer_sent, tr.events[tr.events.len - 1].kind);
 }
 
 test "a competing Work steer wins while the socket steer waits and its new attempt stays live" {

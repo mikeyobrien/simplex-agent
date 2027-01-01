@@ -39,6 +39,7 @@ All traffic on `control.sock` uses newline-delimited JSON (NDJSON, max 256 KiB p
 
 - `{"op":"status"}` — returns a one-line `summary`, delegation counts, open jobs, the daemon’s default model, and scheduler ownership.
 - `{"op":"trigger","goal":"...", ...}` — wakes a target Space/path with strictly advisory authority. Isolation defaults to advisory `readonly` when omitted (unlike `delegate.start`, which defaults to `shared`). Pass `--isolation worktree` on the CLI or `"isolation":"worktree"` in the RPC for jobs that should edit or commit in a separate Git checkout. Optional `model` (exact `provider/id`) and `thinking` pin the worker selection for that job; see [worker model overrides](assistant-and-isolation.md#5-worker-model-inheritance--overrides). On acceptance the conversation transcript records a user-side `source: goal` row (default source: `external`), followed by the standard `Work #N` notice when the result is ready for review. The trigger does not submit a foreground prompt, clear the composer, or display the payload. The goal row survives a daemon restart and is not added to foreground model history. For retriable deliveries, send `idempotency_key` (CLI: `--idempotency-key`, 1–128 bytes) with a stable `source` (default `external`). Repeating the same request with the same source and key returns the existing job, including its current state. Reusing the key with a different request returns `idempotency_conflict`. Omitting the key always creates a new job.
+- `{"op":"steer","id":"...","instruction":"...","rev":N}` — records an instruction on the existing job. The optional revision guards against stale edits.
 - `{"op":"approve","id":"...","answer":"...","rev":N}` — answers a `needs_you` blocker with optimistic revision check.
 - `{"op":"cancel","id":"..."}` — cancels an active delegation.
 
@@ -66,6 +67,17 @@ simplex-agent assistant trigger --cwd /path/to/repo --isolation worktree --expec
 The control RPC takes `"expect":"pr"`; codemode accepts `delegate.start({ goal, isolation: 'worktree', expect: 'pr' })`. Use `push` if no PR is required. At completion the daemon checks that the managed branch on `origin` points to the job's HEAD. For `pr` it also checks for a matching open PR (draft or ready) from that branch in the origin repository. This check does not enforce PR base, draft status, or body requirements. The daemon does not push or create PRs on the worker's behalf.
 
 If either check fails or cannot be verified, the job settles as `delivery_blocked`, never `ready`, and counts under `needs_human`. Read `jobs[].delivery_status` for `push_unverified`, `pr_unverified`, or `verified`. Status includes the managed `branch` and recorded `commit` when available. Local changes and evidence remain available; fix the credentials or missing deliverable, then steer the job to retry. Jobs created without a declared requirement retain their existing completion behavior.
+
+For example, if status shows `dlg_1` at revision 2 with `pr_unverified`, correct the missing PR and retry on the **same job**:
+
+```sh
+simplex-agent assistant status --json
+# Open the missing PR from the job's managed branch, then use the id and rev you reviewed.
+simplex-agent assistant steer dlg_1 "Recheck delivery against the open PR" --rev 2 --json
+simplex-agent assistant status --json
+```
+
+Use the same `--assistant-dir DIR` on each command for a nondefault profile. The receipt’s `rev` is the recorded revision; `ack_rev` is the last revision acknowledged by the worker. Recording is not completion. If you get `stale_revision`, review status again before steering. Do not issue another `trigger`. Steering does not answer a pending question: use `assistant approve` with the current revision for that decision.
 
 The checks use the daemon's Git and GitHub CLI environment, not the shell polling status. A daemon launched via SSH or a background service may not have the macOS login keychain or credential helper available. Before starting that daemon, check `gh auth status` and, in the repository, `GIT_TERMINAL_PROMPT=0 git ls-remote origin HEAD` from the same account and launch environment. These read-only checks do not prove permission to push or create a PR. Never put credentials in trigger payloads or job goals.
 

@@ -3013,6 +3013,12 @@ fn runAssistantControlCommand(
             .thinking = flags.thinking,
             .expect = flags.expect,
         }),
+        .steer => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
+            .op = "steer",
+            .id = flags.id.?,
+            .instruction = flags.instruction.?,
+            .rev = flags.rev,
+        }),
         .approve => assistant_control_socket_mod.sendRequest(allocator, io, socket_path, .{
             .op = "approve",
             .id = flags.id.?,
