@@ -31,6 +31,7 @@ const cli_help_text =
     \\  simplex-agent assistant --assistant-dir <path>  Override the Assistant state directory
     \\  simplex-agent assistant status [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--source <name>] [--idempotency-key <key>] [--payload <text>] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant steer <id> <instruction> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--unless-needs-you] [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant daemon [--assistant-dir <dir>] [--max-workers <n>] [--web] [--web-bind <addr>] [--web-port <port>] [--web-tailscale-auth] [--web-cf-access-team-domain <domain>] [--web-cf-access-aud <aud>] [--web-cf-access-allowed-email <email>]
@@ -431,6 +432,7 @@ fn consumeFlagValue(args: []const [:0]const u8, index: *usize, flag_name: []cons
 fn isAssistantControlSubcommand(sub: []const u8) bool {
     return std.mem.eql(u8, sub, "status") or
         std.mem.eql(u8, sub, "trigger") or
+        std.mem.eql(u8, sub, "steer") or
         std.mem.eql(u8, sub, "approve") or
         std.mem.eql(u8, sub, "cancel") or
         std.mem.eql(u8, sub, "stop") or
@@ -529,6 +531,7 @@ pub const assistant_control_usage =
     \\Usage:
     \\  simplex-agent assistant status [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant trigger --goal <text> [--model <provider/id>] [--thinking <effort>] [--title <t>] [--space <slug>] [--place <slug>] [--cwd <path>] [--source <name>] [--idempotency-key <key>] [--payload <text>] [--isolation <readonly|worktree>] [--expect <push|pr>] [--assistant-dir <dir>] [--json]
+    \\  simplex-agent assistant steer <id> <instruction> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant approve <id> <answer> [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant cancel <id> [--unless-needs-you] [--rev <n>] [--assistant-dir <dir>] [--json]
     \\  simplex-agent assistant gc [--dry-run] [--no-fetch] [--include-local-merged] [--assistant-dir <dir>] [--json]
@@ -541,7 +544,7 @@ pub const assistant_control_usage =
 ;
 
 pub const AssistantControlFlags = struct {
-    action: enum { status, trigger, approve, cancel, stop, upgrade, gc, web_url, rollback_check, help },
+    action: enum { status, trigger, steer, approve, cancel, stop, upgrade, gc, web_url, rollback_check, help },
     assistant_dir: ?[]const u8 = null,
     json: bool = false,
     goal: ?[]const u8 = null,
@@ -557,6 +560,7 @@ pub const AssistantControlFlags = struct {
     expect: ?[]const u8 = null,
     id: ?[]const u8 = null,
     answer: ?[]const u8 = null,
+    instruction: ?[]const u8 = null,
     rev: ?u64 = null,
     unless_needs_you: bool = false,
     bin: ?[]const u8 = null,
@@ -577,6 +581,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         .{ "status", .status },
         .{ "trigger", .trigger },
         .{ "approve", .approve },
+        .{ "steer", .steer },
         .{ "cancel", .cancel },
         .{ "stop", .stop },
         .{ "upgrade", .upgrade },
@@ -636,7 +641,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
             if (flags.action != .cancel) return null;
             flags.unless_needs_you = true;
         } else if (consumeFlagValue(args, &i, "--rev")) |raw_rev| {
-            if ((flags.action != .approve and flags.action != .cancel) or flags.rev != null) return null;
+            if ((flags.action != .approve and flags.action != .steer and flags.action != .cancel) or flags.rev != null) return null;
             flags.rev = std.fmt.parseInt(u64, std.mem.trim(u8, raw_rev, " \t\r\n"), 10) catch return null;
         } else if (consumeFlagValue(args, &i, "--bin")) |bin| {
             if (flags.action != .upgrade or flags.bin != null or std.mem.trim(u8, bin, " \t\r\n").len == 0) return null;
@@ -665,14 +670,15 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
             return null;
         } else {
             switch (flags.action) {
-                .approve => {
+                .approve, .steer => {
+                    if (std.mem.trim(u8, arg, " \t\r\n").len == 0) return null;
                     if (flags.id == null) {
-                        if (std.mem.trim(u8, arg, " \t\r\n").len == 0) return null;
                         flags.id = arg;
-                    } else if (flags.answer == null) {
-                        if (std.mem.trim(u8, arg, " \t\r\n").len == 0) return null;
-                        flags.answer = arg;
-                    } else return null;
+                    } else {
+                        const value = if (flags.action == .steer) &flags.instruction else &flags.answer;
+                        if (value.* != null) return null;
+                        value.* = arg;
+                    }
                 },
                 .cancel => {
                     if (flags.id != null or std.mem.trim(u8, arg, " \t\r\n").len == 0) return null;
@@ -688,6 +694,7 @@ pub fn parseAssistantControlFlags(args: []const [:0]const u8) ?AssistantControlF
         .rollback_check => if (flags.assistant_dir == null) return null,
         .trigger => if (flags.goal == null) return null,
         .approve => if (flags.id == null or flags.answer == null) return null,
+        .steer => if (flags.id == null or flags.instruction == null) return null,
         .cancel => if (flags.id == null) return null,
     }
     return flags;
@@ -3443,6 +3450,31 @@ test "parseCliCommand and parseAssistantControlFlags route assistant control sub
 
     const missing_goal = [_][:0]const u8{ "trigger", "--space", "backend" };
     try std.testing.expect(parseAssistantControlFlags(&missing_goal) == null);
+}
+
+test "assistant steer takes one instruction and an optional revision, never an approval" {
+    const args = [_][:0]const u8{ "simplex-agent", "assistant", "steer", "dlg_4", "Retry delivery now", "--rev", "0", "--assistant-dir", "/tmp/profile", "--json" };
+    try std.testing.expectEqual(CliCommand.assistant_control, parseCliCommand(&args));
+    const flags = parseAssistantControlFlags(args[2..]).?;
+    try std.testing.expect(flags.action == .steer and flags.json and flags.answer == null);
+    try std.testing.expectEqualStrings("dlg_4", flags.id.?);
+    try std.testing.expectEqualStrings("Retry delivery now", flags.instruction.?);
+    try std.testing.expectEqualStrings("/tmp/profile", flags.assistant_dir.?);
+    try std.testing.expectEqual(@as(?u64, 0), flags.rev);
+    try std.testing.expect(parseAssistantControlFlags(args[2..5]).?.rev == null);
+    for ([_][]const [:0]const u8{
+        &.{"steer"},
+        &.{ "steer", "dlg_4" },
+        &.{ "steer", "", "Retry" },
+        &.{ "steer", "dlg_4", "  " },
+        &.{ "steer", "dlg_4", "Retry", "now" },
+        &.{ "steer", "dlg_4", "Retry", "--rev" },
+        &.{ "steer", "dlg_4", "Retry", "--rev", "-1" },
+        &.{ "steer", "dlg_4", "Retry", "--rev=x" },
+        &.{ "steer", "dlg_4", "Retry", "--rev=1", "--rev=2" },
+        &.{ "steer", "dlg_4", "Retry", "--unless-needs-you" },
+        &.{ "steer", "dlg_4", "Retry", "--goal", "other" },
+    }) |invalid| try std.testing.expect(parseAssistantControlFlags(invalid) == null);
 }
 
 test "assistant trigger accepts model and thinking overrides only once and only on trigger" {
